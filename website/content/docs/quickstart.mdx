@@ -1,0 +1,73 @@
+---
+title: Quickstart
+description: Go from zero to searching every local session, handing off context, and running an isolated parallel fix in two minutes.
+---
+
+Follow these five steps on your own machine. Every read operation is non-destructive and leaves your existing coding agents untouched.
+
+<Steps>
+  <Step>
+    ### Check your installed coding agents
+
+    ```bash
+    agents doctor
+    ```
+
+    `agents` automatically detects `codex`, `claude`, `opencode`, and `gemini` in your `PATH`, plus terminal multiplexers like `rex` or `tmux`.
+  </Step>
+
+  <Step>
+    ### Discover your active and historical sessions
+
+    ```bash
+    # Show sessions currently running on your machine
+    agents ls
+
+    # Show your recent top-level sessions across Claude Code, Codex, and OpenCode
+    agents ls --all --limit 15
+    ```
+
+    The first run indexes your local histories into `~/.agents/lap/state.db`. Subsequent runs only scan newly modified files.
+  </Step>
+
+  <Step>
+    ### Search past conversations and inspect one cleanly
+
+    ```bash
+    agents search "auth middleware" --limit 10
+    ```
+
+    Pick any `sessionUri` from the results and read it progressively instead of opening huge raw log files:
+
+    ```bash
+    agents inspect lap://codex/<session-id> --view summary
+    agents inspect lap://codex/<session-id> --view slice --turns 1:4
+    ```
+  </Step>
+
+  <Step>
+    ### Run a parallel task in an isolated Git worktree
+
+    Spawn an agent inside its own `lap/*` Git branch and require your test suite to pass before it finishes:
+
+    ```bash
+    agents spawn \
+      --driver codex \
+      --worktree \
+      --gate "go test ./..." \
+      --prompt "Fix the failing edge case in parser_test.go"
+    ```
+
+    Your main working tree stays completely untouched. If the agent makes changes, `agents` preserves the worktree branch and prints a diff summary for you to review.
+  </Step>
+
+  <Step>
+    ### Let Claude Code and Codex use `agents` automatically
+
+    ```bash
+    agents setup --all
+    ```
+
+    Now you can open Claude Code or Codex and ask in plain English: *"Search my recent Codex sessions for the migration fix, then summarize what changed."*
+  </Step>
+</Steps>

@@ -1,3 +1,93 @@
 @import 'tailwindcss';
 @import 'fumadocs-ui/css/neutral.css';
 @import 'fumadocs-ui/css/preset.css';
+
+@theme inline {
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+}
+
+/* Canopy surface & emerald brand tokens unified across landing page and Fumadocs */
+:root {
+  --color-fd-background: #fcfcfb;
+  --color-fd-foreground: #0e121b;
+  --color-fd-muted: #f4f5f2;
+  --color-fd-muted-foreground: #525866;
+  --color-fd-popover: #ffffff;
+  --color-fd-popover-foreground: #0e121b;
+  --color-fd-card: #f4f5f2;
+  --color-fd-card-foreground: #0e121b;
+  --color-fd-border: rgba(14, 18, 27, 0.09);
+  --color-fd-primary: #157e46;
+  --color-fd-primary-foreground: #ffffff;
+  --color-fd-secondary: #eceee9;
+  --color-fd-secondary-foreground: #0e121b;
+  --color-fd-accent: #e6f6ec;
+  --color-fd-accent-foreground: #157e46;
+  --color-fd-ring: #26be6d;
+}
+
+.dark {
+  --color-fd-background: #0d0f0e;
+  --color-fd-foreground: #f8fafc;
+  --color-fd-muted: #151816;
+  --color-fd-muted-foreground: #99a0ae;
+  --color-fd-popover: #151816;
+  --color-fd-popover-foreground: #f8fafc;
+  --color-fd-card: #151816;
+  --color-fd-card-foreground: #f8fafc;
+  --color-fd-border: rgba(255, 255, 255, 0.09);
+  --color-fd-primary: #26be6d;
+  --color-fd-primary-foreground: #07150d;
+  --color-fd-secondary: #1c201d;
+  --color-fd-secondary-foreground: #f8fafc;
+  --color-fd-accent: rgba(38, 190, 109, 0.14);
+  --color-fd-accent-foreground: #5fe79c;
+  --color-fd-ring: #26be6d;
+}
+
+/* Soft atmospheric wash for hero only */
+.bg-mist {
+  background-image:
+    radial-gradient(60% 45% at 50% 0%, rgba(38, 190, 109, 0.11) 0%, rgba(38, 190, 109, 0) 72%),
+    radial-gradient(35% 30% at 18% 12%, rgba(200, 232, 107, 0.12) 0%, rgba(200, 232, 107, 0) 70%),
+    radial-gradient(35% 30% at 84% 14%, rgba(45, 212, 191, 0.08) 0%, rgba(45, 212, 191, 0) 70%);
+}
+
+.dark .bg-mist {
+  background-image:
+    radial-gradient(60% 45% at 50% 0%, rgba(38, 190, 109, 0.14) 0%, rgba(38, 190, 109, 0) 72%),
+    radial-gradient(35% 30% at 18% 12%, rgba(38, 190, 109, 0.08) 0%, rgba(38, 190, 109, 0) 70%);
+}
+
+.shadow-raised {
+  box-shadow:
+    0 1px 2px rgba(14, 18, 27, 0.05),
+    0 8px 24px rgba(14, 18, 27, 0.04);
+}
+
+.dark .shadow-raised {
+  box-shadow: none;
+}
+
+.shadow-terminal {
+  box-shadow:
+    0 1px 2px rgba(14, 18, 27, 0.2),
+    0 24px 64px -16px rgba(14, 18, 27, 0.35);
+}
+
+/* Refine Fumadocs prose typography */
+.prose h1,
+.prose h2,
+.prose h3 {
+  letter-spacing: -0.025em;
+}
+
+.prose pre {
+  border-radius: 16px;
+}
+
+.prose table {
+  border-radius: 14px;
+  overflow: hidden;
+}

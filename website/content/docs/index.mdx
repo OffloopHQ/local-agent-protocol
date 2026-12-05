@@ -1,24 +1,50 @@
 ---
-title: Overview
-description: Vendor-neutral local agent-to-agent coordination across Claude Code, Codex, OpenCode, and ACP harnesses.
+title: Introduction
+description: Search, coordinate, and run parallel local coding agents across Claude Code, Codex, OpenCode, and Gemini CLI with zero background daemon.
 ---
 
-## What is LAP?
+If you use more than one local coding agent — say **Claude Code** in your terminal and **Codex** in the desktop app — your work quickly fragments:
 
-**Local Agent Protocol (LAP)** is an open protocol and driver layer for coordinating heterogeneous local coding agents on a single developer machine. Its reference CLI is **`agents`**.
+- Past solutions are buried across different folders and apps.
+- Moving a task from one tool to another means manually summarizing files, diffs, and context.
+- Running two agents on the same repository at once causes Git conflicts and clobbered edits.
 
-Unlike single-vendor integrations or heavy cloud orchestrators, LAP focuses on the real local developer environment where multiple harnesses coexist:
+**`agents`** (the Local Agent Protocol CLI) solves all three from a single local binary — with **no background daemon** and **zero modification** to your existing coding tools.
 
-- **Peer-to-Peer Coordination**: Discover active sessions, exchange messages, and share a DAG task board across terminals and desktop apps.
-- **Mid-Turn Steering**: Redirect running turns using optimistic-locked `turn.steer` with explicit delivery receipts.
-- **Subagent Delegation & Dynamic Workflows**: Support both LLM-driven dynamic teams and code-driven / declarative pipelines with Git worktree isolation and deterministic verification gates.
-- **Cross-Harness Session Search & Handoff**: Index transcripts from Claude Code, Codex, and ACP harnesses into a single SQLite FTS5 store with zero-bloat `raw_ref` pointers.
+## What You Can Do
 
-## Positioning in the Protocol Stack
+<Cards>
+  <Card
+    title="2-Minute Quickstart"
+    description="Install agents, list your existing Claude & Codex sessions, and run your first isolated worktree task."
+    href="/docs/quickstart"
+  />
+  <Card
+    title="Find & Read Any Session"
+    description="Full-text search across every CLI and Desktop conversation on your machine and inspect transcripts progressively."
+    href="/docs/sessions-and-search"
+  />
+  <Card
+    title="Parallel Worktrees & Test Gates"
+    description="Isolate concurrent edits in lap/* branches and require go test or pytest to pass before finishing."
+    href="/docs/subagents-and-worktrees"
+  />
+  <Card
+    title="Use Inside Claude & Codex"
+    description="Give your coding agent the agents skill so you can delegate searches, handoffs, and parallel tasks in plain English."
+    href="/docs/integrations"
+  />
+</Cards>
 
-| Protocol | Direction | Primary Scope |
+## Supported Local Agents
+
+| Tool | Surfaces Supported | What Works Out of the Box |
 | --- | --- | --- |
-| **MCP** | Vertical (`Agent -> Tool`) | Tools & data sources. LAP exposes a compact MCP server (`agents mcp`). |
-| **ACP** | Vertical (`Editor -> Agent`) | Subprocess editor control. LAP drives ACP harnesses via `acp-generic`. |
-| **A2A** | Horizontal (`Remote <-> Remote`) | Cross-network enterprise agent delegation over HTTP. |
-| **LAP** | Horizontal (`Local <-> Local`) | Local multi-harness messaging, steering, worktrees, OSC 7501 status, and session retrieval. |
+| **OpenAI Codex** | CLI, ChatGPT & Codex Desktop, Cloud | Full history discovery & search, worktree runs, structured JSON, resume/queue |
+| **Claude Code** | CLI, Desktop Code Tab, Cowork | Live & historical session discovery, subscription-safe runs, handoffs, optional hooks |
+| **OpenCode** | v2 SQLite & legacy JSON storage | Session & message indexing, CLI execution |
+| **Gemini CLI** | Local chat history & headless runs | Chat history indexing & CLI execution |
+
+<Callout title="Strictly Read-Only & Local-First">
+  `agents` opens your existing Codex and OpenCode databases in read-only mode (`mode=ro`), never reads credential or `.key` files, and stores its own index locally in `~/.agents/lap/state.db`. Nothing leaves your machine.
+</Callout>

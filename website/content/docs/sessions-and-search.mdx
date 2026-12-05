@@ -1,0 +1,68 @@
+---
+title: Sessions & Search
+description: List active sessions, filter thousands of historical conversations across CLI and Desktop apps, search full transcripts, and inspect them progressively.
+---
+
+Developers often accumulate thousands of sessions across terminal CLIs and desktop apps. `agents` indexes every session locally so you can find the right thread in milliseconds.
+
+## Listing Sessions
+
+By default, `agents ls` shows only **currently active** sessions:
+
+```bash
+agents ls
+```
+
+To browse your full history across Claude Code (CLI, Desktop & Cowork), Codex (CLI & Desktop), OpenCode, and Gemini CLI, pass `--all`:
+
+```bash
+# Top-level user sessions (child subagents are hidden by default to reduce noise)
+agents ls --all --limit 25
+
+# Filter by tool or project directory
+agents ls --all --driver codex --cwd my-repo --limit 20
+agents ls --all --driver claude-code --limit 20
+
+# Include spawned subagent threads as well
+agents ls --all --include-subagents --limit 50
+```
+
+Add `--output json` (or `--json`) for scripts — the JSON payload includes `sessions`, `totalMatched`, and `countsByDriver`.
+
+## Full-Text Search
+
+Search across prompts, assistant replies, tool calls, and touched filenames using built-in SQLite FTS5 ranking:
+
+```bash
+agents search "token refresh"
+agents search "migration AND postgres" --limit 15 --output json
+```
+
+<Callout title="Fast Follow-Up Queries">
+  `agents ls` and `agents search` run an incremental sync automatically. If you are running several queries back-to-back in a script, pass `--no-sync` to skip re-scanning and get ~15 ms responses.
+</Callout>
+
+## Progressive Transcript Inspection
+
+Raw agent transcripts can easily exceed 500 KB. Instead of dumping everything into your terminal or another agent's context window, `agents inspect` offers three zoom levels:
+
+| View | Command | What It Returns |
+| --- | --- | --- |
+| **Summary** | `agents inspect <uri> --view summary` | Event counts, first user prompt, latest reply, tools called, errors, and files touched |
+| **Outline** | `agents inspect <uri> --view outline` | Compact turn-by-turn index of every message and tool call |
+| **Slice** | `agents inspect <uri> --view slice --turns 3:6` | Exact raw text for only the sequence range you asked for (capped by `--max-chars`) |
+
+Even if a session is months old and its full body was not pre-indexed during initial sync, `agents inspect` automatically indexes that single file on demand before returning.
+
+## Manual & Full Backfill Sync
+
+```bash
+# Fast incremental sync (discovers all sessions, indexes newest 100 transcript bodies per tool)
+agents sync
+
+# Include Codex Cloud tasks
+agents sync --cloud
+
+# Backfill full-text search across every historical transcript file on disk
+agents sync --full
+```

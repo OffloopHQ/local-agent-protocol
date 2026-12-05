@@ -1,13 +1,19 @@
 {
   "title": "Documentation",
   "pages": [
+    "---Getting Started---",
     "index",
-    "architecture",
-    "protocol",
-    "cli",
-    "integrations",
-    "drivers",
+    "installation",
+    "quickstart",
+    "---Guides---",
+    "sessions-and-search",
+    "subagents-and-worktrees",
+    "steering-and-handoff",
     "workflows",
-    "engineering-notes"
+    "integrations",
+    "---Reference---",
+    "cli",
+    "configuration",
+    "protocol"
   ]
 }

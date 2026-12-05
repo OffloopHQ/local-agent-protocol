@@ -1,0 +1,72 @@
+---
+title: Installation
+description: Install the agents CLI on macOS or Linux, verify detected coding tools, and keep it up to date.
+---
+
+`agents` ships as a single self-contained binary with zero runtime dependencies.
+
+<Tabs items={['macOS & Linux', 'From Source', 'Upgrade & Uninstall']}>
+  <Tab value="macOS & Linux">
+    Run the one-line installer. It detects your OS and CPU architecture, verifies the `SHA-256` checksum against `checksums.txt`, and installs atomically to `~/.local/bin/agents`:
+
+    ```bash
+    curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main/scripts/install.sh | sh
+    ```
+
+    If the repository is private in your organization, use the authenticated GitHub CLI:
+
+    ```bash
+    gh api repos/OffloopHQ/local-agent-protocol/contents/scripts/install.sh \
+      -H "Accept: application/vnd.github.raw" | sh
+    ```
+
+    Optional environment variables:
+
+    ```bash
+    # Pin a specific release tag or install directory
+    LAP_VERSION=v0.1.0-beta.1 LAP_INSTALL_DIR="$HOME/bin" sh install.sh
+
+    # Skip modifying shell profile (~/.zshrc / ~/.bashrc / fish)
+    LAP_NO_MODIFY_PATH=1 sh install.sh
+    ```
+  </Tab>
+
+  <Tab value="From Source">
+    Requires **Go 1.26+**. No C compiler is needed.
+
+    ```bash
+    git clone https://github.com/OffloopHQ/local-agent-protocol.git
+    cd local-agent-protocol
+    make install
+    ```
+
+    This compiles `bin/agents` and atomically installs it to `~/.local/bin/agents`.
+  </Tab>
+
+  <Tab value="Upgrade & Uninstall">
+    Check for or apply new releases directly from the binary (checksum-verified):
+
+    ```bash
+    agents update --check
+    agents update
+    ```
+
+    To uninstall completely without affecting any of your Claude Code, Codex, or OpenCode data:
+
+    ```bash
+    agents skill remove
+    rm -f ~/.local/bin/agents
+    rm -rf ~/.agents/lap
+    ```
+  </Tab>
+</Tabs>
+
+## Verify Your Installation
+
+Run `agents doctor` to confirm which local coding tools were detected on your machine:
+
+```bash
+agents doctor
+```
+
+You should see a table listing your installed versions of `codex`, `claude-code`, `opencode`, and `gemini-cli`, along with your local `~/.agents/lap` state path.

@@ -1,58 +1,68 @@
-# Local Agent Protocol (LAP)
+# Local Agent Protocol (`agents`)
 
-**Local Agent Protocol (LAP)** is an open, vendor-neutral protocol and driver ecosystem for **local agent-to-agent coordination** across heterogeneous coding harnesses (Claude Code, OpenAI Codex, OpenCode, Gemini CLI, and any ACP-compatible harness).
+**One CLI to search, coordinate, and run parallel local coding agents** across Claude Code (CLI, Desktop & Cowork), OpenAI Codex (CLI & Desktop), OpenCode, and Gemini CLI — with zero background daemon.
 
-The reference CLI is **`agents`** — zero global daemon by default, backed by a single `~/.agents/lap/` namespace, SQLite WAL + FTS5, Peer-Owned Unix Domain Sockets, bidirectional **OSC 7501** status signaling, and optional **Terminal Substrates** (Rex, cmux, tmux).
+Full documentation: **https://local-agent-protocol.vercel.app**
 
-## Why LAP?
+## What You Can Do
 
-| Protocol | Direction | Role |
-| --- | --- | --- |
-| **MCP** | Vertical (`Agent -> Tool`) | Connects an agent to external tools and data sources. LAP exposes a lean MCP server (`agents mcp`) so any harness can call LAP with zero source changes. |
-| **ACP** | Vertical (`Editor -> Agent`) | Standardizes IDE-to-agent subprocess control. LAP reuses ACP via its built-in `acp-generic` driver. |
-| **A2A** | Horizontal (`Remote Agent <-> Remote Agent`) | Cloud/enterprise cross-network handoffs over HTTP. |
-| **LAP** | Horizontal (`Local Harness <-> Local Harness`) | Single-machine peer messaging, optimistic-locked mid-turn steering, worktree-isolated subagents, dynamic workflows, and unified cross-harness session search. |
+- **Find any past session in milliseconds** — Full-text search across every Claude Code, Codex Desktop, OpenCode, and Gemini session on your machine, without touching or modifying their files.
+- **Hand off context between tools** — Move a task from Claude Code to Codex (or vice versa) with `agents handoff`, including git diff stats, touched files, and a token-budgeted summary.
+- **Run parallel agents safely** — Isolate concurrent coding tasks in dedicated `lap/*` Git worktrees (`--worktree`), verify results automatically with `--gate "go test ./..."`, and auto-prune clean branches on stop.
+- **Steer background runs** — Spawn detached sessions over private `0600` `.sock` Unix sockets and nudge or stop them cleanly.
+- **Use inside Claude Code & Codex** — Install the lightweight `agents` skill so your active agent can search history or delegate work in plain English.
 
-## Quickstart
+## Install
 
 ```bash
-# One-line install from GitHub Releases (SHA-256 verified, atomic install to ~/.local/bin/agents)
+# macOS & Linux (SHA-256 verified, installs to ~/.local/bin/agents)
 curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main/scripts/install.sh | sh
 
-# Or build & install from source
-make install
-
-# Interactive TTY onboarding wizard (Charm Huh) or one-command setup for Skill + Claude/Codex MCP
-agents setup
+# Connect the `agents` skill & tool bridge into Claude Code and Codex
 agents setup --all
+```
 
-# Inspect installed local harnesses, terminal substrates, and capabilities
-agents doctor
-agents doctor --output json
+Or install the skill directly via the Skills CLI:
 
-# Check for or apply updates (go-selfupdate + checksums.txt)
+```bash
+npx skills add OffloopHQ/local-agent-protocol
+```
+
+## Quick Examples
+
+```bash
+# See active sessions (add --all for full history across every coding tool)
+agents ls
+agents ls --all --limit 20
+
+# Search across every past conversation
+agents search "token refresh"
+
+# Inspect a session progressively without dumping huge raw files
+agents inspect lap://codex/<id> --view summary
+agents inspect lap://codex/<id> --view slice --turns 1:5
+
+# Hand off a Claude Code session to Codex
+agents handoff lap://claude-code/<id> --to codex --budget 2000
+
+# Run Codex in an isolated Git worktree with an automatic test gate
+agents spawn --driver codex --worktree --gate "go test ./..." --prompt "Fix failing auth tests"
+
+# Check for updates
 agents update --check
 ```
 
-## Repository Structure
+## Supported Local Agents
 
-```text
-local-agent-protocol/
-├── spec/v0.1/          # Language-agnostic source of truth (SPEC.md, schema.json, methods.json, migrations/)
-├── leps/               # LAP Enhancement Proposals (inspired by MCP SEPs)
-├── core-go/            # Phase 1–2 Go reference implementation producing the `agents` CLI
-├── drivers/manifests/  # Level 1 declarative ACP driver manifests (zero-code harness onboarding)
-├── sdk/                # Zero-dependency Python & TypeScript Workflow SDKs
-├── conformance/        # Language-agnostic 16-check black-box test suite (Go -> Rust drop-in gate)
-├── docs/               # Cross-harness research, architecture reference & engineering lessons log
-├── AGENTS.md           # Repository invariants and agent contributor handbook
-└── website/            # Fumadocs documentation site
-```
+| Tool | Surfaces Supported | How `agents` Integrates |
+| --- | --- | --- |
+| **OpenAI Codex** | CLI, ChatGPT / Codex Desktop, Cloud | Read-only SQLite + JSONL indexing, native `codex` CLI execution & queue/resume |
+| **Claude Code** | CLI, Desktop Code Tab, Cowork | Live session discovery, native `claude` CLI execution (subscription-safe), optional Hooks |
+| **OpenCode** | v2 SQLite & legacy JSON storage | Read-only session indexing & native CLI execution |
+| **Gemini CLI** | Local chat history & headless runs | Read-only chat indexing & CLI execution |
 
-## Go -> Rust Evolution
+## Documentation & Contributing
 
-LAP is strictly **Spec-First**: `spec/v0.1/` defines the wire schema, RPC catalog, and SQLite DDL, while `conformance/run.py` verifies any `agents` binary strictly as a black box. Phase 1–2 iterate rapidly in pure Go (`modernc.org/sqlite`, zero CGO). Once `spec/` reaches v1.0, a Rust implementation (`core-rs/`) can drop-in replace the binary with 100% compatibility across `~/.agents/lap/state.db`, Peer sockets, MCP configs, and external drivers.
-
-## License
-
-Apache-2.0. See [LICENSE](LICENSE).
+- **User Documentation**: https://local-agent-protocol.vercel.app
+- **Contributor & Architecture Notes**: [AGENTS.md](AGENTS.md), [docs/research-and-architecture.md](docs/research-and-architecture.md), [docs/engineering-log.md](docs/engineering-log.md)
+- **License**: Apache-2.0 — see [LICENSE](LICENSE).

@@ -1,48 +1,106 @@
 ---
-title: Subagents & Workflows
-description: Worktree isolation, deterministic gates, pooled CSV/JSON fan-out, declarative YAML DAGs, and Python / TypeScript Workflow SDKs.
+title: Batch & Code Workflows
+description: Fan out across CSV targets, define multi-step YAML pipelines, or write single-pass Python and TypeScript scripts that coordinate multiple local agents.
 ---
 
-## Dual Orchestration Paradigms
+When a task spans dozens of files or multiple review stages, you can orchestrate parallel local agents declaratively (CSV / YAML) or in code (Python / TypeScript) — all backed by the same worktree isolation and verification gates.
 
-LAP decouples **core coordination primitives** from **orchestration style**, supporting both paradigms over the exact same protocol:
+## 1. Pooled CSV Fan-Out
 
-1. **LLM-Driven Dynamic Orchestration**: A lead agent dynamically spawns peer/subagent sessions, sends messages over `.sock` UDS or mailbox, steers mid-flight, and claims shared SQLite DAG tasks via `agents mcp` or the `agents` CLI.
-2. **Code-Driven & Declarative Workflows**: Python (`sdk/python/lap_workflow.py`), TypeScript (`sdk/typescript/index.ts`), or declarative YAML DAGs orchestrate fan-out (`workflow.fanout`), sequential stages (`pipeline`), structured outputs (`outputSchema`), and deterministic verification gates (`gate`) across heterogeneous harnesses.
+Given a CSV file (`targets.csv`):
 
-## Python Code-Driven Workflow Example
+```csv
+id,file,focus
+auth,internal/auth/token.go,expiration edge cases
+store,internal/store/store.go,transaction locking
+```
+
+Run a bounded pool of parallel agents across every row:
+
+```bash
+agents workflow fanout \
+  --csv targets.csv \
+  --driver codex \
+  --max-concurrency 4 \
+  --workspace git_worktree \
+  --gate "go test ./..." \
+  --prompt "Audit {file} for {focus} and add regression tests." \
+  --output json
+```
+
+- `--failure-policy partial_ok` (default) finishes remaining rows even if one fails; use `fail_fast` to abort immediately.
+- Each row can run in its own isolated `git_worktree` so parallel workers never collide.
+
+## 2. Declarative YAML Pipelines
+
+For multi-stage pipelines with explicit dependencies, write a `pipeline.yaml`:
+
+```yaml
+name: audit-and-fix
+steps:
+  - id: find_bugs
+    driver: codex
+    workspace: readonly
+    prompt: "Scan internal/auth for race conditions and list exact file paths."
+  - id: apply_fix
+    dependsOn: [find_bugs]
+    driver: claude-code
+    workspace: git_worktree
+    gate:
+      command: "go test -race ./internal/auth/..."
+      maxRetries: 2
+    prompt: "Fix the issues identified in {{steps.find_bugs.output}}."
+```
+
+Run it in one command:
+
+```bash
+agents workflow run pipeline.yaml --output json
+```
+
+## 3. Code-Driven Python & TypeScript SDKs
+
+When you need loops, conditionals, or custom aggregation, use the zero-dependency Python SDK (`sdk/python/lap_workflow.py`) or TypeScript SDK (`sdk/typescript/index.ts`):
 
 ```python
 import asyncio
 from lap_workflow import phase, agent, parallel
 
 async def main():
-    with phase("Discover"):
-        suspects = await parallel(
-            ["pkg/auth.go", "pkg/session.go"],
-            lambda f: agent(
-                f"Inspect {f} for race conditions.",
+    with phase("Audit in parallel"):
+        findings = await parallel(
+            ["internal/auth/token.go", "internal/store/store.go"],
+            lambda path: agent(
+                f"Review {path} for concurrency bugs.",
                 driver="codex",
                 workspace="readonly",
-                schema={"type": "array", "items": {"type": "string"}},
+                schema={
+                    "type": "object",
+                    "required": ["file", "issues"],
+                    "properties": {
+                        "file": {"type": "string"},
+                        "issues": {"type": "array", "items": {"type": "string"}},
+                    },
+                },
             ),
-            max_concurrency=6,
+            max_concurrency=4,
         )
 
-    with phase("Fix & Verify"):
+    with phase("Patch & Verify"):
         fixer = agent(
             "You are a senior Go engineer.",
             driver="claude-code",
             workspace="git_worktree",
-            gate="go test ./...",
+            gate="go test -race ./...",
         )
-        patch = await fixer(f"Fix these findings: {suspects}")
-        print(patch)
+        result = await fixer(f"Fix these findings:\n{findings}")
+        print(result)
 
 asyncio.run(main())
 ```
 
-## Worktree & Gate Invariants
+Execute directly through `agents`:
 
-- **Dirty-State Preservation**: `agents stop --cleanup auto` removes temporary worktrees and branches only when `git status --porcelain` is empty and zero commits are ahead of `baseCommit`; dirty worktrees are preserved and returned as a `WorktreeArtifact`.
-- **Deterministic Gates**: Gates run shell checks (or Claude-compatible `{"decision":"block","reason":"..."}` scripts) and automatically trigger repair turns up to `maxRetries` before failing with `-32007`.
+```bash
+agents workflow run audit_fix.py --args '{"env":"staging"}'
+```

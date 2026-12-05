@@ -1,0 +1,76 @@
+---
+title: Steering, Messaging & Handoffs
+description: Hand off tasks between Claude Code and Codex, steer running background sessions safely, adopt existing threads, and exchange peer messages.
+---
+
+## Cross-Harness Context Handoffs
+
+Started debugging in Claude Code and want Codex to finish the patch — or vice versa? Generate a structured, token-budgeted handoff packet in one command:
+
+```bash
+agents handoff lap://claude-code/<session-id> --to codex --budget 2000
+```
+
+The generated handoff automatically includes:
+- Working directory and current Git branch
+- Live `git diff --stat` and list of touched files
+- Condensed recent conversation events trimmed to fit `--budget`
+
+Pass `--output json` to get structured fields (`cwd`, `gitBranch`, `touchedFiles`, `diffStat`, `markdownPrompt`) ready to pipe into another agent.
+
+## Background Sessions & Mid-Turn Steering
+
+Launch a detached background session hosted on its own private `0600` `.sock` Unix socket:
+
+```bash
+agents spawn --driver codex --bg --prompt "Audit all SQL queries in internal/store" --output json
+```
+
+The command returns immediately with `sessionUri`, `socketPath`, and the active `turnId`. While the turn is running, you can inspect it with `agents ls`, interrupt it, or steer it:
+
+```bash
+# Redirect the active turn — guarded by --turn so stale instructions never corrupt a later turn
+agents steer lap://codex/<id> "Skip test fixtures and focus on production queries" \
+  --turn <turnId> \
+  --strategy inject
+
+# Cancel the active turn or shut down the background host
+agents interrupt lap://codex/<id>
+agents stop lap://codex/<id>
+```
+
+<Callout title="Why --turn Matters">
+  If `<turnId>` already finished before your steer arrives, `agents steer` returns `rejected_turn_ended` instead of silently injecting an out-of-date instruction into the next turn.
+</Callout>
+
+## Adopting Existing CLI & Desktop Sessions
+
+You can continue, queue into, or fork sessions that were originally started outside `agents` (such as in Codex Desktop or Claude Desktop):
+
+```bash
+# Queue a follow-up message into an existing Codex thread
+agents adopt lap://codex/<thread-id> --on-conflict queue --prompt "Now add integration tests"
+
+# Fork a Claude Code session safely without disturbing the original
+agents adopt lap://claude-code/<session-id> --on-conflict fork --prompt "Try an alternative approach"
+
+# Reopen a Claude session directly in the Claude Desktop App
+agents adopt lap://claude-code/<session-id> --desktop
+```
+
+## Peer Messaging & Shared Task Board
+
+When multiple agents cooperate asynchronously, use the built-in mailbox and dependency-aware task board:
+
+```bash
+# Send a message (pushed live over .sock if online, otherwise queued in SQLite)
+agents send lap://claude-code/<id> "API schema updated in commit a1b2c3" --from lap://codex/main
+
+# Read and acknowledge unread messages
+agents inbox lap://claude-code/<id> --ack
+
+# Coordinate work with blocked-by dependencies
+agents task create --team refactor --subject "Migrate auth middleware"
+agents task claim <task-id> --owner lap://codex/main
+agents task update <task-id> --status completed
+```

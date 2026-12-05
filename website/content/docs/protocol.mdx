@@ -1,27 +1,53 @@
 ---
-title: Protocol v0.1
-description: JSON-RPC 2.0 NDJSON wire format, 5-tier ownership, state machines, RPC methods, and protocol invariants.
+title: Socket RPC Reference
+description: Advanced reference for tool authors connecting directly to per-session .sock Unix Domain Sockets.
 ---
 
-## Wire Format
+Most users interact with `agents` through the CLI or Skill. If you are building your own editor plugin, terminal multiplexer integration, or custom runner, you can talk directly to any managed session's `.sock` Unix Domain Socket.
 
-- **Encoding**: JSON-RPC 2.0 as single-line NDJSON (`\n`-delimited).
-- **Constraints**: Non-null string or integer `id`; batch arrays are disallowed; experimental extensions use `_ext/<vendor>/<method>`.
-- **Semantic Error Codes**: `-32001` (`SESSION_NOT_FOUND`), `-32002` (`TURN_MISMATCH_OR_ENDED`), `-32003` (`ACTIVE_WRITER_CONFLICT`), `-32004` (`CAPABILITY_UNSUPPORTED`), `-32005` (`MAX_DEPTH_EXCEEDED`), `-32006` (`WORKTREE_DIRTY_OR_CONFLICT`), `-32007` (`GATE_BLOCKED`), `-32008` (`SCHEMA_VALIDATION_FAILED`).
+## Transport & Framing
 
-## Addressing & 5-Tier Ownership
+- **Socket path**: `$TMPDIR/lap-<uid>/<safe-id>.sock` on macOS, or `$XDG_RUNTIME_DIR/lap/<safe-id>.sock` on Linux (file permissions `0600`).
+- **Framing**: Newline-delimited JSON-RPC 2.0 (`\n`-terminated single-line JSON objects).
+- **Session URIs**: `lap://<driver>/<session_id>` (for example, `lap://codex/01a24571-...` or `lap://claude-code/7f91c2a8-...`).
 
-Every session has a canonical URI (`lap://<driver>/<session_id>`) and optional hierarchical delegation path (`/root/codex-reviewer`), with one of five `ownership` tiers:
+## Core Socket Methods
 
-1. `managed` — spawned and owned directly by a LAP host.
-2. `attached` — live local terminal / app-server / terminal-substrate session.
-3. `external_mcp` — external UI client self-registered via `identity.register`.
-4. `ui_bridged` — closed GUI/Web session bridged by a community out-of-process driver.
-5. `observed` — existing on-disk session discovered read-only; upgradeable via `session.adopt`.
+Inspect the complete live schema directly from your installed binary at any time:
 
-## Key Protocol Invariants
+```bash
+agents api list
+agents api describe turn.steer
+```
 
-- **Optimistic-Locked Steering**: `turn.steer` accepts `expectedTurnId` and returns `accepted_in_turn`, `queued_for_next_turn`, `degraded_interrupt`, or `rejected_turn_ended`.
-- **Honest Messaging Delivery**: `message.send` explicitly reports `pushed_live` vs `queued_mailbox`.
-- **Zero-Bloat Transcript Indexing**: SQLite FTS5 stores truncated snippets (`<= 4KB`) alongside `(raw_file, raw_offset, raw_len)` pointers.
-- **Dirty Worktree Preservation**: `cleanupWorktree: "auto"` prunes clean worktrees and preserves dirty branches via `WorktreeArtifact`.
+| Method | Purpose |
+| --- | --- |
+| `status.get` | Return live session status, `activeTurnId`, PID, and socket path |
+| `turn.send` | Start a new turn on the hosted session |
+| `turn.steer` | Optimistically steer an active turn guarded by `expectedTurnId` |
+| `turn.interrupt` | Cancel the active turn |
+| `message.push` | Deliver a peer message live over the socket |
+| `session.stop` | Gracefully stop the session host and remove the `.sock` file |
+
+## Example Request & Response
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"turn.steer","params":{"expectedTurnId":"turn-2d27","message":"Keep the public API unchanged","strategy":"inject"}}
+```
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"turnId":"turn-2d27","deliveryStatus":"accepted_in_turn","effectiveStrategy":"in_turn"}}
+```
+
+## Semantic Error Codes
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| `-32001` | `SESSION_NOT_FOUND` | Session URI does not exist or socket is gone |
+| `-32002` | `TURN_MISMATCH_OR_ENDED` | `expectedTurnId` does not match the active turn |
+| `-32003` | `ACTIVE_WRITER_CONFLICT` | Another turn is already executing on this session |
+| `-32004` | `CAPABILITY_UNSUPPORTED` | Target driver does not support the requested operation |
+| `-32005` | `MAX_DEPTH_EXCEEDED` | Recursive subagent depth or cycle guard triggered |
+| `-32006` | `WORKTREE_DIRTY_OR_CONFLICT` | Git worktree conflict or dirty state refusal |
+| `-32007` | `GATE_BLOCKED` | Verification gate failed after exhausting retries |
+| `-32008` | `SCHEMA_VALIDATION_FAILED` | Output failed `--output-schema` validation after retry |

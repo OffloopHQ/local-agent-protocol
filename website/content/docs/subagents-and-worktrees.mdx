@@ -1,0 +1,70 @@
+---
+title: Parallel Agents & Worktrees
+description: Isolate concurrent coding tasks in dedicated Git worktrees, enforce deterministic test gates, and request validated JSON outputs.
+---
+
+Running two coding agents in the same checkout inevitably leads to overwritten files and broken test runs. With `--worktree` and `--gate`, each agent works in its own branch and proves its fix passes before returning.
+
+## Isolated Git Worktrees
+
+Add `--worktree` to `agents spawn` to spin up a dedicated `lap/<id>` branch under `~/.agents/lap/worktrees/`:
+
+```bash
+agents spawn \
+  --driver codex \
+  --worktree \
+  --role auth-fix \
+  --prompt "Add unit tests for expired OAuth tokens in internal/auth/"
+```
+
+### Automatic Cleanup Rules
+
+When you stop a worktree session with `agents stop <uri> --cleanup auto` (the default):
+
+- **Clean worktree** (no modified files and no new commits): the worktree directory and temporary `lap/*` branch are removed automatically.
+- **Dirty or committed worktree**: the worktree and branch are **preserved**, and `agents` returns a `worktreeArtifact` containing the path, branch name, `changedFiles`, and `diffStat`.
+
+```bash
+# Default: remove clean worktrees, keep dirty/committed ones
+agents stop lap://codex/<id> --cleanup auto
+
+# Always keep or force-delete
+agents stop lap://codex/<id> --cleanup keep
+agents stop lap://codex/<id> --cleanup force
+```
+
+## Deterministic Verification Gates
+
+Pass `--gate` with any shell command (`go test ./...`, `pnpm test`, `pytest`, `cargo check`). After the agent finishes editing, `agents` runs the gate command automatically. If the gate fails, stderr is fed back into the agent for a bounded repair attempt.
+
+```bash
+agents spawn \
+  --driver codex \
+  --worktree \
+  --gate "go test ./..." \
+  --prompt "Fix the race condition in cache.go and make sure all tests pass."
+```
+
+You can also pass a JSON gate spec to customize retries and timeout:
+
+```bash
+agents run \
+  --driver claude-code \
+  --workspace git_worktree \
+  --gate '{"command":"pytest -q","maxRetries":3,"timeoutSec":120}' \
+  "Fix the failing billing calculation tests"
+```
+
+## Structured JSON Outputs
+
+When you need machine-readable answers (for CI checks, triage scripts, or downstream workflow steps), pass `--output-schema`:
+
+```bash
+agents run \
+  --driver codex \
+  --output-schema '{"type":"object","required":["severity","files"],"properties":{"severity":{"type":"string"},"files":{"type":"array","items":{"type":"string"}}}}' \
+  --output json \
+  "Audit internal/auth for missing nil checks and report severity and affected files."
+```
+
+`agents` validates the model's output against your schema (retrying once with the exact validation error if malformed) and returns the parsed object in `structuredOutput`.

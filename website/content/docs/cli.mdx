@@ -1,44 +1,151 @@
 ---
-title: agents CLI & MCP
-description: Full Milestone 1–3 CLI commands, Peer .sock UDS steering, Claude hook-check bridge, Self-Documenting API, and live MCP server.
+title: CLI Reference
+description: Complete command and flag reference for the agents CLI, including global flags and JSON output mode.
 ---
 
-## Core Commands
+## Global Flags
+
+Every command accepts these root flags:
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-o, --output <format>` | `text` | Output format: `text` (styled tables on TTY, plain when piped) or `json` (pure JSON with zero ANSI codes) |
+| `--json` | `false` | Shorthand alias for `--output json` on subcommands |
+| `-h, --help` | — | Show command help |
+| `-v, --version` | — | Show installed CLI version and commit |
+
+---
+
+## Session Discovery & Search
+
+### `agents ls`
+
+List active sessions (or full local history with `--all`).
 
 ```bash
-# Discovery, Sync & Retrieval (Milestone 1)
-agents doctor --json                          # Probe local harnesses, substrates, and ~/.agents/lap/
-agents init [--dry-run]                       # Lazily create state.db and install Skill stub
-agents sync [--cloud] [--json]                # Incrementally index Codex, Claude Code/Desktop/Cowork, Gemini
-agents ls [--all] [--cloud] [--json]          # List active (or all observed) sessions with lazy liveness
-agents search "JWT mutex" [--json]            # SQLite FTS5 cross-harness transcript search
-agents inspect <uri> --view slice [--json]    # Progressive disclosure: summary | outline | slice
-agents handoff <uri> --to codex [--json]      # Token-budgeted structured handoff packet
-
-# Live Peer .sock Coordination, Steering & Adoption (Milestone 2)
-agents spawn --driver codex --worktree --bg --prompt "..." --json
-agents send <uri> "Check edge cases" [--mode turn|message] [--json]
-agents steer <uri> "Also check JWT refresh" --turn <turnId> --strategy inject --json
-agents interrupt <uri> [--turn <turnId>] --json
-agents stop <uri> [--cleanup auto|force|keep] --json
-agents adopt <uri> [--on-conflict fork|queue|error] [--desktop] --json
-agents inbox <uri> [--ack] --json
-agents hook-check                             # Claude Code / Desktop Code Tab lifecycle hook bridge
-
-# Shared Task Board & Dynamic Workflows (Milestone 3)
-agents task create --team alpha --subject "Audit auth" --description "..."
-agents task claim <task-id> --owner lap://codex/thr_1
-agents workflow fanout --csv targets.csv --driver codex --prompt "Audit {file}" --gate "go test ./..." --json
-agents workflow run pipeline.py --args '{"env":"staging"}' --json
-
-# Self-Documenting API & MCP Server
-agents api list --json
-agents api describe turn.steer
-agents mcp                                    # Compact 9-tool stdio MCP server
-agents __internal skill                       # Live version-synced Agent Skill guide
+agents ls
+agents ls --all --limit 30
+agents ls --all --driver codex --cwd my-repo
+agents ls --all --include-subagents --output json
 ```
 
-## Peer `.sock` Transport & Hook Bridge
+| Flag | Description |
+| --- | --- |
+| `--all` | Include historical/stopped sessions across all detected tools |
+| `--driver <name>` | Filter by `codex`, `claude-code`, `claude-cowork`, `opencode`, or `gemini-cli` |
+| `--cwd <substring>` | Filter sessions whose working directory matches `<substring>` |
+| `--include-subagents` | Include child subagent threads when using `--all` |
+| `--limit <n>` | Maximum rows returned (defaults to `100` in text `--all` mode, unlimited in `--output json`) |
+| `--no-sync` | Skip incremental discovery before listing |
+| `--cloud` | Also include Codex Cloud tasks |
 
-- Managed sessions host a `0600` Unix Domain Socket under `$XDG_RUNTIME_DIR/lap/` (Linux) or `$TMPDIR/lap-<uid>/` (macOS). `agents send`, `agents steer`, `agents interrupt`, and `agents stop` communicate directly over this `.sock` interface.
-- For interactive Claude Code / Claude Desktop Code Tab sessions without a dedicated peer socket, attach `agents hook-check` to `SessionStart` / `UserPromptSubmit` / `Stop` hooks to auto-register the session and inject unread LAP mailbox messages as `additionalContext`.
+### `agents sync`
+
+Incrementally update `~/.agents/lap/state.db` from local agent histories.
+
+```bash
+agents sync
+agents sync --full          # Backfill full-text search across every historical file
+agents sync --max-files 200 # Customize newest transcript files indexed per tool
+```
+
+### `agents search <query>`
+
+Search normalized transcripts via SQLite FTS5 BM25 ranking.
+
+```bash
+agents search "rate limit" --limit 15
+agents search "oauth AND refresh" --no-sync --output json
+```
+
+### `agents inspect <session-uri>`
+
+Inspect a session at three progressive zoom levels (`summary`, `outline`, or `slice`). Lazily indexes the underlying file on demand if not yet pre-indexed.
+
+```bash
+agents inspect lap://codex/<id> --view summary
+agents inspect lap://codex/<id> --view outline
+agents inspect lap://codex/<id> --view slice --turns 1:5 --max-chars 8192
+```
+
+### `agents handoff <session-uri>`
+
+Generate a token-budgeted handoff packet (Markdown or JSON) including Git branch, `diff --stat`, touched files, and condensed recent turns.
+
+```bash
+agents handoff lap://claude-code/<id> --to codex --budget 2000
+agents handoff lap://claude-code/<id> --to codex --output json
+```
+
+---
+
+## Running, Steering & Coordination
+
+### `agents run <prompt>`
+
+Execute a single turn (or continue an existing `--session`), with optional worktree isolation, JSON Schema validation, and verification gate.
+
+```bash
+agents run --driver codex --workspace git_worktree --gate "go test ./..." "Fix cache.go"
+agents run --driver codex --output-schema '{"type":"object",...}' "Summarize endpoints"
+```
+
+### `agents spawn`
+
+Spawn a managed session with optional `--worktree` isolation and detached `--bg` `.sock` hosting.
+
+```bash
+agents spawn --driver codex --worktree --gate "go test ./..." --prompt "Fix tests"
+agents spawn --driver codex --bg --prompt "Audit SQL queries" --output json
+```
+
+### `agents steer <uri> <message>`
+
+Steer an active turn over its `.sock` socket with optimistic `--turn <turnId>` locking.
+
+```bash
+agents steer lap://codex/<id> "Focus on production paths" --turn <turnId> --strategy inject
+```
+
+### `agents interrupt <uri>` / `agents stop <uri>`
+
+Cancel an active turn or stop a managed session and finalize its worktree (`--cleanup auto|keep|force`).
+
+```bash
+agents interrupt lap://codex/<id>
+agents stop lap://codex/<id> --cleanup auto
+```
+
+### `agents adopt <uri>`
+
+Continue, queue into, fork, or reopen an existing CLI/Desktop session.
+
+```bash
+agents adopt lap://codex/<id> --on-conflict queue --prompt "Add tests"
+agents adopt lap://claude-code/<id> --on-conflict fork --prompt "Try alternative design"
+agents adopt lap://claude-code/<id> --desktop
+```
+
+### `agents send` / `agents inbox` / `agents task`
+
+```bash
+agents send <target-uri> "Schema updated" --from lap://codex/main
+agents inbox <my-uri> --ack
+agents task create --team core --subject "Audit auth"
+agents task claim <task-id> --owner lap://codex/main
+agents task list
+```
+
+---
+
+## Workflows & System
+
+| Command | Purpose |
+| --- | --- |
+| `agents workflow fanout` | Run a pooled batch of parallel agents over a CSV file |
+| `agents workflow run <file>` | Execute a `.yaml`, `.py`, or `.mjs` workflow |
+| `agents doctor` | Check detected coding tools, versions, and local state health |
+| `agents setup` | Interactive wizard (or `--all` / `--dry-run`) to wire `agents` into Claude Code & Codex |
+| `agents skill` | Print the full agent guide (or `install` / `remove` the Skill stub) |
+| `agents update` | Check (`--check`) or install the latest GitHub release with SHA-256 verification |
+| `agents completion` | Generate shell completions for `zsh`, `bash`, `fish`, or `powershell` |
