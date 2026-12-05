@@ -1,0 +1,788 @@
+package indexer
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+)
+
+func syncCodex(ctx context.Context, st *store.Store, opts SyncOptions, rep *SyncReport) {
+	home := CodexHome()
+	if home == "" {
+		return
+	}
+
+	syncCodexSQLite(ctx, st, home, rep)
+	syncCodexJSONL(ctx, st, home, opts.MaxFilesPerDriver, rep)
+
+	if opts.IncludeCloud && !LiveCLIProbesDisabled() {
+		syncCodexCloud(ctx, st, rep)
+	}
+}
+
+func findNewestCodexStateDB(codexHome string) string {
+	matches, err := filepath.Glob(filepath.Join(codexHome, "state_*.sqlite"))
+	if err != nil || len(matches) == 0 {
+		return ""
+	}
+	type candidate struct {
+		path  string
+		ver   int
+		mtime int64
+	}
+	cands := make([]candidate, 0, len(matches))
+	for _, m := range matches {
+		fi, err := os.Stat(m)
+		if err != nil || fi.IsDir() {
+			continue
+		}
+		base := filepath.Base(m)
+		verStr := strings.TrimSuffix(strings.TrimPrefix(base, "state_"), ".sqlite")
+		ver, _ := strconv.Atoi(verStr)
+		cands = append(cands, candidate{
+			path:  m,
+			ver:   ver,
+			mtime: fi.ModTime().UnixNano(),
+		})
+	}
+	if len(cands) == 0 {
+		return ""
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].mtime != cands[j].mtime {
+			return cands[i].mtime > cands[j].mtime
+		}
+		if cands[i].ver != cands[j].ver {
+			return cands[i].ver > cands[j].ver
+		}
+		return cands[i].path > cands[j].path
+	})
+	return cands[0].path
+}
+
+func loadCodexLoadedThreads(codexHome string) map[string]struct{} {
+	out := map[string]struct{}{}
+	p := filepath.Join(codexHome, "app-server-daemon", "loaded-threads.json")
+	data, err := os.ReadFile(p)
+	if err != nil || len(data) == 0 {
+		return out
+	}
+
+	var strSlice []string
+	if json.Unmarshal(data, &strSlice) == nil && len(strSlice) > 0 {
+		for _, id := range strSlice {
+			if strings.TrimSpace(id) != "" {
+				out[strings.TrimSpace(id)] = struct{}{}
+			}
+		}
+		return out
+	}
+
+	var objSlice []map[string]any
+	if json.Unmarshal(data, &objSlice) == nil && len(objSlice) > 0 {
+		for _, item := range objSlice {
+			if id := stringFromMap(item, "id", "thread_id", "threadId"); id != "" {
+				out[id] = struct{}{}
+			}
+		}
+		return out
+	}
+
+	var obj map[string]any
+	if json.Unmarshal(data, &obj) == nil {
+		for _, key := range []string{"threads", "loaded", "threadIds", "thread_ids", "items"} {
+			if arr, ok := obj[key].([]any); ok {
+				for _, elem := range arr {
+					switch v := elem.(type) {
+					case string:
+						if strings.TrimSpace(v) != "" {
+							out[strings.TrimSpace(v)] = struct{}{}
+						}
+					case map[string]any:
+						if id := stringFromMap(v, "id", "thread_id", "threadId"); id != "" {
+							out[id] = struct{}{}
+						}
+					}
+				}
+				return out
+			}
+		}
+		// Map keyed by thread id.
+		for k := range obj {
+			if strings.TrimSpace(k) != "" {
+				out[strings.TrimSpace(k)] = struct{}{}
+			}
+		}
+	}
+	return out
+}
+
+func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, rep *SyncReport) {
+	dbPath := findNewestCodexStateDB(codexHome)
+	if dbPath == "" {
+		return
+	}
+	rep.SourcesScanned++
+
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex sqlite open %s: %v", dbPath, err))
+		return
+	}
+	defer db.Close()
+
+	colSet, err := sqliteTableColumns(ctx, db, "threads")
+	if err != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex sqlite inspect threads: %v", err))
+		return
+	}
+	if len(colSet) == 0 || !colSet["id"] {
+		return
+	}
+
+	desiredCols := []string{
+		"id",
+		"rollout_path",
+		"cwd",
+		"title",
+		"archived",
+		"git_branch",
+		"git_origin_url",
+		"agent_path",
+		"updated_at_ms",
+		"updated_at",
+		"preview",
+	}
+	var selectCols []string
+	for _, c := range desiredCols {
+		if colSet[c] {
+			selectCols = append(selectCols, c)
+		}
+	}
+
+	query := "SELECT " + strings.Join(selectCols, ", ") + " FROM threads"
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex sqlite query threads: %v", err))
+		return
+	}
+	defer rows.Close()
+
+	loaded := loadCodexLoadedThreads(codexHome)
+
+	for rows.Next() {
+		if ctx.Err() != nil {
+			return
+		}
+		rawVals := make([]any, len(selectCols))
+		ptrs := make([]any, len(selectCols))
+		for i := range rawVals {
+			ptrs[i] = &rawVals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex sqlite scan row: %v", err))
+			continue
+		}
+
+		rowMap := make(map[string]any, len(selectCols))
+		for i, col := range selectCols {
+			rowMap[col] = rawVals[i]
+		}
+
+		id := sqliteAnyToString(rowMap["id"])
+		if id == "" {
+			continue
+		}
+
+		ownership := "observed"
+		status := "stopped"
+		if _, ok := loaded[id]; ok {
+			ownership = "attached"
+			status = "idle"
+		}
+
+		updatedAt := sqliteAnyToInt64(rowMap["updated_at_ms"])
+		if updatedAt == 0 {
+			updatedAt = sqliteAnyToInt64(rowMap["updated_at"])
+		}
+		if updatedAt > 0 {
+			updatedAt = normalizeEpochMs(updatedAt)
+		} else {
+			updatedAt = time.Now().UnixMilli()
+		}
+
+		caps := map[string]any{}
+		if v := sqliteAnyToString(rowMap["title"]); v != "" {
+			caps["title"] = v
+		}
+		if v := sqliteAnyToString(rowMap["rollout_path"]); v != "" {
+			caps["rolloutPath"] = v
+		}
+		if v := sqliteAnyToString(rowMap["preview"]); v != "" {
+			caps["preview"] = truncateSnippet(v, 512)
+		}
+		if v, ok := rowMap["archived"]; ok && v != nil {
+			if sqliteAnyToInt64(v) != 0 {
+				caps["archived"] = true
+			}
+		}
+		capsJSON := "{}"
+		if len(caps) > 0 {
+			if b, err := json.Marshal(caps); err == nil {
+				capsJSON = string(b)
+			}
+		}
+
+		sess := &store.Session{
+			SessionURI:       "lap://codex/" + id,
+			Driver:           "codex",
+			Path:             sqliteAnyToString(rowMap["agent_path"]),
+			Ownership:        ownership,
+			Cwd:              sqliteAnyToString(rowMap["cwd"]),
+			GitRepo:          sqliteAnyToString(rowMap["git_origin_url"]),
+			GitBranch:        sqliteAnyToString(rowMap["git_branch"]),
+			Status:           status,
+			CapabilitiesJSON: capsJSON,
+			UpdatedAt:        updatedAt,
+		}
+		if upserted, err := upsertSessionPreserving(ctx, st, sess, true); err != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex upsert session %s: %v", sess.SessionURI, err))
+		} else if upserted {
+			rep.SessionsUpserted++
+		}
+	}
+}
+
+func sqliteTableColumns(ctx context.Context, db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[strings.ToLower(name)] = true
+	}
+	return cols, rows.Err()
+}
+
+func sqliteAnyToString(v any) string {
+	switch t := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(t)
+	case []byte:
+		return strings.TrimSpace(string(t))
+	default:
+		return strings.TrimSpace(fmt.Sprintf("%v", t))
+	}
+}
+
+func sqliteAnyToInt64(v any) int64 {
+	switch t := v.(type) {
+	case nil:
+		return 0
+	case int64:
+		return t
+	case int:
+		return int64(t)
+	case float64:
+		return int64(t)
+	case bool:
+		if t {
+			return 1
+		}
+		return 0
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(t), 10, 64); err == nil {
+			return n
+		}
+		if parsed := parseTimestampMs(t, 0); parsed > 0 {
+			return parsed
+		}
+	case []byte:
+		if n, err := strconv.ParseInt(strings.TrimSpace(string(t)), 10, 64); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+func syncCodexJSONL(ctx context.Context, st *store.Store, codexHome string, maxFiles int, rep *SyncReport) {
+	var files []string
+	files = append(files, collectFiles(filepath.Join(codexHome, "sessions"), ".jsonl", maxFiles)...)
+	files = append(files, collectFiles(filepath.Join(codexHome, "archived_sessions"), ".jsonl", maxFiles)...)
+	if maxFiles > 0 && len(files) > maxFiles {
+		files = files[:maxFiles]
+	}
+
+	for _, filePath := range files {
+		if ctx.Err() != nil {
+			return
+		}
+		syncCodexJSONLFile(ctx, st, filePath, rep)
+	}
+}
+
+func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, rep *SyncReport) {
+	rep.SourcesScanned++
+	sourceID := "codex:jsonl:" + filePath
+
+	existingSrc, err := st.GetTranscriptSource(ctx, sourceID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex get source %s: %v", filePath, err))
+		return
+	}
+	startOffset := parseOffsetCursor(existingSrc)
+
+	lines, newOffset, mtimeMs, err := readJSONLLinesIncremental(filePath, startOffset)
+	if err != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex read jsonl %s: %v", filePath, err))
+		return
+	}
+	if len(lines) == 0 && existingSrc != nil && newOffset == startOffset {
+		return
+	}
+
+	sessionID := ""
+	if existingSrc != nil && strings.HasPrefix(existingSrc.SessionURI, "lap://codex/") {
+		sessionID = strings.TrimPrefix(existingSrc.SessionURI, "lap://codex/")
+	}
+
+	var cwd, gitBranch, gitRepo string
+	type parsedEvent struct {
+		turnID       string
+		role         string
+		kind         string
+		toolName     string
+		filesTouched []string
+		text         string
+		rawOffset    int64
+		rawLen       int64
+		createdAt    int64
+	}
+	var events []parsedEvent
+
+	for _, ln := range lines {
+		var obj map[string]any
+		if err := json.Unmarshal(ln.Data, &obj); err != nil {
+			continue
+		}
+		evType := stringFromMap(obj, "type")
+		ts := parseTimestampMs(obj["timestamp"], mtimeMs)
+		payload, _ := obj["payload"].(map[string]any)
+
+		switch evType {
+		case "session_meta":
+			meta := payload
+			if meta == nil {
+				meta = obj
+			}
+			if id := stringFromMap(meta, "id", "session_id", "sessionId"); id != "" {
+				sessionID = id
+			}
+			if c := stringFromMap(meta, "cwd"); c != "" {
+				cwd = c
+			}
+			if gitObj, ok := meta["git"].(map[string]any); ok {
+				if b := stringFromMap(gitObj, "branch"); b != "" {
+					gitBranch = b
+				}
+				if u := stringFromMap(gitObj, "repository_url", "origin_url"); u != "" {
+					gitRepo = u
+				}
+			}
+
+		case "response_item":
+			item := payload
+			if item == nil {
+				item = obj
+			}
+			itemType := stringFromMap(item, "type")
+			turnID := stringFromMap(item, "id", "call_id", "turn_id")
+
+			switch itemType {
+			case "function_call", "custom_tool_call":
+				toolName := stringFromMap(item, "name")
+				argsRaw := item["arguments"]
+				var files []string
+				var argText string
+				switch a := argsRaw.(type) {
+				case string:
+					argText = a
+					var argMap map[string]any
+					if json.Unmarshal([]byte(a), &argMap) == nil {
+						files = append(files, extractFilesFromMap(argMap)...)
+					}
+				case map[string]any:
+					files = append(files, extractFilesFromMap(a)...)
+					if b, err := json.Marshal(a); err == nil {
+						argText = string(b)
+					}
+				}
+				snippet := strings.TrimSpace(toolName + " " + argText)
+				events = append(events, parsedEvent{
+					turnID:       turnID,
+					role:         "assistant",
+					kind:         "tool_call",
+					toolName:     toolName,
+					filesTouched: files,
+					text:         truncateSnippet(snippet, maxSnippetBytes),
+					rawOffset:    ln.RawOffset,
+					rawLen:       ln.RawLen,
+					createdAt:    ts,
+				})
+
+			case "function_call_output", "custom_tool_call_output":
+				outText := stringFromMap(item, "output", "text")
+				events = append(events, parsedEvent{
+					turnID:    turnID,
+					role:      "tool",
+					kind:      "tool_result",
+					text:      truncateSnippet(outText, maxSnippetBytes),
+					rawOffset: ln.RawOffset,
+					rawLen:    ln.RawLen,
+					createdAt: ts,
+				})
+
+			case "reasoning":
+				text := extractCodexText(item)
+				if text != "" {
+					events = append(events, parsedEvent{
+						turnID:    turnID,
+						role:      "assistant",
+						kind:      "thinking",
+						text:      truncateSnippet(text, maxSnippetBytes),
+						rawOffset: ln.RawOffset,
+						rawLen:    ln.RawLen,
+						createdAt: ts,
+					})
+				}
+
+			default:
+				role := normalizeRole(stringFromMap(item, "role"), "assistant")
+				text := extractCodexText(item)
+				toolName := stringFromMap(item, "tool_name", "name")
+				files := extractFilesFromMap(item)
+				kind := "message"
+				if toolName != "" {
+					kind = "tool_call"
+				}
+				if text != "" || toolName != "" {
+					events = append(events, parsedEvent{
+						turnID:       turnID,
+						role:         role,
+						kind:         kind,
+						toolName:     toolName,
+						filesTouched: files,
+						text:         truncateSnippet(text, maxSnippetBytes),
+						rawOffset:    ln.RawOffset,
+						rawLen:       ln.RawLen,
+						createdAt:    ts,
+					})
+				}
+			}
+
+		case "event_msg":
+			msg := payload
+			if msg == nil {
+				msg = obj
+			}
+			subType := stringFromMap(msg, "type")
+			turnID := stringFromMap(msg, "turn_id", "call_id", "id")
+			role := normalizeRole(stringFromMap(msg, "role"), "")
+			kind := "message"
+			toolName := stringFromMap(msg, "tool_name", "name")
+			files := extractFilesFromMap(msg)
+			text := extractCodexText(msg)
+
+			switch subType {
+			case "user_message":
+				role = "user"
+				kind = "message"
+			case "agent_message":
+				role = "assistant"
+				kind = "message"
+			case "agent_reasoning":
+				role = "assistant"
+				kind = "thinking"
+			case "exec_command_begin", "mcp_tool_call_begin", "patch_apply_begin":
+				if role == "" {
+					role = "assistant"
+				}
+				kind = "tool_call"
+				if toolName == "" {
+					toolName = subType
+				}
+				if cmdArr, ok := msg["command"].([]any); ok && text == "" {
+					parts := make([]string, 0, len(cmdArr))
+					for _, p := range cmdArr {
+						if s, ok := p.(string); ok {
+							parts = append(parts, s)
+						}
+					}
+					text = strings.Join(parts, " ")
+				}
+			case "exec_command_end", "mcp_tool_call_end", "patch_apply_end":
+				role = "tool"
+				kind = "tool_result"
+			case "error":
+				if role == "" {
+					role = "system"
+				}
+				kind = "error"
+			default:
+				if role == "" {
+					role = "assistant"
+				}
+				if toolName != "" {
+					kind = "tool_call"
+				}
+			}
+
+			if text != "" || toolName != "" {
+				events = append(events, parsedEvent{
+					turnID:       turnID,
+					role:         role,
+					kind:         kind,
+					toolName:     toolName,
+					filesTouched: files,
+					text:         truncateSnippet(text, maxSnippetBytes),
+					rawOffset:    ln.RawOffset,
+					rawLen:       ln.RawLen,
+					createdAt:    ts,
+				})
+			}
+		}
+	}
+
+	if sessionID == "" {
+		sessionID = deriveSessionIDFromFilename(filePath)
+	}
+	sessionURI := "lap://codex/" + sessionID
+
+	// Upsert session if missing (or enrich cwd/git metadata without clobbering attached status).
+	existingSess, _ := st.GetSession(ctx, sessionURI)
+	if existingSess == nil || cwd != "" || gitBranch != "" || gitRepo != "" {
+		sess := &store.Session{
+			SessionURI: sessionURI,
+			Driver:     "codex",
+			Ownership:  "observed",
+			Cwd:        cwd,
+			GitRepo:    gitRepo,
+			GitBranch:  gitBranch,
+			Status:     "stopped",
+			UpdatedAt:  mtimeMs,
+		}
+		if upserted, err := upsertSessionPreserving(ctx, st, sess, false); err != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex upsert session %s: %v", sessionURI, err))
+		} else if upserted && existingSess == nil {
+			rep.SessionsUpserted++
+		}
+	}
+
+	if len(events) > 0 {
+		seq, err := st.NextTranscriptSeq(ctx, sessionURI)
+		if err != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex next seq %s: %v", sessionURI, err))
+			return
+		}
+		for _, pe := range events {
+			ev := &store.TranscriptEvent{
+				SessionURI:   sessionURI,
+				TurnID:       pe.turnID,
+				Seq:          seq,
+				Role:         pe.role,
+				Kind:         pe.kind,
+				ToolName:     pe.toolName,
+				FilesTouched: marshalFilesTouched(pe.filesTouched),
+				TextSnippet:  pe.text,
+				RawFile:      filePath,
+				RawOffset:    pe.rawOffset,
+				RawLen:       pe.rawLen,
+				CreatedAt:    pe.createdAt,
+			}
+			if err := st.InsertTranscriptEvent(ctx, ev); err != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex insert event %s: %v", sessionURI, err))
+				continue
+			}
+			seq++
+			rep.EventsIndexed++
+		}
+	}
+
+	if err := st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+		SourceID:    sourceID,
+		Driver:      "codex",
+		SessionURI:  sessionURI,
+		SourceKind:  "jsonl",
+		Locator:     filePath,
+		CursorToken: strconv.FormatInt(newOffset, 10),
+		MtimeMs:     mtimeMs,
+	}); err != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex upsert source %s: %v", filePath, err))
+	}
+}
+
+func extractCodexText(m map[string]any) string {
+	if s := stringFromMap(m, "text", "output_text", "message", "output", "formatted_output"); s != "" {
+		return s
+	}
+	if content, ok := m["content"]; ok {
+		switch c := content.(type) {
+		case string:
+			return strings.TrimSpace(c)
+		case []any:
+			var parts []string
+			for _, elem := range c {
+				if blk, ok := elem.(map[string]any); ok {
+					if t := stringFromMap(blk, "text", "output_text", "input_text"); t != "" {
+						parts = append(parts, t)
+					}
+				}
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, "\n")
+			}
+		}
+	}
+	if summary, ok := m["summary"].([]any); ok {
+		var parts []string
+		for _, elem := range summary {
+			if blk, ok := elem.(map[string]any); ok {
+				if t := stringFromMap(blk, "text"); t != "" {
+					parts = append(parts, t)
+				}
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
+	}
+	return ""
+}
+
+func normalizeRole(role, fallback string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "user":
+		return "user"
+	case "assistant", "model", "gemini":
+		return "assistant"
+	case "tool":
+		return "tool"
+	case "system", "developer":
+		return "system"
+	default:
+		return fallback
+	}
+}
+
+func deriveSessionIDFromFilename(filePath string) string {
+	base := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
+	if base == "" {
+		return "unknown"
+	}
+	return base
+}
+
+func syncCodexCloud(ctx context.Context, st *store.Store, rep *SyncReport) {
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(probeCtx, "codex", "cloud", "list", "--json")
+	out, err := cmd.Output()
+	if err != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex cloud list probe failed: %v", err))
+		return
+	}
+	rep.SourcesScanned++
+
+	items := extractJSONObjectList(out, "tasks", "items", "sessions", "data")
+	for _, item := range items {
+		id := stringFromMap(item, "id", "task_id", "taskId", "session_id")
+		if id == "" {
+			continue
+		}
+		status := mapExternalStatus(stringFromMap(item, "status", "state"))
+		updatedAt := parseTimestampMs(item["updated_at"], parseTimestampMs(item["updatedAt"], time.Now().UnixMilli()))
+		sess := &store.Session{
+			SessionURI: "lap://codex-cloud/" + id,
+			Driver:     "codex-cloud",
+			Ownership:  "observed",
+			Cwd:        stringFromMap(item, "cwd", "repo"),
+			GitRepo:    stringFromMap(item, "git_repo", "repo_url", "repository"),
+			GitBranch:  stringFromMap(item, "git_branch", "branch"),
+			Status:     status,
+			UpdatedAt:  updatedAt,
+		}
+		if upserted, err := upsertSessionPreserving(ctx, st, sess, true); err != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex-cloud upsert %s: %v", sess.SessionURI, err))
+		} else if upserted {
+			rep.SessionsUpserted++
+		}
+	}
+}
+
+func extractJSONObjectList(data []byte, containerKeys ...string) []map[string]any {
+	var arr []map[string]any
+	if json.Unmarshal(data, &arr) == nil {
+		return arr
+	}
+	var obj map[string]any
+	if json.Unmarshal(data, &obj) != nil {
+		return nil
+	}
+	for _, k := range containerKeys {
+		if list, ok := obj[k].([]any); ok {
+			out := make([]map[string]any, 0, len(list))
+			for _, elem := range list {
+				if m, ok := elem.(map[string]any); ok {
+					out = append(out, m)
+				}
+			}
+			return out
+		}
+	}
+	return nil
+}
+
+func mapExternalStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "running", "in_progress", "active", "working":
+		return "running"
+	case "idle", "ready", "waiting":
+		return "idle"
+	case "blocked", "needs_input", "permission":
+		return "blocked"
+	case "starting", "pending", "queued":
+		return "starting"
+	case "crashed", "failed", "error":
+		return "crashed"
+	default:
+		return "stopped"
+	}
+}

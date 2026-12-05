@@ -10,6 +10,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -73,6 +75,17 @@ type Task struct {
 	GateJSON      string `bun:"gate_json" json:"gateJson,omitempty"`
 	ResultJSON    string `bun:"result_json" json:"resultJson,omitempty"`
 	UpdatedAt     int64  `bun:"updated_at,notnull" json:"updatedAt"`
+}
+
+type TranscriptSource struct {
+	bun.BaseModel `bun:"table:transcript_sources,alias:ts"`
+	SourceID      string `bun:"source_id,pk" json:"sourceId"`
+	Driver        string `bun:"driver,notnull" json:"driver"`
+	SessionURI    string `bun:"session_uri,notnull" json:"sessionUri"`
+	SourceKind    string `bun:"source_kind,notnull" json:"sourceKind"`
+	Locator       string `bun:"locator,notnull" json:"locator"`
+	CursorToken   string `bun:"cursor_token,notnull" json:"cursorToken"`
+	MtimeMs       int64  `bun:"mtime_ms,notnull" json:"mtimeMs"`
 }
 
 type TranscriptEvent struct {
@@ -343,4 +356,276 @@ func (s *Store) SearchTranscripts(ctx context.Context, query string, limit int) 
 		hits = []TranscriptEvent{}
 	}
 	return hits, err
+}
+
+// GetSession resolves a session by exact session_uri or unambiguous suffix match (%/<id>).
+func (s *Store) GetSession(ctx context.Context, uriOrID string) (*Session, error) {
+	var sess Session
+	err := s.db.NewSelect().Model(&sess).Where("session_uri = ?", uriOrID).Scan(ctx)
+	if err == nil {
+		return &sess, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	var matches []Session
+	if err := s.db.NewSelect().Model(&matches).Where("session_uri LIKE ?", "%/"+uriOrID).Limit(2).Scan(ctx); err != nil {
+		return nil, err
+	}
+	if len(matches) == 1 {
+		return &matches[0], nil
+	}
+	if len(matches) > 1 {
+		return nil, fmt.Errorf("ambiguous session id %q matches multiple sessions", uriOrID)
+	}
+	return nil, sql.ErrNoRows
+}
+
+func (s *Store) GetTranscriptSource(ctx context.Context, sourceID string) (*TranscriptSource, error) {
+	var src TranscriptSource
+	err := s.db.NewSelect().Model(&src).Where("source_id = ?", sourceID).Scan(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &src, nil
+}
+
+func (s *Store) UpsertTranscriptSource(ctx context.Context, src *TranscriptSource) error {
+	if src.CursorToken == "" {
+		src.CursorToken = "0"
+	}
+	_, err := s.db.NewInsert().
+		Model(src).
+		On("CONFLICT (source_id) DO UPDATE").
+		Set("driver = EXCLUDED.driver").
+		Set("session_uri = EXCLUDED.session_uri").
+		Set("source_kind = EXCLUDED.source_kind").
+		Set("locator = EXCLUDED.locator").
+		Set("cursor_token = EXCLUDED.cursor_token").
+		Set("mtime_ms = EXCLUDED.mtime_ms").
+		Exec(ctx)
+	return err
+}
+
+func (s *Store) ListTranscriptEvents(ctx context.Context, sessionURI string) ([]TranscriptEvent, error) {
+	var events []TranscriptEvent
+	err := s.db.NewSelect().
+		Model(&events).
+		Where("session_uri = ?", sessionURI).
+		Order("seq ASC", "id ASC").
+		Scan(ctx)
+	if events == nil {
+		events = []TranscriptEvent{}
+	}
+	return events, err
+}
+
+func (s *Store) NextTranscriptSeq(ctx context.Context, sessionURI string) (int, error) {
+	var maxSeq sql.NullInt64
+	err := s.db.NewRaw("SELECT MAX(seq) FROM transcript_events WHERE session_uri = ?", sessionURI).Scan(ctx, &maxSeq)
+	if err != nil {
+		return 1, err
+	}
+	if !maxSeq.Valid {
+		return 1, nil
+	}
+	return int(maxSeq.Int64) + 1, nil
+}
+
+// InspectTranscript progressively discloses a session transcript at summary, outline, or raw byte-range slice granularity.
+func (s *Store) InspectTranscript(ctx context.Context, sessionURI, view string, turnStart, turnEnd, maxChars int) (map[string]any, error) {
+	if view == "" {
+		view = "summary"
+	}
+	if maxChars <= 0 {
+		maxChars = 16384
+	}
+	sess, err := s.GetSession(ctx, sessionURI)
+	if err != nil {
+		return nil, err
+	}
+	events, err := s.ListTranscriptEvents(ctx, sess.SessionURI)
+	if err != nil {
+		return nil, err
+	}
+
+	switch view {
+	case "summary":
+		fileSet := map[string]struct{}{}
+		toolCalls := 0
+		errCount := 0
+		var firstUser, lastAssistant string
+		for _, ev := range events {
+			if ev.Kind == "tool_call" {
+				toolCalls++
+			}
+			if ev.Kind == "error" {
+				errCount++
+			}
+			if ev.Role == "user" && firstUser == "" && strings.TrimSpace(ev.TextSnippet) != "" {
+				firstUser = truncateStr(ev.TextSnippet, 280)
+			}
+			if ev.Role == "assistant" && strings.TrimSpace(ev.TextSnippet) != "" {
+				lastAssistant = truncateStr(ev.TextSnippet, 400)
+			}
+			if ev.FilesTouched != "" && ev.FilesTouched != "[]" {
+				var fs []string
+				if json.Unmarshal([]byte(ev.FilesTouched), &fs) == nil {
+					for _, f := range fs {
+						if f != "" {
+							fileSet[f] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+		files := make([]string, 0, len(fileSet))
+		for f := range fileSet {
+			files = append(files, f)
+		}
+		sort.Strings(files)
+		return map[string]any{
+			"view":          "summary",
+			"session":       sess,
+			"eventCount":    len(events),
+			"toolCalls":     toolCalls,
+			"errors":        errCount,
+			"filesTouched":  files,
+			"firstUser":     firstUser,
+			"lastAssistant": lastAssistant,
+		}, nil
+
+	case "outline":
+		items := make([]map[string]any, 0, len(events))
+		for _, ev := range events {
+			items = append(items, map[string]any{
+				"seq":      ev.Seq,
+				"turnId":   ev.TurnID,
+				"role":     ev.Role,
+				"kind":     ev.Kind,
+				"toolName": ev.ToolName,
+				"preview":  truncateStr(ev.TextSnippet, 160),
+			})
+		}
+		return map[string]any{
+			"view":       "outline",
+			"sessionUri": sess.SessionURI,
+			"items":      items,
+		}, nil
+
+	case "slice":
+		var out []map[string]any
+		budget := maxChars
+		for _, ev := range events {
+			if turnStart > 0 && ev.Seq < turnStart {
+				continue
+			}
+			if turnEnd > 0 && ev.Seq > turnEnd {
+				continue
+			}
+			raw := readRawSlice(ev.RawFile, ev.RawOffset, ev.RawLen, budget)
+			if raw == "" {
+				raw = truncateStr(ev.TextSnippet, budget)
+			}
+			budget -= len(raw)
+			out = append(out, map[string]any{
+				"seq":       ev.Seq,
+				"turnId":    ev.TurnID,
+				"role":      ev.Role,
+				"kind":      ev.Kind,
+				"toolName":  ev.ToolName,
+				"rawFile":   ev.RawFile,
+				"rawOffset": ev.RawOffset,
+				"rawLen":    ev.RawLen,
+				"content":   raw,
+			})
+			if budget <= 0 {
+				break
+			}
+		}
+		if out == nil {
+			out = []map[string]any{}
+		}
+		return map[string]any{
+			"view":       "slice",
+			"sessionUri": sess.SessionURI,
+			"events":     out,
+		}, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported inspect view %q (expected summary|outline|slice)", view)
+	}
+}
+
+func readRawSlice(path string, offset, length int64, maxBytes int) string {
+	if path == "" || length <= 0 || maxBytes <= 0 {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	toRead := length
+	if toRead > int64(maxBytes) {
+		toRead = int64(maxBytes)
+	}
+	buf := make([]byte, toRead)
+	n, err := f.ReadAt(buf, offset)
+	if err != nil && n == 0 {
+		return ""
+	}
+	return string(buf[:n])
+}
+
+func truncateStr(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}
+
+func (s *Store) AckMessages(ctx context.Context, ids []string) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	res, err := s.db.NewUpdate().
+		Model((*Message)(nil)).
+		Set("acked_at = ?", time.Now().UnixMilli()).
+		Where("id IN (?) AND acked_at IS NULL", bun.In(ids)).
+		Exec(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+func (s *Store) UpdateTask(ctx context.Context, taskID, status, resultJSON string) error {
+	q := s.db.NewUpdate().
+		Model((*Task)(nil)).
+		Set("status = ?", status).
+		Set("updated_at = ?", time.Now().UnixMilli()).
+		Where("id = ?", taskID)
+	if resultJSON != "" {
+		q = q.Set("result_json = ?", resultJSON)
+	}
+	_, err := q.Exec(ctx)
+	return err
+}
+
+func (s *Store) ListTasks(ctx context.Context, teamID, status string) ([]Task, error) {
+	var tasks []Task
+	q := s.db.NewSelect().Model(&tasks).Order("updated_at DESC")
+	if teamID != "" {
+		q = q.Where("team_id = ?", teamID)
+	}
+	if status != "" {
+		q = q.Where("status = ?", status)
+	}
+	err := q.Scan(ctx)
+	if tasks == nil {
+		tasks = []Task{}
+	}
+	return tasks, err
 }

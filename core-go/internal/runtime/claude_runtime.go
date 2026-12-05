@@ -1,0 +1,133 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"strings"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+)
+
+// ClaudeBackend executes turns and session adoption via the official Claude Code CLI.
+type ClaudeBackend struct {
+	Binary string
+}
+
+func (c ClaudeBackend) Name() string { return "claude-code" }
+
+func (c ClaudeBackend) bin() string {
+	if strings.TrimSpace(c.Binary) != "" {
+		return c.Binary
+	}
+	return "claude"
+}
+
+func (c ClaudeBackend) RunTurn(ctx context.Context, session *store.Session, prompt string, outputSchema map[string]any, _ <-chan string) (*TurnResult, error) {
+	args := []string{"-p", "--output-format", "json", "--permission-mode", "dontAsk"}
+	if outputSchema != nil {
+		b, err := json.Marshal(outputSchema)
+		if err != nil {
+			return nil, fmt.Errorf("marshal claude json schema: %w", err)
+		}
+		args = append(args, "--json-schema", string(b))
+	}
+	if session != nil {
+		_, id := ParseSessionURI(session.SessionURI)
+		if id != "" && session.Ownership == "attached" {
+			args = append(args, "--resume", id)
+		}
+	}
+	args = append(args, prompt)
+
+	cmd := exec.CommandContext(ctx, c.bin(), args...)
+	if session != nil && strings.TrimSpace(session.Cwd) != "" {
+		cmd.Dir = session.Cwd
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("claude -p failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+
+	raw := strings.TrimSpace(stdout.String())
+	res := &TurnResult{
+		Status: "completed",
+		Output: raw,
+	}
+
+	var payload struct {
+		Result           string `json:"result"`
+		StructuredOutput any    `json:"structured_output"`
+		IsError          bool   `json:"is_error"`
+	}
+	if err := json.Unmarshal([]byte(raw), &payload); err == nil {
+		if payload.Result != "" {
+			res.Output = payload.Result
+		}
+		if payload.StructuredOutput != nil {
+			res.StructuredOutput = payload.StructuredOutput
+			if res.Output == raw {
+				if b, err := json.Marshal(payload.StructuredOutput); err == nil {
+					res.Output = string(b)
+				}
+			}
+		} else if outputSchema != nil && res.Output != "" {
+			var parsed any
+			if err := json.Unmarshal([]byte(res.Output), &parsed); err == nil {
+				res.StructuredOutput = parsed
+			}
+		}
+		if payload.IsError {
+			res.Status = "failed"
+		}
+	}
+	return res, nil
+}
+
+// ClaudeAdopt adopts an existing Claude Code or Desktop Code session.
+func ClaudeAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
+	_, sessionID := ParseSessionURI(req.SessionURI)
+	if sessionID == "" {
+		return nil, fmt.Errorf("invalid claude-code session URI %q", req.SessionURI)
+	}
+
+	var args []string
+	mode := "resume"
+	switch {
+	case req.Desktop:
+		mode = "desktop"
+		args = []string{"--desktop", "--resume", sessionID}
+	case req.Background:
+		mode = "background"
+		args = []string{"--bg", "--resume", sessionID}
+		if strings.TrimSpace(req.Prompt) != "" {
+			args = append(args, req.Prompt)
+		}
+	case req.OnConflict == "fork":
+		mode = "fork"
+		args = []string{"--resume", sessionID, "--fork-session"}
+		if strings.TrimSpace(req.Prompt) != "" {
+			args = append(args, req.Prompt)
+		}
+	default:
+		args = []string{"--resume", sessionID}
+		if strings.TrimSpace(req.Prompt) != "" {
+			args = append(args, req.Prompt)
+		}
+	}
+
+	cmd := exec.CommandContext(ctx, "claude", args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("claude adopt (%s) failed: %w: %s", mode, err, strings.TrimSpace(string(out)))
+	}
+	return &AdoptResult{
+		SessionURI: req.SessionURI,
+		Mode:       mode,
+		Output:     strings.TrimSpace(string(out)),
+	}, nil
+}

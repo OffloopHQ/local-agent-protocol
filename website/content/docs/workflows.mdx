@@ -1,17 +1,48 @@
 ---
 title: Subagents & Workflows
-description: Supporting both LLM-driven dynamic orchestration and code-driven / declarative workflows on shared LAP primitives.
+description: Worktree isolation, deterministic gates, pooled CSV/JSON fan-out, declarative YAML DAGs, and Python / TypeScript Workflow SDKs.
 ---
 
 ## Dual Orchestration Paradigms
 
 LAP decouples **core coordination primitives** from **orchestration style**, supporting both paradigms over the exact same protocol:
 
-1. **LLM-Driven Dynamic Orchestration**: A lead agent dynamically spawns peer/subagent sessions, sends messages, steers mid-flight, and claims shared DAG tasks via `agents mcp` or the `agents` CLI.
-2. **Code-Driven & Declarative Workflows**: Scripts (Python / TypeScript) or YAML DAGs orchestrate fan-out (`workflow.fanout`), sequential stages (`pipeline`), structured outputs (`outputSchema`), and deterministic verification gates (`gate`) across heterogeneous harnesses (e.g., Codex parallel scan -> Claude Code worktree fix -> unit test gate -> Codex audit).
+1. **LLM-Driven Dynamic Orchestration**: A lead agent dynamically spawns peer/subagent sessions, sends messages over `.sock` UDS or mailbox, steers mid-flight, and claims shared SQLite DAG tasks via `agents mcp` or the `agents` CLI.
+2. **Code-Driven & Declarative Workflows**: Python (`sdk/python/lap_workflow.py`), TypeScript (`sdk/typescript/index.ts`), or declarative YAML DAGs orchestrate fan-out (`workflow.fanout`), sequential stages (`pipeline`), structured outputs (`outputSchema`), and deterministic verification gates (`gate`) across heterogeneous harnesses.
 
-## Shared Safety & Ergonomics
+## Python Code-Driven Workflow Example
 
-- **Native Structured Output**: Both Codex (`turn/start.outputSchema`) and Claude Code (`--json-schema`) natively enforce JSON Schema responses; `acp-generic` falls back to `prompt_enforced` validation.
-- **Deterministic Gates**: Inspired by Claude Code's `SubagentStop` / `TaskCompleted` hooks, LAP gates run deterministic shell/test checks and return `block + reason` to trigger automatic self-correction before completion.
-- **Context Modes**: Prefer `fresh` or structured `handoff_slice` over unrestricted `fork` to avoid subagent role confusion and recursive re-delegation.
+```python
+import asyncio
+from lap_workflow import phase, agent, parallel
+
+async def main():
+    with phase("Discover"):
+        suspects = await parallel(
+            ["pkg/auth.go", "pkg/session.go"],
+            lambda f: agent(
+                f"Inspect {f} for race conditions.",
+                driver="codex",
+                workspace="readonly",
+                schema={"type": "array", "items": {"type": "string"}},
+            ),
+            max_concurrency=6,
+        )
+
+    with phase("Fix & Verify"):
+        fixer = agent(
+            "You are a senior Go engineer.",
+            driver="claude-code",
+            workspace="git_worktree",
+            gate="go test ./...",
+        )
+        patch = await fixer(f"Fix these findings: {suspects}")
+        print(patch)
+
+asyncio.run(main())
+```
+
+## Worktree & Gate Invariants
+
+- **Dirty-State Preservation**: `agents stop --cleanup auto` removes temporary worktrees and branches only when `git status --porcelain` is empty and zero commits are ahead of `baseCommit`; dirty worktrees are preserved and returned as a `WorktreeArtifact`.
+- **Deterministic Gates**: Gates run shell checks (or Claude-compatible `{"decision":"block","reason":"..."}` scripts) and automatically trigger repair turns up to `maxRetries` before failing with `-32007`.

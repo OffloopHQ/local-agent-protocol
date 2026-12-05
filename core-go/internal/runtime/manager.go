@@ -1,0 +1,450 @@
+package runtime
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/rpc"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/substrate"
+)
+
+const defaultMaxDepth = 5
+
+// Manager coordinates hosted PeerHosts, remote Peer UDS forwarding, direct driver runs,
+// message routing, and legacy/desktop session adoption.
+type Manager struct {
+	st *store.Store
+
+	mu       sync.RWMutex
+	hosts    map[string]*PeerHost
+	backends map[string]DriverBackend
+}
+
+// NewManager initializes a Manager with the built-in runtime backends.
+func NewManager(st *store.Store) *Manager {
+	m := &Manager{
+		st:       st,
+		hosts:    make(map[string]*PeerHost),
+		backends: make(map[string]DriverBackend),
+	}
+	m.RegisterBackend("mock", MockBackend{})
+	m.RegisterBackend("codex", CodexBackend{})
+	m.RegisterBackend("claude-code", ClaudeBackend{})
+	m.RegisterBackend("claude", ClaudeBackend{})
+	m.RegisterBackend("opencode", OpenCodeBackend{})
+	m.RegisterBackend("acp-generic", ACPBackend{})
+	return m
+}
+
+func (m *Manager) RegisterBackend(name string, b DriverBackend) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.backends[strings.ToLower(strings.TrimSpace(name))] = b
+}
+
+func (m *Manager) getBackend(name string) (DriverBackend, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	b, ok := m.backends[strings.ToLower(strings.TrimSpace(name))]
+	return b, ok
+}
+
+func (m *Manager) getHost(uri string) (*PeerHost, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	h, ok := m.hosts[uri]
+	return h, ok
+}
+
+// StartHostedSession creates a managed PeerHost session, enforcing maxDepth and callStack cycle guards.
+func (m *Manager) StartHostedSession(ctx context.Context, req SpawnRequest) (*SpawnResult, error) {
+	maxDepth := req.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = defaultMaxDepth
+	}
+
+	path := strings.TrimSpace(req.Path)
+	if path == "" {
+		path = strings.TrimSpace(req.Role)
+	}
+	if path == "" {
+		path = strings.TrimSpace(req.Driver)
+	}
+
+	if len(req.CallStack) >= maxDepth {
+		return nil, &rpc.Error{
+			Code:    rpc.ErrMaxDepthExceeded,
+			Message: fmt.Sprintf("spawn depth %d reaches maxDepth %d", len(req.CallStack), maxDepth),
+		}
+	}
+	if path != "" {
+		for _, frame := range req.CallStack {
+			if frame == path {
+				return nil, &rpc.Error{
+					Code:    rpc.ErrMaxDepthExceeded,
+					Message: fmt.Sprintf("callStack cycle detected for %q", path),
+				}
+			}
+		}
+	}
+
+	driverName := strings.TrimSpace(req.Driver)
+	if driverName == "" {
+		return nil, errors.New("driver is required")
+	}
+	backend, ok := m.getBackend(driverName)
+	if !ok {
+		return nil, &rpc.Error{
+			Code:    rpc.ErrCapabilityUnsupported,
+			Message: fmt.Sprintf("unknown driver %q", driverName),
+		}
+	}
+
+	// Apply per-request model override for configurable CLI drivers.
+	if strings.TrimSpace(req.Model) != "" {
+		switch b := backend.(type) {
+		case CodexBackend:
+			b.Model = req.Model
+			backend = b
+		case OpenCodeBackend:
+			b.Model = req.Model
+			backend = b
+		}
+	}
+
+	sessionID := newID("sess")
+	uri := fmt.Sprintf("lap://%s/%s", backend.Name(), sessionID)
+	sub := substrate.Detect()
+
+	sess := &store.Session{
+		SessionURI:   uri,
+		Driver:       backend.Name(),
+		Path:         path,
+		Ownership:    "managed",
+		Cwd:          req.Cwd,
+		SubstrateRef: sub.Active,
+		Status:       "idle",
+	}
+
+	host, err := NewPeerHost(ctx, m.st, sess, backend, req.EmitOSC7501)
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	m.hosts[uri] = host
+	m.mu.Unlock()
+
+	res := &SpawnResult{
+		SessionURI:   uri,
+		Path:         path,
+		Driver:       backend.Name(),
+		Ownership:    "managed",
+		WorkspaceDir: req.Cwd,
+		SocketPath:   host.SocketPath(),
+	}
+
+	if strings.TrimSpace(req.Prompt) != "" {
+		turnRes, err := host.SendTurn(ctx, TurnRequest{
+			SessionURI:   uri,
+			Prompt:       req.Prompt,
+			OutputSchema: req.OutputSchema,
+		})
+		if err != nil {
+			return res, err
+		}
+		res.TurnID = turnRes.TurnID
+		res.Output = turnRes.Output
+		res.StructuredOutput = turnRes.StructuredOutput
+	}
+
+	return res, nil
+}
+
+// SendTurn routes a turn to an in-process PeerHost, a remote Peer UDS, or direct driver execution.
+func (m *Manager) SendTurn(ctx context.Context, req TurnRequest) (*TurnResult, error) {
+	if host, ok := m.getHost(req.SessionURI); ok {
+		return host.SendTurn(ctx, req)
+	}
+
+	sess, err := m.st.GetSession(ctx, req.SessionURI)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, &rpc.Error{Code: rpc.ErrSessionNotFound, Message: fmt.Sprintf("session %q not found", req.SessionURI)}
+		}
+		return nil, err
+	}
+
+	if host, ok := m.getHost(sess.SessionURI); ok {
+		return host.SendTurn(ctx, req)
+	}
+
+	if sess.SocketPath != "" {
+		callCtx := ctx
+		if req.Timeout > 0 {
+			var cancel context.CancelFunc
+			callCtx, cancel = context.WithTimeout(ctx, req.Timeout+time.Second)
+			defer cancel()
+		}
+		raw, err := rpc.CallUnix(callCtx, sess.SocketPath, "turn.send", req)
+		if err != nil {
+			return nil, err
+		}
+		var res TurnResult
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return nil, err
+		}
+		return &res, nil
+	}
+
+	backend, ok := m.getBackend(sess.Driver)
+	if !ok {
+		return nil, &rpc.Error{Code: rpc.ErrCapabilityUnsupported, Message: fmt.Sprintf("unsupported driver %q", sess.Driver)}
+	}
+	res, err := backend.RunTurn(ctx, sess, req.Prompt, req.OutputSchema, nil)
+	if err != nil {
+		return res, err
+	}
+	if res.TurnID == "" {
+		res.TurnID = newID("turn")
+	}
+	if res.Status == "" {
+		res.Status = "completed"
+	}
+	return res, nil
+}
+
+// Steer routes a mid-turn steer to a hosted PeerHost, remote Peer UDS, or Codex queue_next fallback.
+func (m *Manager) Steer(ctx context.Context, req SteerRequest) (*SteerReceipt, error) {
+	if host, ok := m.getHost(req.SessionURI); ok {
+		return host.Steer(ctx, req)
+	}
+
+	sess, err := m.st.GetSession(ctx, req.SessionURI)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	if sess != nil {
+		if host, ok := m.getHost(sess.SessionURI); ok {
+			return host.Steer(ctx, req)
+		}
+		if sess.SocketPath != "" {
+			raw, err := rpc.CallUnix(ctx, sess.SocketPath, "turn.steer", req)
+			if err != nil {
+				return nil, err
+			}
+			var receipt SteerReceipt
+			if err := json.Unmarshal(raw, &receipt); err != nil {
+				return nil, err
+			}
+			return &receipt, nil
+		}
+	}
+
+	driverName, threadID := ParseSessionURI(req.SessionURI)
+	if sess != nil && sess.Driver != "" {
+		driverName = sess.Driver
+	}
+
+	if driverName == "codex" && threadID != "" && (req.Strategy == "queue_next" || req.Strategy == "") {
+		if err := CodexQueue(ctx, threadID, req.Message, false); err != nil {
+			return nil, err
+		}
+		return &SteerReceipt{
+			TurnID:            req.ExpectedTurnID,
+			DeliveryStatus:    "queued_next_turn",
+			EffectiveStrategy: "queue_next",
+		}, nil
+	}
+
+	if sess == nil {
+		return nil, &rpc.Error{Code: rpc.ErrSessionNotFound, Message: fmt.Sprintf("session %q not found", req.SessionURI)}
+	}
+	return nil, &rpc.Error{
+		Code:    rpc.ErrCapabilityUnsupported,
+		Message: fmt.Sprintf("session %q (driver %s) does not expose a live peer socket for steering", sess.SessionURI, driverName),
+	}
+}
+
+// Interrupt cancels the active turn on a local or remote hosted peer.
+func (m *Manager) Interrupt(ctx context.Context, sessionURI, turnID string) error {
+	if host, ok := m.getHost(sessionURI); ok {
+		return host.Interrupt(ctx, turnID)
+	}
+	sess, err := m.st.GetSession(ctx, sessionURI)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return &rpc.Error{Code: rpc.ErrSessionNotFound, Message: fmt.Sprintf("session %q not found", sessionURI)}
+		}
+		return err
+	}
+	if host, ok := m.getHost(sess.SessionURI); ok {
+		return host.Interrupt(ctx, turnID)
+	}
+	if sess.SocketPath == "" {
+		return &rpc.Error{Code: rpc.ErrCapabilityUnsupported, Message: fmt.Sprintf("session %q has no active peer socket", sess.SessionURI)}
+	}
+	_, err = rpc.CallUnix(ctx, sess.SocketPath, "turn.interrupt", map[string]any{"turnId": turnID})
+	return err
+}
+
+// Stop stops a local or remote hosted peer session.
+func (m *Manager) Stop(ctx context.Context, sessionURI string) error {
+	if host, ok := m.getHost(sessionURI); ok {
+		err := host.Stop(ctx)
+		m.mu.Lock()
+		delete(m.hosts, sessionURI)
+		m.mu.Unlock()
+		return err
+	}
+	sess, err := m.st.GetSession(ctx, sessionURI)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return &rpc.Error{Code: rpc.ErrSessionNotFound, Message: fmt.Sprintf("session %q not found", sessionURI)}
+		}
+		return err
+	}
+	if host, ok := m.getHost(sess.SessionURI); ok {
+		err := host.Stop(ctx)
+		m.mu.Lock()
+		delete(m.hosts, sess.SessionURI)
+		m.mu.Unlock()
+		return err
+	}
+	if sess.SocketPath == "" {
+		sess.Status = "stopped"
+		sess.UpdatedAt = time.Now().UnixMilli()
+		return m.st.UpsertSession(ctx, sess)
+	}
+	_, err = rpc.CallUnix(ctx, sess.SocketPath, "session.stop", nil)
+	return err
+}
+
+// RouteMessage delivers a message via Peer UDS (pushed_live), Codex queue (when delivery=="push"),
+// or falls back to persisting in SQLite state.db (queued_mailbox).
+func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*RouteMessageResult, error) {
+	if req.FromURI == "" {
+		req.FromURI = "lap://local/caller"
+	}
+
+	// 1. In-process hosted PeerHost.
+	if host, ok := m.getHost(req.ToURI); ok {
+		return host.PushMessage(ctx, req)
+	}
+
+	// 2. Look up session in store to check for remote Peer UDS.
+	var sess *store.Session
+	if req.ToURI != "" {
+		if found, err := m.st.GetSession(ctx, req.ToURI); err == nil {
+			sess = found
+		}
+	}
+
+	if sess != nil {
+		if host, ok := m.getHost(sess.SessionURI); ok {
+			return host.PushMessage(ctx, req)
+		}
+		if sess.SocketPath != "" {
+			raw, err := rpc.CallUnix(ctx, sess.SocketPath, "message.push", req)
+			if err == nil {
+				var res RouteMessageResult
+				if json.Unmarshal(raw, &res) == nil && res.MessageID != "" {
+					if res.DeliveryActual == "" {
+						res.DeliveryActual = "pushed_live"
+					}
+					return &res, nil
+				}
+			}
+		}
+	}
+
+	// 3. Codex live queue push when delivery == "push".
+	driverName, threadID := ParseSessionURI(req.ToURI)
+	if sess != nil && sess.Driver != "" {
+		driverName = sess.Driver
+	}
+	if req.Delivery == "push" && driverName == "codex" && threadID != "" {
+		if err := CodexQueue(ctx, threadID, req.Body, false); err == nil {
+			now := time.Now().UnixMilli()
+			msgID := newID("msg")
+			_ = m.st.SendMessage(ctx, &store.Message{
+				ID:          msgID,
+				FromURI:     req.FromURI,
+				ToURI:       req.ToURI,
+				Channel:     req.Channel,
+				Body:        req.Body,
+				DeliveredAt: &now,
+				CreatedAt:   now,
+			})
+			return &RouteMessageResult{
+				MessageID:      msgID,
+				DeliveryActual: "pushed_live",
+			}, nil
+		}
+	}
+
+	// 4. Fallback: durable SQLite mailbox (queued_mailbox).
+	msgID := newID("msg")
+	msg := &store.Message{
+		ID:        msgID,
+		FromURI:   req.FromURI,
+		ToURI:     req.ToURI,
+		Channel:   req.Channel,
+		Body:      req.Body,
+		CreatedAt: time.Now().UnixMilli(),
+	}
+	if err := m.st.SendMessage(ctx, msg); err != nil {
+		return nil, err
+	}
+	return &RouteMessageResult{
+		MessageID:      msgID,
+		DeliveryActual: "queued_mailbox",
+	}, nil
+}
+
+// Adopt dispatches session adoption to the driver owning req.SessionURI.
+func (m *Manager) Adopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
+	driverName, _ := ParseSessionURI(req.SessionURI)
+	if driverName == "" {
+		if sess, err := m.st.GetSession(ctx, req.SessionURI); err == nil && sess != nil {
+			driverName = sess.Driver
+			req.SessionURI = sess.SessionURI
+		}
+	}
+	switch strings.ToLower(driverName) {
+	case "codex":
+		return CodexAdopt(ctx, req)
+	case "claude-code", "claude":
+		return ClaudeAdopt(ctx, req)
+	case "opencode":
+		return OpenCodeAdopt(ctx, req)
+	default:
+		return nil, &rpc.Error{
+			Code:    rpc.ErrCapabilityUnsupported,
+			Message: fmt.Sprintf("adopt is not supported for driver %q", driverName),
+		}
+	}
+}
+
+// CloseAll stops all in-process hosted peers cleanly.
+func (m *Manager) CloseAll(ctx context.Context) {
+	m.mu.Lock()
+	hosts := make([]*PeerHost, 0, len(m.hosts))
+	for _, h := range m.hosts {
+		hosts = append(hosts, h)
+	}
+	m.hosts = make(map[string]*PeerHost)
+	m.mu.Unlock()
+
+	for _, h := range hosts {
+		_ = h.Stop(ctx)
+	}
+}

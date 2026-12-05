@@ -101,4 +101,66 @@ func TestStoreMigrationsSessionsTasksAndFTS5(t *testing.T) {
 	if len(hits) != 1 || hits[0].RawOffset != 128 {
 		t.Fatalf("expected 1 FTS5 hit at offset 128, got %+v", hits)
 	}
+
+	// 5. GetSession suffix resolution, AckMessages, UpdateTask, ListTasks, TranscriptSource & InspectTranscript
+	gotSess, err := st.GetSession(ctx, "ses_live")
+	if err != nil || gotSess.SessionURI != live.SessionURI {
+		t.Fatalf("GetSession suffix failed: %+v, err=%v", gotSess, err)
+	}
+	acked, err := st.AckMessages(ctx, []string{"m1"})
+	if err != nil || acked != 1 {
+		t.Fatalf("AckMessages: acked=%d err=%v", acked, err)
+	}
+	if err := st.UpdateTask(ctx, "t1", "completed", `{"ok":true}`); err != nil {
+		t.Fatalf("UpdateTask: %v", err)
+	}
+	ok, err = st.ClaimTask(ctx, "t2", live.SessionURI)
+	if err != nil || !ok {
+		t.Fatalf("expected t2 claimable after t1 completed: ok=%v err=%v", ok, err)
+	}
+	tasks, err := st.ListTasks(ctx, "alpha", "")
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("ListTasks: %+v err=%v", tasks, err)
+	}
+
+	rawFile := filepath.Join(t.TempDir(), "raw.jsonl")
+	rawLine := `{"role":"assistant","text":"exact raw bytes payload"}` + "\n"
+	if err := os.WriteFile(rawFile, []byte(rawLine), 0o644); err != nil {
+		t.Fatalf("write raw file: %v", err)
+	}
+	if err := st.UpsertTranscriptSource(ctx, &TranscriptSource{
+		SourceID:    rawFile,
+		Driver:      "claude-code",
+		SessionURI:  live.SessionURI,
+		SourceKind:  "jsonl",
+		Locator:     rawFile,
+		CursorToken: "55",
+		MtimeMs:     1000,
+	}); err != nil {
+		t.Fatalf("UpsertTranscriptSource: %v", err)
+	}
+	src, err := st.GetTranscriptSource(ctx, rawFile)
+	if err != nil || src.CursorToken != "55" {
+		t.Fatalf("GetTranscriptSource: %+v err=%v", src, err)
+	}
+	if err := st.InsertTranscriptEvent(ctx, &TranscriptEvent{
+		SessionURI:  live.SessionURI,
+		Seq:         2,
+		Role:        "assistant",
+		Kind:        "message",
+		TextSnippet: "exact raw bytes payload",
+		RawFile:     rawFile,
+		RawOffset:   0,
+		RawLen:      int64(len(rawLine)),
+	}); err != nil {
+		t.Fatalf("InsertTranscriptEvent raw: %v", err)
+	}
+	sliceView, err := st.InspectTranscript(ctx, live.SessionURI, "slice", 2, 2, 4096)
+	if err != nil {
+		t.Fatalf("InspectTranscript slice: %v", err)
+	}
+	evs := sliceView["events"].([]map[string]any)
+	if len(evs) != 1 || evs[0]["content"].(string) != rawLine {
+		t.Fatalf("unexpected slice content: %+v", evs)
+	}
 }

@@ -1,25 +1,44 @@
 ---
 title: agents CLI & MCP
-description: Reference CLI commands, Self-Documenting Control API, Version-Synced Skill Stub, and compact MCP server.
+description: Full Milestone 1–3 CLI commands, Peer .sock UDS steering, Claude hook-check bridge, Self-Documenting API, and live MCP server.
 ---
 
 ## Core Commands
 
 ```bash
-agents doctor --json               # Probe local harnesses, substrates, and ~/.agents/lap/
-agents init [--dry-run]            # Lazily create state.db and install Skill stub
-agents ls --json [--all]           # List active (or archived) sessions with lazy liveness
-agents search "JWT mutex" --json   # Search cross-harness transcripts via SQLite FTS5
-agents api list --json             # Inspect the LAP v0.1 RPC catalog
-agents api describe turn.steer     # Inspect exact schema & errors for a method
-agents mcp                         # Start the compact stdio MCP server
-agents __internal skill            # Emit the version-synced Agent Skill guide
+# Discovery, Sync & Retrieval (Milestone 1)
+agents doctor --json                          # Probe local harnesses, substrates, and ~/.agents/lap/
+agents init [--dry-run]                       # Lazily create state.db and install Skill stub
+agents sync [--cloud] [--json]                # Incrementally index Codex, Claude Code/Desktop/Cowork, Gemini
+agents ls [--all] [--cloud] [--json]          # List active (or all observed) sessions with lazy liveness
+agents search "JWT mutex" [--json]            # SQLite FTS5 cross-harness transcript search
+agents inspect <uri> --view slice [--json]    # Progressive disclosure: summary | outline | slice
+agents handoff <uri> --to codex [--json]      # Token-budgeted structured handoff packet
+
+# Live Peer .sock Coordination, Steering & Adoption (Milestone 2)
+agents spawn --driver codex --worktree --bg --prompt "..." --json
+agents send <uri> "Check edge cases" [--mode turn|message] [--json]
+agents steer <uri> "Also check JWT refresh" --turn <turnId> --strategy inject --json
+agents interrupt <uri> [--turn <turnId>] --json
+agents stop <uri> [--cleanup auto|force|keep] --json
+agents adopt <uri> [--on-conflict fork|queue|error] [--desktop] --json
+agents inbox <uri> [--ack] --json
+agents hook-check                             # Claude Code / Desktop Code Tab lifecycle hook bridge
+
+# Shared Task Board & Dynamic Workflows (Milestone 3)
+agents task create --team alpha --subject "Audit auth" --description "..."
+agents task claim <task-id> --owner lap://codex/thr_1
+agents workflow fanout --csv targets.csv --driver codex --prompt "Audit {file}" --gate "go test ./..." --json
+agents workflow run pipeline.py --args '{"env":"staging"}' --json
+
+# Self-Documenting API & MCP Server
+agents api list --json
+agents api describe turn.steer
+agents mcp                                    # Compact 9-tool stdio MCP server
+agents __internal skill                       # Live version-synced Agent Skill guide
 ```
 
-## Self-Documenting API & Compact MCP Surface
+## Peer `.sock` Transport & Hook Bridge
 
-Instead of bloating every agent's context window with 30+ tool schemas, `agents mcp` exposes a compact set of 9 core tools (`agents_list`, `agent_spawn`, `agent_send`, `agent_steer`, `agent_wait`, `agent_stop`, `sessions_search`, `session_read`, `lap_api_describe`). Extended method schemas are queried on demand via `lap_api_describe` or `agents api describe <method>`.
-
-## Version-Synced Skill Stub
-
-`agents init` installs a 10-line stub at `~/.agents/skills/agents/SKILL.md` that directs coding agents to execute `agents __internal skill`, ensuring instructions never drift across CLI upgrades.
+- Managed sessions host a `0600` Unix Domain Socket under `$XDG_RUNTIME_DIR/lap/` (Linux) or `$TMPDIR/lap-<uid>/` (macOS). `agents send`, `agents steer`, `agents interrupt`, and `agents stop` communicate directly over this `.sock` interface.
+- For interactive Claude Code / Claude Desktop Code Tab sessions without a dedicated peer socket, attach `agents hook-check` to `SessionStart` / `UserPromptSubmit` / `Stop` hooks to auto-register the session and inject unread LAP mailbox messages as `additionalContext`.

@@ -1,0 +1,116 @@
+package runtime
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"strings"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+)
+
+// OpenCodeBackend executes turns via `opencode run --format json`.
+type OpenCodeBackend struct {
+	Binary string
+	Model  string
+}
+
+func (o OpenCodeBackend) Name() string { return "opencode" }
+
+func (o OpenCodeBackend) bin() string {
+	if strings.TrimSpace(o.Binary) != "" {
+		return o.Binary
+	}
+	return "opencode"
+}
+
+func (o OpenCodeBackend) RunTurn(ctx context.Context, session *store.Session, prompt string, outputSchema map[string]any, _ <-chan string) (*TurnResult, error) {
+	args := []string{"run", "--format", "json"}
+	if session != nil && session.Ownership == "attached" {
+		if _, id := ParseSessionURI(session.SessionURI); id != "" {
+			args = append(args, "-s", id)
+		}
+	}
+	if strings.TrimSpace(o.Model) != "" {
+		args = append(args, "-m", o.Model)
+	}
+	args = append(args, prompt)
+
+	cmd := exec.CommandContext(ctx, o.bin(), args...)
+	if session != nil && strings.TrimSpace(session.Cwd) != "" {
+		cmd.Dir = session.Cwd
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("opencode run failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+
+	output := extractOpenCodeOutput(stdout.Bytes())
+	res := &TurnResult{
+		Status: "completed",
+		Output: output,
+	}
+	if outputSchema != nil && output != "" {
+		var parsed any
+		if err := json.Unmarshal([]byte(output), &parsed); err == nil {
+			res.StructuredOutput = parsed
+		}
+	}
+	return res, nil
+}
+
+func extractOpenCodeOutput(raw []byte) string {
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	var chunks []string
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var ev map[string]any
+		if err := json.Unmarshal(line, &ev); err != nil {
+			continue
+		}
+		if part, ok := ev["part"].(map[string]any); ok {
+			if text, ok := part["text"].(string); ok && text != "" {
+				chunks = append(chunks, text)
+			}
+		} else if text, ok := ev["text"].(string); ok && text != "" {
+			chunks = append(chunks, text)
+		} else if content, ok := ev["content"].(string); ok && content != "" {
+			chunks = append(chunks, content)
+		}
+	}
+	if len(chunks) > 0 {
+		return strings.Join(chunks, "")
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// OpenCodeAdopt resumes an existing OpenCode session via `opencode run --format json -s <id> <prompt>`.
+func OpenCodeAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
+	_, sessionID := ParseSessionURI(req.SessionURI)
+	if sessionID == "" {
+		return nil, fmt.Errorf("invalid opencode session URI %q", req.SessionURI)
+	}
+	args := []string{"run", "--format", "json", "-s", sessionID}
+	if strings.TrimSpace(req.Prompt) != "" {
+		args = append(args, req.Prompt)
+	}
+	cmd := exec.CommandContext(ctx, "opencode", args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("opencode adopt failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return &AdoptResult{
+		SessionURI: req.SessionURI,
+		Mode:       "resume",
+		Output:     extractOpenCodeOutput(out),
+	}, nil
+}

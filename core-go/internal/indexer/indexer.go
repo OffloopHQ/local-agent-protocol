@@ -1,0 +1,441 @@
+package indexer
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+)
+
+const maxSnippetBytes = 4096
+
+// SyncOptions controls cross-harness session discovery and transcript indexing.
+type SyncOptions struct {
+	IncludeCloud      bool
+	MaxFilesPerDriver int
+}
+
+// SyncReport summarizes the outcome of a SyncAll pass.
+type SyncReport struct {
+	SessionsUpserted int      `json:"sessionsUpserted"`
+	EventsIndexed    int      `json:"eventsIndexed"`
+	SourcesScanned   int      `json:"sourcesScanned"`
+	Warnings         []string `json:"warnings,omitempty"`
+}
+
+// SyncAll scans all supported local agent harnesses and updates the LAP store incrementally.
+func SyncAll(ctx context.Context, st *store.Store, opts SyncOptions) (*SyncReport, error) {
+	rep := &SyncReport{}
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
+
+	syncCodex(ctx, st, opts, rep)
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
+
+	syncClaude(ctx, st, opts, rep)
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
+
+	syncGemini(ctx, st, opts, rep)
+	return rep, ctx.Err()
+}
+
+func userHome() string {
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return h
+}
+
+// CodexHome returns the Codex config/state directory ($CODEX_HOME else ~/.codex).
+func CodexHome() string {
+	if v := strings.TrimSpace(os.Getenv("CODEX_HOME")); v != "" {
+		return v
+	}
+	return filepath.Join(userHome(), ".codex")
+}
+
+// ClaudeHome returns the Claude Code config directory ($LAP_CLAUDE_HOME else $CLAUDE_CONFIG_DIR else ~/.claude).
+func ClaudeHome() string {
+	if v := strings.TrimSpace(os.Getenv("LAP_CLAUDE_HOME")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); v != "" {
+		return v
+	}
+	return filepath.Join(userHome(), ".claude")
+}
+
+// ClaudeAppSupport returns the Claude Desktop Application Support directory.
+func ClaudeAppSupport() string {
+	if v := strings.TrimSpace(os.Getenv("LAP_CLAUDE_APPSUPPORT")); v != "" {
+		return v
+	}
+	return filepath.Join(userHome(), "Library", "Application Support", "Claude")
+}
+
+// GeminiHome returns the Gemini CLI config directory ($LAP_GEMINI_HOME else ~/.gemini).
+func GeminiHome() string {
+	if v := strings.TrimSpace(os.Getenv("LAP_GEMINI_HOME")); v != "" {
+		return v
+	}
+	return filepath.Join(userHome(), ".gemini")
+}
+
+// LiveCLIProbesDisabled returns true when live CLI subprocess probes should be skipped.
+func LiveCLIProbesDisabled() bool {
+	return os.Getenv("LAP_DISABLE_LIVE_CLI_PROBE") == "1"
+}
+
+type rawLine struct {
+	Data      []byte
+	RawOffset int64
+	RawLen    int64
+}
+
+// readJSONLLinesIncremental reads complete lines starting at startOffset.
+// If the file shrank below startOffset, it resets to 0.
+func readJSONLLinesIncremental(path string, startOffset int64) ([]rawLine, int64, int64, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, startOffset, 0, err
+	}
+	size := info.Size()
+	mtimeMs := info.ModTime().UnixMilli()
+
+	if startOffset < 0 || startOffset > size {
+		startOffset = 0
+	}
+	if startOffset == size {
+		return nil, startOffset, mtimeMs, nil
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, startOffset, mtimeMs, err
+	}
+	defer f.Close()
+
+	if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
+		return nil, startOffset, mtimeMs, err
+	}
+
+	r := bufio.NewReaderSize(f, 64*1024)
+	curOffset := startOffset
+	var lines []rawLine
+
+	for {
+		lineOffset := curOffset
+		chunk, readErr := r.ReadBytes('\n')
+		if len(chunk) > 0 {
+			hasNewline := chunk[len(chunk)-1] == '\n'
+			trimmed := bytesTrimRightCRLF(chunk)
+			if !hasNewline && readErr == io.EOF {
+				// Accept final line without trailing newline only if it is valid JSON;
+				// otherwise leave cursor before it in case a writer is mid-flush.
+				if len(trimmed) > 0 && !json.Valid(trimmed) {
+					break
+				}
+			}
+			curOffset += int64(len(chunk))
+			if len(trimmed) > 0 {
+				lines = append(lines, rawLine{
+					Data:      trimmed,
+					RawOffset: lineOffset,
+					RawLen:    int64(len(trimmed)),
+				})
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return lines, curOffset, mtimeMs, readErr
+		}
+	}
+
+	return lines, curOffset, mtimeMs, nil
+}
+
+func bytesTrimRightCRLF(b []byte) []byte {
+	end := len(b)
+	for end > 0 && (b[end-1] == '\n' || b[end-1] == '\r') {
+		end--
+	}
+	return b[:end]
+}
+
+// collectFiles walks root and returns regular files with the given suffix,
+// ordered newest-first by mtime and capped at maxFiles when maxFiles > 0.
+func collectFiles(root, suffix string, maxFiles int) []string {
+	type fileEntry struct {
+		path  string
+		mtime int64
+	}
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+
+	var entries []fileEntry
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !strings.HasSuffix(strings.ToLower(d.Name()), strings.ToLower(suffix)) {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		entries = append(entries, fileEntry{path: p, mtime: fi.ModTime().UnixNano()})
+		return nil
+	})
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].mtime != entries[j].mtime {
+			return entries[i].mtime > entries[j].mtime
+		}
+		return entries[i].path < entries[j].path
+	})
+
+	if maxFiles > 0 && len(entries) > maxFiles {
+		entries = entries[:maxFiles]
+	}
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e.path
+	}
+	return out
+}
+
+// upsertSessionPreserving merges incoming session fields with any existing row so
+// passive transcript scans do not overwrite richer live/metadata state.
+// Returns (createdOrUpdated bool, err error).
+func upsertSessionPreserving(ctx context.Context, st *store.Store, incoming *store.Session, authoritativeStatus bool) (bool, error) {
+	if incoming.SessionURI == "" {
+		return false, nil
+	}
+	existing, err := st.GetSession(ctx, incoming.SessionURI)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+
+	if existing == nil {
+		if incoming.Ownership == "" {
+			incoming.Ownership = "observed"
+		}
+		if incoming.Status == "" {
+			incoming.Status = "stopped"
+		}
+		if incoming.CapabilitiesJSON == "" {
+			incoming.CapabilitiesJSON = "{}"
+		}
+		if incoming.UpdatedAt == 0 {
+			incoming.UpdatedAt = time.Now().UnixMilli()
+		}
+		if err := st.UpsertSession(ctx, incoming); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	merged := *existing
+	if incoming.Driver != "" {
+		merged.Driver = incoming.Driver
+	}
+	if incoming.Path != "" {
+		merged.Path = incoming.Path
+	}
+	if incoming.Cwd != "" {
+		merged.Cwd = incoming.Cwd
+	}
+	if incoming.GitRepo != "" {
+		merged.GitRepo = incoming.GitRepo
+	}
+	if incoming.GitBranch != "" {
+		merged.GitBranch = incoming.GitBranch
+	}
+	if incoming.PID != 0 {
+		merged.PID = incoming.PID
+	}
+	if incoming.ProcStartMs != 0 {
+		merged.ProcStartMs = incoming.ProcStartMs
+	}
+	if incoming.SocketPath != "" {
+		merged.SocketPath = incoming.SocketPath
+	}
+	if incoming.SubstrateRef != "" {
+		merged.SubstrateRef = incoming.SubstrateRef
+	}
+	if incoming.BlockedKind != "" {
+		merged.BlockedKind = incoming.BlockedKind
+	}
+	if incoming.CapabilitiesJSON != "" && incoming.CapabilitiesJSON != "{}" {
+		merged.CapabilitiesJSON = incoming.CapabilitiesJSON
+	}
+	if authoritativeStatus && existing.Ownership != "managed" {
+		if incoming.Ownership != "" {
+			merged.Ownership = incoming.Ownership
+		}
+		if incoming.Status != "" {
+			merged.Status = incoming.Status
+		}
+	}
+	if incoming.UpdatedAt > merged.UpdatedAt {
+		merged.UpdatedAt = incoming.UpdatedAt
+	}
+
+	if err := st.UpsertSession(ctx, &merged); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func truncateSnippet(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	// Walk back to a valid UTF-8 rune boundary.
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func marshalFilesTouched(files []string) string {
+	if len(files) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(files))
+	uniq := make([]string, 0, len(files))
+	for _, f := range files {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		if _, ok := seen[f]; ok {
+			continue
+		}
+		seen[f] = struct{}{}
+		uniq = append(uniq, f)
+	}
+	if len(uniq) == 0 {
+		return ""
+	}
+	sort.Strings(uniq)
+	b, err := json.Marshal(uniq)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func extractFilesFromMap(m map[string]any) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	var out []string
+	for _, key := range []string{"file_path", "path", "filePath", "target_file", "filename", "notebook_path"} {
+		if v, ok := m[key].(string); ok && strings.TrimSpace(v) != "" {
+			out = append(out, strings.TrimSpace(v))
+		}
+	}
+	if arr, ok := m["files"].([]any); ok {
+		for _, item := range arr {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+	}
+	return out
+}
+
+func parseTimestampMs(v any, fallback int64) int64 {
+	if fallback == 0 {
+		fallback = time.Now().UnixMilli()
+	}
+	switch t := v.(type) {
+	case string:
+		t = strings.TrimSpace(t)
+		if t == "" {
+			return fallback
+		}
+		if parsed, err := time.Parse(time.RFC3339Nano, t); err == nil {
+			return parsed.UnixMilli()
+		}
+		if parsed, err := time.Parse(time.RFC3339, t); err == nil {
+			return parsed.UnixMilli()
+		}
+		if n, err := strconv.ParseInt(t, 10, 64); err == nil {
+			return normalizeEpochMs(n)
+		}
+	case float64:
+		if t > 0 {
+			return normalizeEpochMs(int64(t))
+		}
+	case int64:
+		if t > 0 {
+			return normalizeEpochMs(t)
+		}
+	case json.Number:
+		if n, err := t.Int64(); err == nil && n > 0 {
+			return normalizeEpochMs(n)
+		}
+	}
+	return fallback
+}
+
+func normalizeEpochMs(n int64) int64 {
+	if n <= 0 {
+		return time.Now().UnixMilli()
+	}
+	// Heuristic: values < 1e12 are Unix seconds; >= 1e12 are milliseconds.
+	if n < 1_000_000_000_000 {
+		return n * 1000
+	}
+	return n
+}
+
+func stringFromMap(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func parseOffsetCursor(src *store.TranscriptSource) int64 {
+	if src == nil || src.CursorToken == "" {
+		return 0
+	}
+	v, err := strconv.ParseInt(strings.TrimSpace(src.CursorToken), 10, 64)
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
+}

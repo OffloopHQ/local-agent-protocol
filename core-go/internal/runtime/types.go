@@ -1,0 +1,128 @@
+package runtime
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+)
+
+type SpawnRequest struct {
+	Driver       string         `json:"driver"`
+	Role         string         `json:"role,omitempty"`
+	Path         string         `json:"path,omitempty"`
+	Cwd          string         `json:"cwd,omitempty"`
+	Model        string         `json:"model,omitempty"`
+	Prompt       string         `json:"prompt,omitempty"`
+	OutputSchema map[string]any `json:"outputSchema,omitempty"`
+	MaxDepth     int            `json:"maxDepth,omitempty"`
+	CallStack    []string       `json:"callStack,omitempty"`
+	EmitOSC7501  bool           `json:"emitOsc7501,omitempty"`
+}
+
+type SpawnResult struct {
+	SessionURI       string `json:"sessionUri"`
+	Path             string `json:"path,omitempty"`
+	Driver           string `json:"driver"`
+	Ownership        string `json:"ownership"`
+	WorkspaceDir     string `json:"workspaceDir,omitempty"`
+	SocketPath       string `json:"socketPath,omitempty"`
+	TurnID           string `json:"turnId,omitempty"`
+	Output           string `json:"output,omitempty"`
+	StructuredOutput any    `json:"structuredOutput,omitempty"`
+}
+
+type TurnRequest struct {
+	SessionURI   string         `json:"sessionUri"`
+	Prompt       string         `json:"prompt"`
+	OutputSchema map[string]any `json:"outputSchema,omitempty"`
+	Timeout      time.Duration  `json:"timeout,omitempty"`
+}
+
+type TurnResult struct {
+	TurnID           string `json:"turnId,omitempty"`
+	Status           string `json:"status"`
+	Output           string `json:"output"`
+	StructuredOutput any    `json:"structuredOutput,omitempty"`
+}
+
+type SteerRequest struct {
+	SessionURI     string `json:"sessionUri"`
+	ExpectedTurnID string `json:"expectedTurnId,omitempty"`
+	Message        string `json:"message"`
+	Strategy       string `json:"strategy,omitempty"`
+}
+
+type SteerReceipt struct {
+	TurnID            string `json:"turnId,omitempty"`
+	DeliveryStatus    string `json:"deliveryStatus"`
+	EffectiveStrategy string `json:"effectiveStrategy,omitempty"`
+	MessageID         string `json:"messageId,omitempty"`
+}
+
+type AdoptRequest struct {
+	SessionURI string `json:"sessionUri"`
+	OnConflict string `json:"onConflict,omitempty"`
+	Prompt     string `json:"prompt,omitempty"`
+	Desktop    bool   `json:"desktop,omitempty"`
+	Background bool   `json:"background,omitempty"`
+}
+
+type AdoptResult struct {
+	SessionURI string `json:"sessionUri"`
+	Mode       string `json:"mode"`
+	Output     string `json:"output,omitempty"`
+}
+
+type RouteMessageRequest struct {
+	FromURI  string `json:"fromUri"`
+	ToURI    string `json:"toUri"`
+	Channel  string `json:"channel,omitempty"`
+	Body     string `json:"body"`
+	Delivery string `json:"delivery,omitempty"`
+}
+
+type RouteMessageResult struct {
+	MessageID      string `json:"messageId"`
+	DeliveryActual string `json:"deliveryActual"`
+}
+
+// DriverBackend is implemented by pluggable local agent runtime drivers.
+type DriverBackend interface {
+	Name() string
+	RunTurn(ctx context.Context, session *store.Session, prompt string, outputSchema map[string]any, steerCh <-chan string) (*TurnResult, error)
+}
+
+// InTurnSteerable may be implemented by DriverBackends that consume steerCh mid-turn.
+type InTurnSteerable interface {
+	SupportsInTurnSteer() bool
+}
+
+func supportsInTurnSteer(b DriverBackend) bool {
+	if s, ok := b.(InTurnSteerable); ok {
+		return s.SupportsInTurnSteer()
+	}
+	return false
+}
+
+// ParseSessionURI extracts the driver and local session ID from a lap://<driver>/<id> URI.
+func ParseSessionURI(uri string) (driverName, sessionID string) {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(uri), "lap://")
+	driverName, sessionID, ok := strings.Cut(trimmed, "/")
+	if !ok {
+		return "", trimmed
+	}
+	return driverName, sessionID
+}
+
+func newID(prefix string) string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+	}
+	return fmt.Sprintf("%s-%s", prefix, hex.EncodeToString(b[:]))
+}
