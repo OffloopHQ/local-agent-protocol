@@ -18,7 +18,7 @@ const (
 )
 
 func newUpdateCmd() *cobra.Command {
-	var checkOnly, asJSON bool
+	var checkOnly, prerelease, asJSON bool
 	cmd := &cobra.Command{
 		Use:   "update",
 		Short: "Check for or apply signed/checksummed GitHub releases via go-selfupdate",
@@ -33,11 +33,14 @@ func newUpdateCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("init github release source: %w", err)
 			}
+			curVer := buildinfo.Version()
+			includePre := prerelease || strings.Contains(curVer, "-")
 			updater, err := selfupdate.NewUpdater(selfupdate.Config{
-				Source:    source,
-				Validator: &selfupdate.ChecksumValidator{UniqueFilename: "checksums.txt"},
-				OS:        runtime.GOOS,
-				Arch:      runtime.GOARCH,
+				Source:     source,
+				Validator:  &selfupdate.ChecksumValidator{UniqueFilename: "checksums.txt"},
+				OS:         runtime.GOOS,
+				Arch:       runtime.GOARCH,
+				Prerelease: includePre,
 			})
 			if err != nil {
 				return fmt.Errorf("init updater: %w", err)
@@ -48,7 +51,6 @@ func newUpdateCmd() *cobra.Command {
 				return fmt.Errorf("check latest release: %w", err)
 			}
 
-			curVer := buildinfo.Version()
 			result := map[string]any{
 				"currentVersion": curVer,
 				"repository":     releaseRepoSlug,
@@ -104,6 +106,7 @@ func newUpdateCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&checkOnly, "check", false, "Only check for updates without modifying the installed binary")
+	cmd.Flags().BoolVar(&prerelease, "prerelease", false, "Include beta/prerelease tags when checking for updates (auto-enabled on prerelease builds)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
 	return cmd
 }

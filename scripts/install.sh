@@ -151,12 +151,21 @@ else
   use_gh=0
   if [ -z "$version" ]; then
     if [ -n "$token" ]; then
-      version="$(curl -fsSL -H "Authorization: Bearer ${token}" "https://api.github.com/repos/${repo}/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+      version="$(curl -fsSL -H "Authorization: Bearer ${token}" "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+      if [ -z "$version" ]; then
+        version="$(curl -fsSL -H "Authorization: Bearer ${token}" "https://api.github.com/repos/${repo}/releases?per_page=1" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+      fi
     elif command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
       version="$(gh release view --repo "$repo" --json tagName --jq .tagName 2>/dev/null || true)"
+      if [ -z "$version" ]; then
+        version="$(gh release list --repo "$repo" --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || true)"
+      fi
       use_gh=1
     else
-      version="$(curl -fsSL "https://api.github.com/repos/${repo}/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+      version="$(curl -fsSL "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+      if [ -z "$version" ]; then
+        version="$(curl -fsSL "https://api.github.com/repos/${repo}/releases?per_page=1" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+      fi
     fi
   elif [ -z "$token" ] && command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
     use_gh=1
