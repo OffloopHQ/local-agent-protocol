@@ -339,6 +339,36 @@ func (s *Store) InsertTranscriptEvent(ctx context.Context, ev *TranscriptEvent) 
 	return err
 }
 
+// InsertTranscriptEventsBatch inserts multiple transcript events in a single SQLite transaction.
+func (s *Store) InsertTranscriptEventsBatch(ctx context.Context, events []*TranscriptEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	now := time.Now().UnixMilli()
+	for _, ev := range events {
+		if len(ev.TextSnippet) > 4096 {
+			ev.TextSnippet = ev.TextSnippet[:4096]
+		}
+		if ev.CreatedAt == 0 {
+			ev.CreatedAt = now
+		}
+	}
+	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		const chunkSize = 50
+		for i := 0; i < len(events); i += chunkSize {
+			end := i + chunkSize
+			if end > len(events) {
+				end = len(events)
+			}
+			chunk := events[i:end]
+			if _, err := tx.NewInsert().Model(&chunk).Exec(ctx); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func (s *Store) SearchTranscripts(ctx context.Context, query string, limit int) ([]TranscriptEvent, error) {
 	if limit <= 0 {
 		limit = 20

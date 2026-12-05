@@ -21,13 +21,14 @@ func syncClaude(ctx context.Context, st *store.Store, opts SyncOptions, rep *Syn
 		syncClaudeLiveAgents(ctx, st, rep)
 	}
 
+	maxFiles := effectiveMaxFiles(opts)
 	if home := ClaudeHome(); home != "" {
-		syncClaudeProjectJSONL(ctx, st, home, opts.MaxFilesPerDriver, rep)
+		syncClaudeProjectJSONL(ctx, st, home, maxFiles, rep)
 	}
 
 	if appSupport := ClaudeAppSupport(); appSupport != "" {
-		syncClaudeDesktopMetadata(ctx, st, appSupport, opts.MaxFilesPerDriver, rep)
-		syncClaudeCoworkJSONL(ctx, st, appSupport, opts.MaxFilesPerDriver, rep)
+		syncClaudeDesktopMetadata(ctx, st, appSupport, maxFiles, rep)
+		syncClaudeCoworkJSONL(ctx, st, appSupport, maxFiles, rep)
 	}
 }
 
@@ -49,9 +50,14 @@ func syncClaudeLiveAgents(ctx context.Context, st *store.Store, rep *SyncReport)
 		if id == "" {
 			continue
 		}
-		status := mapExternalStatus(stringFromMap(item, "status", "state"))
-		if status == "stopped" {
-			status = "idle"
+		rawStatus := stringFromMap(item, "status", "state")
+		status := "stopped"
+		ownership := "observed"
+		if rawStatus != "" {
+			status = mapExternalStatus(rawStatus)
+			if status != "stopped" {
+				ownership = "attached"
+			}
 		}
 		pid := int(sqliteAnyToInt64(item["pid"]))
 		agentPath := stringFromMap(item, "path")
@@ -60,16 +66,33 @@ func syncClaudeLiveAgents(ctx context.Context, st *store.Store, rep *SyncReport)
 				agentPath = "/root/" + name
 			}
 		}
+		capsJSON := "{}"
+		if kind := stringFromMap(item, "kind"); kind != "" {
+			if b, err := json.Marshal(map[string]any{"kind": kind}); err == nil {
+				capsJSON = string(b)
+			}
+		}
+		updatedAt := parseTimestampMs(
+			item["updatedAt"],
+			parseTimestampMs(
+				item["updated_at"],
+				parseTimestampMs(
+					item["startedAt"],
+					parseTimestampMs(item["started_at"], time.Now().UnixMilli()),
+				),
+			),
+		)
 		sess := &store.Session{
-			SessionURI: "lap://claude-code/" + id,
-			Driver:     "claude-code",
-			Path:       agentPath,
-			Ownership:  "attached",
-			Cwd:        stringFromMap(item, "cwd", "projectPath", "workingDirectory"),
-			GitBranch:  stringFromMap(item, "gitBranch", "git_branch", "branch"),
-			PID:        pid,
-			Status:     status,
-			UpdatedAt:  parseTimestampMs(item["updatedAt"], parseTimestampMs(item["updated_at"], time.Now().UnixMilli())),
+			SessionURI:       "lap://claude-code/" + id,
+			Driver:           "claude-code",
+			Path:             agentPath,
+			Ownership:        ownership,
+			Cwd:              stringFromMap(item, "cwd", "projectPath", "workingDirectory"),
+			GitBranch:        stringFromMap(item, "gitBranch", "git_branch", "branch"),
+			PID:              pid,
+			Status:           status,
+			CapabilitiesJSON: capsJSON,
+			UpdatedAt:        updatedAt,
 		}
 		if upserted, err := upsertSessionPreserving(ctx, st, sess, true); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("claude live upsert %s: %v", sess.SessionURI, err))
@@ -198,8 +221,9 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s next seq %s: %v", driver, sessionURI, err))
 			return
 		}
+		batch := make([]*store.TranscriptEvent, 0, len(events))
 		for _, pe := range events {
-			ev := &store.TranscriptEvent{
+			batch = append(batch, &store.TranscriptEvent{
 				SessionURI:   sessionURI,
 				TurnID:       pe.turnID,
 				Seq:          seq,
@@ -212,13 +236,13 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 				RawOffset:    pe.rawOffset,
 				RawLen:       pe.rawLen,
 				CreatedAt:    pe.createdAt,
-			}
-			if err := st.InsertTranscriptEvent(ctx, ev); err != nil {
-				rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s insert event %s: %v", driver, sessionURI, err))
-				continue
-			}
+			})
 			seq++
-			rep.EventsIndexed++
+		}
+		if err := st.InsertTranscriptEventsBatch(ctx, batch); err != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s insert events %s: %v", driver, sessionURI, err))
+		} else {
+			rep.EventsIndexed += len(batch)
 		}
 	}
 
@@ -463,6 +487,12 @@ func syncClaudeDesktopMetadata(ctx context.Context, st *store.Store, appSupport 
 		}
 		if model := stringFromMap(meta, "model"); model != "" {
 			caps["model"] = model
+		}
+		if archived, ok := meta["isArchived"].(bool); ok && archived {
+			caps["archived"] = true
+		}
+		if summary := stringFromMap(meta, "postTurnSummary"); summary != "" {
+			caps["preview"] = truncateSnippet(summary, 512)
 		}
 		capsJSON := "{}"
 		if len(caps) > 0 {

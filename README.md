@@ -41,7 +41,10 @@ local-agent-protocol/
 ├── leps/               # LAP Enhancement Proposals (inspired by MCP SEPs)
 ├── core-go/            # Phase 1–2 Go reference implementation producing the `agents` CLI
 ├── drivers/manifests/  # Level 1 declarative ACP driver manifests (zero-code harness onboarding)
-├── conformance/        # Language-agnostic black-box test suite (Go -> Rust drop-in gate)
+├── sdk/                # Zero-dependency Python & TypeScript Workflow SDKs
+├── conformance/        # Language-agnostic 16-check black-box test suite (Go -> Rust drop-in gate)
+├── docs/               # Cross-harness research, architecture reference & engineering lessons log
+├── AGENTS.md           # Repository invariants and agent contributor handbook
 └── website/            # Fumadocs documentation site
 ```
 

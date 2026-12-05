@@ -6,6 +6,7 @@
     "protocol",
     "cli",
     "drivers",
-    "workflows"
+    "workflows",
+    "engineering-notes"
   ]
 }

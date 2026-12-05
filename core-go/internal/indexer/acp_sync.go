@@ -45,8 +45,9 @@ func syncGemini(ctx context.Context, st *store.Store, opts SyncOptions, rep *Syn
 		}
 		return entries[i].path < entries[j].path
 	})
-	if opts.MaxFilesPerDriver > 0 && len(entries) > opts.MaxFilesPerDriver {
-		entries = entries[:opts.MaxFilesPerDriver]
+	maxFiles := effectiveMaxFiles(opts)
+	if maxFiles > 0 && len(entries) > maxFiles {
+		entries = entries[:maxFiles]
 	}
 
 	for _, entry := range entries {
@@ -134,6 +135,7 @@ func syncGeminiChatFile(ctx context.Context, st *store.Store, filePath string, m
 
 	rawLen := int64(len(data))
 	msgIdx := 0
+	var batch []*store.TranscriptEvent
 	for _, m := range rawMsgs {
 		roleRaw := stringFromMap(m, "role", "type")
 		role := normalizeRole(roleRaw, "assistant")
@@ -156,7 +158,7 @@ func syncGeminiChatFile(ctx context.Context, st *store.Store, filePath string, m
 		msgIdx++
 
 		ts := parseTimestampMs(m["timestamp"], mtimeMs)
-		ev := &store.TranscriptEvent{
+		batch = append(batch, &store.TranscriptEvent{
 			SessionURI:  sessionURI,
 			TurnID:      stringFromMap(m, "id", "turnId"),
 			Seq:         seq,
@@ -167,13 +169,15 @@ func syncGeminiChatFile(ctx context.Context, st *store.Store, filePath string, m
 			RawOffset:   0,
 			RawLen:      rawLen,
 			CreatedAt:   ts,
-		}
-		if err := st.InsertTranscriptEvent(ctx, ev); err != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("gemini insert event %s: %v", sessionURI, err))
-			continue
-		}
+		})
 		seq++
-		rep.EventsIndexed++
+	}
+	if len(batch) > 0 {
+		if err := st.InsertTranscriptEventsBatch(ctx, batch); err != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("gemini insert events %s: %v", sessionURI, err))
+		} else {
+			rep.EventsIndexed += len(batch)
+		}
 	}
 
 	if err := st.UpsertTranscriptSource(ctx, &store.TranscriptSource{

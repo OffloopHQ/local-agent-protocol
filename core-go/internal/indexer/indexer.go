@@ -19,12 +19,38 @@ import (
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 )
 
-const maxSnippetBytes = 4096
+const (
+	maxSnippetBytes         = 4096
+	defaultMaxFilesPerDriver = 50
+	defaultMaxSQLiteThreads = 250
+)
 
 // SyncOptions controls cross-harness session discovery and transcript indexing.
 type SyncOptions struct {
 	IncludeCloud      bool
+	FullScan          bool
 	MaxFilesPerDriver int
+	MaxSQLiteThreads  int
+}
+
+func effectiveMaxFiles(opts SyncOptions) int {
+	if opts.FullScan {
+		return 0
+	}
+	if opts.MaxFilesPerDriver > 0 {
+		return opts.MaxFilesPerDriver
+	}
+	return defaultMaxFilesPerDriver
+}
+
+func effectiveMaxSQLiteThreads(opts SyncOptions) int {
+	if opts.FullScan {
+		return 0
+	}
+	if opts.MaxSQLiteThreads > 0 {
+		return opts.MaxSQLiteThreads
+	}
+	return defaultMaxSQLiteThreads
 }
 
 // SyncReport summarizes the outcome of a SyncAll pass.

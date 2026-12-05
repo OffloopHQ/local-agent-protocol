@@ -25,8 +25,8 @@ func syncCodex(ctx context.Context, st *store.Store, opts SyncOptions, rep *Sync
 		return
 	}
 
-	syncCodexSQLite(ctx, st, home, rep)
-	syncCodexJSONL(ctx, st, home, opts.MaxFilesPerDriver, rep)
+	syncCodexSQLite(ctx, st, home, effectiveMaxSQLiteThreads(opts), rep)
+	syncCodexJSONL(ctx, st, home, effectiveMaxFiles(opts), rep)
 
 	if opts.IncludeCloud && !LiveCLIProbesDisabled() {
 		syncCodexCloud(ctx, st, rep)
@@ -130,7 +130,7 @@ func loadCodexLoadedThreads(codexHome string) map[string]struct{} {
 	return out
 }
 
-func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, rep *SyncReport) {
+func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, maxThreads int, rep *SyncReport) {
 	dbPath := findNewestCodexStateDB(codexHome)
 	if dbPath == "" {
 		return
@@ -163,6 +163,8 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, rep
 		"git_branch",
 		"git_origin_url",
 		"agent_path",
+		"originator",
+		"thread_source",
 		"updated_at_ms",
 		"updated_at",
 		"preview",
@@ -175,6 +177,16 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, rep
 	}
 
 	query := "SELECT " + strings.Join(selectCols, ", ") + " FROM threads"
+	if colSet["updated_at_ms"] && colSet["updated_at"] {
+		query += " ORDER BY COALESCE(updated_at_ms, updated_at, 0) DESC"
+	} else if colSet["updated_at_ms"] {
+		query += " ORDER BY COALESCE(updated_at_ms, 0) DESC"
+	} else if colSet["updated_at"] {
+		query += " ORDER BY COALESCE(updated_at, 0) DESC"
+	}
+	if maxThreads > 0 {
+		query += fmt.Sprintf(" LIMIT %d", maxThreads)
+	}
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex sqlite query threads: %v", err))
@@ -234,6 +246,12 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, rep
 		}
 		if v := sqliteAnyToString(rowMap["preview"]); v != "" {
 			caps["preview"] = truncateSnippet(v, 512)
+		}
+		if v := sqliteAnyToString(rowMap["originator"]); v != "" {
+			caps["originator"] = v
+		}
+		if v := sqliteAnyToString(rowMap["thread_source"]); v != "" {
+			caps["threadSource"] = v
 		}
 		if v, ok := rowMap["archived"]; ok && v != nil {
 			if sqliteAnyToInt64(v) != 0 {
@@ -611,8 +629,9 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex next seq %s: %v", sessionURI, err))
 			return
 		}
+		batch := make([]*store.TranscriptEvent, 0, len(events))
 		for _, pe := range events {
-			ev := &store.TranscriptEvent{
+			batch = append(batch, &store.TranscriptEvent{
 				SessionURI:   sessionURI,
 				TurnID:       pe.turnID,
 				Seq:          seq,
@@ -625,13 +644,13 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 				RawOffset:    pe.rawOffset,
 				RawLen:       pe.rawLen,
 				CreatedAt:    pe.createdAt,
-			}
-			if err := st.InsertTranscriptEvent(ctx, ev); err != nil {
-				rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex insert event %s: %v", sessionURI, err))
-				continue
-			}
+			})
 			seq++
-			rep.EventsIndexed++
+		}
+		if err := st.InsertTranscriptEventsBatch(ctx, batch); err != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex insert events %s: %v", sessionURI, err))
+		} else {
+			rep.EventsIndexed += len(batch)
 		}
 	}
 

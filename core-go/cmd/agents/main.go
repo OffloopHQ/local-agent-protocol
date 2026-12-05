@@ -176,6 +176,8 @@ func newInitCmd() *cobra.Command {
 func newSyncCmd() *cobra.Command {
 	var asJSON bool
 	var includeCloud bool
+	var fullScan bool
+	var maxFiles int
 	cmd := &cobra.Command{
 		Use:   "sync",
 		Short: "Incrementally discover and index sessions and transcripts across local harnesses",
@@ -185,7 +187,11 @@ func newSyncCmd() *cobra.Command {
 				return err
 			}
 			defer st.Close()
-			rep, err := indexer.SyncAll(cmd.Context(), st, indexer.SyncOptions{IncludeCloud: includeCloud})
+			rep, err := indexer.SyncAll(cmd.Context(), st, indexer.SyncOptions{
+				IncludeCloud:      includeCloud,
+				FullScan:          fullScan,
+				MaxFilesPerDriver: maxFiles,
+			})
 			if err != nil {
 				return err
 			}
@@ -198,6 +204,8 @@ func newSyncCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
 	cmd.Flags().BoolVar(&includeCloud, "cloud", false, "Also query Codex Cloud tasks via `codex cloud list --json`")
+	cmd.Flags().BoolVar(&fullScan, "full", false, "Scan all historical transcript files and SQLite threads without default cap")
+	cmd.Flags().IntVar(&maxFiles, "max-files", 50, "Maximum newest transcript files to scan per driver source (ignored when --full is set)")
 	return cmd
 }
 

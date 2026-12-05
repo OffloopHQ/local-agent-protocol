@@ -1,0 +1,32 @@
+---
+title: Engineering Notes & Benchmarks
+description: Real-workstation verification metrics, harness coexistence invariants, and lessons learned building LAP v0.1.
+---
+
+# Engineering Notes & Benchmarks
+
+LAP v0.1 is verified both through its 16-check black-box conformance suite (`conformance/run.py`) and against a real macOS developer workstation with tens of thousands of historical sessions.
+
+## Real-Workstation Verification Summary
+
+Measured on macOS against live `~/.codex/state_5.sqlite` (8,652 threads, opened strictly `mode=ro`), `~/.claude/projects` (13,811 JSONL files), Claude Desktop Code Tab & Cowork directories, and active interactive sessions (using an isolated temporary `LAP_HOME` so host state remained untouched):
+
+| Operation | Measured Latency | Observed Result |
+| --- | --- | --- |
+| Cold real-host `agents sync --json` | `6.60 s` | 154 sources, 316 sessions, 16,556 events, 0 warnings |
+| Warm incremental `agents sync --json` | `0.90 s` | `eventsIndexed: 0`, 0 warnings (byte-offset idempotency) |
+| Live active `agents ls --no-sync` | `14.6 ms` | 4 live `attached`/`idle` sessions (Claude Code + Codex) |
+| Full `agents ls --all --no-sync` | `17.0 ms` | 316 sessions across Codex, Claude Code/Desktop, Cowork |
+| SQLite FTS5 `agents search` | `17.8 ms` | BM25-ranked cross-harness hits |
+| Progressive `inspect` (`summary` / `outline` / `slice`) | `13.7 – 18.3 ms` | Raw byte-range slicing on real transcripts |
+| Detached `.sock` UDS `spawn --bg` + `steer` | `42.3 ms` / `13.8 ms` | `0600` socket, `accepted_in_turn` + `rejected_turn_ended` |
+| Python SDK (`lap_workflow.py`) | `17.6 ms` | Structured JSON Schema validated output |
+
+## Key Engineering Lessons
+
+1. **Bounded-by-Default Sync + Transactional Batching**: Real machines hold 20k+ historical transcripts. Defaulting to newest-first caps (`--max-files 50`, newest 250 SQLite threads, overridable via `--full`) and batching transcript inserts in SQLite transactions keeps `agents sync` fast without sacrificing full-backfill capability.
+2. **Real Vendor CLI Schema Fidelity**: `claude agents --json --all` emits a top-level array with `startedAt` and `status: null` for completed background agents; Claude Desktop Code Tab stores `cliSessionId`, `isArchived`, and `postTurnSummary` in `claude-code-sessions/*/*/local_*.json`.
+3. **Preserving DB-Side Metadata on Peer Stop**: `PeerHost.Stop` refreshes `capabilities_json` from SQLite before writing final `stopped` status so attached `worktree` metadata is preserved for `agents stop --cleanup auto`.
+4. **Strict Host Non-Intrusion**: Codex SQLite is opened strictly `mode=ro&_pragma=busy_timeout(3000)`, and Claude scans strictly allowlist `.json`/`.jsonl` (never reading `.key` files).
+
+For the full chronological record and architecture deep-dive, see `docs/engineering-log.md`, `docs/research-and-architecture.md`, and `AGENTS.md` in the repository root.
