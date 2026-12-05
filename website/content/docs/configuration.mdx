@@ -1,17 +1,17 @@
 ---
 title: Configuration & Troubleshooting
-description: Local storage paths, environment variables, Claude subscription billing safeguards, and common troubleshooting answers.
+description: Local storage paths, environment variables, Claude subscription & cache safeguards, privacy boundaries, and troubleshooting answers.
 ---
 
 ## Local Files & Paths
 
-`agents` keeps all of its own state in one tidy directory and never writes into your Claude Code, Codex, or OpenCode directories:
+`agents` keeps all of its own state in one directory and never writes into your Claude Code, Codex, Antigravity, or OpenCode session databases:
 
 | Path | Purpose |
 | --- | --- |
 | `~/.agents/lap/state.db` | Local SQLite WAL database holding the session index, FTS5 search index, mailbox, and task board |
-| `~/.agents/lap/worktrees/` | Isolated `lap/*` Git worktrees created by `--worktree` |
-| `~/.agents/skills/agents/SKILL.md` | Lightweight progressive Skill stub |
+| `~/.agents/lap/worktrees/` | Isolated `lap/*` Git worktrees created by `--worktree` / `--workspace git_worktree` |
+| `~/.agents/skills/agents/SKILL.md` | Lightweight progressive Skill stub (plus `~/.claude/skills/agents/SKILL.md` when Claude integration is enabled) |
 | `$TMPDIR/lap-<uid>/*.sock` (macOS) / `$XDG_RUNTIME_DIR/lap/*.sock` (Linux) | Private `0600` per-session sockets (automatically removed when a session stops) |
 
 ## Environment Variables
@@ -19,36 +19,53 @@ description: Local storage paths, environment variables, Claude subscription bil
 | Variable | Default | Description |
 | --- | --- | --- |
 | `LAP_HOME` | `~/.agents/lap` | Override where `state.db` and `worktrees/` are stored |
+| `LAP_AGENTS_BIN` | `agents` | Override binary path invoked by Python and TypeScript workflow SDKs |
 | `CODEX_HOME` | `~/.codex` | Override Codex state directory scanned read-only |
-| `CLAUDE_CONFIG_DIR` | `~/.claude` | Override Claude Code config/projects directory |
-| `NO_COLOR` | unset | Set to `1` to disable ANSI colors in human terminal output |
+| `CLAUDE_CONFIG_DIR` | `~/.claude` | Override Claude Code config and project transcripts directory |
+| `LAP_ANTIGRAVITY_HOME` | `~/.gemini` | Override parent directory containing `antigravity`, `antigravity-cli`, and `antigravity-ide` data |
+| `LAP_OPENCODE_DATA_DIR` | `~/.local/share/opencode` | Override OpenCode data directory scanned read-only |
 | `LAP_ALLOW_ANTHROPIC_API_KEY` | unset | Set to `1` only if you intentionally want `claude-code` runs to bill `ANTHROPIC_API_KEY` instead of your Claude subscription |
-| `GITHUB_TOKEN` / `GH_TOKEN` | unset | Used by `agents update` when checking releases in private repositories |
+| `LAP_AGY_SKIP_PERMISSIONS` | unset (`1` default) | Set to `0` if you do not want headless `agy` runs to pass `--dangerously-skip-permissions` |
+| `NO_COLOR` | unset | Set to `1` to disable ANSI colors in terminal output |
+| `GITHUB_TOKEN` / `GH_TOKEN` | unset | Used by `agents update` when fetching releases from private repositories |
 
-## Claude Code Subscription & Cost Safeguards
+## Claude Code Subscription & Prompt Cache Safeguards
 
-By default, when `agents` runs `claude-code` turns (`claude -p`), it applies three built-in safeguards so your Pro/Max subscription isn't wasted or accidentally hijacked:
+By default, when `agents` runs `claude-code` turns (`claude -p`), it applies three built-in safeguards so your Pro/Max subscription isn't wasted or accidentally billed to an API key:
 
 1. **Subscription protection**: Strips any stray `ANTHROPIC_API_KEY` from the subprocess environment unless you explicitly export `LAP_ALLOW_ANTHROPIC_API_KEY=1`.
-2. **Prompt cache reuse**: Passes `--exclude-dynamic-system-prompt-sections` and automatically resumes the same native `session_id` across multi-turn sessions so you hit the warm prompt cache instead of cold-starting every turn.
-3. **No wasted suggestion calls**: Passes `--prompt-suggestions=false` so Claude doesn't spend extra tokens predicting follow-up prompts in non-interactive runs.
+2. **Warm prompt cache reuse**: Passes `--exclude-dynamic-system-prompt-sections` and automatically reuses the same native `session_id` (`--resume`) across multi-turn sessions so follow-up turns hit the warm prompt cache instead of cold-starting.
+3. **No wasted suggestion calls**: Passes `--prompt-suggestions=false` so Claude doesn't spend extra tokens predicting follow-up prompts during non-interactive runs.
+
+## Privacy & Read-Only Guarantees
+
+- Host SQLite databases (`~/.codex/state_*.sqlite`, `~/.gemini/antigravity*/conversation_summaries.db`, `~/.local/share/opencode/opencode.db`) are opened strictly with `mode=ro` and a short busy timeout so running desktop apps are never locked or modified.
+- Credential files (`oauth_creds.json`, `google_accounts.json`, `.key`, cookies, and auth tokens) are strictly skipped during discovery.
 
 ## Troubleshooting
 
 <Accordions>
   <Accordion title="Why doesn't agents ls show my older sessions?">
-    `agents ls` shows only **live active** sessions by default. Run `agents ls --all` to see historical top-level sessions across Claude Code, Codex, OpenCode, and Gemini CLI (or add `--include-subagents` to include child subagent threads).
+    `agents ls` shows only **currently active** sessions by default. Run `agents ls --all` to see historical top-level sessions across Claude Code, Codex, Antigravity, OpenCode, and Gemini CLI (add `--include-subagents` to include child subagent threads).
   </Accordion>
 
-  <Accordion title="Will agents modify or lock my Codex Desktop or Claude Desktop files?">
-    No. `agents` opens `~/.codex/state_*.sqlite` and `~/.local/share/opencode/opencode.db` strictly read-only (`mode=ro`) with a busy timeout, and strictly skips `.key`, cookie, and credential files under Claude directories.
+  <Accordion title="Command not found: agents after running the installer">
+    The installer places the binary in `~/.local/bin/agents`. Add `export PATH="$HOME/.local/bin:$PATH"` to your `~/.zshrc` or `~/.bashrc` and open a new shell (or run `source ~/.zshrc`).
+  </Accordion>
+
+  <Accordion title="Will agents modify or lock my Codex Desktop, Claude Desktop, or Antigravity files?">
+    No. All host databases are opened strictly read-only (`mode=ro`), and all transcript indexing writes only to `~/.agents/lap/state.db`.
   </Accordion>
 
   <Accordion title="Why did agents steer return rejected_turn_ended?">
-    This is intentional safety behavior. You passed `--turn <turnId>`, and that turn had already finished before the steer arrived. Rather than silently injecting a stale instruction into a later turn, `agents` rejects it cleanly so you can decide whether to start a new turn.
+    This is intentional concurrency safety. You passed `--turn <turnId>`, and that turn had already finished before your steer arrived. Rather than silently injecting a stale instruction into a later turn, `agents` rejects it cleanly so you can decide whether to start a new turn.
   </Accordion>
 
   <Accordion title="How do I clean up preserved dirty worktrees?">
-    When an agent modifies files inside a `--worktree`, `agents stop --cleanup auto` preserves the branch so you never lose work. After reviewing or merging the `lap/*` branch, delete it with `agents stop <uri> --cleanup force` or `git worktree remove <path>`.
+    When an agent modifies files inside a `--worktree`, `agents stop --cleanup auto` preserves the `lap/*` branch so you never lose work. After reviewing or merging the branch, remove it with `agents stop <uri> --cleanup force` or `git worktree remove <path>`.
+  </Accordion>
+
+  <Accordion title="How do I run agents update against a private repository?">
+    Export `GH_TOKEN=$(gh auth token)` (or `GITHUB_TOKEN`) before running `agents update --check` or `agents update`.
   </Accordion>
 </Accordions>

@@ -1,39 +1,50 @@
 ---
 title: Socket RPC Reference
-description: Advanced reference for tool authors connecting directly to per-session .sock Unix Domain Sockets.
+description: Advanced reference for editor plugins, terminal multiplexers, and custom runners connecting directly to per-session .sock Unix Domain Sockets.
 ---
 
-Most users interact with `agents` through the CLI or Skill. If you are building your own editor plugin, terminal multiplexer integration, or custom runner, you can talk directly to any managed session's `.sock` Unix Domain Socket.
+Most users interact with `agents` through the CLI, Skill, or workflow SDKs. If you are building an editor plugin, terminal multiplexer integration, or custom runner, you can connect directly to any managed session's `.sock` Unix Domain Socket.
 
-## Transport & Framing
+## Transport, Permissions & Addressing
 
-- **Socket path**: `$TMPDIR/lap-<uid>/<safe-id>.sock` on macOS, or `$XDG_RUNTIME_DIR/lap/<safe-id>.sock` on Linux (file permissions `0600`).
+- **Socket path**: `$TMPDIR/lap-<uid>/<safe-id>.sock` on macOS, or `$XDG_RUNTIME_DIR/lap/<safe-id>.sock` on Linux (mode `0600`, private to your user).
 - **Framing**: Newline-delimited JSON-RPC 2.0 (`\n`-terminated single-line JSON objects).
-- **Session URIs**: `lap://<driver>/<session_id>` (for example, `lap://codex/01a24571-...` or `lap://claude-code/7f91c2a8-...`).
+- **Session URIs**: `lap://<driver>/<session_id>` — for example:
+  - `lap://codex/01a24571-7170-7162`
+  - `lap://claude-code/7f91c2a8`
+  - `lap://antigravity/1ce8f80f-42fb-4b0d-a0c4-658db7f1608d`
+  - `lap://opencode/ses_019c8e12`
 
-## Core Socket Methods
+## Inspect the Live Contract From the Binary
 
-Inspect the complete live schema directly from your installed binary at any time:
+Your installed `agents` binary embeds the exact v0.1 method catalog and JSON schemas:
 
 ```bash
 agents api list
+agents api list --output json
 agents api describe turn.steer
 ```
 
-| Method | Purpose |
-| --- | --- |
-| `status.get` | Return live session status, `activeTurnId`, PID, and socket path |
-| `turn.send` | Start a new turn on the hosted session |
-| `turn.steer` | Optimistically steer an active turn guarded by `expectedTurnId` |
-| `turn.interrupt` | Cancel the active turn |
-| `message.push` | Deliver a peer message live over the socket |
-| `session.stop` | Gracefully stop the session host and remove the `.sock` file |
+## Core Socket Methods
+
+| Method | Kind | Purpose |
+| --- | --- | --- |
+| `status.get` | request | Return live session status, `activeTurnId`, PID, and socket path |
+| `turn.send` | request | Start a new turn on the hosted session |
+| `turn.steer` | request | Optimistically steer an active turn guarded by `expectedTurnId` |
+| `turn.interrupt` | request | Cancel the active turn on the hosted session |
+| `message.push` | request | Deliver a peer message live over the socket |
+| `session.stop` | request | Gracefully stop the session host and remove the `.sock` file |
 
 ## Example Request & Response
+
+Send a single-line JSON-RPC request terminated by `\n`:
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"turn.steer","params":{"expectedTurnId":"turn-2d27","message":"Keep the public API unchanged","strategy":"inject"}}
 ```
+
+Receive a single-line JSON-RPC response:
 
 ```json
 {"jsonrpc":"2.0","id":1,"result":{"turnId":"turn-2d27","deliveryStatus":"accepted_in_turn","effectiveStrategy":"in_turn"}}
@@ -43,11 +54,11 @@ agents api describe turn.steer
 
 | Code | Name | Meaning |
 | --- | --- | --- |
-| `-32001` | `SESSION_NOT_FOUND` | Session URI does not exist or socket is gone |
+| `-32001` | `SESSION_NOT_FOUND` | Session URI does not exist or its `.sock` file is gone |
 | `-32002` | `TURN_MISMATCH_OR_ENDED` | `expectedTurnId` does not match the active turn |
 | `-32003` | `ACTIVE_WRITER_CONFLICT` | Another turn is already executing on this session |
 | `-32004` | `CAPABILITY_UNSUPPORTED` | Target driver does not support the requested operation |
-| `-32005` | `MAX_DEPTH_EXCEEDED` | Recursive subagent depth or cycle guard triggered |
+| `-32005` | `MAX_DEPTH_EXCEEDED` | Recursive subagent depth or call-stack cycle guard triggered |
 | `-32006` | `WORKTREE_DIRTY_OR_CONFLICT` | Git worktree conflict or dirty state refusal |
-| `-32007` | `GATE_BLOCKED` | Verification gate failed after exhausting retries |
-| `-32008` | `SCHEMA_VALIDATION_FAILED` | Output failed `--output-schema` validation after retry |
+| `-32007` | `GATE_BLOCKED` | Deterministic verification gate failed after exhausting retries |
+| `-32008` | `SCHEMA_VALIDATION_FAILED` | Model output failed `--output-schema` validation after retry |

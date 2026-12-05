@@ -1,38 +1,38 @@
 ---
 title: Installation
-description: Install the agents CLI on macOS or Linux, verify detected coding tools, and keep it up to date.
+description: Install the agents CLI on macOS or Linux, configure PATH, verify detected coding tools, and keep it up to date.
 ---
 
-`agents` ships as a single self-contained binary with zero runtime dependencies.
+`agents` ships as a single static binary (`CGO_ENABLED=0`) with zero runtime dependencies. Prebuilt archives are published for **macOS** (`arm64`, `amd64`), **Linux** (`arm64`, `amd64`), and **Windows** (`arm64`, `amd64`).
 
 <Tabs items={['macOS & Linux', 'From Source', 'Upgrade & Uninstall']}>
   <Tab value="macOS & Linux">
-    Run the one-line installer. It detects your OS and CPU architecture, verifies the `SHA-256` checksum against `checksums.txt`, and installs atomically to `~/.local/bin/agents`:
+    Run the one-line installer. It detects your OS and CPU architecture, verifies the `SHA-256` checksum against `checksums.txt`, and performs an atomic install to `~/.local/bin/agents`:
 
     ```bash
     curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main/scripts/install.sh | sh
     ```
 
-    If the repository is private in your organization, use the authenticated GitHub CLI:
+    If the repository is private in your GitHub organization, fetch the installer with the authenticated GitHub CLI (`gh`):
 
     ```bash
     gh api repos/OffloopHQ/local-agent-protocol/contents/scripts/install.sh \
       -H "Accept: application/vnd.github.raw" | sh
     ```
 
-    Optional environment variables:
+    Optional installer environment variables:
 
     ```bash
     # Pin a specific release tag or install directory
     LAP_VERSION=v0.1.0-beta.1 LAP_INSTALL_DIR="$HOME/bin" sh install.sh
 
-    # Skip modifying shell profile (~/.zshrc / ~/.bashrc / fish)
+    # Skip modifying shell profile (~/.zshrc, ~/.bashrc, or fish config)
     LAP_NO_MODIFY_PATH=1 sh install.sh
     ```
   </Tab>
 
   <Tab value="From Source">
-    Requires **Go 1.26+**. No C compiler is needed.
+    Requires **Go 1.26+**. No C compiler or CGO toolchain is needed.
 
     ```bash
     git clone https://github.com/OffloopHQ/local-agent-protocol.git
@@ -40,18 +40,21 @@ description: Install the agents CLI on macOS or Linux, verify detected coding to
     make install
     ```
 
-    This compiles `bin/agents` and atomically installs it to `~/.local/bin/agents`.
+    `make install` compiles `bin/agents` and atomically replaces `~/.local/bin/agents`.
   </Tab>
 
   <Tab value="Upgrade & Uninstall">
-    Check for or apply new releases directly from the binary (checksum-verified):
+    Check for or apply new releases directly from the binary (checksum-verified via GitHub Releases):
 
     ```bash
+    # Check whether a newer release is available
     agents update --check
+
+    # Download, verify SHA-256, and replace the binary atomically
     agents update
     ```
 
-    To uninstall completely without affecting any of your Claude Code, Codex, or OpenCode data:
+    To uninstall completely without touching any of your Claude Code, Codex, Antigravity, or OpenCode data:
 
     ```bash
     agents skill remove
@@ -61,12 +64,50 @@ description: Install the agents CLI on macOS or Linux, verify detected coding to
   </Tab>
 </Tabs>
 
-## Verify Your Installation
+## Ensure `~/.local/bin` Is on Your `PATH`
 
-Run `agents doctor` to confirm which local coding tools were detected on your machine:
+The installer adds `~/.local/bin` to your shell profile automatically unless `LAP_NO_MODIFY_PATH=1` is set. Open a new terminal or reload your shell:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+agents --version
+```
+
+## Verify Detected Coding Tools
+
+Run `agents doctor` to confirm which local coding agents and terminal multiplexers were detected on your machine:
 
 ```bash
 agents doctor
 ```
 
-You should see a table listing your installed versions of `codex`, `claude-code`, `opencode`, and `gemini-cli`, along with your local `~/.agents/lap` state path.
+Example output:
+
+```text
+agents v0.1.0-beta.1 (LAP v0.1)
+LAP Home   : ~/.agents/lap (state.db exists: true)
+Runtime Dir: /var/folders/.../lap-501
+Substrate  : active=rex available=[rex tmux]
+
+DRIVER       STATUS       STEERING              OUTPUT SCHEMA
+codex        0.118.0      Peer UDS + queue      native (--output-schema)
+claude-code  2.1.89       Peer UDS + hooks      prompt + retry
+antigravity  1.5.24       Peer UDS + --resume   native (--json-schema)
+opencode     1.2.15       Peer UDS              prompt + retry
+gemini-cli   0.32.1       Peer UDS              prompt + retry
+```
+
+## Optional: Shell Completions
+
+Generate tab-completion scripts for `zsh`, `bash`, `fish`, or `powershell`:
+
+```bash
+# zsh
+agents completion zsh > "${fpath[1]}/_agents"
+
+# bash
+agents completion bash > /etc/bash_completion.d/agents
+
+# fish
+agents completion fish > ~/.config/fish/completions/agents.fish
+```

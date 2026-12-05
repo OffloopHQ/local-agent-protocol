@@ -1,13 +1,21 @@
 ---
 title: Parallel Agents & Worktrees
-description: Isolate concurrent coding tasks in dedicated Git worktrees, enforce deterministic test gates, and request validated JSON outputs.
+description: Isolate concurrent coding tasks in dedicated Git worktrees, enforce deterministic test gates, request validated JSON outputs, and manage branch cleanup safely.
 ---
 
-Running two coding agents in the same checkout inevitably leads to overwritten files and broken test runs. With `--worktree` and `--gate`, each agent works in its own branch and proves its fix passes before returning.
+Running two coding agents in the same checkout inevitably leads to clobbered files and failing tests. With `--worktree`, `--gate`, and `--output-schema`, each agent operates in its own Git branch, proves its changes pass your test suite, and returns structured results.
 
-## Isolated Git Worktrees
+## Workspace Modes
 
-Add `--worktree` to `agents spawn` to spin up a dedicated `lap/<id>` branch under `~/.agents/lap/worktrees/`:
+`agents run` and `agents workflow` accept three `--workspace` modes:
+
+| Mode | Behavior | Best For |
+| --- | --- | --- |
+| `shared` (default) | Runs directly in your current working directory (`--cwd`) | Single sequential tasks or read-only checks |
+| `git_worktree` | Creates a fresh `lap/<role>-<id>` branch in `~/.agents/lap/worktrees/` | Parallel coding fixes, refactors, and automated patch loops |
+| `readonly` | Signals read-only intent for auditing and analysis steps | Code reviews, architecture audits, and search tasks |
+
+On `agents spawn`, pass the shorthand `--worktree` flag to enable `git_worktree` isolation:
 
 ```bash
 agents spawn \
@@ -17,37 +25,59 @@ agents spawn \
   --prompt "Add unit tests for expired OAuth tokens in internal/auth/"
 ```
 
-### Automatic Cleanup Rules
+## Automatic Cleanup & Reviewing Preserved Branches
 
-When you stop a worktree session with `agents stop <uri> --cleanup auto` (the default):
+When a worktree session finishes or you stop it with `agents stop <uri> --cleanup auto` (the default):
 
 - **Clean worktree** (no modified files and no new commits): the worktree directory and temporary `lap/*` branch are removed automatically.
-- **Dirty or committed worktree**: the worktree and branch are **preserved**, and `agents` returns a `worktreeArtifact` containing the path, branch name, `changedFiles`, and `diffStat`.
+- **Dirty or committed worktree**: the worktree and branch are **preserved** so work is never lost, and `agents` returns a `worktreeArtifact` object:
+
+```json
+{
+  "stopped": true,
+  "sessionUri": "lap://codex/sess-1764957401",
+  "pruned": false,
+  "worktreeArtifact": {
+    "path": "/Users/dev/.agents/lap/worktrees/auth-fix-codex-1764957401",
+    "branch": "lap/auth-fix-codex-1764957401",
+    "baseCommit": "a78be62",
+    "changedFiles": ["internal/auth/token_test.go"],
+    "diffStat": "1 file changed, 64 insertions(+)"
+  }
+}
+```
+
+Review and integrate the branch with normal Git commands, then remove the worktree when done:
 
 ```bash
-# Default: remove clean worktrees, keep dirty/committed ones
-agents stop lap://codex/<id> --cleanup auto
+# Inspect what the agent changed
+git diff HEAD..lap/auth-fix-codex-1764957401
 
-# Always keep or force-delete
+# Merge or cherry-pick into your branch
+git merge lap/auth-fix-codex-1764957401
+
+# Override cleanup policy explicitly
 agents stop lap://codex/<id> --cleanup keep
 agents stop lap://codex/<id> --cleanup force
 ```
 
 ## Deterministic Verification Gates
 
-Pass `--gate` with any shell command (`go test ./...`, `pnpm test`, `pytest`, `cargo check`). After the agent finishes editing, `agents` runs the gate command automatically. If the gate fails, stderr is fed back into the agent for a bounded repair attempt.
+Pass `--gate` with any shell command (`go test ./...`, `pnpm test`, `pytest -q`, `cargo check`). After the agent finishes a turn, `agents` runs the gate command automatically inside the agent's workspace:
+
+- If the command exits `0`, the run succeeds.
+- If it exits non-zero, `agents` feeds the failing stderr/stdout back into the same session for a bounded repair attempt.
+- If retries are exhausted, `agents` returns a `GATE_BLOCKED` (`-32007`) error instead of silently accepting broken code.
 
 ```bash
+# Simple command string (default retry & timeout settings)
 agents spawn \
   --driver codex \
   --worktree \
-  --gate "go test ./..." \
+  --gate "go test -race ./internal/auth/..." \
   --prompt "Fix the race condition in cache.go and make sure all tests pass."
-```
 
-You can also pass a JSON gate spec to customize retries and timeout:
-
-```bash
+# Full JSON GateSpec to customize retries and timeout
 agents run \
   --driver claude-code \
   --workspace git_worktree \
@@ -57,14 +87,20 @@ agents run \
 
 ## Structured JSON Outputs
 
-When you need machine-readable answers (for CI checks, triage scripts, or downstream workflow steps), pass `--output-schema`:
+When you need validated, machine-readable results for CI scripts, triage pipelines, or downstream workflow steps, pass `--output-schema` (on `agents run`) or `--schema` (on `agents spawn` / `agents workflow fanout`):
 
 ```bash
 agents run \
-  --driver codex \
-  --output-schema '{"type":"object","required":["severity","files"],"properties":{"severity":{"type":"string"},"files":{"type":"array","items":{"type":"string"}}}}' \
+  --driver antigravity \
+  --output-schema '{"type":"object","required":["severity","files"],"properties":{"severity":{"type":"string","enum":["low","medium","high"]},"files":{"type":"array","items":{"type":"string"}}}}' \
   --output json \
   "Audit internal/auth for missing nil checks and report severity and affected files."
 ```
 
-`agents` validates the model's output against your schema (retrying once with the exact validation error if malformed) and returns the parsed object in `structuredOutput`.
+- Drivers with native schema enforcement (`codex` via `--output-schema`, `antigravity` via `--json-schema`) enforce the schema directly at generation time.
+- All other drivers receive schema instructions and automatic local JSON Schema validation with a single repair retry on malformed output.
+- The validated JSON object is returned in `structuredOutput`.
+
+## Subagent Depth & Cycle Safety
+
+When agents spawn child agents recursively, `agents` enforces a built-in maximum call-stack depth (`defaultMaxDepth = 5`) and cycle detection (`MAX_DEPTH_EXCEEDED`, `-32005`) so runaway recursive delegation stops cleanly.

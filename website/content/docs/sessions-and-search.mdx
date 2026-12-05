@@ -1,9 +1,19 @@
 ---
 title: Sessions & Search
-description: List active sessions, filter thousands of historical conversations across CLI and Desktop apps, search full transcripts, and inspect them progressively.
+description: List active sessions, filter thousands of historical conversations across CLI, IDE, and Desktop apps, search full transcripts with FTS5, and inspect them progressively.
 ---
 
-Developers often accumulate thousands of sessions across terminal CLIs and desktop apps. `agents` indexes every session locally so you can find the right thread in milliseconds.
+Developers routinely accumulate thousands of conversations across terminal CLIs, desktop apps, and IDEs. `agents` indexes every local session into a fast SQLite WAL + FTS5 store (`~/.agents/lap/state.db`) so you can locate any thread in milliseconds — without modifying or locking your coding tools.
+
+## What Gets Discovered Automatically
+
+| Tool | Local Sources Scanned (Read-Only) | Session URI Format |
+| --- | --- | --- |
+| **OpenAI Codex** | `~/.codex/state_*.sqlite` (`mode=ro`), `~/.codex/sessions/**/*.jsonl` | `lap://codex/<thread-id>` |
+| **Claude Code & Cowork** | `~/.claude/projects/**/*.jsonl`, Claude Desktop Code Tab & Cowork metadata | `lap://claude-code/<id>`, `lap://claude-cowork/<id>` |
+| **Google Antigravity** | `~/.gemini/antigravity*/conversation_summaries.db` (`mode=ro`), `brain/*/transcript.jsonl` | `lap://antigravity/<conversation-id>` |
+| **OpenCode** | `~/.local/share/opencode/opencode.db` (`mode=ro`) & legacy JSON | `lap://opencode/<session-id>` |
+| **Gemini CLI** | `~/.gemini/tmp/*/chats/*.json` | `lap://gemini-cli/<session-id>` |
 
 ## Listing Sessions
 
@@ -13,46 +23,89 @@ By default, `agents ls` shows only **currently active** sessions:
 agents ls
 ```
 
-To browse your full history across Claude Code (CLI, Desktop & Cowork), Codex (CLI & Desktop), OpenCode, and Gemini CLI, pass `--all`:
+Pass `--all` to browse your full historical catalog across every installed tool. By default, child subagent threads are hidden to keep your list clean; add `--include-subagents` when you want to see spawned children too:
 
 ```bash
-# Top-level user sessions (child subagents are hidden by default to reduce noise)
+# Recent top-level sessions across all tools
 agents ls --all --limit 25
 
-# Filter by tool or project directory
+# Filter by tool or working directory substring
 agents ls --all --driver codex --cwd my-repo --limit 20
+agents ls --all --driver antigravity --limit 20
 agents ls --all --driver claude-code --limit 20
 
 # Include spawned subagent threads as well
 agents ls --all --include-subagents --limit 50
+
+# Machine-readable JSON (includes totalMatched and countsByDriver)
+agents ls --all --driver codex --output json
 ```
 
-Add `--output json` (or `--json`) for scripts — the JSON payload includes `sessions`, `totalMatched`, and `countsByDriver`.
+Example JSON response:
 
-## Full-Text Search
+```json
+{
+  "sessions": [
+    {
+      "sessionUri": "lap://antigravity/1ce8f80f-42fb-4b0d-a0c4-658db7f1608d",
+      "driver": "antigravity",
+      "ownership": "attached",
+      "status": "running",
+      "cwd": "/Users/dev/projects/api",
+      "updatedAt": 1764957325000
+    }
+  ],
+  "totalMatched": 1,
+  "countsByDriver": {
+    "antigravity": 1
+  }
+}
+```
 
-Search across prompts, assistant replies, tool calls, and touched filenames using built-in SQLite FTS5 ranking:
+## Full-Text Search (FTS5)
+
+Search across user prompts, assistant replies, tool names, and touched filenames with BM25 relevance ranking:
 
 ```bash
+# Simple keyword search
 agents search "token refresh"
-agents search "migration AND postgres" --limit 15 --output json
+
+# FTS5 boolean queries, exact phrases, and prefix matching
+agents search '"oauth callback" AND redis' --limit 15
+agents search "migrat* OR schema" --limit 20 --output json
+agents search "postgres NOT sqlite" --no-sync
 ```
 
-<Callout title="Fast Follow-Up Queries">
-  `agents ls` and `agents search` run an incremental sync automatically. If you are running several queries back-to-back in a script, pass `--no-sync` to skip re-scanning and get ~15 ms responses.
+<Callout title="Fast Repeated Queries With --no-sync">
+  By default, `agents ls` and `agents search` run a quick incremental sync before querying. When running several queries back-to-back inside a script or agent loop, pass `--no-sync` to query `~/.agents/lap/state.db` directly in ~15 ms.
 </Callout>
 
 ## Progressive Transcript Inspection
 
-Raw agent transcripts can easily exceed 500 KB. Instead of dumping everything into your terminal or another agent's context window, `agents inspect` offers three zoom levels:
+Raw session logs can easily exceed 500 KB. Instead of dumping an entire file into your terminal or another agent's context window, `agents inspect` provides three progressive zoom levels:
 
 | View | Command | What It Returns |
 | --- | --- | --- |
 | **Summary** | `agents inspect <uri> --view summary` | Event counts, first user prompt, latest reply, tools called, errors, and files touched |
-| **Outline** | `agents inspect <uri> --view outline` | Compact turn-by-turn index of every message and tool call |
-| **Slice** | `agents inspect <uri> --view slice --turns 3:6` | Exact raw text for only the sequence range you asked for (capped by `--max-chars`) |
+| **Outline** | `agents inspect <uri> --view outline` | Compact turn-by-turn index with sequence numbers, roles, and tool names |
+| **Slice** | `agents inspect <uri> --view slice --turns 3:6 --max-chars 8192` | Exact content for only the sequence range you requested, capped by `--max-chars` |
 
-Even if a session is months old and its full body was not pre-indexed during initial sync, `agents inspect` automatically indexes that single file on demand before returning.
+Example summary output:
+
+```json
+{
+  "sessionUri": "lap://codex/01a24571-7170-7162",
+  "eventCount": 42,
+  "firstUserPrompt": "Fix the race condition in internal/auth/token.go",
+  "latestAssistantReply": "Added mutex protection and 4 unit tests; go test -race ./... passes.",
+  "toolsCalled": ["shell", "apply_patch"],
+  "filesTouched": ["internal/auth/token.go", "internal/auth/token_test.go"]
+}
+```
+
+### Lazy On-Demand Indexing
+
+Initial sync discovers **100%** of session metadata on your machine (uncapped) and eagerly indexes full-text bodies for the newest 100 transcript files per tool. If you run `agents inspect` or `agents handoff` on an older session whose body was not pre-indexed yet, `agents` automatically parses and indexes that single file on demand before returning.
 
 ## Manual & Full Backfill Sync
 
@@ -60,7 +113,10 @@ Even if a session is months old and its full body was not pre-indexed during ini
 # Fast incremental sync (discovers all sessions, indexes newest 100 transcript bodies per tool)
 agents sync
 
-# Include Codex Cloud tasks
+# Customize how many newest transcript bodies to index eagerly per tool
+agents sync --max-files 250
+
+# Also include Codex Cloud tasks
 agents sync --cloud
 
 # Backfill full-text search across every historical transcript file on disk

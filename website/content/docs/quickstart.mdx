@@ -13,7 +13,7 @@ Follow these five steps on your own machine. Every read operation is non-destruc
     agents doctor
     ```
 
-    `agents` automatically detects `codex`, `claude`, `opencode`, and `gemini` in your `PATH`, plus terminal multiplexers like `rex` or `tmux`.
+    `agents` automatically detects `codex`, `claude`, `agy` (Google Antigravity), `opencode`, and `gemini` in your `PATH`, along with your local `~/.agents/lap` state path and terminal multiplexers (`rex`, `tmux`).
   </Step>
 
   <Step>
@@ -23,25 +23,41 @@ Follow these five steps on your own machine. Every read operation is non-destruc
     # Show sessions currently running on your machine
     agents ls
 
-    # Show your recent top-level sessions across Claude Code, Codex, and OpenCode
+    # Show your recent top-level sessions across Claude Code, Codex, Antigravity & OpenCode
     agents ls --all --limit 15
+    ```
+
+    Example output:
+
+    ```text
+    SESSION URI                         DRIVER       OWNERSHIP  STATUS   CWD
+    lap://claude-code/7f91c2a8          claude-code  attached   running  ~/Projects/api
+    lap://codex/01a24571-7170-7162      codex        attached   idle     ~/Projects/api
+    lap://antigravity/1ce8f80f-42fb     antigravity  attached   running  ~/Projects/api
+    lap://opencode/ses_019c8e12         opencode     observed   stopped  ~/Projects/web
     ```
 
     The first run indexes your local histories into `~/.agents/lap/state.db`. Subsequent runs only scan newly modified files.
   </Step>
 
   <Step>
-    ### Search past conversations and inspect one cleanly
+    ### Search past conversations and inspect one progressively
 
     ```bash
     agents search "auth middleware" --limit 10
     ```
 
-    Pick any `sessionUri` from the results and read it progressively instead of opening huge raw log files:
+    Pick any `sessionUri` from the results and inspect it progressively instead of opening huge raw log files:
 
     ```bash
+    # 1. Start with a compact overview (counts, first prompt, latest reply, files touched)
     agents inspect lap://codex/<session-id> --view summary
-    agents inspect lap://codex/<session-id> --view slice --turns 1:4
+
+    # 2. Zoom into the turn-by-turn outline
+    agents inspect lap://codex/<session-id> --view outline
+
+    # 3. Read only the exact turn range you need
+    agents inspect lap://codex/<session-id> --view slice --turns 1:4 --max-chars 8192
     ```
   </Step>
 
@@ -54,20 +70,43 @@ Follow these five steps on your own machine. Every read operation is non-destruc
     agents spawn \
       --driver codex \
       --worktree \
+      --role parser-fix \
       --gate "go test ./..." \
       --prompt "Fix the failing edge case in parser_test.go"
     ```
 
-    Your main working tree stays completely untouched. If the agent makes changes, `agents` preserves the worktree branch and prints a diff summary for you to review.
+    Your main working tree stays completely untouched. If the gate fails, `agents` sends stderr back into the agent for a bounded repair attempt. If the agent leaves edits or commits, `agents` preserves the `lap/*` branch and prints a diff summary for you to review.
   </Step>
 
   <Step>
-    ### Let Claude Code and Codex use `agents` automatically
+    ### Connect `agents` to Claude Code, Codex, and Antigravity
 
     ```bash
     agents setup --all
     ```
 
-    Now you can open Claude Code or Codex and ask in plain English: *"Search my recent Codex sessions for the migration fix, then summarize what changed."*
+    Now you can open Claude Code, Codex, or Google Antigravity and ask in plain English:
+    - *"Search my recent Codex sessions for the migration fix and summarize what changed."*
+    - *"Hand off this thread to Codex so it can write the regression tests in a separate worktree."*
   </Step>
 </Steps>
+
+## What to Read Next
+
+<Cards>
+  <Card
+    title="Sessions & Search"
+    description="Learn FTS5 search syntax, subagent filtering, and lazy on-demand transcript indexing."
+    href="/docs/sessions-and-search"
+  />
+  <Card
+    title="Parallel Worktrees & Gates"
+    description="Configure workspace modes, JSON Schema outputs, and automatic worktree cleanup policies."
+    href="/docs/subagents-and-worktrees"
+  />
+  <Card
+    title="Batch & Code Workflows"
+    description="Scale to CSV fan-outs, YAML DAGs, and Python or TypeScript multi-agent scripts."
+    href="/docs/workflows"
+  />
+</Cards>

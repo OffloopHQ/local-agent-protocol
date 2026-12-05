@@ -1,50 +1,68 @@
 ---
 title: Introduction
-description: Search, coordinate, and run parallel local coding agents across Claude Code, Codex, OpenCode, and Gemini CLI with zero background daemon.
+description: Search, coordinate, and run parallel local coding agents across Claude Code, Codex, Google Antigravity, OpenCode, and Gemini CLI with zero background daemon.
 ---
 
-If you use more than one local coding agent — say **Claude Code** in your terminal and **Codex** in the desktop app — your work quickly fragments:
+If you work across more than one local coding agent — say **Claude Code** in your terminal, **Codex** in the desktop app, and **Google Antigravity** in your IDE — your sessions and context quickly fragment:
 
-- Past solutions are buried across different folders and apps.
-- Moving a task from one tool to another means manually summarizing files, diffs, and context.
-- Running two agents on the same repository at once causes Git conflicts and clobbered edits.
+- Past fixes and architectural decisions are buried across different folders, SQLite databases, and desktop apps.
+- Moving a task from one tool to another means manually copy-pasting diffs, file lists, and conversation summaries.
+- Running two coding agents on the same Git repository at once causes clobbered edits and broken test runs.
 
-**`agents`** (the Local Agent Protocol CLI) solves all three from a single local binary — with **no background daemon** and **zero modification** to your existing coding tools.
+**`agents`** (the Local Agent Protocol CLI) unifies all of your local coding tools from a single self-contained binary — with **no background daemon** and **zero modification** to your existing tools.
 
-## What You Can Do
+## Start Here
 
 <Cards>
   <Card
+    title="Installation"
+    description="Install the single-binary agents CLI on macOS or Linux in 10 seconds and verify detected tools."
+    href="/docs/installation"
+  />
+  <Card
     title="2-Minute Quickstart"
-    description="Install agents, list your existing Claude & Codex sessions, and run your first isolated worktree task."
+    description="List your existing Claude, Codex, and Antigravity sessions, search transcripts, and run your first isolated worktree task."
     href="/docs/quickstart"
   />
   <Card
-    title="Find & Read Any Session"
-    description="Full-text search across every CLI and Desktop conversation on your machine and inspect transcripts progressively."
+    title="Sessions & Search"
+    description="Full-text search across every CLI, IDE, and Desktop conversation on your machine and inspect transcripts progressively."
     href="/docs/sessions-and-search"
   />
   <Card
-    title="Parallel Worktrees & Test Gates"
-    description="Isolate concurrent edits in lap/* branches and require go test or pytest to pass before finishing."
+    title="Parallel Worktrees & Gates"
+    description="Isolate concurrent edits in lap/* branches and require go test, pytest, or pnpm test to pass before finishing."
     href="/docs/subagents-and-worktrees"
   />
   <Card
-    title="Use Inside Claude & Codex"
-    description="Give your coding agent the agents skill so you can delegate searches, handoffs, and parallel tasks in plain English."
-    href="/docs/integrations"
+    title="Steering, Messaging & Handoffs"
+    description="Hand off tasks across tools, steer detached background sessions safely, and adopt existing threads."
+    href="/docs/steering-and-handoff"
+  />
+  <Card
+    title="Batch & Code Workflows"
+    description="Fan out across CSV targets, run declarative YAML DAGs, or write Python and TypeScript orchestration scripts."
+    href="/docs/workflows"
   />
 </Cards>
 
 ## Supported Local Agents
 
-| Tool | Surfaces Supported | What Works Out of the Box |
-| --- | --- | --- |
-| **OpenAI Codex** | CLI, ChatGPT & Codex Desktop, Cloud | Full history discovery & search, worktree runs, structured JSON, resume/queue |
-| **Claude Code** | CLI, Desktop Code Tab, Cowork | Live & historical session discovery, subscription-safe runs, handoffs, optional hooks |
-| **OpenCode** | v2 SQLite & legacy JSON storage | Session & message indexing, CLI execution |
-| **Gemini CLI** | Local chat history & headless runs | Chat history indexing & CLI execution |
+| Tool | Driver ID | Surfaces Supported | What Works Out of the Box |
+| --- | --- | --- | --- |
+| **OpenAI Codex** | `codex` | CLI, ChatGPT & Codex Desktop, Cloud | Full history discovery & FTS5 search, worktree runs, structured JSON, resume/queue |
+| **Claude Code** | `claude-code`, `claude-cowork` | CLI, Desktop Code Tab, Cowork | Live & historical session discovery, subscription-safe runs, handoffs, optional hooks |
+| **Google Antigravity** | `antigravity` (`agy`) | Antigravity 2.0 App, IDE, `agy` CLI | Read-only SQLite + `transcript.jsonl` indexing, `agy` runs with `--json-schema` & `--resume` |
+| **OpenCode** | `opencode` | v2 SQLite & legacy JSON storage | Read-only session & message indexing, CLI execution |
+| **Gemini CLI** | `gemini-cli` | Local chat history & headless runs | Read-only chat history indexing & CLI execution |
 
-<Callout title="Strictly Read-Only & Local-First">
-  `agents` opens your existing Codex and OpenCode databases in read-only mode (`mode=ro`), never reads credential or `.key` files, and stores its own index locally in `~/.agents/lap/state.db`. Nothing leaves your machine.
+## Core Design Guarantees
+
+- **Zero background daemon**: Every CLI command reads or writes `~/.agents/lap/state.db` (SQLite WAL + FTS5) directly and exits immediately. Only detached `--bg` runs hold a lightweight per-session `.sock` file, which is removed as soon as the session stops.
+- **Strictly read-only on host data**: `agents` opens Codex, OpenCode, and Antigravity SQLite databases in read-only mode (`mode=ro`) with a short busy timeout, never locks desktop apps, and skips all `.key`, OAuth, and cookie files.
+- **Everything stays local**: Your index, worktrees, and sockets live exclusively on your machine. Nothing is uploaded to any external service.
+- **Script-friendly by default**: Every command supports `--output json` (or `--json`), emitting pure machine-readable JSON with zero ANSI escape codes.
+
+<Callout title="Works With Your Existing Subscriptions">
+  `agents` invokes the official local CLIs (`codex`, `claude`, `agy`, `opencode`, `gemini`) you already have authenticated on your machine — and includes built-in safeguards so `claude-code` turns stay on your Claude subscription and reuse prompt caches cleanly.
 </Callout>

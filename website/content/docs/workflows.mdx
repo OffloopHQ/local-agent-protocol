@@ -1,9 +1,9 @@
 ---
 title: Batch & Code Workflows
-description: Fan out across CSV targets, define multi-step YAML pipelines, or write single-pass Python and TypeScript scripts that coordinate multiple local agents.
+description: Fan out across CSV targets, define declarative YAML pipelines, or write zero-dependency Python and TypeScript scripts that coordinate multiple local agents.
 ---
 
-When a task spans dozens of files or multiple review stages, you can orchestrate parallel local agents declaratively (CSV / YAML) or in code (Python / TypeScript) — all backed by the same worktree isolation and verification gates.
+When a task spans dozens of files or multiple review-and-fix stages, you can orchestrate parallel local agents declaratively (CSV / YAML) or in code (Python / TypeScript) — all backed by the same Git worktree isolation, JSON Schema validation, and deterministic verification gates.
 
 ## 1. Pooled CSV Fan-Out
 
@@ -13,23 +13,27 @@ Given a CSV file (`targets.csv`):
 id,file,focus
 auth,internal/auth/token.go,expiration edge cases
 store,internal/store/store.go,transaction locking
+cache,internal/cache/lru.go,concurrent eviction
 ```
 
-Run a bounded pool of parallel agents across every row:
+Run a bounded pool of parallel agents across every row, substituting `{column}` placeholders automatically:
 
 ```bash
 agents workflow fanout \
   --csv targets.csv \
+  --id-column id \
   --driver codex \
   --max-concurrency 4 \
   --workspace git_worktree \
+  --failure-policy partial_ok \
   --gate "go test ./..." \
   --prompt "Audit {file} for {focus} and add regression tests." \
   --output json
 ```
 
-- `--failure-policy partial_ok` (default) finishes remaining rows even if one fails; use `fail_fast` to abort immediately.
-- Each row can run in its own isolated `git_worktree` so parallel workers never collide.
+- `--failure-policy partial_ok` (default) completes remaining rows even if one fails; use `fail_fast` to cancel on the first error.
+- `--workspace git_worktree` isolates each worker in its own `lap/*` branch so parallel edits never collide.
+- Add `--schema '{...}'` to validate each item's structured JSON output.
 
 ## 2. Declarative YAML Pipelines
 
@@ -42,6 +46,7 @@ steps:
     driver: codex
     workspace: readonly
     prompt: "Scan internal/auth for race conditions and list exact file paths."
+
   - id: apply_fix
     dependsOn: [find_bugs]
     driver: claude-code
@@ -49,58 +54,171 @@ steps:
     gate:
       command: "go test -race ./internal/auth/..."
       maxRetries: 2
+      timeoutSec: 120
     prompt: "Fix the issues identified in {{steps.find_bugs.output}}."
+
+  - id: summarize
+    dependsOn: [apply_fix]
+    driver: antigravity
+    workspace: readonly
+    outputSchema:
+      type: object
+      required: [summary, risk]
+      properties:
+        summary: { type: string }
+        risk: { type: string }
+    prompt: "Summarize the fix and remaining risk from {{steps.apply_fix.output}}."
 ```
 
-Run it in one command:
+Run it in one command (output is structured JSON with per-step results and worktree artifacts):
 
 ```bash
-agents workflow run pipeline.yaml --output json
+agents workflow run pipeline.yaml
 ```
 
 ## 3. Code-Driven Python & TypeScript SDKs
 
-When you need loops, conditionals, or custom aggregation, use the zero-dependency Python SDK (`sdk/python/lap_workflow.py`) or TypeScript SDK (`sdk/typescript/index.ts`):
+When you need loops, conditionals, stateful multi-turn agents, or custom aggregation, use the zero-dependency **Python SDK** (`sdk/python/lap_workflow.py`) or **TypeScript SDK** (`sdk/typescript/index.ts`). Both invoke `agents` automatically (honoring `LAP_AGENTS_BIN` and `--args` via `LAP_WORKFLOW_ARGS`).
 
-```python
-import asyncio
-from lap_workflow import phase, agent, parallel
+<Tabs items={['Python', 'TypeScript']}>
+  <Tab value="Python">
+    Requires **Python 3.10+** with zero third-party packages.
 
-async def main():
-    with phase("Audit in parallel"):
-        findings = await parallel(
-            ["internal/auth/token.go", "internal/store/store.go"],
-            lambda path: agent(
-                f"Review {path} for concurrency bugs.",
-                driver="codex",
-                workspace="readonly",
-                schema={
-                    "type": "object",
-                    "required": ["file", "issues"],
-                    "properties": {
-                        "file": {"type": "string"},
-                        "issues": {"type": "array", "items": {"type": "string"}},
+    ```python
+    import asyncio
+    from lap_workflow import (
+        agent,
+        fanout,
+        handoff,
+        parallel,
+        phase,
+        pipeline,
+        search_transcripts,
+        workflow_args,
+    )
+
+    async def main():
+        args = workflow_args()
+        targets = args.get("files", ["internal/auth/token.go", "internal/store/store.go"])
+
+        # 1. Parallel read-only audit with validated JSON output
+        with phase("Audit in parallel"):
+            findings = await parallel(
+                targets,
+                lambda path: agent(
+                    f"Review {path} for concurrency bugs.",
+                    driver="codex",
+                    workspace="readonly",
+                    schema={
+                        "type": "object",
+                        "required": ["file", "issues"],
+                        "properties": {
+                            "file": {"type": "string"},
+                            "issues": {"type": "array", "items": {"type": "string"}},
+                        },
                     },
-                },
-            ),
-            max_concurrency=4,
-        )
+                ),
+                max_concurrency=4,
+            )
 
-    with phase("Patch & Verify"):
-        fixer = agent(
-            "You are a senior Go engineer.",
-            driver="claude-code",
-            workspace="git_worktree",
-            gate="go test -race ./...",
-        )
-        result = await fixer(f"Fix these findings:\n{findings}")
-        print(result)
+        # 2. Multi-turn stateful fixer with isolated worktree + test gate
+        with phase("Patch & verify"):
+            fixer = agent(
+                "You are a senior Go engineer. Keep patches minimal.",
+                driver="claude-code",
+                workspace="git_worktree",
+                gate={"command": "go test -race ./...", "maxRetries": 2},
+            )
+            patch_summary = await fixer(f"Fix these findings:\n{findings}")
+            review = await fixer("Double-check edge cases and summarize the diff.")
+            print({"patch": patch_summary, "review": review})
 
-asyncio.run(main())
-```
+    asyncio.run(main())
+    ```
 
-Execute directly through `agents`:
+    Run directly through `agents`:
 
-```bash
-agents workflow run audit_fix.py --args '{"env":"staging"}'
-```
+    ```bash
+    agents workflow run audit_fix.py --args '{"files":["internal/auth/token.go"]}'
+    ```
+  </Tab>
+
+  <Tab value="TypeScript">
+    Zero runtime dependencies (Node.js built-ins only) in `sdk/typescript/index.ts`:
+
+    ```ts
+    import {
+      agent,
+      fanout,
+      handoff,
+      parallel,
+      phase,
+      pipeline,
+      searchTranscripts,
+      workflowArgs,
+    } from "./sdk/typescript/index.ts";
+
+    async function main() {
+      const args = workflowArgs();
+      const targets = (args.files as string[]) ?? [
+        "internal/auth/token.go",
+        "internal/store/store.go",
+      ];
+
+      const audit = phase("Audit in parallel");
+      const findings = await parallel(
+        targets,
+        (path) =>
+          agent(`Review ${path} for concurrency bugs.`, {
+            driver: "codex",
+            workspace: "readonly",
+            schema: {
+              type: "object",
+              required: ["file", "issues"],
+              properties: {
+                file: { type: "string" },
+                issues: { type: "array", items: { type: "string" } },
+              },
+            },
+          }),
+        { maxConcurrency: 4 },
+      );
+      audit.end(true);
+
+      // Stateful multi-turn agent handle
+      const fix = phase("Patch & verify");
+      const fixer = agent("You are a senior Go engineer. Keep patches minimal.", {
+        driver: "claude-code",
+        workspace: "git_worktree",
+        gate: { command: "go test -race ./...", maxRetries: 2 },
+      });
+      const patchSummary = await fixer(`Fix these findings:\n${JSON.stringify(findings)}`);
+      const review = await fixer("Double-check edge cases and summarize the diff.");
+      fix.end(true);
+
+      console.log(JSON.stringify({ patchSummary, review }, null, 2));
+    }
+
+    main();
+    ```
+
+    Execute `.mjs` workflows directly through `agents`:
+
+    ```bash
+    agents workflow run audit_fix.mjs --args '{"files":["internal/auth/token.go"]}'
+    ```
+  </Tab>
+</Tabs>
+
+## SDK Helpers Quick Reference
+
+| Python (`lap_workflow.py`) | TypeScript (`index.ts`) | Purpose |
+| --- | --- | --- |
+| `agent(prompt, ...)` | `agent(prompt, options)` | Single-turn `await` or stateful multi-turn handle (`await handle("next")`) |
+| `parallel(items, fn, max_concurrency=6, fail_fast=True)` | `parallel(items, fn, { maxConcurrency, failFast })` | Bounded concurrent execution preserving result order |
+| `pipeline(items, fn)` | `pipeline(items, fn)` | Sequential ordered execution across items |
+| `fanout(items_or_csv, prompt_template, ...)` | `fanout(itemsOrCsv, promptTemplate, options)` | Template-driven fan-out over inline dicts or a CSV path |
+| `search_transcripts(query, limit=20)` | `searchTranscripts(query, limit)` | Query FTS5 transcripts directly inside workflow code |
+| `handoff(session_uri, target_driver, budget)` | `handoff(sessionUri, targetDriver, budget)` | Build a token-budgeted handoff packet programmatically |
+| `phase(name)` | `phase(name)` | Emit structured `phase.start` / `phase.end` JSON markers to stderr |
+| `workflow_args()` | `workflowArgs()` | Read the JSON object passed to `agents workflow run --args` |
