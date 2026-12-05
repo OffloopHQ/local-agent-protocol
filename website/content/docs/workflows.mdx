@@ -1,0 +1,17 @@
+---
+title: Subagents & Workflows
+description: Supporting both LLM-driven dynamic orchestration and code-driven / declarative workflows on shared LAP primitives.
+---
+
+## Dual Orchestration Paradigms
+
+LAP decouples **core coordination primitives** from **orchestration style**, supporting both paradigms over the exact same protocol:
+
+1. **LLM-Driven Dynamic Orchestration**: A lead agent dynamically spawns peer/subagent sessions, sends messages, steers mid-flight, and claims shared DAG tasks via `agents mcp` or the `agents` CLI.
+2. **Code-Driven & Declarative Workflows**: Scripts (Python / TypeScript) or YAML DAGs orchestrate fan-out (`workflow.fanout`), sequential stages (`pipeline`), structured outputs (`outputSchema`), and deterministic verification gates (`gate`) across heterogeneous harnesses (e.g., Codex parallel scan -> Claude Code worktree fix -> unit test gate -> Codex audit).
+
+## Shared Safety & Ergonomics
+
+- **Native Structured Output**: Both Codex (`turn/start.outputSchema`) and Claude Code (`--json-schema`) natively enforce JSON Schema responses; `acp-generic` falls back to `prompt_enforced` validation.
+- **Deterministic Gates**: Inspired by Claude Code's `SubagentStop` / `TaskCompleted` hooks, LAP gates run deterministic shell/test checks and return `block + reason` to trigger automatic self-correction before completion.
+- **Context Modes**: Prefer `fresh` or structured `handoff_slice` over unrestricted `fork` to avoid subagent role confusion and recursive re-delegation.

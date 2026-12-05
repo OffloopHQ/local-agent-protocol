@@ -1,0 +1,54 @@
+# Local Agent Protocol (LAP)
+
+**Local Agent Protocol (LAP)** is an open, vendor-neutral protocol and driver ecosystem for **local agent-to-agent coordination** across heterogeneous coding harnesses (Claude Code, OpenAI Codex, OpenCode, Gemini CLI, and any ACP-compatible harness).
+
+The reference CLI is **`agents`** — zero global daemon by default, backed by a single `~/.agents/lap/` namespace, SQLite WAL + FTS5, Peer-Owned Unix Domain Sockets, bidirectional **OSC 7501** status signaling, and optional **Terminal Substrates** (Rex, cmux, tmux).
+
+## Why LAP?
+
+| Protocol | Direction | Role |
+| --- | --- | --- |
+| **MCP** | Vertical (`Agent -> Tool`) | Connects an agent to external tools and data sources. LAP exposes a lean MCP server (`agents mcp`) so any harness can call LAP with zero source changes. |
+| **ACP** | Vertical (`Editor -> Agent`) | Standardizes IDE-to-agent subprocess control. LAP reuses ACP via its built-in `acp-generic` driver. |
+| **A2A** | Horizontal (`Remote Agent <-> Remote Agent`) | Cloud/enterprise cross-network handoffs over HTTP. |
+| **LAP** | Horizontal (`Local Harness <-> Local Harness`) | Single-machine peer messaging, optimistic-locked mid-turn steering, worktree-isolated subagents, dynamic workflows, and unified cross-harness session search. |
+
+## Quickstart
+
+```bash
+# Build the reference Go CLI (`agents`)
+make build
+
+# Inspect installed local harnesses, terminal substrates, and capabilities
+./bin/agents doctor --json
+
+# Explore the self-documenting LAP v0.1 RPC catalog
+./bin/agents api list --json
+./bin/agents api describe turn.steer
+
+# Preview local setup (zero global daemon; only ~/.agents/lap/state.db + Skill stub)
+./bin/agents init --dry-run
+
+# Print the version-synced Agent Skill guide
+./bin/agents __internal skill
+```
+
+## Repository Structure
+
+```text
+local-agent-protocol/
+├── spec/v0.1/          # Language-agnostic source of truth (SPEC.md, schema.json, methods.json, migrations/)
+├── leps/               # LAP Enhancement Proposals (inspired by MCP SEPs)
+├── core-go/            # Phase 1–2 Go reference implementation producing the `agents` CLI
+├── drivers/manifests/  # Level 1 declarative ACP driver manifests (zero-code harness onboarding)
+├── conformance/        # Language-agnostic black-box test suite (Go -> Rust drop-in gate)
+└── website/            # Fumadocs documentation site
+```
+
+## Go -> Rust Evolution
+
+LAP is strictly **Spec-First**: `spec/v0.1/` defines the wire schema, RPC catalog, and SQLite DDL, while `conformance/run.py` verifies any `agents` binary strictly as a black box. Phase 1–2 iterate rapidly in pure Go (`modernc.org/sqlite`, zero CGO). Once `spec/` reaches v1.0, a Rust implementation (`core-rs/`) can drop-in replace the binary with 100% compatibility across `~/.agents/lap/state.db`, Peer sockets, MCP configs, and external drivers.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

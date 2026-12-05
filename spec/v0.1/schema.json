@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/OffloopHQ/local-agent-protocol/spec/v0.1/schema.json",
+  "title": "Local Agent Protocol (LAP) v0.1 Schema",
+  "type": "object",
+  "$defs": {
+    "SessionUri": {
+      "type": "string",
+      "pattern": "^lap://[a-z0-9._-]+/[A-Za-z0-9._:-]+$",
+      "description": "Canonical LAP session URI: lap://<driver>/<session_id>"
+    },
+    "Ownership": {
+      "type": "string",
+      "enum": ["managed", "attached", "external_mcp", "ui_bridged", "observed"]
+    },
+    "SessionStatus": {
+      "type": "string",
+      "enum": ["starting", "idle", "running", "blocked", "stopped", "crashed"]
+    },
+    "BlockedKind": {
+      "type": "string",
+      "enum": ["permission", "question", "auth"]
+    },
+    "SteeringCapability": {
+      "type": "string",
+      "enum": ["native_in_turn", "queue_next", "interrupt_reprompt", "pty_inject", "ui_inject", "none"]
+    },
+    "InboundPushCapability": {
+      "type": "string",
+      "enum": ["native_rpc", "channel", "hook_boundary", "substrate", "mailbox_poll", "none"]
+    },
+    "OutputSchemaCapability": {
+      "type": "string",
+      "enum": ["native", "prompt_enforced", "none"]
+    },
+    "CapabilityManifest": {
+      "type": "object",
+      "required": ["driver", "ownership", "capabilities"],
+      "properties": {
+        "driver": { "type": "string" },
+        "driverVersion": { "type": "string" },
+        "ownership": { "$ref": "#/$defs/Ownership" },
+        "capabilities": {
+          "type": "object",
+          "required": ["lifecycle", "steering", "inboundPush", "transcript"],
+          "properties": {
+            "lifecycle": {
+              "type": "array",
+              "items": { "type": "string", "enum": ["spawn", "resume", "fork", "stop", "adopt"] }
+            },
+            "steering": { "$ref": "#/$defs/SteeringCapability" },
+            "inboundPush": { "$ref": "#/$defs/InboundPushCapability" },
+            "transcript": {
+              "type": "array",
+              "items": { "type": "string", "enum": ["read", "watch", "search"] }
+            },
+            "outputSchema": { "$ref": "#/$defs/OutputSchemaCapability" },
+            "osc7501": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "SessionSummary": {
+      "type": "object",
+      "required": ["sessionUri", "driver", "ownership", "status", "updatedAt"],
+      "properties": {
+        "sessionUri": { "$ref": "#/$defs/SessionUri" },
+        "driver": { "type": "string" },
+        "path": { "type": "string" },
+        "ownership": { "$ref": "#/$defs/Ownership" },
+        "cwd": { "type": "string" },
+        "gitRepo": { "type": "string" },
+        "gitBranch": { "type": "string" },
+        "pid": { "type": "integer" },
+        "socketPath": { "type": "string" },
+        "substrateRef": { "type": "string" },
+        "status": { "$ref": "#/$defs/SessionStatus" },
+        "blockedKind": { "$ref": "#/$defs/BlockedKind" },
+        "updatedAt": { "type": "integer" }
+      }
+    },
+    "SteerReceipt": {
+      "type": "object",
+      "required": ["turnId", "deliveryStatus", "effectiveStrategy"],
+      "properties": {
+        "turnId": { "type": "string" },
+        "deliveryStatus": {
+          "type": "string",
+          "enum": ["accepted_in_turn", "queued_for_next_turn", "degraded_interrupt", "rejected_turn_ended"]
+        },
+        "effectiveStrategy": {
+          "type": "string",
+          "enum": ["inject", "queue_next", "interrupt_and_replace"]
+        },
+        "messageId": { "type": "string" }
+      }
+    },
+    "WorktreeArtifact": {
+      "type": "object",
+      "required": ["path", "branch", "baseCommit"],
+      "properties": {
+        "path": { "type": "string" },
+        "branch": { "type": "string" },
+        "baseCommit": { "type": "string" },
+        "changedFiles": { "type": "array", "items": { "type": "string" } },
+        "diffStat": { "type": "string" }
+      }
+    },
+    "NormalizedEvent": {
+      "type": "object",
+      "required": ["sessionUri", "seq", "role", "kind", "rawFile", "rawOffset", "rawLen", "createdAt"],
+      "properties": {
+        "sessionUri": { "$ref": "#/$defs/SessionUri" },
+        "turnId": { "type": "string" },
+        "seq": { "type": "integer" },
+        "role": { "type": "string", "enum": ["user", "assistant", "tool", "system"] },
+        "kind": { "type": "string", "enum": ["message", "thinking", "tool_call", "tool_result", "file_edit", "error"] },
+        "toolName": { "type": "string" },
+        "filesTouched": { "type": "array", "items": { "type": "string" } },
+        "textSnippet": { "type": "string", "maxLength": 4096 },
+        "rawFile": { "type": "string" },
+        "rawOffset": { "type": "integer" },
+        "rawLen": { "type": "integer" },
+        "createdAt": { "type": "integer" }
+      }
+    },
+    "ErrorCode": {
+      "type": "integer",
+      "enum": [-32001, -32002, -32003, -32004, -32005, -32006, -32007, -32008],
+      "description": "-32001 SESSION_NOT_FOUND, -32002 TURN_MISMATCH_OR_ENDED, -32003 ACTIVE_WRITER_CONFLICT, -32004 CAPABILITY_UNSUPPORTED, -32005 MAX_DEPTH_EXCEEDED, -32006 WORKTREE_DIRTY_OR_CONFLICT, -32007 GATE_BLOCKED, -32008 SCHEMA_VALIDATION_FAILED"
+    }
+  }
+}

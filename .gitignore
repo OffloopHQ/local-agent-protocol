@@ -1,0 +1,24 @@
+# Go build & test outputs
+/bin/
+*.test
+*.out
+coverage.txt
+
+# SQLite transient files
+*.db
+*.db-wal
+*.db-shm
+
+# Fumadocs / Next.js
+website/node_modules/
+website/.next/
+website/.source/
+website/out/
+website/.turbo/
+website/*.tsbuildinfo
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp

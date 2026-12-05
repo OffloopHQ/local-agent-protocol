@@ -1,0 +1,2 @@
+{"type":"session_meta","payload":{"id":"thr_demo_codex","cwd":"/tmp/demo","timestamp":"2026-12-05T10:01:00Z"}}
+{"type":"response_item","payload":{"role":"assistant","content":[{"type":"output_text","text":"Found missing mutex guard around refresh token exchange in pkg/auth/refresh.go."}]}}

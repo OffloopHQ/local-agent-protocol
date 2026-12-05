@@ -1,0 +1,25 @@
+---
+title: agents CLI & MCP
+description: Reference CLI commands, Self-Documenting Control API, Version-Synced Skill Stub, and compact MCP server.
+---
+
+## Core Commands
+
+```bash
+agents doctor --json               # Probe local harnesses, substrates, and ~/.agents/lap/
+agents init [--dry-run]            # Lazily create state.db and install Skill stub
+agents ls --json [--all]           # List active (or archived) sessions with lazy liveness
+agents search "JWT mutex" --json   # Search cross-harness transcripts via SQLite FTS5
+agents api list --json             # Inspect the LAP v0.1 RPC catalog
+agents api describe turn.steer     # Inspect exact schema & errors for a method
+agents mcp                         # Start the compact stdio MCP server
+agents __internal skill            # Emit the version-synced Agent Skill guide
+```
+
+## Self-Documenting API & Compact MCP Surface
+
+Instead of bloating every agent's context window with 30+ tool schemas, `agents mcp` exposes a compact set of 9 core tools (`agents_list`, `agent_spawn`, `agent_send`, `agent_steer`, `agent_wait`, `agent_stop`, `sessions_search`, `session_read`, `lap_api_describe`). Extended method schemas are queried on demand via `lap_api_describe` or `agents api describe <method>`.
+
+## Version-Synced Skill Stub
+
+`agents init` installs a 10-line stub at `~/.agents/skills/agents/SKILL.md` that directs coding agents to execute `agents __internal skill`, ensuring instructions never drift across CLI upgrades.

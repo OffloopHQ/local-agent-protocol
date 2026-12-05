@@ -1,0 +1,27 @@
+---
+title: Protocol v0.1
+description: JSON-RPC 2.0 NDJSON wire format, 5-tier ownership, state machines, RPC methods, and protocol invariants.
+---
+
+## Wire Format
+
+- **Encoding**: JSON-RPC 2.0 as single-line NDJSON (`\n`-delimited).
+- **Constraints**: Non-null string or integer `id`; batch arrays are disallowed; experimental extensions use `_ext/<vendor>/<method>`.
+- **Semantic Error Codes**: `-32001` (`SESSION_NOT_FOUND`), `-32002` (`TURN_MISMATCH_OR_ENDED`), `-32003` (`ACTIVE_WRITER_CONFLICT`), `-32004` (`CAPABILITY_UNSUPPORTED`), `-32005` (`MAX_DEPTH_EXCEEDED`), `-32006` (`WORKTREE_DIRTY_OR_CONFLICT`), `-32007` (`GATE_BLOCKED`), `-32008` (`SCHEMA_VALIDATION_FAILED`).
+
+## Addressing & 5-Tier Ownership
+
+Every session has a canonical URI (`lap://<driver>/<session_id>`) and optional hierarchical delegation path (`/root/codex-reviewer`), with one of five `ownership` tiers:
+
+1. `managed` — spawned and owned directly by a LAP host.
+2. `attached` — live local terminal / app-server / terminal-substrate session.
+3. `external_mcp` — external UI client self-registered via `identity.register`.
+4. `ui_bridged` — closed GUI/Web session bridged by a community out-of-process driver.
+5. `observed` — existing on-disk session discovered read-only; upgradeable via `session.adopt`.
+
+## Key Protocol Invariants
+
+- **Optimistic-Locked Steering**: `turn.steer` accepts `expectedTurnId` and returns `accepted_in_turn`, `queued_for_next_turn`, `degraded_interrupt`, or `rejected_turn_ended`.
+- **Honest Messaging Delivery**: `message.send` explicitly reports `pushed_live` vs `queued_mailbox`.
+- **Zero-Bloat Transcript Indexing**: SQLite FTS5 stores truncated snippets (`<= 4KB`) alongside `(raw_file, raw_offset, raw_len)` pointers.
+- **Dirty Worktree Preservation**: `cleanupWorktree: "auto"` prunes clean worktrees and preserves dirty branches via `WorktreeArtifact`.

@@ -1,0 +1,290 @@
+{
+  "protocol": "LAP",
+  "version": "0.1",
+  "methods": [
+    {
+      "method": "identity.handshake",
+      "namespace": "identity",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Negotiate LAP protocol version, session URI, ownership tier, and CapabilityManifest.",
+      "params": { "protocolVersion": "string", "client": "object?" },
+      "result": { "protocolVersion": "string", "sessionUri": "SessionUri", "manifest": "CapabilityManifest" },
+      "errors": []
+    },
+    {
+      "method": "identity.register",
+      "namespace": "identity",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Self-register an external UI client (external_mcp) as an online peer without a local transcript file.",
+      "params": { "clientName": "string", "title": "string?", "cwd": "string?", "summary": "string?" },
+      "result": { "sessionUri": "SessionUri", "path": "string", "ownership": "external_mcp" },
+      "errors": []
+    },
+    {
+      "method": "sessions.list",
+      "namespace": "identity",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "List active and archived sessions across harnesses after lazy PID/socket liveness verification.",
+      "params": { "driver": "string?", "cwd": "string?", "status": "SessionStatus[]?", "includeArchived": "boolean?", "limit": "integer?" },
+      "result": { "sessions": "SessionSummary[]" },
+      "errors": []
+    },
+    {
+      "method": "session.spawn",
+      "namespace": "session",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Spawn a managed subagent or peer session with optional git worktree isolation, handoff slice, budget, and deterministic gate.",
+      "params": { "driver": "string", "role": "string?", "path": "string?", "cwd": "string", "workspace": "object?", "contextMode": "fresh|handoff_slice|fork?", "substrate": "auto|none|rex|cmux|tmux?", "budget": "object?", "gate": "object?", "trace": "object?" },
+      "result": { "sessionUri": "SessionUri", "path": "string", "ownership": "managed", "workspaceDir": "string", "branch": "string?" },
+      "errors": [-32004, -32005, -32006]
+    },
+    {
+      "method": "session.adopt",
+      "namespace": "session",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Upgrade an observed legacy or desktop UI session into an interactive session via resume, queue, fork, or handoff.",
+      "params": { "sessionUri": "SessionUri", "onConflict": "fork|queue|error?", "targetDriver": "string?" },
+      "result": { "sessionUri": "SessionUri", "mode": "resumed|queued|forked|handed_off" },
+      "errors": [-32001, -32003, -32004]
+    },
+    {
+      "method": "session.resume",
+      "namespace": "session",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Resume a stopped or archived session from its persisted harness state.",
+      "params": { "sessionUri": "SessionUri" },
+      "result": { "sessionUri": "SessionUri", "status": "idle" },
+      "errors": [-32001, -32003]
+    },
+    {
+      "method": "session.fork",
+      "namespace": "session",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Fork a session into an isolated child branch with explicit role-boundary framing.",
+      "params": { "sourceUri": "SessionUri", "lastTurnId": "string?", "allowForkContext": "boolean" },
+      "result": { "sessionUri": "SessionUri", "forkedFrom": "SessionUri" },
+      "errors": [-32001, -32004]
+    },
+    {
+      "method": "session.stop",
+      "namespace": "session",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Stop a managed session and apply cleanupWorktree policy (auto prunes clean worktrees, preserves dirty ones).",
+      "params": { "sessionUri": "SessionUri", "cleanupWorktree": "auto|force|keep?" },
+      "result": { "stopped": "boolean", "worktreeArtifact": "WorktreeArtifact?" },
+      "errors": [-32001]
+    },
+    {
+      "method": "session.handoff",
+      "namespace": "session",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Export a token-budgeted structured handoff package from one session for another harness.",
+      "params": { "sourceUri": "SessionUri", "targetDriver": "string?", "tokenBudget": "integer?" },
+      "result": { "sourceUri": "SessionUri", "summary": "string", "diffStat": "string?", "openItems": "string[]" },
+      "errors": [-32001]
+    },
+    {
+      "method": "turn.send",
+      "namespace": "turn",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Start a new turn on a session with optional synchronous wait and JSON outputSchema validation.",
+      "params": { "sessionUri": "SessionUri", "input": "ContentBlock[]", "wait": "boolean?", "timeoutMs": "integer?", "outputSchema": "object?", "clientRequestId": "string?" },
+      "result": { "turnId": "string", "status": "string", "output": "string?", "structuredOutput": "any?", "worktreeArtifact": "WorktreeArtifact?" },
+      "errors": [-32001, -32003, -32007, -32008]
+    },
+    {
+      "method": "turn.steer",
+      "namespace": "turn",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Inject mid-turn guidance into a running turn using expectedTurnId optimistic locking and explicit delivery receipts.",
+      "params": { "sessionUri": "SessionUri", "expectedTurnId": "string?", "input": "ContentBlock[]", "strategy": "inject|queue_next|interrupt_and_replace" },
+      "result": "SteerReceipt",
+      "errors": [-32001, -32002, -32004]
+    },
+    {
+      "method": "turn.interrupt",
+      "namespace": "turn",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Interrupt an active turn without destroying the session.",
+      "params": { "sessionUri": "SessionUri", "turnId": "string?" },
+      "result": { "interrupted": "boolean" },
+      "errors": [-32001]
+    },
+    {
+      "method": "turn.wait",
+      "namespace": "turn",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Wait for any or all target sessions/turns to reach completion or a blocked state.",
+      "params": { "targets": "string[]", "mode": "any|all", "timeoutMs": "integer?" },
+      "result": { "completed": "object[]", "timedOut": "boolean" },
+      "errors": [-32001]
+    },
+    {
+      "method": "message.send",
+      "namespace": "message",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Send a peer-to-peer or channel message with honest deliveryActual status (pushed_live vs queued_mailbox).",
+      "params": { "from": "SessionUri", "to": "SessionUri?", "channel": "string?", "threadId": "string?", "replyTo": "string?", "body": "string", "delivery": "push|mailbox?" },
+      "result": { "messageId": "string", "deliveryActual": "pushed_live|queued_mailbox" },
+      "errors": []
+    },
+    {
+      "method": "message.inbox",
+      "namespace": "message",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Fetch undelivered or unacknowledged mailbox messages for a peer or channel.",
+      "params": { "recipient": "SessionUri", "channel": "string?", "limit": "integer?" },
+      "result": { "messages": "object[]" },
+      "errors": []
+    },
+    {
+      "method": "message.ack",
+      "namespace": "message",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Acknowledge processed mailbox messages.",
+      "params": { "messageIds": "string[]" },
+      "result": { "acked": "integer" },
+      "errors": []
+    },
+    {
+      "method": "task.create",
+      "namespace": "task",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Create a shared DAG task item with optional blockedBy dependencies and deterministic gate.",
+      "params": { "teamId": "string", "subject": "string", "description": "string", "blockedBy": "string[]?", "gate": "object?" },
+      "result": { "taskId": "string", "status": "pending" },
+      "errors": []
+    },
+    {
+      "method": "task.claim",
+      "namespace": "task",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Atomically claim an unblocked pending task in SQLite.",
+      "params": { "taskId": "string", "ownerUri": "SessionUri" },
+      "result": { "claimed": "boolean" },
+      "errors": []
+    },
+    {
+      "method": "task.update",
+      "namespace": "task",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Transition task status, attach result payload, or trigger gate verification.",
+      "params": { "taskId": "string", "status": "pending|claimed|in_progress|gated|completed|failed|cancelled", "result": "any?" },
+      "result": { "taskId": "string", "status": "string" },
+      "errors": [-32007]
+    },
+    {
+      "method": "task.list",
+      "namespace": "task",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "List tasks in a shared team task board.",
+      "params": { "teamId": "string", "status": "string?" },
+      "result": { "tasks": "object[]" },
+      "errors": []
+    },
+    {
+      "method": "workflow.fanout",
+      "namespace": "workflow",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Run pooled parallel subagents across structured JSON or CSV items with optional outputSchema and gate.",
+      "params": { "items": "object[]?", "csvPath": "string?", "driver": "string", "promptTemplate": "string", "maxConcurrency": "integer?", "failurePolicy": "fail_fast|partial_ok?", "outputSchema": "object?" },
+      "result": { "results": "object[]", "failed": "integer" },
+      "errors": [-32007, -32008]
+    },
+    {
+      "method": "workflow.run",
+      "namespace": "workflow",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Execute a code-driven or declarative YAML dynamic workflow.",
+      "params": { "scriptPath": "string?", "dagPath": "string?", "args": "object?" },
+      "result": { "status": "string", "output": "any" },
+      "errors": [-32007, -32008]
+    },
+    {
+      "method": "transcript.search",
+      "namespace": "transcript",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Search normalized cross-harness transcripts via SQLite FTS5 and structured filters.",
+      "params": { "query": "string", "driver": "string?", "filesTouched": "string?", "role": "string?", "limit": "integer?" },
+      "result": { "hits": "NormalizedEvent[]" },
+      "errors": []
+    },
+    {
+      "method": "transcript.inspect",
+      "namespace": "transcript",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Progressively disclose a session transcript at summary, outline, or raw byte-range slice granularity.",
+      "params": { "sessionUri": "SessionUri", "view": "summary|outline|slice", "turnRange": "integer[2]?", "maxChars": "integer?" },
+      "result": { "view": "string", "content": "any" },
+      "errors": [-32001]
+    },
+    {
+      "method": "api.list",
+      "namespace": "api",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "List all available LAP core and extension RPC methods.",
+      "params": { "namespace": "string?" },
+      "result": { "methods": "object[]" },
+      "errors": []
+    },
+    {
+      "method": "api.describe",
+      "namespace": "api",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Return the exact schema and error contract for a LAP RPC method.",
+      "params": { "method": "string" },
+      "result": "object",
+      "errors": []
+    },
+    {
+      "method": "event.turn",
+      "namespace": "event",
+      "kind": "notification",
+      "stability": "draft",
+      "summary": "Streaming turn lifecycle notification (thinking, text_delta, tool_start, tool_end, file_diff, completed, failed).",
+      "params": { "sessionUri": "SessionUri", "turnId": "string", "kind": "string", "payload": "any" }
+    },
+    {
+      "method": "event.status",
+      "namespace": "event",
+      "kind": "notification",
+      "stability": "draft",
+      "summary": "Normalized session status notification mapped 1:1 with OSC 7501.",
+      "params": { "sessionUri": "SessionUri", "state": "string", "blockedKind": "BlockedKind?", "progress": "integer?", "title": "string?", "message": "string?" }
+    },
+    {
+      "method": "event.message",
+      "namespace": "event",
+      "kind": "notification",
+      "stability": "draft",
+      "summary": "Inbound peer message notification.",
+      "params": { "messageId": "string", "from": "SessionUri", "to": "SessionUri?", "channel": "string?", "preview": "string" }
+    }
+  ]
+}

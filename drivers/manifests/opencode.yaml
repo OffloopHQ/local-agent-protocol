@@ -1,0 +1,14 @@
+id: opencode
+displayName: OpenCode
+runtime:
+  base: acp-generic
+  command: ["opencode", "acp"]
+  capabilities:
+    lifecycle: ["spawn", "resume", "stop"]
+    steering: queue_next
+    inboundPush: native_rpc
+    outputSchema: prompt_enforced
+    osc7501: true
+presence:
+  detectBinary: opencode
+  mcpConfigPath: ~/.config/opencode/opencode.json

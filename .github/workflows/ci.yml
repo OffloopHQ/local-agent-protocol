@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  spec-and-go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Validate spec JSON
+        run: |
+          python3 -m json.tool spec/v0.1/schema.json > /dev/null
+          python3 -m json.tool spec/v0.1/methods.json > /dev/null
+      - name: Go test
+        run: go test -race ./...
+      - name: Build & Conformance
+        run: make conformance
+
+  website:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: website/pnpm-lock.yaml
+      - name: Install & Build Fumadocs
+        run: |
+          pnpm --dir website install --frozen-lockfile
+          pnpm --dir website build

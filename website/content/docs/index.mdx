@@ -1,0 +1,24 @@
+---
+title: Overview
+description: Vendor-neutral local agent-to-agent coordination across Claude Code, Codex, OpenCode, and ACP harnesses.
+---
+
+## What is LAP?
+
+**Local Agent Protocol (LAP)** is an open protocol and driver layer for coordinating heterogeneous local coding agents on a single developer machine. Its reference CLI is **`agents`**.
+
+Unlike single-vendor integrations or heavy cloud orchestrators, LAP focuses on the real local developer environment where multiple harnesses coexist:
+
+- **Peer-to-Peer Coordination**: Discover active sessions, exchange messages, and share a DAG task board across terminals and desktop apps.
+- **Mid-Turn Steering**: Redirect running turns using optimistic-locked `turn.steer` with explicit delivery receipts.
+- **Subagent Delegation & Dynamic Workflows**: Support both LLM-driven dynamic teams and code-driven / declarative pipelines with Git worktree isolation and deterministic verification gates.
+- **Cross-Harness Session Search & Handoff**: Index transcripts from Claude Code, Codex, and ACP harnesses into a single SQLite FTS5 store with zero-bloat `raw_ref` pointers.
+
+## Positioning in the Protocol Stack
+
+| Protocol | Direction | Primary Scope |
+| --- | --- | --- |
+| **MCP** | Vertical (`Agent -> Tool`) | Tools & data sources. LAP exposes a compact MCP server (`agents mcp`). |
+| **ACP** | Vertical (`Editor -> Agent`) | Subprocess editor control. LAP drives ACP harnesses via `acp-generic`. |
+| **A2A** | Horizontal (`Remote <-> Remote`) | Cross-network enterprise agent delegation over HTTP. |
+| **LAP** | Horizontal (`Local <-> Local`) | Local multi-harness messaging, steering, worktrees, OSC 7501 status, and session retrieval. |

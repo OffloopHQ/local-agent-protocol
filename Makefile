@@ -1,0 +1,30 @@
+BINARY := bin/agents
+VERSION ?= 0.1.0-dev
+
+.PHONY: build test conformance docs-dev docs-build install clean check
+
+build:
+	@mkdir -p bin
+	go build -ldflags "-X main.version=$(VERSION)" -o $(BINARY) ./core-go/cmd/agents
+
+test:
+	go test -race ./...
+
+conformance: build
+	python3 conformance/run.py ./$(BINARY)
+
+docs-dev:
+	pnpm --dir website dev
+
+docs-build:
+	pnpm --dir website build
+
+install:
+	go install -ldflags "-X main.version=$(VERSION)" ./core-go/cmd/agents
+
+check: test conformance
+	python3 -m json.tool spec/v0.1/schema.json > /dev/null
+	python3 -m json.tool spec/v0.1/methods.json > /dev/null
+
+clean:
+	rm -rf bin website/.next website/.source

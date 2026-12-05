@@ -1,0 +1,17 @@
+id: gemini-cli
+displayName: Gemini CLI
+runtime:
+  base: acp-generic
+  command: ["gemini", "--acp"]
+  capabilities:
+    lifecycle: ["spawn", "resume", "stop"]
+    steering: queue_next
+    inboundPush: mailbox_poll
+    outputSchema: prompt_enforced
+    osc7501: false
+presence:
+  detectBinary: gemini
+  mcpConfigPath: ~/.gemini/settings.json
+transcript:
+  glob: ~/.gemini/tmp/*/chats/*.json
+  sourceKind: jsonl
