@@ -65,3 +65,7 @@ Verified against a real developer workstation containing **8,652 Codex threads**
 
 ### 8. Zero-Intrusion Coexistence with Vendor Harnesses
 - **Rule**: Never acquire write locks on vendor SQLite databases or read vendor key files. Always open Codex `state_*.sqlite` with `mode=ro&_pragma=busy_timeout(3000)` and strictly allowlist `.json`/`.jsonl` when scanning Claude directories.
+
+### 9. `next/font/google` JetBrains Mono Lacks Box-Drawing Glyphs
+- **Symptom**: ```` ```text ```` ASCII diagrams in the docs rendered with ragged edges and broken columns: Google's JetBrains Mono subsets (latin, latin-ext, cyrillic, greek, vietnamese) omit U+2190–21FF arrows and U+2500–25FF box drawing, so those glyphs fell back to the size-adjusted Arial fallback face.
+- **Fix**: Ship `website/src/fonts/JetBrainsMono-Diagram.woff2` (a `pyftsubset` of the official JetBrains Mono 2.304 variable font limited to those two ranges, OFL) via `next/font/local` with a matching `unicode-range`, and put it first in `--font-mono`.
