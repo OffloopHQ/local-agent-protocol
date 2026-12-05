@@ -1,16 +1,21 @@
 package indexer
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
@@ -27,7 +32,8 @@ func syncClaude(ctx context.Context, st *store.Store, opts SyncOptions, rep *Syn
 	}
 
 	if appSupport := ClaudeAppSupport(); appSupport != "" {
-		syncClaudeDesktopMetadata(ctx, st, appSupport, maxFiles, rep)
+		syncClaudeDesktopMetadata(ctx, st, appSupport, "claude-code", "lap://claude-code/", "claude-code-sessions", "claude-desktop:watermark", rep)
+		syncClaudeDesktopMetadata(ctx, st, appSupport, "claude-cowork", "lap://claude-cowork/", "local-agent-mode-sessions", "claude-cowork-meta:watermark", rep)
 		syncClaudeCoworkJSONL(ctx, st, appSupport, maxFiles, rep)
 	}
 }
@@ -102,13 +108,228 @@ func syncClaudeLiveAgents(ctx context.Context, st *store.Store, rep *SyncReport)
 	}
 }
 
-func syncClaudeProjectJSONL(ctx context.Context, st *store.Store, claudeHome string, maxFiles int, rep *SyncReport) {
-	files := collectFiles(filepath.Join(claudeHome, "projects"), ".jsonl", maxFiles)
-	for _, filePath := range files {
+type fileWithMtime struct {
+	path    string
+	mtimeMs int64
+}
+
+func walkFilesWithMtime(root, suffix string, skipFile func(name string) bool) []fileWithMtime {
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	lowerSuffix := strings.ToLower(suffix)
+	var out []fileWithMtime
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(strings.ToLower(name), lowerSuffix) {
+			return nil
+		}
+		if skipFile != nil && skipFile(name) {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		out = append(out, fileWithMtime{path: p, mtimeMs: fi.ModTime().UnixMilli()})
+		return nil
+	})
+	return out
+}
+
+func readClaudeJSONLHeaderMeta(filePath string, mtimeMs int64) *store.Session {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	var sessionID, cwd, gitBranch, agentPath string
+	isSubagent := strings.Contains(filePath, string(filepath.Separator)+"subagents"+string(filepath.Separator))
+
+	r := bufio.NewReaderSize(f, 8*1024)
+	for i := 0; i < 6; i++ {
+		line, readErr := r.ReadBytes('\n')
+		if len(line) > 0 {
+			var hdr struct {
+				SessionID        string `json:"sessionId"`
+				SessionIDSnake   string `json:"session_id"`
+				Cwd              string `json:"cwd"`
+				ProjectPath      string `json:"projectPath"`
+				WorkingDirectory string `json:"workingDirectory"`
+				GitBranch        string `json:"gitBranch"`
+				GitBranchSnake   string `json:"git_branch"`
+				IsSidechain      bool   `json:"isSidechain"`
+				AgentName        string `json:"agentName"`
+				AgentNameSnake   string `json:"agent_name"`
+			}
+			if json.Unmarshal(line, &hdr) == nil {
+				if sessionID == "" {
+					sessionID = firstNonEmpty(hdr.SessionID, hdr.SessionIDSnake)
+				}
+				if cwd == "" {
+					cwd = firstNonEmpty(hdr.Cwd, hdr.ProjectPath, hdr.WorkingDirectory)
+				}
+				if gitBranch == "" {
+					gitBranch = firstNonEmpty(hdr.GitBranch, hdr.GitBranchSnake)
+				}
+				if hdr.IsSidechain {
+					isSubagent = true
+					if name := firstNonEmpty(hdr.AgentName, hdr.AgentNameSnake); name != "" && agentPath == "" {
+						agentPath = "/root/" + name
+					}
+				}
+				if sessionID != "" && cwd != "" {
+					break
+				}
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+
+	if sessionID == "" || isSubagent {
+		// For subagents, derive a distinct URI from filename so subagents never overwrite parent session URI.
+		if isSubagent {
+			sessionID = deriveSessionIDFromFilename(filePath)
+		} else {
+			sessionID = deriveSessionIDFromFilename(filePath)
+		}
+	}
+
+	caps := map[string]any{
+		"transcriptPath": filePath,
+	}
+	if isSubagent {
+		caps["isSubagent"] = true
+	}
+	capsJSON := "{}"
+	if b, err := json.Marshal(caps); err == nil {
+		capsJSON = string(b)
+	}
+
+	return &store.Session{
+		SessionURI:       "lap://claude-code/" + sessionID,
+		Driver:           "claude-code",
+		Path:             agentPath,
+		Ownership:        "observed",
+		Cwd:              cwd,
+		GitBranch:        gitBranch,
+		Status:           "stopped",
+		CapabilitiesJSON: capsJSON,
+		UpdatedAt:        mtimeMs,
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func syncClaudeProjectJSONL(ctx context.Context, st *store.Store, claudeHome string, maxBodyFiles int, rep *SyncReport) {
+	allFiles := walkFilesWithMtime(filepath.Join(claudeHome, "projects"), ".jsonl", nil)
+	if len(allFiles) == 0 {
+		return
+	}
+
+	// 1. Uncapped metadata discovery pass (watermark-accelerated + parallel workers).
+	watermark := int64(0)
+	if src, err := st.GetTranscriptSource(ctx, "claude-projects:watermark"); err == nil && src != nil {
+		watermark = src.MtimeMs
+	}
+	var changed []fileWithMtime
+	maxMtime := watermark
+	for _, f := range allFiles {
+		if f.mtimeMs > maxMtime {
+			maxMtime = f.mtimeMs
+		}
+		if f.mtimeMs > watermark {
+			changed = append(changed, f)
+		}
+	}
+
+	if len(changed) > 0 {
+		workers := goruntime.NumCPU()
+		if workers > 16 {
+			workers = 16
+		}
+		if workers < 2 {
+			workers = 2
+		}
+		jobs := make(chan fileWithMtime, len(changed))
+		for _, f := range changed {
+			jobs <- f
+		}
+		close(jobs)
+
+		var mu sync.Mutex
+		batch := make([]*store.Session, 0, len(changed))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var local []*store.Session
+				for f := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					if sess := readClaudeJSONLHeaderMeta(f.path, f.mtimeMs); sess != nil {
+						local = append(local, sess)
+					}
+				}
+				if len(local) > 0 {
+					mu.Lock()
+					batch = append(batch, local...)
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+
+		if len(batch) > 0 {
+			if err := st.UpsertSessionsBatch(ctx, batch); err != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("claude projects batch upsert: %v", err))
+			} else {
+				rep.SessionsUpserted += len(batch)
+			}
+		}
+		_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+			SourceID:    "claude-projects:watermark",
+			Driver:      "claude-code",
+			SessionURI:  "lap://claude-code/_watermark",
+			SourceKind:  "watermark",
+			Locator:     filepath.Join(claudeHome, "projects"),
+			CursorToken: strconv.FormatInt(maxMtime, 10),
+			MtimeMs:     maxMtime,
+		})
+	}
+
+	// 2. Eager full-text FTS5 body indexing on newest root/recent files (bounded unless --full).
+	sort.Slice(allFiles, func(i, j int) bool {
+		if allFiles[i].mtimeMs != allFiles[j].mtimeMs {
+			return allFiles[i].mtimeMs > allFiles[j].mtimeMs
+		}
+		return allFiles[i].path < allFiles[j].path
+	})
+	bodyFiles := allFiles
+	if maxBodyFiles > 0 && len(bodyFiles) > maxBodyFiles {
+		bodyFiles = bodyFiles[:maxBodyFiles]
+	}
+	for _, f := range bodyFiles {
 		if ctx.Err() != nil {
 			return
 		}
-		syncClaudeJSONLFile(ctx, st, filePath, "claude-code", "lap://claude-code/", rep)
+		syncClaudeJSONLFile(ctx, st, f.path, "claude-code", "lap://claude-code/", rep)
 	}
 }
 
@@ -449,73 +670,162 @@ func extractToolResultContent(v any) string {
 	return ""
 }
 
-func syncClaudeDesktopMetadata(ctx context.Context, st *store.Store, appSupport string, maxFiles int, rep *SyncReport) {
-	// Strictly scan only .json files (never touch any .key files).
-	files := collectFiles(filepath.Join(appSupport, "claude-code-sessions"), ".json", maxFiles)
-	for _, filePath := range files {
-		if ctx.Err() != nil {
-			return
-		}
-		rep.SourcesScanned++
+func isClaudeNonSessionJSON(name string) bool {
+	switch strings.ToLower(name) {
+	case "scheduled-tasks.json", "tasks.json", "manifest.json", "plugin.json",
+		"cowork-gb-cache.json", "remote-session-spaces.json", ".claude.json":
+		return true
+	}
+	return false
+}
 
-		data, err := os.ReadFile(filePath)
-		if err != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("claude desktop read %s: %v", filePath, err))
-			continue
-		}
-		var meta map[string]any
-		if err := json.Unmarshal(data, &meta); err != nil {
-			continue
-		}
+type claudeDesktopMeta struct {
+	SessionID        string          `json:"sessionId"`
+	SessionIDSnake   string          `json:"session_id"`
+	CLISessionID     string          `json:"cliSessionId"`
+	ID               string          `json:"id"`
+	Cwd              string          `json:"cwd"`
+	ProjectPath      string          `json:"projectPath"`
+	WorkingDirectory string          `json:"workingDirectory"`
+	OriginCwd        string          `json:"originCwd"`
+	GitBranch        string          `json:"gitBranch"`
+	GitBranchSnake   string          `json:"git_branch"`
+	Branch           string          `json:"branch"`
+	LastActivityAt   any             `json:"lastActivityAt"`
+	UpdatedAt        any             `json:"updatedAt"`
+	UpdatedAtSnake   any             `json:"updated_at"`
+	Title            string          `json:"title"`
+	Name             string          `json:"name"`
+	Model            string          `json:"model"`
+	IsArchived       bool            `json:"isArchived"`
+	PostTurnSummary  string          `json:"postTurnSummary"`
+	SpawnedFrom      json.RawMessage `json:"spawnedFrom"`
+}
 
-		sessionID := stringFromMap(meta, "cliSessionId", "sessionId", "session_id", "id")
-		if sessionID == "" {
-			sessionID = deriveSessionIDFromFilename(filePath)
-		}
-		sessionURI := "lap://claude-code/" + sessionID
+func syncClaudeDesktopMetadata(ctx context.Context, st *store.Store, appSupport, driver, uriPrefix, subDir, watermarkID string, rep *SyncReport) {
+	// Strictly scan only .json session files (never touch any .key or non-session config files).
+	allFiles := walkFilesWithMtime(filepath.Join(appSupport, subDir), ".json", isClaudeNonSessionJSON)
+	if len(allFiles) == 0 {
+		return
+	}
 
-		fi, _ := os.Stat(filePath)
-		fallbackMs := time.Now().UnixMilli()
-		if fi != nil {
-			fallbackMs = fi.ModTime().UnixMilli()
-		}
-		updatedAt := parseTimestampMs(meta["lastActivityAt"], parseTimestampMs(meta["updatedAt"], parseTimestampMs(meta["updated_at"], fallbackMs)))
+	watermark := int64(0)
+	if src, err := st.GetTranscriptSource(ctx, watermarkID); err == nil && src != nil {
+		watermark = src.MtimeMs
+	}
 
-		caps := map[string]any{}
-		if title := stringFromMap(meta, "title", "name"); title != "" {
-			caps["title"] = title
+	var changed []fileWithMtime
+	maxMtime := watermark
+	for _, f := range allFiles {
+		if f.mtimeMs > maxMtime {
+			maxMtime = f.mtimeMs
 		}
-		if model := stringFromMap(meta, "model"); model != "" {
-			caps["model"] = model
-		}
-		if archived, ok := meta["isArchived"].(bool); ok && archived {
-			caps["archived"] = true
-		}
-		if summary := stringFromMap(meta, "postTurnSummary"); summary != "" {
-			caps["preview"] = truncateSnippet(summary, 512)
-		}
-		capsJSON := "{}"
-		if len(caps) > 0 {
-			if b, err := json.Marshal(caps); err == nil {
-				capsJSON = string(b)
-			}
-		}
-
-		existingSess, _ := st.GetSession(ctx, sessionURI)
-		sess := &store.Session{
-			SessionURI:       sessionURI,
-			Driver:           "claude-code",
-			Ownership:        "observed",
-			Cwd:              stringFromMap(meta, "cwd", "projectPath", "workingDirectory", "originCwd"),
-			GitBranch:        stringFromMap(meta, "gitBranch", "git_branch", "branch"),
-			Status:           "stopped",
-			CapabilitiesJSON: capsJSON,
-			UpdatedAt:        updatedAt,
-		}
-		if upserted, err := upsertSessionPreserving(ctx, st, sess, false); err != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("claude desktop upsert %s: %v", sessionURI, err))
-		} else if upserted && existingSess == nil {
-			rep.SessionsUpserted++
+		if f.mtimeMs > watermark {
+			changed = append(changed, f)
 		}
 	}
+	if len(changed) == 0 {
+		return
+	}
+	rep.SourcesScanned += len(changed)
+
+	workers := goruntime.NumCPU()
+	if workers > 16 {
+		workers = 16
+	}
+	if workers < 2 {
+		workers = 2
+	}
+	jobs := make(chan fileWithMtime, len(changed))
+	for _, f := range changed {
+		jobs <- f
+	}
+	close(jobs)
+
+	var mu sync.Mutex
+	batch := make([]*store.Session, 0, len(changed))
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			local := make([]*store.Session, 0, 64)
+			for f := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				data, err := os.ReadFile(f.path)
+				if err != nil || len(data) == 0 {
+					continue
+				}
+				var meta claudeDesktopMeta
+				if err := json.Unmarshal(data, &meta); err != nil {
+					continue
+				}
+				sessionID := firstNonEmpty(meta.CLISessionID, meta.SessionID, meta.SessionIDSnake, meta.ID)
+				if sessionID == "" {
+					sessionID = deriveSessionIDFromFilename(f.path)
+				}
+				updatedAt := parseTimestampMs(
+					meta.LastActivityAt,
+					parseTimestampMs(meta.UpdatedAt, parseTimestampMs(meta.UpdatedAtSnake, f.mtimeMs)),
+				)
+				caps := map[string]any{
+					"desktopSource": subDir,
+				}
+				if t := firstNonEmpty(meta.Title, meta.Name); t != "" {
+					caps["title"] = t
+				}
+				if m := strings.TrimSpace(meta.Model); m != "" {
+					caps["model"] = m
+				}
+				if meta.IsArchived {
+					caps["archived"] = true
+				}
+				if s := strings.TrimSpace(meta.PostTurnSummary); s != "" {
+					caps["preview"] = truncateSnippet(s, 512)
+				}
+				if len(meta.SpawnedFrom) > 0 && string(meta.SpawnedFrom) != "null" && string(meta.SpawnedFrom) != "\"\"" {
+					caps["isSubagent"] = true
+				}
+				capsJSON := "{}"
+				if b, err := json.Marshal(caps); err == nil {
+					capsJSON = string(b)
+				}
+				local = append(local, &store.Session{
+					SessionURI:       uriPrefix + sessionID,
+					Driver:           driver,
+					Ownership:        "observed",
+					Cwd:              firstNonEmpty(meta.Cwd, meta.ProjectPath, meta.WorkingDirectory, meta.OriginCwd),
+					GitBranch:        firstNonEmpty(meta.GitBranch, meta.GitBranchSnake, meta.Branch),
+					Status:           "stopped",
+					CapabilitiesJSON: capsJSON,
+					UpdatedAt:        updatedAt,
+				})
+			}
+			if len(local) > 0 {
+				mu.Lock()
+				batch = append(batch, local...)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if len(batch) > 0 {
+		if err := st.UpsertSessionsBatch(ctx, batch); err != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s desktop batch upsert: %v", driver, err))
+		} else {
+			rep.SessionsUpserted += len(batch)
+		}
+	}
+	_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+		SourceID:    watermarkID,
+		Driver:      driver,
+		SessionURI:  uriPrefix + "_watermark",
+		SourceKind:  "watermark",
+		Locator:     filepath.Join(appSupport, subDir),
+		CursorToken: strconv.FormatInt(maxMtime, 10),
+		MtimeMs:     maxMtime,
+	})
 }

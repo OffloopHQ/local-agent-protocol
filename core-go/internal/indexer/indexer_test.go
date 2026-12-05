@@ -29,6 +29,7 @@ func setupIsolatedEnv(t *testing.T) (codexHome, claudeHome, claudeAppSupport, ge
 	t.Setenv("LAP_CLAUDE_HOME", claudeHome)
 	t.Setenv("LAP_CLAUDE_APPSUPPORT", claudeAppSupport)
 	t.Setenv("LAP_GEMINI_HOME", geminiHome)
+	t.Setenv("LAP_OPENCODE_DATA_DIR", filepath.Join(root, "opencode"))
 	t.Setenv("LAP_DISABLE_LIVE_CLI_PROBE", "1")
 
 	dbPath := filepath.Join(root, "lap", "state.db")

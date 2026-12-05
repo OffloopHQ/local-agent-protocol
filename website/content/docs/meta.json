@@ -5,6 +5,7 @@
     "architecture",
     "protocol",
     "cli",
+    "integrations",
     "drivers",
     "workflows",
     "engineering-notes"

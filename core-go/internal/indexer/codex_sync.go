@@ -25,7 +25,7 @@ func syncCodex(ctx context.Context, st *store.Store, opts SyncOptions, rep *Sync
 		return
 	}
 
-	syncCodexSQLite(ctx, st, home, effectiveMaxSQLiteThreads(opts), rep)
+	syncCodexSQLite(ctx, st, home, rep)
 	syncCodexJSONL(ctx, st, home, effectiveMaxFiles(opts), rep)
 
 	if opts.IncludeCloud && !LiveCLIProbesDisabled() {
@@ -130,7 +130,7 @@ func loadCodexLoadedThreads(codexHome string) map[string]struct{} {
 	return out
 }
 
-func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, maxThreads int, rep *SyncReport) {
+func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, rep *SyncReport) {
 	dbPath := findNewestCodexStateDB(codexHome)
 	if dbPath == "" {
 		return
@@ -163,6 +163,7 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, max
 		"git_branch",
 		"git_origin_url",
 		"agent_path",
+		"source",
 		"originator",
 		"thread_source",
 		"updated_at_ms",
@@ -184,9 +185,6 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, max
 	} else if colSet["updated_at"] {
 		query += " ORDER BY COALESCE(updated_at, 0) DESC"
 	}
-	if maxThreads > 0 {
-		query += fmt.Sprintf(" LIMIT %d", maxThreads)
-	}
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex sqlite query threads: %v", err))
@@ -195,6 +193,7 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, max
 	defer rows.Close()
 
 	loaded := loadCodexLoadedThreads(codexHome)
+	batch := make([]*store.Session, 0, 256)
 
 	for rows.Next() {
 		if ctx.Err() != nil {
@@ -253,6 +252,23 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, max
 		if v := sqliteAnyToString(rowMap["thread_source"]); v != "" {
 			caps["threadSource"] = v
 		}
+		if src := sqliteAnyToString(rowMap["source"]); src != "" {
+			if strings.HasPrefix(src, "{\"subagent\":") {
+				caps["isSubagent"] = true
+				var srcObj map[string]any
+				if json.Unmarshal([]byte(src), &srcObj) == nil {
+					if subObj, ok := srcObj["subagent"].(map[string]any); ok {
+						if tsObj, ok := subObj["thread_spawn"].(map[string]any); ok {
+							if pid := stringFromMap(tsObj, "parent_thread_id"); pid != "" {
+								caps["parentSessionUri"] = "lap://codex/" + pid
+							}
+						}
+					}
+				}
+			} else {
+				caps["source"] = src
+			}
+		}
 		if v, ok := rowMap["archived"]; ok && v != nil {
 			if sqliteAnyToInt64(v) != 0 {
 				caps["archived"] = true
@@ -265,7 +281,7 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, max
 			}
 		}
 
-		sess := &store.Session{
+		batch = append(batch, &store.Session{
 			SessionURI:       "lap://codex/" + id,
 			Driver:           "codex",
 			Path:             sqliteAnyToString(rowMap["agent_path"]),
@@ -276,11 +292,14 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, max
 			Status:           status,
 			CapabilitiesJSON: capsJSON,
 			UpdatedAt:        updatedAt,
-		}
-		if upserted, err := upsertSessionPreserving(ctx, st, sess, true); err != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex upsert session %s: %v", sess.SessionURI, err))
-		} else if upserted {
-			rep.SessionsUpserted++
+		})
+	}
+
+	if len(batch) > 0 {
+		if err := st.UpsertSessionsBatch(ctx, batch); err != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex sqlite batch upsert: %v", err))
+		} else {
+			rep.SessionsUpserted += len(batch)
 		}
 	}
 }

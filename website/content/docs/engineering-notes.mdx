@@ -13,12 +13,12 @@ Measured on macOS against live `~/.codex/state_5.sqlite` (8,652 threads, opened 
 
 | Operation | Measured Latency | Observed Result |
 | --- | --- | --- |
-| Cold real-host `agents sync --json` | `6.60 s` | 154 sources, 316 sessions, 16,556 events, 0 warnings |
-| Warm incremental `agents sync --json` | `0.90 s` | `eventsIndexed: 0`, 0 warnings (byte-offset idempotency) |
-| Live active `agents ls --no-sync` | `14.6 ms` | 4 live `attached`/`idle` sessions (Claude Code + Codex) |
-| Full `agents ls --all --no-sync` | `17.0 ms` | 316 sessions across Codex, Claude Code/Desktop, Cowork |
-| SQLite FTS5 `agents search` | `17.8 ms` | BM25-ranked cross-harness hits |
-| Progressive `inspect` (`summary` / `outline` / `slice`) | `13.7 – 18.3 ms` | Raw byte-range slicing on real transcripts |
+| Cold uncapped `agents sync --json` | `9.40 s` | 65,479 sources, **22,019 unique sessions**, 16,566 events, 0 warnings |
+| Warm incremental `agents sync --json` | `2.16 s` | Watermarks skip unchanged dirs, `eventsIndexed: 0`, 0 warnings |
+| Live active `agents ls --no-sync` | `41.4 ms` | 4 live `attached`/`idle` sessions (Claude Code + Codex) |
+| Top-level `agents ls --all --no-sync` | `75.4 ms` | **3,514 top-level sessions** (`claude-code: 1,800`, `codex: 1,706`, `opencode: 7`, `claude-cowork: 1`) |
+| Full `agents ls --all --include-subagents` | `50.4 ms` | **22,019 total sessions** (`claude-code: 13,359`, `codex: 8,652`, `opencode: 7`, `claude-cowork: 1`) |
+| Lazy on-demand `inspect` (rank-#500 session) | `127.0 ms` | Lazily indexes historical JSONL on demand via `EnsureSessionIndexed` |
 | Detached `.sock` UDS `spawn --bg` + `steer` | `42.3 ms` / `13.8 ms` | `0600` socket, `accepted_in_turn` + `rejected_turn_ended` |
 | Python SDK (`lap_workflow.py`) | `17.6 ms` | Structured JSON Schema validated output |
 

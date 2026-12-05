@@ -10,25 +10,26 @@ This log tracks Milestone delivery, real-workstation verification results, and c
 | **M1 — Read-Only Indexer & Handoff** | Codex SQLite (`mode=ro`) + JSONL incremental cursor, Claude CLI + Desktop Code Tab + Cowork + live `claude agents`, Gemini CLI chats, FTS5 search, 3-tier `inspect`, `handoff` | `e5ca00d` | Shipped |
 | **M2 — `.sock` Peer UDS & Steering** | Per-session `0600` `.sock` PeerHost, `expectedTurnId` optimistic steering, `maxDepth`/`callStack` `-32005`, OSC 7501, `hook-check`, `adopt`, `codex`/`claude`/`opencode`/`acp`/`mock` runtimes | `e5ca00d` | Shipped |
 | **M3 — Worktrees, Workflows & SDKs** | Git worktree auto-prune/dirty-preserve, JSON Schema + Verification Gate loops, CSV/JSON fan-out, YAML topological DAG, Python & TypeScript SDKs, 16-check conformance | `e5ca00d` | Shipped |
-| **M3.1 — Workstation-Scale Hardening & Live Verification** | Transactional `InsertTranscriptEventsBatch`, default `MaxFilesPerDriver=50` / `MaxSQLiteThreads=250` + `--full`, real `claude agents --json --all` & Desktop JSON alignment, live workstation benchmark & docs | Current | Verified |
+| **M3.1 — Workstation-Scale Hardening & Live Verification** | Transactional `InsertTranscriptEventsBatch` & `UpsertSessionsBatch`, uncapped metadata discovery (Codex + Claude Desktop/Projects/Cowork + OpenCode) with `mtime` watermarks & lazy on-demand `EnsureSessionIndexed`, `playwriter`/`ego-lite` style `skills/agents/SKILL.md`, `agents skill` & `agents setup`, 17-check conformance | Current | Verified |
 
 ---
 
-## Real-Workstation Verification Benchmark (macOS, Isolated `LAP_HOME`)
+## Real-Workstation Verification Benchmark (macOS, Uncapped, Isolated `LAP_HOME`)
 
-Verified against a real developer workstation containing **8,652 Codex threads** (`~/.codex/state_5.sqlite`, 37 MB + 245 session JSONLs), **13,811 Claude Code project JSONLs**, **Claude Desktop Code Tab & Cowork directories**, and **live interactive sessions**, with `LAP_HOME` pointed to a temporary directory so `~/.agents/`, `~/.codex/`, and `~/.claude/` remained untouched:
+Verified against a real developer workstation containing **8,652 Codex threads** (`~/.codex/state_5.sqlite`, 37 MB + 245 session JSONLs), **13,811 Claude Code project JSONLs**, **64,722 Claude Desktop Code Tab `local_*.json` files**, **Claude Cowork**, **OpenCode (`opencode.db` + `storage/session`)**, and **live interactive sessions**, with `LAP_HOME` pointed to a temporary directory so host state remained untouched:
 
 | Check | Measured Result | Notes |
 | --- | --- | --- |
-| Cold real-host `agents sync --json` | **6.60 s** | 154 sources scanned, 316 sessions upserted, **16,556 transcript events indexed**, **0 warnings** |
-| Warm incremental `agents sync --json` | **0.90 s** | **`eventsIndexed: 0`**, **0 warnings** (verified byte-offset cursor idempotency) |
-| Active session listing (`agents ls --no-sync`) | **14.6 ms** | Accurately surfaced **4 live `attached`/`idle` sessions** (3 live Claude Code + 1 live Codex) |
-| Full indexed listing (`agents ls --all --no-sync`) | **17.0 ms** | 316 sessions across `codex`, `claude-code` (CLI + Desktop), and `claude-cowork` |
+| Cold **uncapped** `agents sync --json` | **9.40 s** | **65,479 sources scanned**, **22,019 unique sessions discovered**, **16,566 transcript events indexed**, **0 warnings** |
+| Warm incremental `agents sync --json` | **2.16 s** | Watermarks skip unchanged Desktop/Project files (`sources=111`), **`eventsIndexed: 0`**, **0 warnings** |
+| Active sessions (`agents ls --no-sync`) | **41.4 ms** | **4 live `attached`/`idle` sessions** (`claude-code: 3`, `codex: 1`) |
+| Top-level history (`agents ls --all --no-sync`) | **75.4 ms** | **3,514 top-level sessions** (`claude-code: 1,800`, `codex: 1,706`, `opencode: 7`, `claude-cowork: 1`) — subagents filtered out by default |
+| Full history (`agents ls --all --include-subagents`) | **50.4 ms** | **22,019 total sessions** (`claude-code: 13,359`, `codex: 8,652`, `opencode: 7`, `claude-cowork: 1`) |
+| Lazy on-demand `inspect` (older rank-#500 session) | **127.0 ms** | `EnsureSessionIndexed` indexes the target session's JSONL on the fly |
 | FTS5 transcript search (`agents search`) | **17.8 ms** | Ranked BM25 hits across real indexed sessions |
-| Progressive `inspect` (`summary` / `outline` / `slice`) | **13.7 – 18.3 ms** | Byte-range raw slicing verified on both real Codex and real Claude sessions |
-| Cross-harness `handoff` (`--budget 2000`) | **154 – 282 ms** | Includes live `git diff --stat` and `touchedFiles` synthesis |
 | Detached `.sock` Peer UDS steering | **42.3 ms spawn / 13.8 ms steer** | Verified `0600` socket permissions, `accepted_in_turn` mid-turn, `rejected_turn_ended` post-turn, clean `.sock` removal on `stop` |
 | Python Workflow SDK (`sdk/python/lap_workflow.py`) | **17.6 ms** | Verified `await agent(..., schema=...)` returning validated structured dict |
+| Onboarding dry-run (`agents setup --dry-run --all`) | **17.6 ms** | Plans `state-db`, `agents-skill`, `claude-skill`, `claude-mcp`, `codex-mcp` |
 
 ---
 

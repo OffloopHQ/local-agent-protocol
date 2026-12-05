@@ -132,6 +132,7 @@ func ServeStdio(ctx context.Context, version string) error {
 		Name:        "session_read",
 		Description: "Inspect a session transcript at summary, outline, or byte-range slice granularity.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in readInput) (*mcp.CallToolResult, map[string]any, error) {
+		_ = indexer.EnsureSessionIndexed(ctx, st, in.SessionURI)
 		out, err := st.InspectTranscript(ctx, in.SessionURI, in.View, in.TurnStart, in.TurnEnd, in.MaxChars)
 		if err != nil {
 			return nil, nil, err

@@ -63,7 +63,8 @@ def main() -> int:
         claude_home = tmp_path / "claude_home"
         claude_appsupport = tmp_path / "claude_appsupport"
         gemini_home = tmp_path / "gemini_home"
-        for d in (codex_home, claude_home, claude_appsupport, gemini_home):
+        opencode_home = tmp_path / "opencode_home"
+        for d in (codex_home, claude_home, claude_appsupport, gemini_home, opencode_home):
             d.mkdir(parents=True, exist_ok=True)
 
         env = os.environ.copy()
@@ -73,6 +74,7 @@ def main() -> int:
         env["LAP_CLAUDE_HOME"] = str(claude_home)
         env["LAP_CLAUDE_APPSUPPORT"] = str(claude_appsupport)
         env["LAP_GEMINI_HOME"] = str(gemini_home)
+        env["LAP_OPENCODE_DATA_DIR"] = str(opencode_home)
         env["LAP_DISABLE_LIVE_CLI_PROBE"] = "1"
 
         # 1. --version
@@ -117,7 +119,7 @@ def main() -> int:
         assert (lap_home / "state.db").exists()
         entries = {e.name for e in lap_home.iterdir() if not e.name.startswith("state.db-")}
         assert entries == {"state.db"}, f"lazy creation violated: {entries}"
-        assert skill_path.exists() and "agents __internal skill" in skill_path.read_text()
+        assert skill_path.exists() and "agents skill" in skill_path.read_text()
 
         # 8. ls --json on fresh empty isolated environment
         p = run_cmd(binary, ["ls", "--json"], env)
@@ -276,7 +278,18 @@ def main() -> int:
         wf_out = json.loads(p.stdout)
         assert wf_out.get("ok") is True or wf_out.get("count") == 2 or "a.go" in p.stdout
 
-    print("LAP v0.1 conformance: ALL 16 CHECKS PASSED")
+        # 17. Agent Onboarding: top-level `agents skill` + `agents setup --dry-run --all --json`
+        p = run_cmd(binary, ["skill"], env)
+        assert_ok(p, "check 17a: agents skill full guide")
+        assert "Local Agent Protocol" in p.stdout and "agents ls" in p.stdout
+
+        p = run_cmd(binary, ["setup", "--dry-run", "--all", "--json"], env)
+        assert_ok(p, "check 17b: agents setup --dry-run --all")
+        setup_out = json.loads(p.stdout)
+        targets = {a["target"] for a in setup_out["actions"]}
+        assert setup_out["dryRun"] is True and {"state-db", "agents-skill", "claude-mcp", "codex-mcp"}.issubset(targets)
+
+    print("LAP v0.1 conformance: ALL 17 CHECKS PASSED")
     return 0
 
 

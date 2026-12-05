@@ -1,0 +1,76 @@
+---
+title: Coding Agent Integrations (CLI, Skills & MCP)
+description: Plug LAP directly into Claude Code, Codex (CLI & Desktop), OpenCode, Gemini CLI, and Antigravity using Skills, CLI, MCP, or Python/TS SDKs.
+---
+
+# Coding Agent Integrations
+
+Inspired by **Playwriter** (`playwriter skill` progressive self-bootstrapping) and **Ego Lite** (`npx skills add` + single-pass code execution), LAP exposes three complementary integration layers so you can choose the best token/ergonomics tradeoff for each harness:
+
+| Mode | Best For | Why |
+| --- | --- | --- |
+| **CLI + Skill** (`agents` + `SKILL.md`) | Claude Code, Codex CLI, OpenCode, Gemini CLI, Antigravity | Near-zero startup prompt bloat: the 20-line stub triggers `agents skill` on demand once per session. |
+| **MCP Server** (`agents mcp`) | Claude Desktop, Codex Desktop, GUI IDEs | 9 compact typed tools over stdio via `modelcontextprotocol/go-sdk` with zero external daemon. |
+| **Code-Driven SDK** (`sdk/python`, `sdk/typescript`) | Multi-step fan-out, verification gates, DAG pipelines | Single-pass execution instead of 10–20 sequential tool roundtrips. |
+
+## 1. Install the `agents` Binary
+
+```bash
+# From the local-agent-protocol repo (installs to ~/.local/bin/agents)
+make install
+```
+
+## 2. One-Command Setup (`agents setup`)
+
+Preview everything first without touching any config:
+
+```bash
+agents setup --dry-run --all --json
+```
+
+Apply Skill + Claude Code MCP + Codex MCP in one command:
+
+```bash
+agents setup --all
+```
+
+Or install only the cross-agent Skill stub via the open Skills CLI (`ego-lite` style):
+
+```bash
+npx skills add OffloopHQ/local-agent-protocol
+```
+
+Or via the binary itself (`rex` / `playwriter` style):
+
+```bash
+agents skill install --claude
+```
+
+## 3. Manual MCP Registration (Optional)
+
+```bash
+# Claude Code (user scope)
+claude mcp add -s user lap -- ~/.local/bin/agents mcp
+
+# OpenAI Codex (CLI & Desktop shared config)
+codex mcp add lap -- ~/.local/bin/agents mcp
+```
+
+## 4. Claude Code Hook Bridge (Mailbox Delivery During Turns)
+
+To inject asynchronous LAP mailbox messages (`agents send`) into a running Claude Code turn automatically, add to `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "command": "agents hook-check --event PreToolUse" }
+        ]
+      }
+    ]
+  }
+}
+```

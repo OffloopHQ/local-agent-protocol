@@ -20,17 +20,18 @@ import (
 )
 
 const (
-	maxSnippetBytes         = 4096
-	defaultMaxFilesPerDriver = 50
-	defaultMaxSQLiteThreads = 250
+	maxSnippetBytes          = 4096
+	defaultMaxFilesPerDriver = 100
 )
 
 // SyncOptions controls cross-harness session discovery and transcript indexing.
+// Session metadata discovery is always uncapped; MaxFilesPerDriver only caps
+// eager full-text JSONL body indexing per sync pass (any older session is lazily
+// indexed on demand by EnsureSessionIndexed when inspected or handed off).
 type SyncOptions struct {
 	IncludeCloud      bool
 	FullScan          bool
 	MaxFilesPerDriver int
-	MaxSQLiteThreads  int
 }
 
 func effectiveMaxFiles(opts SyncOptions) int {
@@ -41,16 +42,6 @@ func effectiveMaxFiles(opts SyncOptions) int {
 		return opts.MaxFilesPerDriver
 	}
 	return defaultMaxFilesPerDriver
-}
-
-func effectiveMaxSQLiteThreads(opts SyncOptions) int {
-	if opts.FullScan {
-		return 0
-	}
-	if opts.MaxSQLiteThreads > 0 {
-		return opts.MaxSQLiteThreads
-	}
-	return defaultMaxSQLiteThreads
 }
 
 // SyncReport summarizes the outcome of a SyncAll pass.
@@ -79,7 +70,56 @@ func SyncAll(ctx context.Context, st *store.Store, opts SyncOptions) (*SyncRepor
 	}
 
 	syncGemini(ctx, st, opts, rep)
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
+
+	syncOpenCode(ctx, st, opts, rep)
 	return rep, ctx.Err()
+}
+
+// EnsureSessionIndexed lazily indexes a single session's transcript file on demand
+// when its metadata was discovered but its JSONL body has not been indexed yet.
+func EnsureSessionIndexed(ctx context.Context, st *store.Store, sessionURI string) error {
+	sess, err := st.GetSession(ctx, sessionURI)
+	if err != nil || sess == nil {
+		return nil
+	}
+	evs, err := st.ListTranscriptEvents(ctx, sess.SessionURI)
+	if err == nil && len(evs) > 0 {
+		return nil
+	}
+
+	var caps map[string]any
+	if sess.CapabilitiesJSON != "" {
+		_ = json.Unmarshal([]byte(sess.CapabilitiesJSON), &caps)
+	}
+	rep := &SyncReport{}
+
+	switch sess.Driver {
+	case "codex":
+		if p := stringFromMap(caps, "rolloutPath"); p != "" {
+			if _, statErr := os.Stat(p); statErr == nil {
+				syncCodexJSONLFile(ctx, st, p, rep)
+			}
+		}
+	case "claude-code", "claude-cowork":
+		uriPrefix := "lap://" + sess.Driver + "/"
+		if p := stringFromMap(caps, "transcriptPath"); p != "" {
+			if _, statErr := os.Stat(p); statErr == nil {
+				syncClaudeJSONLFile(ctx, st, p, sess.Driver, uriPrefix, rep)
+				return nil
+			}
+		}
+		// Fallback: locate ~/.claude/projects/*/<sessionID>.jsonl by session ID.
+		if home := ClaudeHome(); home != "" && strings.HasPrefix(sess.SessionURI, uriPrefix) {
+			sid := strings.TrimPrefix(sess.SessionURI, uriPrefix)
+			if matches, _ := filepath.Glob(filepath.Join(home, "projects", "*", sid+".jsonl")); len(matches) > 0 {
+				syncClaudeJSONLFile(ctx, st, matches[0], sess.Driver, uriPrefix, rep)
+			}
+		}
+	}
+	return nil
 }
 
 func userHome() string {
@@ -123,6 +163,14 @@ func GeminiHome() string {
 		return v
 	}
 	return filepath.Join(userHome(), ".gemini")
+}
+
+// OpenCodeDataDir returns the OpenCode data directory ($LAP_OPENCODE_DATA_DIR else ~/.local/share/opencode).
+func OpenCodeDataDir() string {
+	if v := strings.TrimSpace(os.Getenv("LAP_OPENCODE_DATA_DIR")); v != "" {
+		return v
+	}
+	return filepath.Join(userHome(), ".local", "share", "opencode")
 }
 
 // LiveCLIProbesDisabled returns true when live CLI subprocess probes should be skipped.

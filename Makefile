@@ -19,8 +19,12 @@ docs-dev:
 docs-build:
 	pnpm --dir website build
 
-install:
-	go install -ldflags "-X main.version=$(VERSION)" ./core-go/cmd/agents
+PREFIX ?= $(HOME)/.local/bin
+
+install: build
+	@mkdir -p $(PREFIX)
+	cp $(BINARY) $(PREFIX)/agents
+	@echo "Installed agents to $(PREFIX)/agents"
 
 check: test conformance
 	python3 -m json.tool spec/v0.1/schema.json > /dev/null

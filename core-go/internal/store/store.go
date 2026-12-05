@@ -171,33 +171,198 @@ func (s *Store) UpsertSession(ctx context.Context, sess *Session) error {
 	return err
 }
 
-// ListSessions returns sessions after performing Tier 1 lazy PID/socket liveness verification.
-func (s *Store) ListSessions(ctx context.Context, includeArchived bool) ([]Session, error) {
-	var all []Session
-	q := s.db.NewSelect().Model(&all).Order("updated_at DESC")
-	if err := q.Scan(ctx); err != nil {
-		return nil, err
+// UpsertSessionsBatch upserts many observed/attached sessions in a single SQLite transaction.
+// It preserves existing hosted/attached ownership, status, pid, and socket_path when the incoming row is observed.
+func (s *Store) UpsertSessionsBatch(ctx context.Context, sessions []*Session) error {
+	if len(sessions) == 0 {
+		return nil
+	}
+	now := time.Now().UnixMilli()
+	// Deduplicate by session_uri within the batch, keeping the most recent / richest entry.
+	dedup := make(map[string]*Session, len(sessions))
+	order := make([]string, 0, len(sessions))
+	for _, sess := range sessions {
+		if sess == nil || sess.SessionURI == "" {
+			continue
+		}
+		if sess.UpdatedAt == 0 {
+			sess.UpdatedAt = now
+		}
+		if sess.CapabilitiesJSON == "" {
+			sess.CapabilitiesJSON = "{}"
+		}
+		if sess.Ownership == "" {
+			sess.Ownership = "observed"
+		}
+		if sess.Status == "" {
+			sess.Status = "stopped"
+		}
+		if prev, ok := dedup[sess.SessionURI]; ok {
+			if sess.UpdatedAt >= prev.UpdatedAt || (prev.Ownership == "observed" && sess.Ownership != "observed") {
+				if sess.Cwd == "" {
+					sess.Cwd = prev.Cwd
+				}
+				if sess.GitBranch == "" {
+					sess.GitBranch = prev.GitBranch
+				}
+				if sess.GitRepo == "" {
+					sess.GitRepo = prev.GitRepo
+				}
+				if sess.Path == "" {
+					sess.Path = prev.Path
+				}
+				if sess.CapabilitiesJSON == "{}" && prev.CapabilitiesJSON != "{}" {
+					sess.CapabilitiesJSON = prev.CapabilitiesJSON
+				}
+				dedup[sess.SessionURI] = sess
+			}
+			continue
+		}
+		dedup[sess.SessionURI] = sess
+		order = append(order, sess.SessionURI)
+	}
+	if len(order) == 0 {
+		return nil
 	}
 
-	var out []Session
-	for i := range all {
-		sess := &all[i]
-		if isActiveStatus(sess.Status) && !isPeerAlive(sess) {
-			sess.Status = "crashed"
-			sess.UpdatedAt = time.Now().UnixMilli()
+	const chunkSize = 80 // 80 * 12 = 960 bind vars (< 999 SQLite limit)
+	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		for i := 0; i < len(order); i += chunkSize {
+			end := i + chunkSize
+			if end > len(order) {
+				end = len(order)
+			}
+			chunk := order[i:end]
+			var b strings.Builder
+			b.WriteString(`INSERT INTO sessions (session_uri, driver, path, ownership, cwd, git_repo, git_branch, pid, socket_path, capabilities_json, status, updated_at) VALUES `)
+			args := make([]any, 0, len(chunk)*12)
+			for idx, uri := range chunk {
+				sess := dedup[uri]
+				if idx > 0 {
+					b.WriteString(",")
+				}
+				b.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?)")
+				args = append(args,
+					sess.SessionURI,
+					sess.Driver,
+					sess.Path,
+					sess.Ownership,
+					sess.Cwd,
+					sess.GitRepo,
+					sess.GitBranch,
+					sess.PID,
+					sess.SocketPath,
+					sess.CapabilitiesJSON,
+					sess.Status,
+					sess.UpdatedAt,
+				)
+			}
+			b.WriteString(` ON CONFLICT(session_uri) DO UPDATE SET
+				driver = CASE WHEN excluded.driver != '' THEN excluded.driver ELSE sessions.driver END,
+				path = CASE WHEN excluded.path != '' THEN excluded.path ELSE sessions.path END,
+				ownership = CASE WHEN sessions.ownership IN ('hosted','attached') AND excluded.ownership = 'observed' THEN sessions.ownership ELSE excluded.ownership END,
+				cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE sessions.cwd END,
+				git_repo = CASE WHEN excluded.git_repo != '' THEN excluded.git_repo ELSE sessions.git_repo END,
+				git_branch = CASE WHEN excluded.git_branch != '' THEN excluded.git_branch ELSE sessions.git_branch END,
+				pid = CASE WHEN sessions.ownership IN ('hosted','attached') AND excluded.ownership = 'observed' THEN sessions.pid WHEN excluded.pid > 0 THEN excluded.pid ELSE sessions.pid END,
+				socket_path = CASE WHEN sessions.ownership IN ('hosted','attached') AND excluded.ownership = 'observed' THEN sessions.socket_path WHEN excluded.socket_path != '' THEN excluded.socket_path ELSE sessions.socket_path END,
+				capabilities_json = CASE WHEN sessions.ownership IN ('hosted','attached') AND excluded.ownership = 'observed' AND sessions.capabilities_json != '{}' THEN sessions.capabilities_json WHEN excluded.capabilities_json != '{}' THEN excluded.capabilities_json ELSE sessions.capabilities_json END,
+				status = CASE WHEN sessions.ownership IN ('hosted','attached') AND excluded.ownership = 'observed' THEN sessions.status ELSE excluded.status END,
+				updated_at = MAX(sessions.updated_at, excluded.updated_at)`)
+			if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// SessionFilter controls session listing pagination and filtering.
+type SessionFilter struct {
+	IncludeAll       bool
+	IncludeSubagents bool
+	Driver           string
+	CwdSubstring     string
+	Limit            int
+}
+
+// ListSessionsFiltered returns matching sessions plus total count and per-driver counts.
+// Tier 1 lazy PID/socket liveness verification is only executed on active rows.
+func (s *Store) ListSessionsFiltered(ctx context.Context, f SessionFilter) ([]Session, int, map[string]int, error) {
+	// 1. Lazy liveness verification strictly on active sessions.
+	var active []Session
+	if err := s.db.NewSelect().Model(&active).
+		Where("status IN ('starting', 'idle', 'running', 'blocked')").
+		Scan(ctx); err != nil {
+		return nil, 0, nil, err
+	}
+	for i := range active {
+		sess := &active[i]
+		if !isPeerAlive(sess) {
+			now := time.Now().UnixMilli()
 			if sess.SocketPath != "" {
 				_ = os.Remove(sess.SocketPath)
 			}
-			_ = s.markSessionCrashed(ctx, sess.SessionURI, sess.UpdatedAt)
+			_ = s.markSessionCrashed(ctx, sess.SessionURI, now)
 		}
-		if includeArchived || isActiveStatus(sess.Status) {
-			out = append(out, *sess)
+	}
+
+	// 2. Build filtered query.
+	applyWhere := func(q *bun.SelectQuery) *bun.SelectQuery {
+		if !f.IncludeAll {
+			q = q.Where("status IN ('starting', 'idle', 'running', 'blocked')")
+		} else if !f.IncludeSubagents {
+			q = q.Where("(status IN ('starting', 'idle', 'running', 'blocked') OR capabilities_json NOT LIKE '%\"isSubagent\":true%')")
 		}
+		if d := strings.TrimSpace(f.Driver); d != "" {
+			q = q.Where("driver = ?", d)
+		}
+		if c := strings.TrimSpace(f.CwdSubstring); c != "" {
+			q = q.Where("cwd LIKE ?", "%"+c+"%")
+		}
+		return q
+	}
+
+	// 3. Per-driver counts and total count.
+	type driverCount struct {
+		Driver string `bun:"driver"`
+		Cnt    int    `bun:"cnt"`
+	}
+	var dcRows []driverCount
+	cq := applyWhere(s.db.NewSelect().Model((*Session)(nil)).Column("driver").ColumnExpr("COUNT(*) AS cnt").Group("driver"))
+	if err := cq.Scan(ctx, &dcRows); err != nil {
+		return nil, 0, nil, err
+	}
+	byDriver := make(map[string]int, len(dcRows))
+	total := 0
+	for _, r := range dcRows {
+		byDriver[r.Driver] = r.Cnt
+		total += r.Cnt
+	}
+
+	// 4. Fetch ordered page.
+	var out []Session
+	q := applyWhere(s.db.NewSelect().Model(&out)).Order("updated_at DESC")
+	if f.Limit > 0 {
+		q = q.Limit(int64(f.Limit))
+	}
+	if err := q.Scan(ctx); err != nil {
+		return nil, 0, nil, err
 	}
 	if out == nil {
 		out = []Session{}
 	}
-	return out, nil
+	return out, total, byDriver, nil
+}
+
+// ListSessions returns sessions after performing Tier 1 lazy PID/socket liveness verification.
+func (s *Store) ListSessions(ctx context.Context, includeArchived bool) ([]Session, error) {
+	out, _, _, err := s.ListSessionsFiltered(ctx, SessionFilter{
+		IncludeAll:       includeArchived,
+		IncludeSubagents: true,
+		Limit:            0,
+	})
+	return out, err
 }
 
 func (s *Store) markSessionCrashed(ctx context.Context, uri string, now int64) error {
