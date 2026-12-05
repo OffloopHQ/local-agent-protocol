@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -26,7 +27,13 @@ func (c ClaudeBackend) bin() string {
 }
 
 func (c ClaudeBackend) RunTurn(ctx context.Context, session *store.Session, prompt string, outputSchema map[string]any, _ <-chan string) (*TurnResult, error) {
-	args := []string{"-p", "--output-format", "json", "--permission-mode", "dontAsk"}
+	args := []string{
+		"-p",
+		"--output-format", "json",
+		"--permission-mode", "dontAsk",
+		"--exclude-dynamic-system-prompt-sections",
+		"--prompt-suggestions=false",
+	}
 	if outputSchema != nil {
 		b, err := json.Marshal(outputSchema)
 		if err != nil {
@@ -35,14 +42,18 @@ func (c ClaudeBackend) RunTurn(ctx context.Context, session *store.Session, prom
 		args = append(args, "--json-schema", string(b))
 	}
 	if session != nil {
-		_, id := ParseSessionURI(session.SessionURI)
-		if id != "" && session.Ownership == "attached" {
-			args = append(args, "--resume", id)
+		resumeID := claudeNativeSessionID(session)
+		if resumeID == "" && session.Ownership == "attached" {
+			_, resumeID = ParseSessionURI(session.SessionURI)
+		}
+		if resumeID != "" {
+			args = append(args, "--resume", resumeID)
 		}
 	}
 	args = append(args, prompt)
 
 	cmd := exec.CommandContext(ctx, c.bin(), args...)
+	cmd.Env = filteredClaudeEnv()
 	if session != nil && strings.TrimSpace(session.Cwd) != "" {
 		cmd.Dir = session.Cwd
 	}
@@ -60,11 +71,15 @@ func (c ClaudeBackend) RunTurn(ctx context.Context, session *store.Session, prom
 	}
 
 	var payload struct {
+		SessionID        string `json:"session_id"`
 		Result           string `json:"result"`
 		StructuredOutput any    `json:"structured_output"`
 		IsError          bool   `json:"is_error"`
 	}
 	if err := json.Unmarshal([]byte(raw), &payload); err == nil {
+		if payload.SessionID != "" && session != nil {
+			storeClaudeNativeSessionID(session, payload.SessionID)
+		}
 		if payload.Result != "" {
 			res.Output = payload.Result
 		}
@@ -86,6 +101,48 @@ func (c ClaudeBackend) RunTurn(ctx context.Context, session *store.Session, prom
 		}
 	}
 	return res, nil
+}
+
+// filteredClaudeEnv strips stray ANTHROPIC_API_KEY from the subprocess environment
+// by default so Claude Pro/Max subscription users are not accidentally billed via
+// pay-as-you-go API Console unless LAP_ALLOW_ANTHROPIC_API_KEY=1 is explicitly set.
+func filteredClaudeEnv() []string {
+	env := os.Environ()
+	if os.Getenv("LAP_ALLOW_ANTHROPIC_API_KEY") == "1" {
+		return env
+	}
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "ANTHROPIC_API_KEY=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func claudeNativeSessionID(session *store.Session) string {
+	if session == nil || strings.TrimSpace(session.CapabilitiesJSON) == "" {
+		return ""
+	}
+	var caps struct {
+		NativeSessionID string `json:"nativeSessionId"`
+	}
+	if json.Unmarshal([]byte(session.CapabilitiesJSON), &caps) == nil {
+		return strings.TrimSpace(caps.NativeSessionID)
+	}
+	return ""
+}
+
+func storeClaudeNativeSessionID(session *store.Session, id string) {
+	caps := map[string]any{}
+	if session.CapabilitiesJSON != "" {
+		_ = json.Unmarshal([]byte(session.CapabilitiesJSON), &caps)
+	}
+	caps["nativeSessionId"] = id
+	if b, err := json.Marshal(caps); err == nil {
+		session.CapabilitiesJSON = string(b)
+	}
 }
 
 // ClaudeAdopt adopts an existing Claude Code or Desktop Code session.

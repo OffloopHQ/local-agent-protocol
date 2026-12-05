@@ -14,6 +14,8 @@ coverage.txt
 website/node_modules/
 website/.next/
 website/.source/
+website/.vercel/
+.vercel/
 website/out/
 website/.turbo/
 website/*.tsbuildinfo
