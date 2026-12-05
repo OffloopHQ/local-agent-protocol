@@ -17,6 +17,7 @@ website/.source/
 website/.vercel/
 .vercel/
 website/out/
+website/.screenshots/
 website/.turbo/
 website/*.tsbuildinfo
 

@@ -1,18 +1,26 @@
 import './globals.css';
 import { RootProvider } from 'fumadocs-ui/provider';
-import { Geist, Geist_Mono } from 'next/font/google';
+import { Instrument_Serif, Inter, JetBrains_Mono } from 'next/font/google';
 import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
 
-const geistSans = Geist({
+const inter = Inter({
   subsets: ['latin'],
-  variable: '--font-geist-sans',
+  variable: '--font-inter',
   display: 'swap',
 });
 
-const geistMono = Geist_Mono({
+const jetbrainsMono = JetBrains_Mono({
   subsets: ['latin'],
-  variable: '--font-geist-mono',
+  variable: '--font-jetbrains-mono',
+  display: 'swap',
+});
+
+// Stand-in for Offloop's licensed Denton Condensed: the next face in its display stack.
+const instrumentSerif = Instrument_Serif({
+  subsets: ['latin'],
+  weight: '400',
+  variable: '--font-instrument-serif',
   display: 'swap',
 });
 
@@ -22,17 +30,17 @@ export const metadata: Metadata = {
     template: '%s · Local Agent Protocol',
   },
   description:
-    'Open protocol, layered harness drivers, and pure-Go `agents` CLI for local peer messaging, mid-turn .sock steering, worktree subagents, and cross-harness session search.',
+    'One local CLI and open protocol to search sessions, hand off context, run isolated parallel Git worktrees, and orchestrate workflows across Claude Code, Codex, Google Antigravity, OpenCode, and Gemini CLI.',
 };
 
 export default function Layout({ children }: { children: ReactNode }) {
   return (
     <html
       lang="en"
-      className={`${geistSans.variable} ${geistMono.variable}`}
+      className={`${inter.variable} ${jetbrainsMono.variable} ${instrumentSerif.variable}`}
       suppressHydrationWarning
     >
-      <body className="flex min-h-screen flex-col bg-[#fcfcfb] font-sans text-[#0e121b] antialiased selection:bg-[#26be6d]/20 selection:text-[#0e121b] dark:bg-[#0d0f0e] dark:text-[#f8fafc] dark:selection:bg-[#26be6d]/30 dark:selection:text-white">
+      <body className="flex min-h-screen flex-col font-sans antialiased">
         <RootProvider>{children}</RootProvider>
       </body>
     </html>

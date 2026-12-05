@@ -1,6 +1,10 @@
 'use client';
 
+import { motion } from 'motion/react';
 import { useState } from 'react';
+import { WindowShell } from '@/offloop/browser-shell';
+import { Button } from '@/offloop/button';
+import { uiMotionSpring } from '@/offloop/motion';
 
 type InstallTab = 'install' | 'skill' | 'setup';
 
@@ -22,7 +26,7 @@ const installOptions: Record<
   setup: {
     label: 'Connect Agents',
     command: 'agents setup --all',
-    hint: 'Installs the `agents` skill and tool bridge into Claude Code and Codex',
+    hint: 'Installs the agents skill and local tool bridge into Claude Code, Codex, and Antigravity',
   },
 };
 
@@ -43,64 +47,62 @@ export function InstallCommandBar() {
   }
 
   return (
-    <div className="mx-auto mt-8 w-full max-w-[880px]">
-      <div className="mb-2.5 flex items-center justify-center gap-1">
-        <div className="inline-flex rounded-full bg-[#eceee9] p-1 dark:bg-[#1c201d]">
-          {(Object.keys(installOptions) as InstallTab[]).map((key) => {
-            const isSelected = tab === key;
-            return (
-              <button
-                key={key}
-                type="button"
-                aria-pressed={isSelected}
-                onClick={() => {
-                  setTab(key);
-                  setCopied(false);
-                }}
-                className={`cursor-pointer rounded-full px-3.5 py-1 text-[12.5px] font-medium transition-all ${
-                  isSelected
-                    ? 'bg-white text-[#0e121b] shadow-raised dark:bg-[#0e121b] dark:text-[#f8fafc]'
-                    : 'text-[#525866] hover:text-[#0e121b] dark:text-[#99a0ae] dark:hover:text-white'
-                }`}
-              >
-                {installOptions[key].label}
-              </button>
-            );
-          })}
+    <div className="w-full rounded-24 bg-text-strong-950/[0.035] p-2 text-left">
+      <div className="flex items-center justify-between gap-x-4 px-1 pb-2 pt-0.5">
+        <div
+          className="no-scrollbar flex min-w-0 items-center gap-1 overflow-x-auto"
+          role="group"
+          aria-label="Install method"
+        >
+          {(Object.keys(installOptions) as InstallTab[]).map((key) => (
+            <Button
+              key={key}
+              variant="ghost"
+              size="xs"
+              className="shrink-0"
+              aria-pressed={tab === key}
+              selected={tab === key}
+              onClick={() => {
+                setTab(key);
+                setCopied(false);
+              }}
+            >
+              {installOptions[key].label}
+            </Button>
+          ))}
         </div>
+        <p className="px-2 text-paragraph-13 text-text-soft-500 max-md:hidden">{active.hint}</p>
       </div>
 
-      <div className="flex items-center justify-between gap-3 rounded-full bg-[#0e121b] py-2.5 pl-5 pr-2.5 text-left text-white shadow-terminal">
-        <div className="flex min-w-0 items-center gap-2.5 overflow-x-auto">
-          <span className="select-none font-mono text-[12.5px] text-[#26be6d]">$</span>
-          <code className="whitespace-nowrap font-mono text-[12px] text-[#e6edf3] sm:text-[12.5px]">
+      <div className="flex items-center gap-3 rounded-16 bg-bg-white-0 py-2 pl-4 pr-2 shadow-regular-xs">
+        <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-3 overflow-x-auto">
+          <span className="select-none font-mono text-[12.5px] text-text-soft-400">$</span>
+          <code className="whitespace-nowrap font-mono text-[12px] text-text-strong-950 sm:text-[12.5px]">
             {active.command}
           </code>
         </div>
-        <button
-          type="button"
+        <Button
+          variant="primary"
+          size="xs"
+          shape="pill"
+          className="w-[72px] shrink-0"
           onClick={handleCopy}
-          className="shrink-0 cursor-pointer rounded-full bg-white/10 px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-white/18"
+          aria-live="polite"
         >
-          {copied ? (
-            <span className="text-[#26be6d]">Copied ✓</span>
-          ) : (
-            'Copy'
-          )}
-        </button>
+          {copied ? 'Copied' : 'Copy'}
+        </Button>
       </div>
-      <p className="mt-2.5 text-center text-[12.5px] text-[#656b78] dark:text-[#99a0ae]">
-        {active.hint}
-      </p>
+      <p className="px-3 pb-1 pt-2.5 text-paragraph-13 text-text-soft-500 md:hidden">{active.hint}</p>
     </div>
   );
 }
 
 type StageTab = 'mesh' | 'steer' | 'worktree' | 'handoff';
 
-const stageTabs: {
+export const stageTabs: {
   id: StageTab;
   label: string;
+  summary: string;
   transport: string;
   latency: string;
   command: string;
@@ -109,16 +111,18 @@ const stageTabs: {
 }[] = [
   {
     id: 'mesh',
-    label: 'Session Mesh',
+    label: 'Discover',
+    summary:
+      'Every Claude Code, Codex, Antigravity, OpenCode and Gemini session on the machine, in one read-only index.',
     transport: 'state.db · SQLite WAL + FTS5',
     latency: '41.4 ms',
     command: 'agents ls --all --limit 4',
     lines: [
       { tone: 'muted', text: 'SESSION URI                         OWNERSHIP   STATUS    CWD' },
-      { tone: 'ok', text: 'lap://claude-code/7f91c2a8          attached    idle      ~/FrontendProjects/polyx' },
-      { tone: 'ok', text: 'lap://codex/01a24571-7170-7162      attached    idle      ~/FunProjects/local-agent-protocol' },
-      { tone: 'plain', text: 'lap://opencode/ses_019c8e12         observed    stopped   ~/FunProjects/cymule' },
-      { tone: 'plain', text: 'lap://claude-cowork/local_8c92aa    observed    stopped   ~/Documents/specs' },
+      { tone: 'ok', text: 'lap://claude-code/7f91c2a8          attached    idle      ~/code/web' },
+      { tone: 'ok', text: 'lap://codex/01a24571-7170-7162      attached    idle      ~/code/api' },
+      { tone: 'plain', text: 'lap://opencode/ses_019c8e12         observed    stopped   ~/code/infra' },
+      { tone: 'plain', text: 'lap://claude-cowork/local_8c92aa    observed    stopped   ~/code/docs' },
       { tone: 'muted', text: 'Showing 4 of 3,514 top-level sessions (22,019 with --include-subagents)' },
     ],
     metrics: [
@@ -129,7 +133,9 @@ const stageTabs: {
   },
   {
     id: 'steer',
-    label: 'Mid-Turn Steer',
+    label: 'Steer',
+    summary:
+      'Nudge a live session over its private socket. A turn ID guard rejects messages that arrive too late.',
     transport: '0600 .sock · Peer UDS JSON-RPC',
     latency: '13.8 ms',
     command: 'agents steer lap://codex/sess-db05 "Keep backward-compatible API" --turn turn-2d27 --json',
@@ -151,7 +157,9 @@ const stageTabs: {
   },
   {
     id: 'worktree',
-    label: 'Worktree + Gate',
+    label: 'Spawn',
+    summary:
+      'Run a subagent on its own lap/* branch and verify the result with a test gate before you look at it.',
     transport: 'lap/* worktree · deterministic gate',
     latency: 'go test PASS',
     command: 'agents spawn --driver codex --worktree --gate "go test ./..." --prompt "Fix Add() in calc.go" --json',
@@ -173,7 +181,9 @@ const stageTabs: {
   },
   {
     id: 'handoff',
-    label: 'Cross-Harness Handoff',
+    label: 'Hand off',
+    summary:
+      'Move a task to another tool with its branch, touched files, diff stats and a token-budgeted summary.',
     transport: 'FTS5 BM25 + raw_ref byte slices',
     latency: '154 ms',
     command: 'agents handoff lap://claude-code/7f91c2a8 --to codex --budget 2000 --json',
@@ -195,108 +205,55 @@ const stageTabs: {
   },
 ];
 
-export function TerminalStage() {
-  const [activeId, setActiveId] = useState<StageTab>('mesh');
-  const active = stageTabs.find((t) => t.id === activeId) ?? stageTabs[0];
+// The terminal is monochrome like the rest of the site: emphasis is ink weight, not hue.
+const toneClass: Record<string, string> = {
+  ok: 'font-medium text-text-strong-950',
+  accent: 'font-medium text-text-strong-950',
+  warn: 'text-text-soft-500',
+  muted: 'text-text-soft-500',
+  plain: 'text-text-sub-600',
+};
+
+/** One frame of the stage: a terminal window showing real `agents` output. */
+export function TerminalFrame({ index, animate }: { index: number; animate: boolean }) {
+  const active = stageTabs[index] ?? stageTabs[0];
 
   return (
-    <div className="rounded-[32px] bg-[#f4f5f2] p-3 sm:p-5 dark:bg-[#151816]">
-      {/* Segmented pill tabs */}
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-1">
-        <div className="inline-flex flex-wrap gap-1 rounded-full bg-[#eceee9] p-1 dark:bg-[#1c201d]">
-          {stageTabs.map((t) => {
-            const isSelected = t.id === activeId;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setActiveId(t.id)}
-                className={`rounded-full px-3.5 py-1.5 text-[13px] font-medium transition-all ${
-                  isSelected
-                    ? 'bg-white text-[#0e121b] shadow-raised dark:bg-[#0e121b] dark:text-[#f8fafc]'
-                    : 'text-[#525866] hover:text-[#0e121b] dark:text-[#99a0ae] dark:hover:text-white'
-                }`}
-              >
-                {t.label}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="hidden items-center gap-2 rounded-full bg-white px-3.5 py-1.5 text-[12px] font-medium text-[#525866] shadow-raised sm:inline-flex dark:bg-[#1f2420] dark:text-[#99a0ae]">
-          <span className="h-2 w-2 rounded-full bg-[#26be6d]" />
-          <span className="font-mono text-[#0e121b] dark:text-[#f8fafc]">
-            {active.transport}
-          </span>
-          <span className="text-[#656b78]">·</span>
-          <span className="font-mono tabular-nums text-[#157e46] dark:text-[#5fe79c]">
-            {active.latency}
-          </span>
-        </div>
+    <WindowShell title="agents" detail={` — ${active.transport}`}>
+      <div className="overflow-x-auto px-4 py-4 text-left font-mono text-[12px] leading-[21px] sm:px-6 sm:py-6 sm:text-[12.5px] sm:leading-[22px] lg:h-[300px]">
+        <motion.div
+          key={active.id}
+          initial={animate ? { opacity: 0, y: 6 } : false}
+          animate={{ opacity: 1, y: 0 }}
+          transition={uiMotionSpring.quick}
+        >
+          <div className="mb-3 flex items-start gap-2.5 whitespace-pre">
+            <span className="select-none text-text-soft-400">$</span>
+            <span className="font-medium text-text-strong-950">{active.command}</span>
+          </div>
+          <div>
+            {active.lines.map((line) => (
+              <div key={line.text} className={`whitespace-pre ${toneClass[line.tone ?? 'plain']}`}>
+                {line.text}
+              </div>
+            ))}
+          </div>
+        </motion.div>
       </div>
 
-      {/* Product Terminal Surface */}
-      <div className="overflow-hidden rounded-[22px] bg-[#0e121b] text-white shadow-terminal">
-        {/* macOS chrome bar */}
-        <div className="flex items-center justify-between border-b border-white/8 px-4 py-3">
-          <div className="flex items-center gap-2">
-            <span className="h-2.5 w-2.5 rounded-full bg-[#ff5f56]/90" />
-            <span className="h-2.5 w-2.5 rounded-full bg-[#ffbd2e]/90" />
-            <span className="h-2.5 w-2.5 rounded-full bg-[#27c93f]/90" />
+      <dl className="grid grid-cols-3 border-t-[0.5px] border-stroke-soft-200">
+        {active.metrics.map((m) => (
+          <div key={m.label} className="px-4 py-3 text-left sm:px-6 sm:py-4">
+            <dt className="text-paragraph-xs text-text-soft-500 sm:text-paragraph-13">{m.label}</dt>
+            <dd className="mt-1 text-label-sm tabular-nums text-text-strong-950 sm:text-label-md">
+              {m.value}
+              {m.suffix ? (
+                <span className="ml-1 text-paragraph-13 text-text-soft-500">{m.suffix}</span>
+              ) : null}
+            </dd>
           </div>
-          <span className="font-mono text-[12px] text-white/45">
-            agents — LAP v0.1
-          </span>
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-[#26be6d]/15 px-2.5 py-0.5 font-mono text-[11px] font-medium text-[#5fe79c]">
-            <span className="h-1.5 w-1.5 rounded-full bg-[#26be6d]" />
-            live
-          </span>
-        </div>
-
-        {/* Terminal body */}
-        <div className="overflow-x-auto px-5 py-5 text-left font-mono text-[12.5px] leading-[22px] sm:px-6 sm:text-[13px] sm:leading-[24px]">
-          <div className="mb-3 flex items-start gap-2.5">
-            <span className="select-none text-[#26be6d]">$</span>
-            <span className="font-medium text-white">{active.command}</span>
-          </div>
-          <div className="space-y-0.5">
-            {active.lines.map((line, i) => {
-              const cls =
-                line.tone === 'ok'
-                  ? 'text-[#5fe79c]'
-                  : line.tone === 'accent'
-                    ? 'text-[#7dd3fc]'
-                    : line.tone === 'warn'
-                      ? 'text-[#ffa56b]'
-                      : line.tone === 'muted'
-                        ? 'text-white/45'
-                        : 'text-white/85';
-              return (
-                <div key={i} className={`whitespace-pre ${cls}`}>
-                  {line.text}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Footer telemetry strip */}
-        <div className="grid grid-cols-3 divide-x divide-white/8 border-t border-white/8 bg-white/[0.025]">
-          {active.metrics.map((m) => (
-            <div key={m.label} className="px-4 py-3 text-left sm:px-6">
-              <div className="text-[11px] font-medium uppercase tracking-[0.06em] text-white/45">
-                {m.label}
-              </div>
-              <div className="mt-0.5 font-mono text-[16px] font-medium tabular-nums text-white sm:text-[18px]">
-                {m.value}
-                {m.suffix ? (
-                  <span className="ml-1 text-[13px] text-white/45">{m.suffix}</span>
-                ) : null}
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-    </div>
+        ))}
+      </dl>
+    </WindowShell>
   );
 }

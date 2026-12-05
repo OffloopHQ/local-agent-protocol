@@ -1,32 +1,88 @@
-import Link from 'next/link';
-import { LapLogo, SiteHeader } from '@/components/brand';
-import { InstallCommandBar, TerminalStage } from '@/components/terminal-stage';
+import type { ReactNode } from 'react';
+import { Hero } from '@/components/hero';
+import { LiftLink, RollLink, SiteFooter, SiteHeader, SitePill } from '@/components/site-chrome';
+import { InstallCommandBar } from '@/components/terminal-stage';
+import { cn } from '@/offloop/cn';
+import {
+  DISPLAY_CARD_TITLE_CLASS,
+  DISPLAY_HEADING_CLASS,
+  PAGE_INSET_X_CLASS,
+  SCENE_COPY_DESCRIPTION_CLASS,
+  SCENE_COPY_TITLE_CLASS,
+} from '@/offloop/site-tokens';
+import { Reveal } from '@/offloop/site-ui';
 
-const agentsList = [
+const harnesses = [
   {
     name: 'OpenAI Codex',
     detail: 'CLI · ChatGPT & Codex Desktop · Cloud',
-    badge: 'Read-only SQLite + JSONL',
+    integration: 'SQLite + JSONL',
   },
   {
     name: 'Claude Code',
     detail: 'CLI · Desktop Code Tab · Cowork',
-    badge: 'Native CLI + Hooks',
+    integration: 'Native CLI + Hooks',
+  },
+  {
+    name: 'Google Antigravity',
+    detail: 'App 2.0 · IDE · agy CLI',
+    integration: 'SQLite + --json-schema',
   },
   {
     name: 'OpenCode',
     detail: 'v2 SQLite · Legacy JSON sessions',
-    badge: 'opencode.db',
+    integration: 'opencode.db',
   },
   {
     name: 'Gemini CLI',
     detail: 'Local chat history · Headless runs',
-    badge: '~/.gemini',
+    integration: '~/.gemini',
+  },
+];
+
+const stats = [
+  { value: '22,019', unit: '', label: 'Sessions discovered on one real workstation' },
+  { value: '9.4', unit: 's', label: 'Cold index, incremental afterwards' },
+  { value: '17.8', unit: 'ms', label: 'Full-text search' },
+  { value: '127', unit: 'ms', label: 'On-demand inspect' },
+];
+
+const capabilities = [
+  {
+    title: 'Isolated worktrees',
+    body: 'Run several agents on one repository without collisions. Clean worktrees are pruned on stop; modified branches are kept for review.',
+    code: 'agents spawn --worktree',
+    href: '/docs/subagents-and-worktrees',
   },
   {
-    name: 'Terminal Multiplexers',
-    detail: 'Rex · cmux · tmux',
-    badge: 'Status badges',
+    title: 'Deterministic gates',
+    body: 'Verify every run with a shell command. If the gate fails, stderr goes back to the agent for a bounded repair attempt.',
+    code: '--gate "go test ./..."',
+    href: '/docs/subagents-and-worktrees',
+  },
+  {
+    title: 'Mid-turn steering',
+    body: 'Message a running turn over its own 0600 Unix socket. An expected turn ID rejects anything that arrives after the turn ended.',
+    code: 'agents steer --turn <id>',
+    href: '/docs/steering-and-handoff',
+  },
+  {
+    title: 'Cross-agent handoff',
+    body: 'Carry a task from Claude Code to Codex or Antigravity with its branch, touched files, diff stats, and a token-budgeted summary.',
+    code: 'agents handoff --to codex',
+    href: '/docs/handoffs',
+  },
+  {
+    title: 'Skill and tool bridge',
+    body: 'Install the agents skill and tool bridge so the agent you are already talking to can search history or delegate work in plain English.',
+    code: 'agents setup --all',
+    href: '/docs/integrations',
+  },
+  {
+    title: 'Workflows and SDKs',
+    body: 'Fan out over CSV targets, describe YAML pipelines, or script agents with the zero-dependency Python and TypeScript SDKs.',
+    code: 'agents workflow fanout',
+    href: '/docs/workflows',
   },
 ];
 
@@ -35,344 +91,222 @@ const usageModes = [
     mode: 'Terminal CLI',
     command: 'agents ls · search · handoff',
     detail: 'Use directly from any shell to find past sessions, inspect transcripts, or spawn parallel bugfixes.',
-    highlight: false,
+    href: '/docs/cli',
+    cta: 'CLI reference',
   },
   {
     mode: 'Inside Claude & Codex',
     command: 'npx skills add OffloopHQ/local-agent-protocol',
     detail: 'Ask your active agent in plain English to search your Codex history, hand off a thread, or fan out work.',
-    highlight: true,
+    href: '/docs/integrations',
+    cta: 'Integrations',
   },
   {
     mode: 'Workflows & SDKs',
     command: 'agents workflow fanout · lap_workflow.py',
     detail: 'Run CSV batch audits, YAML pipelines, or Python scripts with isolated Git worktrees and test gates.',
-    highlight: false,
+    href: '/docs/workflows',
+    cta: 'Workflows',
   },
 ];
 
+const container = cn('mx-auto w-full max-w-[1280px]', PAGE_INSET_X_CLASS);
+const section = cn(container, 'py-16 sm:py-24 lg:py-32');
+
+/** Section copy in the hero's own shape: display title left, supporting line on its last line, right. */
+function SectionCopy({ title, children }: { title: string; children?: ReactNode }) {
+  return (
+    <Reveal className="grid grid-cols-1 items-end gap-x-12 lg:grid-cols-[minmax(0,1fr)_365px]">
+      <h2 className={cn(SCENE_COPY_TITLE_CLASS, 'max-w-[640px] text-balance')}>{title}</h2>
+      {children ? <p className={cn(SCENE_COPY_DESCRIPTION_CLASS, 'lg:pb-2')}>{children}</p> : null}
+    </Reveal>
+  );
+}
+
+function InlineCode({ children }: { children: ReactNode }) {
+  return (
+    <code className="rounded-4 bg-bg-weak-50 px-1.5 py-0.5 font-mono text-[0.88em] text-text-strong-950">
+      {children}
+    </code>
+  );
+}
+
 export default function HomePage() {
   return (
-    <div className="flex min-h-screen flex-col">
+    <div className="flex min-h-screen flex-col bg-bg-page text-text-strong-950">
       <SiteHeader />
 
       <main className="flex-1">
-        {/* Hero */}
-        <section className="bg-mist px-4 pb-16 pt-16 sm:px-6 sm:pt-24 md:pb-24">
-          <div className="mx-auto flex max-w-[1120px] flex-col items-center text-center">
-            <Link
-              href="/docs/installation"
-              className="inline-flex items-center gap-2 rounded-full bg-[#f4f5f2] px-3.5 py-1.5 text-[12.5px] font-medium text-[#525866] transition-colors hover:bg-[#eceee9] dark:bg-[#151816] dark:text-[#99a0ae] dark:hover:bg-[#1c201d]"
-            >
-              <span className="h-2 w-2 rounded-full bg-[#26be6d]" />
-              <span className="text-[#0e121b] dark:text-[#f8fafc]">v0.1.0-beta.1</span>
-              <span>·</span>
-              <span>Single Binary · Zero Background Daemon</span>
-            </Link>
+        <Hero />
 
-            <h1 className="mt-6 max-w-[880px] text-[40px] font-medium leading-[1.06] tracking-[-0.035em] text-[#0e121b] sm:text-[56px] md:text-[64px] dark:text-[#f8fafc]">
-              Coordinate every local{' '}
-              <span className="text-[#525866] dark:text-[#99a0ae]">
-                coding agent.
-              </span>
-            </h1>
-
-            <p className="mt-5 max-w-[700px] text-[17px] leading-[26px] tracking-[-0.01em] text-[#525866] sm:text-[20px] sm:leading-[30px] dark:text-[#99a0ae]">
-              <span className="font-medium text-[#0e121b] dark:text-[#f8fafc]">
-                One CLI for all your coding tools.
-              </span>{' '}
-              Search every Claude Code, Codex, OpenCode, and Gemini session on your machine, hand off context in one command, and run parallel agents in isolated Git worktrees.
-            </p>
-
-            <div className="mt-8 flex w-full flex-col items-center justify-center gap-3 sm:w-auto sm:flex-row">
-              <Link
-                href="/docs/quickstart"
-                className="inline-flex h-12 w-full max-w-[260px] items-center justify-center gap-2 rounded-full bg-[#26be6d] px-6 text-[15px] font-medium text-white transition-all hover:bg-[#22b063] active:scale-[0.98] sm:w-auto"
-              >
-                2-Minute Quickstart
-                <span aria-hidden="true">→</span>
-              </Link>
-              <Link
-                href="/docs/cli"
-                className="inline-flex h-12 w-full max-w-[260px] items-center justify-center rounded-full bg-[#eceee9] px-6 text-[15px] font-medium text-[#0e121b] transition-all hover:bg-[#e2e5df] active:scale-[0.98] sm:w-auto dark:bg-[#1c201d] dark:text-[#f8fafc] dark:hover:bg-[#252a26]"
-              >
-                Explore CLI Reference
-              </Link>
-            </div>
-
+        {/* Install */}
+        <section className={section}>
+          <SectionCopy title="Install in one line.">
+            A single binary for macOS and Linux. Then connect the agents you already use.
+          </SectionCopy>
+          <Reveal className="mt-10 sm:mt-14" delay={0.06}>
             <InstallCommandBar />
-          </div>
+          </Reveal>
+        </section>
 
-          <div className="mx-auto mt-12 max-w-[1160px] sm:mt-16">
-            <TerminalStage />
+        {/* Harnesses: title | list, laid out horizontally first */}
+        <section className={section}>
+          <div className="grid grid-cols-1 gap-x-12 gap-y-10 lg:grid-cols-[424px_minmax(0,1fr)]">
+            <Reveal>
+              <h2 className={cn(SCENE_COPY_TITLE_CLASS, 'text-balance')}>
+                Every agent on your machine.
+              </h2>
+              <p className={SCENE_COPY_DESCRIPTION_CLASS}>
+                LAP reads your existing CLI and Desktop sessions read-only. It never touches your
+                credentials or keys.
+              </p>
+            </Reveal>
+            <Reveal delay={0.06}>
+              <ul className="border-t border-text-strong-950/10">
+                {harnesses.map((h) => (
+                  <li
+                    key={h.name}
+                    className="grid grid-cols-1 gap-x-6 gap-y-1 border-b border-text-strong-950/10 py-5 sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1.4fr)_auto] sm:items-baseline"
+                  >
+                    <span className="text-label-md text-text-strong-950">{h.name}</span>
+                    <span className="text-paragraph-sm text-text-soft-500">{h.detail}</span>
+                    <span className="font-mono text-[12.5px] text-text-soft-500 sm:text-end">
+                      {h.integration}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </Reveal>
           </div>
         </section>
 
-        {/* Supported Agents Strip */}
-        <section className="px-4 py-8 sm:px-6">
-          <div className="mx-auto max-w-[1160px]">
-            <div className="mb-4 text-center text-[11px] font-medium uppercase tracking-[0.08em] text-[#656b78] dark:text-[#99a0ae]">
-              Reads your existing CLI &amp; Desktop sessions read-only — never touches your credentials or keys
-            </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
-              {agentsList.map((a) => (
-                <div
-                  key={a.name}
-                  className="flex flex-col justify-between rounded-[20px] bg-[#f4f5f2] p-4 dark:bg-[#151816]"
-                >
-                  <div>
-                    <div className="text-[14.5px] font-medium text-[#0e121b] dark:text-[#f8fafc]">
-                      {a.name}
-                    </div>
-                    <div className="mt-1 text-[12.5px] leading-[18px] text-[#525866] dark:text-[#99a0ae]">
-                      {a.detail}
-                    </div>
-                  </div>
-                  <div className="mt-3">
-                    <span className="inline-block rounded-full bg-white px-2.5 py-0.5 font-mono text-[11px] text-[#157e46] shadow-raised dark:bg-[#1f2420] dark:text-[#5fe79c]">
-                      {a.badge}
-                    </span>
-                  </div>
+        {/* Architecture */}
+        <section className={section}>
+          <SectionCopy title="Zero background daemon.">
+            Nothing runs when you are idle. A managed run opens a private <InlineCode>0600</InlineCode>{' '}
+            Unix socket that vanishes on exit, and one SQLite file indexes every session.
+          </SectionCopy>
+
+          <div className="mt-10 grid grid-cols-1 gap-3 sm:mt-14 md:grid-cols-2">
+            <Reveal className="flex flex-col rounded-card bg-text-strong-950/[0.035] p-7 sm:p-10">
+              <h3 className={DISPLAY_CARD_TITLE_CLASS}>A socket per live session.</h3>
+              <p className="mt-4 max-w-[420px] text-paragraph-sm text-text-soft-500">
+                Steer active turns with <InlineCode>--turn</InlineCode> guards, interrupt, or stop
+                cleanly.
+              </p>
+              <code className="mt-10 break-all font-mono text-[12.5px] text-text-strong-950 md:mt-auto md:pt-16">
+                $TMPDIR/lap-&lt;uid&gt;/*.sock
+              </code>
+            </Reveal>
+            <Reveal
+              className="flex flex-col rounded-card bg-text-strong-950/[0.035] p-7 sm:p-10"
+              delay={0.06}
+            >
+              <h3 className={DISPLAY_CARD_TITLE_CLASS}>One file for all history.</h3>
+              <p className="mt-4 max-w-[420px] text-paragraph-sm text-text-soft-500">
+                Incremental SQLite WAL + FTS5 search across CLI and Desktop histories.
+              </p>
+              <code className="mt-10 break-all font-mono text-[12.5px] text-text-strong-950 md:mt-auto md:pt-16">
+                ~/.agents/lap/state.db
+              </code>
+            </Reveal>
+          </div>
+
+          <Reveal delay={0.06}>
+            <dl className="mt-14 grid grid-cols-2 gap-x-8 gap-y-10 sm:mt-20 lg:grid-cols-4">
+              {stats.map((s) => (
+                <div key={s.label} className="border-t border-text-strong-950/10 pt-5">
+                  <dd
+                    className={cn(
+                      DISPLAY_HEADING_CLASS,
+                      'text-marketing-display-section tabular-nums max-sm:text-[44px] max-sm:leading-[1.1]'
+                    )}
+                  >
+                    {s.value}
+                    {s.unit ? (
+                      <span className="ml-1.5 font-sans text-label-lg text-text-soft-500">{s.unit}</span>
+                    ) : null}
+                  </dd>
+                  <dt className="mt-2 max-w-[220px] text-paragraph-sm text-text-soft-500">{s.label}</dt>
                 </div>
               ))}
-            </div>
+            </dl>
+          </Reveal>
+        </section>
+
+        {/* Capabilities */}
+        <section className={section}>
+          <SectionCopy title="Parallel agents, without the collisions.">
+            Every run gets its own branch, its own gate and its own socket.
+          </SectionCopy>
+
+          <div className="mt-10 grid grid-cols-1 gap-3 sm:mt-14 md:grid-cols-2 lg:grid-cols-3">
+            {capabilities.map((c, i) => (
+              <Reveal key={c.title} delay={(i % 3) * 0.05} className="flex">
+                <LiftLink
+                  href={c.href}
+                  className="flex w-full flex-col rounded-card bg-text-strong-950/[0.035] p-7 transition-colors duration-200 ease-entrance hover:bg-text-strong-950/[0.05] focus-visible:bg-text-strong-950/[0.08] sm:p-8"
+                >
+                  <h3 className={cn(DISPLAY_CARD_TITLE_CLASS, 'max-w-[300px] text-balance')}>
+                    {c.title}
+                  </h3>
+                  <p className="mt-4 flex-1 text-paragraph-sm text-text-soft-500">{c.body}</p>
+                  <code className="mt-10 block truncate font-mono text-[12.5px] text-text-strong-950">
+                    {c.code}
+                  </code>
+                </LiftLink>
+              </Reveal>
+            ))}
           </div>
         </section>
 
-        {/* Bento Feature Grid */}
-        <section className="px-4 py-14 sm:px-6 md:py-20">
-          <div className="mx-auto max-w-[1160px]">
-            <div className="max-w-[680px]">
-              <div className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#157e46] dark:text-[#5fe79c]">
-                Why developers use agents
-              </div>
-              <h2 className="mt-2 text-[32px] font-medium leading-[1.1] tracking-[-0.03em] text-[#0e121b] sm:text-[44px] dark:text-[#f8fafc]">
-                Zero background daemon.{' '}
-                <span className="text-[#525866] dark:text-[#99a0ae]">
-                  Built for real local workflows.
-                </span>
-              </h2>
-            </div>
+        {/* Ways to use: three columns side by side */}
+        <section className={section}>
+          <SectionCopy title="From your terminal, or from your agent." />
 
-            <div className="mt-10 grid grid-cols-1 gap-4 lg:grid-cols-12">
-              {/* Tile 1: Local Socket + SQLite */}
-              <div className="flex flex-col justify-between rounded-[28px] bg-[#f4f5f2] p-6 sm:p-8 lg:col-span-7 dark:bg-[#151816]">
-                <div>
-                  <span className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#525866] dark:text-[#99a0ae]">
-                    Lightweight by design
-                  </span>
-                  <h3 className="mt-2 text-[24px] font-medium leading-[30px] tracking-[-0.02em] text-[#0e121b] dark:text-[#f8fafc]">
-                    Per-session <code className="font-mono text-[#157e46] dark:text-[#5fe79c]">.sock</code> for live control. One SQLite file for history.
-                  </h3>
-                  <p className="mt-2.5 text-[15px] leading-[24px] text-[#525866] dark:text-[#99a0ae]">
-                    Nothing runs in the background when you are idle. Managed background runs create a private{' '}
-                    <code className="font-mono text-[13px]">0600</code> Unix socket that vanishes on exit, while{' '}
-                    <code className="font-mono text-[13px]">~/.agents/lap/state.db</code> indexes your sessions for instant full-text search.
-                  </p>
-                </div>
-
-                <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="rounded-[20px] bg-white p-5 shadow-raised dark:bg-[#1f2420]">
-                    <div className="flex items-center gap-2 text-[12px] font-medium text-[#157e46] dark:text-[#5fe79c]">
-                      <span className="h-2 w-2 rounded-full bg-[#26be6d]" />
-                      Live Session Socket
-                    </div>
-                    <div className="mt-2 font-mono text-[13.5px] font-medium text-[#0e121b] dark:text-[#f8fafc]">
-                      $TMPDIR/lap-&lt;uid&gt;/*.sock
-                    </div>
-                    <p className="mt-1.5 text-[13px] leading-[19px] text-[#525866] dark:text-[#99a0ae]">
-                      Steer active turns with <code className="font-mono">--turn</code> guards, interrupt, or stop cleanly.
-                    </p>
-                  </div>
-                  <div className="rounded-[20px] bg-white p-5 shadow-raised dark:bg-[#1f2420]">
-                    <div className="flex items-center gap-2 text-[12px] font-medium text-[#525866] dark:text-[#99a0ae]">
-                      <span className="h-2 w-2 rounded-full bg-[#0e121b] dark:bg-[#f8fafc]" />
-                      Local Search Index
-                    </div>
-                    <div className="mt-2 font-mono text-[13.5px] font-medium text-[#0e121b] dark:text-[#f8fafc]">
-                      ~/.agents/lap/state.db
-                    </div>
-                    <p className="mt-1.5 text-[13px] leading-[19px] text-[#525866] dark:text-[#99a0ae]">
-                      Incremental SQLite WAL + FTS5 search across CLI and Desktop histories.
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* Tile 2: Real Workstation Speed */}
-              <div className="flex flex-col justify-between rounded-[28px] bg-[#0f1a14] p-6 text-white sm:p-8 lg:col-span-5">
-                <div>
-                  <span className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#5fe79c]">
-                    Tested on Real History
-                  </span>
-                  <div className="mt-4 flex items-baseline gap-2">
-                    <span className="font-sans text-[52px] font-medium leading-[56px] tracking-[-0.03em] tabular-nums text-white sm:text-[58px]">
-                      22,019
-                    </span>
-                    <span className="text-[18px] font-medium text-white/50">
-                      sessions
-                    </span>
-                  </div>
-                  <p className="mt-3 text-[14.5px] leading-[22px] text-white/70">
-                    Discovered in <span className="font-mono text-white">9.4 s</span> cold across Codex Desktop, Claude Code, Claude Desktop, Cowork, and OpenCode — with instant incremental updates afterwards.
-                  </p>
-                </div>
-
-                <div className="mt-6 grid grid-cols-2 gap-3 border-t border-white/10 pt-5">
-                  <div>
-                    <div className="font-mono text-[22px] font-medium tabular-nums text-[#5fe79c]">
-                      17.8<span className="ml-0.5 text-[13px] text-white/50">ms</span>
-                    </div>
-                    <div className="text-[12px] text-white/55">Full-text search</div>
-                  </div>
-                  <div>
-                    <div className="font-mono text-[22px] font-medium tabular-nums text-[#5fe79c]">
-                      127<span className="ml-0.5 text-[13px] text-white/50">ms</span>
-                    </div>
-                    <div className="text-[12px] text-white/55">On-demand inspect</div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Tile 3: Worktrees & Gates */}
-              <div className="flex flex-col justify-between rounded-[28px] bg-[#f4f5f2] p-6 sm:p-8 lg:col-span-5 dark:bg-[#151816]">
-                <div>
-                  <span className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#525866] dark:text-[#99a0ae]">
-                    Safe Parallelism
-                  </span>
-                  <h3 className="mt-2 text-[24px] font-medium leading-[30px] tracking-[-0.02em] text-[#0e121b] dark:text-[#f8fafc]">
-                    Isolated Git worktrees with automatic test gates.
-                  </h3>
-                  <p className="mt-2.5 text-[15px] leading-[24px] text-[#525866] dark:text-[#99a0ae]">
-                    Run multiple agents on the same repository without merge collisions. Clean worktrees auto-remove on stop; modified branches are preserved for review.
-                  </p>
-                </div>
-
-                <div className="mt-6 space-y-2.5">
-                  <div className="flex items-center justify-between rounded-[16px] bg-white px-4 py-3 text-[13px] shadow-raised dark:bg-[#1f2420]">
-                    <span className="font-mono text-[#0e121b] dark:text-[#f8fafc]">--worktree</span>
-                    <span className="text-[#157e46] dark:text-[#5fe79c]">Clean pruned · Dirty kept</span>
-                  </div>
-                  <div className="flex items-center justify-between rounded-[16px] bg-white px-4 py-3 text-[13px] shadow-raised dark:bg-[#1f2420]">
-                    <span className="font-mono text-[#0e121b] dark:text-[#f8fafc]">--gate &quot;go test ./...&quot;</span>
-                    <span className="text-[#525866] dark:text-[#99a0ae]">Auto-repairs failures</span>
-                  </div>
-                  <div className="flex items-center justify-between rounded-[16px] bg-white px-4 py-3 text-[13px] shadow-raised dark:bg-[#1f2420]">
-                    <span className="font-mono text-[#0e121b] dark:text-[#f8fafc]">--output-schema</span>
-                    <span className="text-[#525866] dark:text-[#99a0ae]">Validated JSON output</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Tile 4: Three Ways to Use */}
-              <div className="flex flex-col justify-between rounded-[28px] bg-[#f4f5f2] p-6 sm:p-8 lg:col-span-7 dark:bg-[#151816]">
-                <div>
-                  <span className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#525866] dark:text-[#99a0ae]">
-                    Fits Your Workflow
-                  </span>
-                  <h3 className="mt-2 text-[24px] font-medium leading-[30px] tracking-[-0.02em] text-[#0e121b] dark:text-[#f8fafc]">
-                    Use from your terminal — or let Claude and Codex drive it.
-                  </h3>
-                </div>
-
-                <div className="mt-5 overflow-hidden rounded-[20px] bg-white shadow-raised dark:bg-[#1f2420]">
-                  <div className="divide-y divide-[#0e121b]/[0.06] dark:divide-white/[0.06]">
-                    {usageModes.map((row) => (
-                      <div
-                        key={row.mode}
-                        className={`grid grid-cols-1 gap-1.5 px-5 py-4 sm:grid-cols-12 sm:items-center sm:gap-3 ${
-                          row.highlight ? 'bg-[#e6f6ec]/60 dark:bg-[#26be6d]/10' : ''
-                        }`}
-                      >
-                        <div className="flex items-center gap-2 sm:col-span-3">
-                          {row.highlight ? (
-                            <span className="h-2 w-2 shrink-0 rounded-full bg-[#26be6d]" />
-                          ) : null}
-                          <span
-                            className={`text-[13.5px] font-semibold ${
-                              row.highlight
-                                ? 'text-[#157e46] dark:text-[#5fe79c]'
-                                : 'text-[#0e121b] dark:text-[#f8fafc]'
-                            }`}
-                          >
-                            {row.mode}
-                          </span>
-                        </div>
-                        <div className="font-mono text-[12px] text-[#656b78] sm:col-span-4 dark:text-[#99a0ae]">
-                          {row.command}
-                        </div>
-                        <div className="text-[13px] leading-[19px] text-[#525866] sm:col-span-5 dark:text-[#cbd5e1]">
-                          {row.detail}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* Closing CTA */}
-        <section className="px-4 pb-20 pt-4 sm:px-6">
-          <div className="mx-auto max-w-[1160px]">
-            <div className="flex flex-col items-start justify-between gap-6 rounded-[32px] bg-[#0f1a14] p-8 text-white sm:p-12 md:flex-row md:items-center">
-              <div className="max-w-[580px]">
-                <h2 className="text-[28px] font-medium leading-[1.15] tracking-[-0.03em] sm:text-[36px]">
-                  One binary. Zero daemon.{' '}
-                  <span className="text-white/60">Every local agent in sync.</span>
-                </h2>
-                <p className="mt-3 text-[15px] leading-[24px] text-white/70">
-                  Install in ten seconds, run <code className="font-mono text-white">agents ls --all</code>, and see every coding session on your machine immediately.
+          <div className="mt-10 grid grid-cols-1 gap-x-8 gap-y-10 sm:mt-14 lg:grid-cols-3">
+            {usageModes.map((m, i) => (
+              <Reveal
+                key={m.mode}
+                delay={i * 0.05}
+                className="flex flex-col border-t border-text-strong-950/10 pt-6"
+              >
+                <h3 className="text-title-h6 text-text-strong-950">{m.mode}</h3>
+                <p className="mt-2 max-w-[360px] flex-1 text-paragraph-sm text-text-soft-500">
+                  {m.detail}
                 </p>
-              </div>
-              <div className="flex flex-wrap gap-3">
-                <Link
-                  href="/docs/quickstart"
-                  className="inline-flex h-12 items-center rounded-full bg-[#26be6d] px-6 text-[15px] font-medium text-white transition-all hover:bg-[#22b063]"
-                >
-                  Start in 2 Minutes
-                </Link>
-                <Link
-                  href="/docs/integrations"
-                  className="inline-flex h-12 items-center rounded-full bg-white/10 px-6 text-[15px] font-medium text-white transition-all hover:bg-white/16"
-                >
-                  Connect Claude &amp; Codex
-                </Link>
-              </div>
-            </div>
+                <code className="no-scrollbar mt-6 block overflow-x-auto whitespace-nowrap font-mono text-[12.5px] text-text-strong-950">
+                  {m.command}
+                </code>
+                <RollLink href={m.href} label={m.cta} className="mt-5 self-start text-text-strong-950" />
+              </Reveal>
+            ))}
           </div>
+        </section>
+
+        {/* Closing */}
+        <section className={cn(container, 'pt-16 sm:pt-24 lg:pt-32')}>
+          <Reveal className="flex flex-col items-start gap-8 rounded-card bg-text-strong-950/[0.035] p-8 sm:p-14 lg:flex-row lg:items-end lg:justify-between">
+            <div>
+              <h2 className={cn(SCENE_COPY_TITLE_CLASS, 'max-w-[640px] text-balance')}>
+                One binary. Every local agent in sync.
+              </h2>
+              <p className={SCENE_COPY_DESCRIPTION_CLASS}>
+                Install in ten seconds, run <InlineCode>agents ls --all</InlineCode>, and see every
+                coding session on your machine.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <SitePill href="/docs/quickstart">Get started</SitePill>
+              <SitePill href="/docs/integrations" variant="soft">
+                Connect agents
+              </SitePill>
+            </div>
+          </Reveal>
         </section>
       </main>
 
-      <footer className="px-4 py-8 sm:px-6">
-        <div className="mx-auto flex max-w-[1160px] flex-col items-center justify-between gap-4 border-t border-[#0e121b]/[0.07] pt-8 text-[13px] text-[#656b78] sm:flex-row dark:border-white/[0.08] dark:text-[#99a0ae]">
-          <LapLogo compact />
-          <div className="flex flex-wrap items-center gap-5">
-            <Link href="/docs/quickstart" className="hover:text-[#0e121b] dark:hover:text-white">
-              Quickstart
-            </Link>
-            <Link href="/docs/sessions-and-search" className="hover:text-[#0e121b] dark:hover:text-white">
-              Sessions
-            </Link>
-            <Link href="/docs/subagents-and-worktrees" className="hover:text-[#0e121b] dark:hover:text-white">
-              Worktrees
-            </Link>
-            <Link href="/docs/cli" className="hover:text-[#0e121b] dark:hover:text-white">
-              CLI Reference
-            </Link>
-            <a
-              href="https://github.com/OffloopHQ/local-agent-protocol"
-              target="_blank"
-              rel="noreferrer"
-              className="hover:text-[#0e121b] dark:hover:text-white"
-            >
-              GitHub
-            </a>
-          </div>
-          <span>Apache-2.0 · OffloopHQ</span>
-        </div>
-      </footer>
+      <SiteFooter />
     </div>
   );
 }
