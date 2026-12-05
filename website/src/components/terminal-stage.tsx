@@ -43,7 +43,7 @@ export function InstallCommandBar() {
   }
 
   return (
-    <div className="mx-auto mt-8 w-full max-w-[740px]">
+    <div className="mx-auto mt-8 w-full max-w-[880px]">
       <div className="mb-2.5 flex items-center justify-center gap-1">
         <div className="inline-flex rounded-full bg-[#eceee9] p-1 dark:bg-[#1c201d]">
           {(Object.keys(installOptions) as InstallTab[]).map((key) => {
@@ -52,11 +52,12 @@ export function InstallCommandBar() {
               <button
                 key={key}
                 type="button"
+                aria-pressed={isSelected}
                 onClick={() => {
                   setTab(key);
                   setCopied(false);
                 }}
-                className={`rounded-full px-3.5 py-1 text-[12.5px] font-medium transition-all ${
+                className={`cursor-pointer rounded-full px-3.5 py-1 text-[12.5px] font-medium transition-all ${
                   isSelected
                     ? 'bg-white text-[#0e121b] shadow-raised dark:bg-[#0e121b] dark:text-[#f8fafc]'
                     : 'text-[#525866] hover:text-[#0e121b] dark:text-[#99a0ae] dark:hover:text-white'
@@ -71,15 +72,15 @@ export function InstallCommandBar() {
 
       <div className="flex items-center justify-between gap-3 rounded-full bg-[#0e121b] py-2.5 pl-5 pr-2.5 text-left text-white shadow-terminal">
         <div className="flex min-w-0 items-center gap-2.5 overflow-x-auto">
-          <span className="select-none font-mono text-[13px] text-[#26be6d]">$</span>
-          <code className="whitespace-nowrap font-mono text-[13px] text-[#e6edf3]">
+          <span className="select-none font-mono text-[12.5px] text-[#26be6d]">$</span>
+          <code className="whitespace-nowrap font-mono text-[12px] text-[#e6edf3] sm:text-[12.5px]">
             {active.command}
           </code>
         </div>
         <button
           type="button"
           onClick={handleCopy}
-          className="shrink-0 rounded-full bg-white/10 px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-white/18"
+          className="shrink-0 cursor-pointer rounded-full bg-white/10 px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-white/18"
         >
           {copied ? (
             <span className="text-[#26be6d]">Copied ✓</span>
