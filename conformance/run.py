@@ -289,7 +289,21 @@ def main() -> int:
         targets = {a["target"] for a in setup_out["actions"]}
         assert setup_out["dryRun"] is True and {"state-db", "agents-skill", "claude-mcp", "codex-mcp"}.issubset(targets)
 
-    print("LAP v0.1 conformance: ALL 17 CHECKS PASSED")
+        # 18. Root --output json contract + update/version commands (Charm Fang bypass check)
+        p = run_cmd(binary, ["doctor", "--output", "json"], env)
+        assert_ok(p, "check 18a: root --output json")
+        doc = json.loads(p.stdout)
+        assert doc["protocolVersion"] == "0.1"
+
+        p = run_cmd(binary, ["update", "--help"], env)
+        assert_ok(p, "check 18b: agents update --help")
+        assert "--check" in p.stdout
+
+        p = run_cmd(binary, ["--version"], env)
+        assert_ok(p, "check 18c: agents --version")
+        assert "0.1" in p.stdout
+
+    print("LAP v0.1 conformance: ALL 18 CHECKS PASSED")
     return 0
 
 

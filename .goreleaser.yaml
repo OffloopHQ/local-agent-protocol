@@ -1,0 +1,74 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+version: 2
+
+project_name: agents
+dist: dist
+
+env:
+  - CGO_ENABLED=0
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: agents
+    main: ./core-go/cmd/agents
+    binary: agents
+    goos:
+      - darwin
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    ldflags:
+      - -s -w
+      - -X github.com/OffloopHQ/local-agent-protocol/core-go/internal/buildinfo.version={{ .Version }}
+      - -X github.com/OffloopHQ/local-agent-protocol/core-go/internal/buildinfo.commit={{ .ShortCommit }}
+      - -X github.com/OffloopHQ/local-agent-protocol/core-go/internal/buildinfo.date={{ .CommitDate }}
+
+archives:
+  - id: agents
+    ids:
+      - agents
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "agents_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - src: skills/agents/SKILL.md
+        dst: skills/agents
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-snapshot+{{ .ShortCommit }}"
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^chore:"
+      - "^test:"
+
+release:
+  github:
+    owner: OffloopHQ
+    name: local-agent-protocol
+  draft: false
+  prerelease: auto
+  extra_files:
+    - glob: scripts/install.sh

@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/pressly/goose/v3"
@@ -398,12 +397,7 @@ func isPeerAlive(sess *Session) bool {
 		return false
 	}
 	if sess.PID > 0 {
-		proc, err := os.FindProcess(sess.PID)
-		if err != nil {
-			return false
-		}
-		err = proc.Signal(syscall.Signal(0))
-		return err == nil || errors.Is(err, syscall.EPERM)
+		return isProcessAlive(sess.PID)
 	}
 	return true
 }

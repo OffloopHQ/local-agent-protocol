@@ -1,11 +1,18 @@
 BINARY := bin/agents
 VERSION ?= 0.1.0-dev
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
+DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+PREFIX ?= $(HOME)/.local/bin
+LDFLAGS := -s -w \
+	-X github.com/OffloopHQ/local-agent-protocol/core-go/internal/buildinfo.version=$(VERSION) \
+	-X github.com/OffloopHQ/local-agent-protocol/core-go/internal/buildinfo.commit=$(COMMIT) \
+	-X github.com/OffloopHQ/local-agent-protocol/core-go/internal/buildinfo.date=$(DATE)
 
-.PHONY: build test conformance docs-dev docs-build install clean check
+.PHONY: build test conformance docs-dev docs-build install release-snapshot clean check
 
 build:
 	@mkdir -p bin
-	go build -ldflags "-X main.version=$(VERSION)" -o $(BINARY) ./core-go/cmd/agents
+	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) ./core-go/cmd/agents
 
 test:
 	go test -race ./...
@@ -19,18 +26,19 @@ docs-dev:
 docs-build:
 	pnpm --dir website build
 
-PREFIX ?= $(HOME)/.local/bin
-
 install: build
 	@mkdir -p $(PREFIX)
-	rm -f $(PREFIX)/agents
-	cp $(BINARY) $(PREFIX)/agents
-	chmod 755 $(PREFIX)/agents
+	install -m 0755 $(BINARY) $(PREFIX)/.agents.new
+	mv -f $(PREFIX)/.agents.new $(PREFIX)/agents
 	@echo "Installed agents to $(PREFIX)/agents"
+
+release-snapshot:
+	goreleaser check
+	goreleaser release --snapshot --clean
 
 check: test conformance
 	python3 -m json.tool spec/v0.1/schema.json > /dev/null
 	python3 -m json.tool spec/v0.1/methods.json > /dev/null
 
 clean:
-	rm -rf bin website/.next website/.source
+	rm -rf bin dist website/.next website/.source

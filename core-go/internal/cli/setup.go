@@ -1,0 +1,462 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"charm.land/huh/v2"
+	"github.com/spf13/cobra"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/buildinfo"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/driver"
+	mcpserver "github.com/OffloopHQ/local-agent-protocol/core-go/internal/mcp"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/paths"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/skill"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/substrate"
+	"github.com/OffloopHQ/local-agent-protocol/spec"
+)
+
+func newDoctorCmd() *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "doctor",
+		Short: "Diagnose installed harnesses, terminal substrates, and LAP state health",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			home, err := paths.HomeDir()
+			if err != nil {
+				return err
+			}
+			dbPath, err := paths.StateDBPath()
+			if err != nil {
+				return err
+			}
+			_, dbErr := os.Stat(dbPath)
+			sub := substrate.Detect()
+			drivers := driver.DefaultProbes(cmd.Context())
+			report := map[string]any{
+				"cliVersion":      buildinfo.Version(),
+				"commit":          buildinfo.Commit(),
+				"protocolVersion": spec.ProtocolVersion,
+				"lapHome":         home,
+				"runtimeDir":      paths.RuntimeDir(),
+				"stateDbExists":   dbErr == nil,
+				"substrate":       sub,
+				"drivers":         drivers,
+			}
+			if wantsJSON(cmd, asJSON) {
+				return printJSON(report)
+			}
+
+			ui := newTerminalUI(os.Stdout)
+			ui.line(ui.style(ui.title, fmt.Sprintf("agents %s", buildinfo.Summary(spec.ProtocolVersion))))
+			ui.linef("%s %s (state.db exists: %s)", ui.style(ui.label, "LAP Home   :"), home, ui.statusBadge(fmt.Sprintf("%v", dbErr == nil)))
+			ui.linef("%s %s", ui.style(ui.label, "Runtime Dir:"), paths.RuntimeDir())
+			ui.linef("%s active=%s available=%v", ui.style(ui.label, "Substrate  :"), sub.Active, sub.Available)
+			ui.line("")
+
+			rows := make([][]string, 0, len(drivers))
+			for _, d := range drivers {
+				ver := ui.statusBadge("missing")
+				if d.Installed {
+					v := d.Version
+					if v == "" {
+						v = "installed"
+					}
+					ver = ui.style(ui.ok, v)
+				}
+				rows = append(rows, []string{d.ID, ver, d.Steering, d.OutputSchema})
+			}
+			ui.renderTable([]string{"DRIVER", "STATUS", "STEERING", "OUTPUT SCHEMA"}, rows)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
+	return cmd
+}
+
+func newInitCmd() *cobra.Command {
+	var dryRun bool
+	cmd := &cobra.Command{
+		Use:   "init",
+		Short: "Initialize ~/.agents/lap/state.db (lazy) and install the version-synced Skill stub",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			dbPath, err := paths.StateDBPath()
+			if err != nil {
+				return err
+			}
+			skillPath, err := paths.SkillStubPath()
+			if err != nil {
+				return err
+			}
+			ui := newTerminalUI(os.Stdout)
+			if dryRun {
+				ui.linef("[dry-run] would initialize SQLite WAL store at %s", dbPath)
+				ui.linef("[dry-run] would write Skill stub at %s", skillPath)
+				return nil
+			}
+			st, err := store.Open(cmd.Context(), dbPath)
+			if err != nil {
+				return err
+			}
+			if err := st.Close(); err != nil {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(skillPath, []byte(skill.StubMarkdown()), 0o644); err != nil {
+				return err
+			}
+			ui.linef("%s Initialized LAP state at %s", ui.style(ui.ok, "✓"), dbPath)
+			ui.linef("%s Installed Skill stub at %s", ui.style(ui.ok, "✓"), skillPath)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview actions without writing files")
+	return cmd
+}
+
+func claudeSkillStubPath() string {
+	if v := strings.TrimSpace(os.Getenv("LAP_CLAUDE_SKILL_PATH")); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".claude", "skills", "agents", "SKILL.md")
+}
+
+func newSkillCmd() *cobra.Command {
+	skillCmd := &cobra.Command{
+		Use:   "skill",
+		Short: "Print the full version-exact agent guide (playwriter/rex style), or install/remove the Skill stub",
+		Run: func(_ *cobra.Command, _ []string) {
+			newTerminalUI(os.Stdout).renderMarkdown(skill.FullGuide(buildinfo.Version()))
+		},
+	}
+
+	var withClaude bool
+	installCmd := &cobra.Command{
+		Use:   "install",
+		Short: "Install the lightweight LAP Skill stub into ~/.agents/skills/agents/SKILL.md",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			stubPath, err := paths.SkillStubPath()
+			if err != nil {
+				return err
+			}
+			if err := paths.EnsureDir(filepath.Dir(stubPath)); err != nil {
+				return err
+			}
+			if err := os.WriteFile(stubPath, []byte(skill.StubMarkdown()), 0o644); err != nil {
+				return err
+			}
+			ui := newTerminalUI(os.Stdout)
+			ui.linef("%s Installed LAP Skill stub at %s", ui.style(ui.ok, "✓"), stubPath)
+			if withClaude {
+				if cp := claudeSkillStubPath(); cp != "" {
+					if err := paths.EnsureDir(filepath.Dir(cp)); err != nil {
+						return err
+					}
+					if err := os.WriteFile(cp, []byte(skill.StubMarkdown()), 0o644); err != nil {
+						return err
+					}
+					ui.linef("%s Installed Claude Skill stub at %s", ui.style(ui.ok, "✓"), cp)
+				}
+			}
+			return nil
+		},
+	}
+	installCmd.Flags().BoolVar(&withClaude, "claude", false, "Also install stub into ~/.claude/skills/agents/SKILL.md")
+
+	removeCmd := &cobra.Command{
+		Use:   "remove",
+		Short: "Remove installed LAP Skill stubs",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			ui := newTerminalUI(os.Stdout)
+			if stubPath, err := paths.SkillStubPath(); err == nil {
+				_ = os.Remove(stubPath)
+				ui.linef("Removed %s", stubPath)
+			}
+			if cp := claudeSkillStubPath(); cp != "" {
+				if _, err := os.Stat(cp); err == nil {
+					_ = os.Remove(cp)
+					ui.linef("Removed %s", cp)
+				}
+			}
+			return nil
+		},
+	}
+
+	skillCmd.AddCommand(installCmd, removeCmd)
+	return skillCmd
+}
+
+func newSetupCmd() *cobra.Command {
+	var dryRun, doSkill, doClaude, doCodex, doAll, asJSON bool
+	cmd := &cobra.Command{
+		Use:   "setup",
+		Short: "One-command onboarding to wire LAP CLI, Skill, and MCP server into local coding agents",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			jsonMode := wantsJSON(cmd, asJSON)
+
+			// Explicit human-input boundary (corp/intel pattern): run Charm Huh interactive
+			// wizard ONLY when invoked on a TTY with no flags and non-JSON output.
+			if !dryRun && !jsonMode && !doSkill && !doClaude && !doCodex && !doAll && isInteractiveTTY() {
+				selected := []string{"skill", "claude", "codex"}
+				form := huh.NewForm(
+					huh.NewGroup(
+						huh.NewMultiSelect[string]().
+							Title("Select LAP integrations to configure").
+							Options(
+								huh.NewOption("Install ~/.agents/skills/agents/SKILL.md stub", "skill"),
+								huh.NewOption("Configure Claude Code Skill + `lap` MCP server", "claude"),
+								huh.NewOption("Register `lap` MCP server in OpenAI Codex (CLI & Desktop)", "codex"),
+							).
+							Value(&selected),
+					),
+				)
+				if err := form.Run(); err != nil {
+					return err
+				}
+				for _, s := range selected {
+					switch s {
+					case "skill":
+						doSkill = true
+					case "claude":
+						doClaude = true
+					case "codex":
+						doCodex = true
+					}
+				}
+			} else if doAll || (!doSkill && !doClaude && !doCodex) {
+				doSkill = true
+				if doAll {
+					doClaude = true
+					doCodex = true
+				}
+			}
+
+			exe, err := os.Executable()
+			if err != nil || strings.TrimSpace(exe) == "" {
+				exe = "agents"
+			}
+			dbPath, err := paths.StateDBPath()
+			if err != nil {
+				return err
+			}
+			stubPath, err := paths.SkillStubPath()
+			if err != nil {
+				return err
+			}
+			claudeStub := claudeSkillStubPath()
+
+			plan := map[string]any{
+				"dryRun":    dryRun,
+				"binary":    exe,
+				"stateDb":   dbPath,
+				"skillStub": stubPath,
+				"skillsCli": "npx skills add OffloopHQ/local-agent-protocol",
+				"actions":   []map[string]any{},
+				"claudeHook": map[string]any{
+					"PreToolUse": []map[string]any{{
+						"matcher": "*",
+						"hooks": []map[string]any{{
+							"type":    "command",
+							"command": exe + " hook-check --event PreToolUse",
+						}},
+					}},
+				},
+			}
+			actions := []map[string]any{}
+
+			if !dryRun {
+				if st, err := store.Open(cmd.Context(), dbPath); err != nil {
+					return err
+				} else {
+					_ = st.Close()
+				}
+			}
+			actions = append(actions, map[string]any{"target": "state-db", "path": dbPath, "applied": !dryRun})
+
+			if doSkill {
+				if !dryRun {
+					if err := paths.EnsureDir(filepath.Dir(stubPath)); err != nil {
+						return err
+					}
+					if err := os.WriteFile(stubPath, []byte(skill.StubMarkdown()), 0o644); err != nil {
+						return err
+					}
+				}
+				actions = append(actions, map[string]any{"target": "agents-skill", "path": stubPath, "applied": !dryRun})
+			}
+
+			if doClaude {
+				if claudeStub != "" {
+					if !dryRun {
+						if err := paths.EnsureDir(filepath.Dir(claudeStub)); err != nil {
+							return err
+						}
+						if err := os.WriteFile(claudeStub, []byte(skill.StubMarkdown()), 0o644); err != nil {
+							return err
+						}
+					}
+					actions = append(actions, map[string]any{"target": "claude-skill", "path": claudeStub, "applied": !dryRun})
+				}
+				claudeMCPCmd := []string{"claude", "mcp", "add", "-s", "user", "lap", "--", exe, "mcp"}
+				applied := false
+				var errMsg string
+				if !dryRun {
+					if _, lookErr := exec.LookPath("claude"); lookErr == nil {
+						if out, runErr := exec.CommandContext(cmd.Context(), claudeMCPCmd[0], claudeMCPCmd[1:]...).CombinedOutput(); runErr != nil {
+							errMsg = strings.TrimSpace(string(out))
+						} else {
+							applied = true
+						}
+					} else {
+						errMsg = "claude CLI not found in PATH"
+					}
+				}
+				actions = append(actions, map[string]any{
+					"target":  "claude-mcp",
+					"command": strings.Join(claudeMCPCmd, " "),
+					"applied": applied,
+					"note":    errMsg,
+				})
+			}
+
+			if doCodex {
+				codexMCPCmd := []string{"codex", "mcp", "add", "lap", "--", exe, "mcp"}
+				applied := false
+				var errMsg string
+				if !dryRun {
+					if _, lookErr := exec.LookPath("codex"); lookErr == nil {
+						if out, runErr := exec.CommandContext(cmd.Context(), codexMCPCmd[0], codexMCPCmd[1:]...).CombinedOutput(); runErr != nil {
+							errMsg = strings.TrimSpace(string(out))
+						} else {
+							applied = true
+						}
+					} else {
+						errMsg = "codex CLI not found in PATH"
+					}
+				}
+				actions = append(actions, map[string]any{
+					"target":  "codex-mcp",
+					"command": strings.Join(codexMCPCmd, " "),
+					"applied": applied,
+					"note":    errMsg,
+				})
+			}
+
+			plan["actions"] = actions
+			if jsonMode {
+				return printJSON(plan)
+			}
+			ui := newTerminalUI(os.Stdout)
+			mode := "Applied"
+			if dryRun {
+				mode = "Dry-run plan"
+			}
+			ui.line(ui.style(ui.title, fmt.Sprintf("LAP setup (%s)", mode)))
+			rows := make([][]string, 0, len(actions))
+			for _, a := range actions {
+				detail, _ := a["command"].(string)
+				if detail == "" {
+					detail, _ = a["path"].(string)
+				}
+				status := "planned"
+				if applied, _ := a["applied"].(bool); applied {
+					status = "ok"
+				} else if note, _ := a["note"].(string); note != "" {
+					status = "warn"
+					detail = detail + " (" + note + ")"
+				}
+				rows = append(rows, []string{fmt.Sprint(a["target"]), ui.statusBadge(status), detail})
+			}
+			ui.renderTable([]string{"TARGET", "STATUS", "DETAIL"}, rows)
+			ui.line(ui.style(ui.muted, "Skills CLI: npx skills add OffloopHQ/local-agent-protocol"))
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview setup actions without modifying files or MCP configs")
+	cmd.Flags().BoolVar(&doSkill, "skill", false, "Install ~/.agents/skills/agents/SKILL.md stub")
+	cmd.Flags().BoolVar(&doClaude, "claude", false, "Install Claude Code Skill stub and register `agents mcp`")
+	cmd.Flags().BoolVar(&doCodex, "codex", false, "Register `agents mcp` in Codex CLI/Desktop")
+	cmd.Flags().BoolVar(&doAll, "all", false, "Configure Skill + Claude Code + Codex MCP together")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
+	return cmd
+}
+
+func newAPICmd() *cobra.Command {
+	apiCmd := &cobra.Command{
+		Use:   "api",
+		Short: "Self-documenting LAP v0.1 RPC catalog (list / describe)",
+	}
+
+	var listJSON bool
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List all LAP v0.1 RPC methods and notifications",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if wantsJSON(cmd, listJSON) {
+				_, err := os.Stdout.Write(spec.MethodsV01JSON)
+				return err
+			}
+			var cat struct {
+				Methods []struct {
+					Method  string `json:"method"`
+					Kind    string `json:"kind"`
+					Summary string `json:"summary"`
+				} `json:"methods"`
+			}
+			if err := json.Unmarshal(spec.MethodsV01JSON, &cat); err != nil {
+				return err
+			}
+			rows := make([][]string, 0, len(cat.Methods))
+			for _, m := range cat.Methods {
+				rows = append(rows, []string{m.Method, m.Kind, m.Summary})
+			}
+			newTerminalUI(os.Stdout).renderTable([]string{"METHOD", "KIND", "SUMMARY"}, rows)
+			return nil
+		},
+	}
+	listCmd.Flags().BoolVar(&listJSON, "json", false, "Emit machine-readable JSON")
+
+	describeCmd := &cobra.Command{
+		Use:   "describe <method>",
+		Short: "Print the exact JSON schema contract for a LAP RPC method",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			var cat struct {
+				Methods []map[string]any `json:"methods"`
+			}
+			if err := json.Unmarshal(spec.MethodsV01JSON, &cat); err != nil {
+				return err
+			}
+			for _, m := range cat.Methods {
+				if m["method"] == args[0] {
+					return printJSON(m)
+				}
+			}
+			return fmt.Errorf("unknown LAP method: %s", args[0])
+		},
+	}
+
+	apiCmd.AddCommand(listCmd, describeCmd)
+	return apiCmd
+}
+
+func newMCPCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "mcp",
+		Short: "Run the compact LAP stdio MCP server",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return mcpserver.ServeStdio(cmd.Context(), buildinfo.Version())
+		},
+	}
+}

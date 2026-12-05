@@ -16,21 +16,22 @@ The reference CLI is **`agents`** — zero global daemon by default, backed by a
 ## Quickstart
 
 ```bash
-# Build the reference Go CLI (`agents`)
-make build
+# One-line install from GitHub Releases (SHA-256 verified, atomic install to ~/.local/bin/agents)
+curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main/scripts/install.sh | sh
+
+# Or build & install from source
+make install
+
+# Interactive TTY onboarding wizard (Charm Huh) or one-command setup for Skill + Claude/Codex MCP
+agents setup
+agents setup --all
 
 # Inspect installed local harnesses, terminal substrates, and capabilities
-./bin/agents doctor --json
+agents doctor
+agents doctor --output json
 
-# Explore the self-documenting LAP v0.1 RPC catalog
-./bin/agents api list --json
-./bin/agents api describe turn.steer
-
-# Preview local setup (zero global daemon; only ~/.agents/lap/state.db + Skill stub)
-./bin/agents init --dry-run
-
-# Print the version-synced Agent Skill guide
-./bin/agents __internal skill
+# Check for or apply updates (go-selfupdate + checksums.txt)
+agents update --check
 ```
 
 ## Repository Structure

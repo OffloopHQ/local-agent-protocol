@@ -13,11 +13,21 @@ Inspired by **Playwriter** (`playwriter skill` progressive self-bootstrapping) a
 | **MCP Server** (`agents mcp`) | Claude Desktop, Codex Desktop, GUI IDEs | 9 compact typed tools over stdio via `modelcontextprotocol/go-sdk` with zero external daemon. |
 | **Code-Driven SDK** (`sdk/python`, `sdk/typescript`) | Multi-step fan-out, verification gates, DAG pipelines | Single-pass execution instead of 10–20 sequential tool roundtrips. |
 
-## 1. Install the `agents` Binary
+## 1. Install the `agents` Binary (One-Line Installer or Source)
 
 ```bash
-# From the local-agent-protocol repo (installs to ~/.local/bin/agents)
+# Public GitHub Release one-liner (verifies SHA-256 checksums.txt + atomic install to ~/.local/bin/agents)
+curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main/scripts/install.sh | sh
+
+# While the repository is private (uses authenticated GitHub CLI):
+gh api repos/OffloopHQ/local-agent-protocol/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh
+
+# Or build & install locally from source:
 make install
+
+# Self-update anytime via go-selfupdate (checksum-verified):
+agents update --check
+agents update
 ```
 
 ## 2. One-Command Setup (`agents setup`)

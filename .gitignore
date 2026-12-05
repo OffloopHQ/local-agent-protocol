@@ -1,5 +1,6 @@
 # Go build & test outputs
 /bin/
+dist/
 *.test
 *.out
 coverage.txt
