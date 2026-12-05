@@ -23,7 +23,9 @@ PREFIX ?= $(HOME)/.local/bin
 
 install: build
 	@mkdir -p $(PREFIX)
+	rm -f $(PREFIX)/agents
 	cp $(BINARY) $(PREFIX)/agents
+	chmod 755 $(PREFIX)/agents
 	@echo "Installed agents to $(PREFIX)/agents"
 
 check: test conformance

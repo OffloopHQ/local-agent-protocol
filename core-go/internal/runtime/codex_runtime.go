@@ -30,7 +30,7 @@ func (c CodexBackend) bin() string {
 }
 
 func (c CodexBackend) RunTurn(ctx context.Context, session *store.Session, prompt string, outputSchema map[string]any, _ <-chan string) (*TurnResult, error) {
-	args := []string{"exec", "--json", "--skip-git-repo-check"}
+	args := []string{"exec", "--json", "--skip-git-repo-check", "-s", "workspace-write"}
 	if session != nil && strings.TrimSpace(session.Cwd) != "" {
 		args = append(args, "-C", session.Cwd)
 	}
@@ -40,7 +40,8 @@ func (c CodexBackend) RunTurn(ctx context.Context, session *store.Session, promp
 
 	var tmpSchemaPath string
 	if outputSchema != nil {
-		b, err := json.Marshal(outputSchema)
+		normalized := normalizeOpenAISchema(outputSchema)
+		b, err := json.Marshal(normalized)
 		if err != nil {
 			return nil, fmt.Errorf("marshal codex output schema: %w", err)
 		}
@@ -68,7 +69,17 @@ func (c CodexBackend) RunTurn(ctx context.Context, session *store.Session, promp
 		return nil, fmt.Errorf("codex exec failed: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 
-	output := extractCodexFinalMessage(stdout.Bytes())
+	output, nativeThreadID := parseCodexExecJSONL(stdout.Bytes())
+	if nativeThreadID != "" && session != nil {
+		caps := map[string]any{}
+		if session.CapabilitiesJSON != "" {
+			_ = json.Unmarshal([]byte(session.CapabilitiesJSON), &caps)
+		}
+		caps["nativeThreadId"] = nativeThreadID
+		if b, err := json.Marshal(caps); err == nil {
+			session.CapabilitiesJSON = string(b)
+		}
+	}
 	res := &TurnResult{
 		Status: "completed",
 		Output: output,
@@ -82,12 +93,49 @@ func (c CodexBackend) RunTurn(ctx context.Context, session *store.Session, promp
 	return res, nil
 }
 
+// normalizeOpenAISchema clones a JSON Schema and ensures every object node sets
+// additionalProperties: false as required by OpenAI Structured Outputs.
+func normalizeOpenAISchema(schema map[string]any) map[string]any {
+	out := make(map[string]any, len(schema)+1)
+	for k, v := range schema {
+		switch sub := v.(type) {
+		case map[string]any:
+			if k == "properties" {
+				props := make(map[string]any, len(sub))
+				for pk, pv := range sub {
+					if pm, ok := pv.(map[string]any); ok {
+						props[pk] = normalizeOpenAISchema(pm)
+					} else {
+						props[pk] = pv
+					}
+				}
+				out[k] = props
+			} else {
+				out[k] = normalizeOpenAISchema(sub)
+			}
+		default:
+			out[k] = v
+		}
+	}
+	if t, _ := out["type"].(string); t == "object" {
+		if _, exists := out["additionalProperties"]; !exists {
+			out["additionalProperties"] = false
+		}
+	}
+	return out
+}
+
 // extractCodexFinalMessage parses JSONL events from `codex exec --json` and returns the
 // final assistant message, falling back to trimmed raw stdout when not JSONL.
 func extractCodexFinalMessage(raw []byte) string {
+	msg, _ := parseCodexExecJSONL(raw)
+	return msg
+}
+
+func parseCodexExecJSONL(raw []byte) (string, string) {
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	var lastMsg string
+	var lastMsg, threadID string
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 || line[0] != '{' {
@@ -96,6 +144,9 @@ func extractCodexFinalMessage(raw []byte) string {
 		var ev map[string]any
 		if err := json.Unmarshal(line, &ev); err != nil {
 			continue
+		}
+		if tid, ok := ev["thread_id"].(string); ok && tid != "" && threadID == "" {
+			threadID = tid
 		}
 		if item, ok := ev["item"].(map[string]any); ok {
 			itemType, _ := item["type"].(string)
@@ -116,9 +167,9 @@ func extractCodexFinalMessage(raw []byte) string {
 		}
 	}
 	if lastMsg != "" {
-		return lastMsg
+		return lastMsg, threadID
 	}
-	return strings.TrimSpace(string(raw))
+	return strings.TrimSpace(string(raw)), threadID
 }
 
 func extractTextField(m map[string]any) string {
