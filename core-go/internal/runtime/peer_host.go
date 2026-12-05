@@ -184,6 +184,9 @@ func (h *PeerHost) SendTurn(ctx context.Context, req TurnRequest) (*TurnResult, 
 		h.activeTurnID = ""
 		h.steerCh = nil
 		h.cancelTurn = nil
+		if sessCopy.CapabilitiesJSON != "" && sessCopy.CapabilitiesJSON != h.session.CapabilitiesJSON {
+			h.session.CapabilitiesJSON = sessCopy.CapabilitiesJSON
+		}
 		if !h.stopped {
 			h.session.Status = "idle"
 			h.session.UpdatedAt = time.Now().UnixMilli()

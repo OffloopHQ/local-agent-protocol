@@ -39,6 +39,8 @@ func NewManager(st *store.Store) *Manager {
 	m.RegisterBackend("claude-code", ClaudeBackend{})
 	m.RegisterBackend("claude", ClaudeBackend{})
 	m.RegisterBackend("opencode", OpenCodeBackend{})
+	m.RegisterBackend("antigravity", AntigravityBackend{})
+	m.RegisterBackend("agy", AntigravityBackend{})
 	m.RegisterBackend("acp-generic", ACPBackend{})
 	return m
 }
@@ -114,6 +116,9 @@ func (m *Manager) StartHostedSession(ctx context.Context, req SpawnRequest) (*Sp
 			b.Model = req.Model
 			backend = b
 		case OpenCodeBackend:
+			b.Model = req.Model
+			backend = b
+		case AntigravityBackend:
 			b.Model = req.Model
 			backend = b
 		}
@@ -208,7 +213,12 @@ func (m *Manager) SendTurn(ctx context.Context, req TurnRequest) (*TurnResult, e
 	if !ok {
 		return nil, &rpc.Error{Code: rpc.ErrCapabilityUnsupported, Message: fmt.Sprintf("unsupported driver %q", sess.Driver)}
 	}
+	prevCaps := sess.CapabilitiesJSON
 	res, err := backend.RunTurn(ctx, sess, req.Prompt, req.OutputSchema, nil)
+	if sess.CapabilitiesJSON != prevCaps {
+		sess.UpdatedAt = time.Now().UnixMilli()
+		_ = m.st.UpsertSession(ctx, sess)
+	}
 	if err != nil {
 		return res, err
 	}
@@ -426,6 +436,8 @@ func (m *Manager) Adopt(ctx context.Context, req AdoptRequest) (*AdoptResult, er
 		return ClaudeAdopt(ctx, req)
 	case "opencode":
 		return OpenCodeAdopt(ctx, req)
+	case "antigravity", "agy":
+		return AntigravityAdopt(ctx, req)
 	default:
 		return nil, &rpc.Error{
 			Code:    rpc.ErrCapabilityUnsupported,

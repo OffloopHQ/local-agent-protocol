@@ -1,6 +1,6 @@
 ---
 name: agents
-description: Coordinate local coding agents across Claude Code, Codex (CLI & Desktop), Claude Desktop/Cowork, OpenCode, and Gemini/ACP via the Local Agent Protocol (LAP) CLI (`agents`). Use to discover and search all local sessions, progressively inspect transcripts, hand off context across harnesses, spawn worktree-isolated subagents, steer running turns over `.sock` UDS, or run single-pass Python/YAML multi-agent workflows. ALWAYS load this skill before running `agents` commands.
+description: Coordinate local coding agents across Claude Code, Codex (CLI & Desktop), Claude Desktop/Cowork, OpenCode, Google Antigravity (`agy`), and Gemini/ACP via the Local Agent Protocol (LAP) CLI (`agents`). Use to discover and search all local sessions, progressively inspect transcripts, hand off context across harnesses, spawn worktree-isolated subagents, steer running turns over `.sock` UDS, or run single-pass Python/YAML multi-agent workflows. ALWAYS load this skill before running `agents` commands.
 metadata:
   lap-stub: "2"
 ---
@@ -20,14 +20,16 @@ This prints the complete, version-exact playbook directly from the installed `ag
 ## Minimal Quickstart (after reading `agents skill`)
 
 ```bash
-# List live active sessions (add --all for full history across Codex, Claude, OpenCode)
+# List live active sessions (add --all for full history across Codex, Claude, OpenCode, Antigravity)
 agents ls --json
+agents ls --all --driver antigravity --limit 20 --json
 agents ls --all --driver codex --limit 20 --json
 
 # Search across all local transcripts (SQLite FTS5 BM25)
 agents search "auth middleware" --json
 
 # Progressive transcript inspection (never cat raw JSONL files)
+agents inspect lap://antigravity/<id> --view summary --json
 agents inspect lap://codex/<id> --view summary --json
 agents inspect lap://codex/<id> --view slice --turns 1:5 --json
 

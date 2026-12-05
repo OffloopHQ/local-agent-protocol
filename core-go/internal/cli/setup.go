@@ -198,7 +198,7 @@ func newSkillCmd() *cobra.Command {
 }
 
 func newSetupCmd() *cobra.Command {
-	var dryRun, doSkill, doClaude, doCodex, doAll, asJSON bool
+	var dryRun, doSkill, doClaude, doCodex, doAntigravity, doAll, asJSON bool
 	cmd := &cobra.Command{
 		Use:   "setup",
 		Short: "One-command onboarding to wire LAP CLI, Skill, and MCP server into local coding agents",
@@ -207,8 +207,8 @@ func newSetupCmd() *cobra.Command {
 
 			// Explicit human-input boundary (corp/intel pattern): run Charm Huh interactive
 			// wizard ONLY when invoked on a TTY with no flags and non-JSON output.
-			if !dryRun && !jsonMode && !doSkill && !doClaude && !doCodex && !doAll && isInteractiveTTY() {
-				selected := []string{"skill", "claude", "codex"}
+			if !dryRun && !jsonMode && !doSkill && !doClaude && !doCodex && !doAntigravity && !doAll && isInteractiveTTY() {
+				selected := []string{"skill", "claude", "codex", "antigravity"}
 				form := huh.NewForm(
 					huh.NewGroup(
 						huh.NewMultiSelect[string]().
@@ -217,6 +217,7 @@ func newSetupCmd() *cobra.Command {
 								huh.NewOption("Install ~/.agents/skills/agents/SKILL.md stub", "skill"),
 								huh.NewOption("Configure Claude Code Skill + `lap` MCP server", "claude"),
 								huh.NewOption("Register `lap` MCP server in OpenAI Codex (CLI & Desktop)", "codex"),
+								huh.NewOption("Configure Google Antigravity Skill + `lap` MCP server", "antigravity"),
 							).
 							Value(&selected),
 					),
@@ -232,13 +233,16 @@ func newSetupCmd() *cobra.Command {
 						doClaude = true
 					case "codex":
 						doCodex = true
+					case "antigravity":
+						doAntigravity = true
 					}
 				}
-			} else if doAll || (!doSkill && !doClaude && !doCodex) {
+			} else if doAll || (!doSkill && !doClaude && !doCodex && !doAntigravity) {
 				doSkill = true
 				if doAll {
 					doClaude = true
 					doCodex = true
+					doAntigravity = true
 				}
 			}
 
@@ -284,7 +288,7 @@ func newSetupCmd() *cobra.Command {
 			}
 			actions = append(actions, map[string]any{"target": "state-db", "path": dbPath, "applied": !dryRun})
 
-			if doSkill {
+			if doSkill || doAntigravity {
 				if !dryRun {
 					if err := paths.EnsureDir(filepath.Dir(stubPath)); err != nil {
 						return err
@@ -353,6 +357,49 @@ func newSetupCmd() *cobra.Command {
 				})
 			}
 
+			if doAntigravity {
+				agyBin := findAntigravityCLI()
+				mcpConfigPath := antigravityMCPConfigPath()
+				applied := false
+				var errMsg string
+				if agyBin != "" {
+					agyMCPCmd := []string{agyBin, "mcp", "add", "lap", "--", exe, "mcp"}
+					if !dryRun {
+						if out, runErr := exec.CommandContext(cmd.Context(), agyMCPCmd[0], agyMCPCmd[1:]...).CombinedOutput(); runErr != nil {
+							// Fallback to merging ~/.gemini/config/mcp_config.json when agy CLI fails.
+							if mergeErr := mergeAntigravityMCPConfig(mcpConfigPath, exe); mergeErr != nil {
+								errMsg = strings.TrimSpace(string(out)) + "; fallback merge failed: " + mergeErr.Error()
+							} else {
+								applied = true
+							}
+						} else {
+							applied = true
+						}
+					}
+					actions = append(actions, map[string]any{
+						"target":  "antigravity-mcp",
+						"command": strings.Join(agyMCPCmd, " "),
+						"path":    mcpConfigPath,
+						"applied": applied,
+						"note":    errMsg,
+					})
+				} else {
+					if !dryRun {
+						if mergeErr := mergeAntigravityMCPConfig(mcpConfigPath, exe); mergeErr != nil {
+							errMsg = mergeErr.Error()
+						} else {
+							applied = true
+						}
+					}
+					actions = append(actions, map[string]any{
+						"target":  "antigravity-mcp",
+						"path":    mcpConfigPath,
+						"applied": applied,
+						"note":    errMsg,
+					})
+				}
+			}
+
 			plan["actions"] = actions
 			if jsonMode {
 				return printJSON(plan)
@@ -387,9 +434,64 @@ func newSetupCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&doSkill, "skill", false, "Install ~/.agents/skills/agents/SKILL.md stub")
 	cmd.Flags().BoolVar(&doClaude, "claude", false, "Install Claude Code Skill stub and register `agents mcp`")
 	cmd.Flags().BoolVar(&doCodex, "codex", false, "Register `agents mcp` in Codex CLI/Desktop")
-	cmd.Flags().BoolVar(&doAll, "all", false, "Configure Skill + Claude Code + Codex MCP together")
+	cmd.Flags().BoolVar(&doAntigravity, "antigravity", false, "Install Skill stub and register `agents mcp` in Google Antigravity")
+	cmd.Flags().BoolVar(&doAll, "all", false, "Configure Skill + Claude Code + Codex + Antigravity MCP together")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
 	return cmd
+}
+
+func findAntigravityCLI() string {
+	if bin, err := exec.LookPath("agy"); err == nil {
+		return bin
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		fallback := filepath.Join(home, ".local", "bin", "agy")
+		if _, err := os.Stat(fallback); err == nil {
+			return fallback
+		}
+	}
+	return ""
+}
+
+func antigravityMCPConfigPath() string {
+	if base := strings.TrimSpace(os.Getenv("LAP_ANTIGRAVITY_HOME")); base != "" {
+		return filepath.Join(base, "config", "mcp_config.json")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".gemini", "config", "mcp_config.json")
+}
+
+func mergeAntigravityMCPConfig(configPath, exe string) error {
+	if configPath == "" {
+		return fmt.Errorf("cannot resolve Antigravity mcp_config.json path")
+	}
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+		return err
+	}
+	root := map[string]any{}
+	if data, err := os.ReadFile(configPath); err == nil && len(strings.TrimSpace(string(data))) > 0 {
+		if err := json.Unmarshal(data, &root); err != nil {
+			return fmt.Errorf("parse existing %s: %w", configPath, err)
+		}
+	}
+	servers, _ := root["mcpServers"].(map[string]any)
+	if servers == nil {
+		servers = map[string]any{}
+	}
+	servers["lap"] = map[string]any{
+		"command": exe,
+		"args":    []string{"mcp"},
+	}
+	root["mcpServers"] = servers
+	encoded, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	return os.WriteFile(configPath, encoded, 0o644)
 }
 
 func newAPICmd() *cobra.Command {

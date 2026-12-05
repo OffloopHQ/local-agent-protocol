@@ -117,7 +117,7 @@ func newListCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&includeSubagents, "include-subagents", false, "Include child/subagent sessions when listing with --all")
 	cmd.Flags().BoolVar(&noSync, "no-sync", false, "Skip incremental host transcript discovery")
 	cmd.Flags().BoolVar(&includeCloud, "cloud", false, "Include Codex Cloud tasks")
-	cmd.Flags().StringVar(&driverFilter, "driver", "", "Filter by driver (codex | claude-code | claude-cowork | opencode | gemini-cli)")
+	cmd.Flags().StringVar(&driverFilter, "driver", "", "Filter by driver (codex | claude-code | claude-cowork | opencode | antigravity | gemini-cli)")
 	cmd.Flags().StringVar(&cwdFilter, "cwd", "", "Filter sessions whose cwd contains this substring")
 	cmd.Flags().IntVar(&limit, "limit", -1, "Maximum rows to return (default: 100 for text --all, 0/unlimited for --json)")
 	return cmd

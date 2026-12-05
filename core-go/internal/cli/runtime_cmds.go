@@ -90,7 +90,7 @@ func newRunCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&driverName, "driver", "codex", "Target harness driver")
+	cmd.Flags().StringVar(&driverName, "driver", "codex", "Target harness driver (codex|claude-code|opencode|antigravity|acp-generic|mock)")
 	cmd.Flags().StringVar(&sessionURI, "session", "", "Existing session URI to continue")
 	cmd.Flags().StringVar(&workspaceMode, "workspace", "shared", "Workspace mode: shared | git_worktree | readonly")
 	cmd.Flags().StringVar(&role, "role", "", "Optional logical role name")
@@ -268,7 +268,7 @@ func newSpawnCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&driverName, "driver", "codex", "Target harness driver (codex|claude-code|opencode|acp-generic|mock)")
+	cmd.Flags().StringVar(&driverName, "driver", "codex", "Target harness driver (codex|claude-code|opencode|antigravity|acp-generic|mock)")
 	cmd.Flags().StringVar(&role, "role", "", "Logical role / path segment")
 	cmd.Flags().StringVar(&cwd, "cwd", "", "Working directory (defaults to current dir)")
 	cmd.Flags().StringVar(&model, "model", "", "Optional model override")

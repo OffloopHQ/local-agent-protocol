@@ -75,6 +75,11 @@ func SyncAll(ctx context.Context, st *store.Store, opts SyncOptions) (*SyncRepor
 	}
 
 	syncOpenCode(ctx, st, opts, rep)
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
+
+	syncAntigravity(ctx, st, opts, rep)
 	return rep, ctx.Err()
 }
 
@@ -116,6 +121,24 @@ func EnsureSessionIndexed(ctx context.Context, st *store.Store, sessionURI strin
 			sid := strings.TrimPrefix(sess.SessionURI, uriPrefix)
 			if matches, _ := filepath.Glob(filepath.Join(home, "projects", "*", sid+".jsonl")); len(matches) > 0 {
 				syncClaudeJSONLFile(ctx, st, matches[0], sess.Driver, uriPrefix, rep)
+			}
+		}
+	case "antigravity":
+		if p := stringFromMap(caps, "transcriptPath"); p != "" {
+			if _, statErr := os.Stat(p); statErr == nil {
+				syncAntigravityTranscriptFile(ctx, st, p, sess.SessionURI, rep)
+				return nil
+			}
+		}
+		const uriPrefix = "lap://antigravity/"
+		if strings.HasPrefix(sess.SessionURI, uriPrefix) {
+			convID := strings.TrimPrefix(sess.SessionURI, uriPrefix)
+			for _, root := range AntigravityRoots() {
+				p := filepath.Join(root.Dir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+				if _, statErr := os.Stat(p); statErr == nil {
+					syncAntigravityTranscriptFile(ctx, st, p, sess.SessionURI, rep)
+					return nil
+				}
 			}
 		}
 	}

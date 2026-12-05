@@ -7,7 +7,7 @@ import "fmt"
 func StubMarkdown() string {
 	return `---
 name: agents
-description: Coordinate local coding agents across Claude Code, Codex (CLI & Desktop), Claude Desktop/Cowork, OpenCode, and Gemini/ACP via the Local Agent Protocol (LAP) CLI (` + "`agents`" + `). Use to discover and search all local sessions, progressively inspect transcripts, hand off context across harnesses, spawn worktree-isolated subagents, steer running turns over .sock UDS, or run single-pass Python/YAML multi-agent workflows. ALWAYS load this skill before running ` + "`agents`" + ` commands.
+description: Coordinate local coding agents across Claude Code, Codex (CLI & Desktop), Claude Desktop/Cowork, OpenCode, Google Antigravity (` + "`agy`" + `), and Gemini/ACP via the Local Agent Protocol (LAP) CLI (` + "`agents`" + `). Use to discover and search all local sessions, progressively inspect transcripts, hand off context across harnesses, spawn worktree-isolated subagents, steer running turns over .sock UDS, or run single-pass Python/YAML multi-agent workflows. ALWAYS load this skill before running ` + "`agents`" + ` commands.
 metadata:
   lap-stub: "2"
 ---
@@ -41,7 +41,7 @@ agents spawn --driver codex --worktree --prompt "..." --json
 func FullGuide(version string) string {
 	return fmt.Sprintf(`# agents CLI — Local Agent Protocol (LAP v0.1, %s)
 
-LAP coordinates local coding agents across **Codex (CLI + Desktop)**, **Claude Code (CLI + Desktop Code Tab & Cowork)**, **OpenCode**, and **ACP harnesses (Gemini CLI)** with **zero global resident daemon**:
+LAP coordinates local coding agents across **Codex (CLI + Desktop)**, **Claude Code (CLI + Desktop Code Tab & Cowork)**, **OpenCode**, **Google Antigravity (App, IDE & `+"`agy`"+` CLI)**, and **ACP harnesses (Gemini CLI)** with **zero global resident daemon**:
 - **Tier 1 (Live Peer Control)**: Each managed session owns a `+"`0600`"+` Unix Domain Socket (`+"`.sock`"+`) in `+"`$XDG_RUNTIME_DIR/lap/`"+` (Linux) or `+"`$TMPDIR/lap-<uid>/`"+` (macOS).
 - **Tier 2 (Durable Control Plane)**: SQLite WAL + FTS5 at `+"`~/.agents/lap/state.db`"+` (override with `+"`LAP_HOME`"+`).
 
@@ -57,26 +57,27 @@ LAP coordinates local coding agents across **Codex (CLI + Desktop)**, **Claude C
    ` + "```" + `
    Or import `+"`sdk/python/lap_workflow.py`"+` (`+"`await agent(prompt, driver=..., schema=...)`"+`).
 3. **MCP Server (Best for Desktop / GUI Clients)**:
-   Run `+"`agents mcp`"+` (configured automatically via `+"`agents setup --claude --codex`"+`).
+   Run `+"`agents mcp`"+` (configured automatically via `+"`agents setup --claude --codex --antigravity`"+`).
 
 ## 2. Session Discovery, Search & Progressive Inspection
 
 ` + "```bash" + `
-# Refresh local host index (uncapped session discovery across Codex, Claude, OpenCode; incremental by mtime)
+# Refresh local host index (uncapped session discovery across Codex, Claude, OpenCode, Antigravity; incremental by mtime)
 agents sync --json
 agents sync --full --json                # Optional: backfill full-text FTS5 for every historical JSONL
 
 # List sessions (defaults to live active sessions)
 agents ls --json
 agents ls --all --limit 30 --json        # Top-level historical sessions (excludes subagent noise by default)
+agents ls --all --driver antigravity --limit 20 --json
 agents ls --all --driver codex --cwd myrepo --json
 agents ls --all --include-subagents --json
 
 # Cross-harness FTS5 search
 agents search "token refresh" --limit 10 --json
 
-# Progressive transcript disclosure (NEVER cat raw ~/.codex or ~/.claude JSONL files!)
-# Any discovered historical session is lazily indexed on demand when inspected or handed off.
+# Progressive transcript disclosure (NEVER cat raw ~/.codex, ~/.claude, or ~/.gemini/antigravity JSONL files!)
+# Any discovered historical session (e.g. lap://antigravity/<id>) is lazily indexed on demand when inspected or handed off.
 agents inspect <session-uri> --view summary --json
 agents inspect <session-uri> --view outline --json
 agents inspect <session-uri> --view slice --turns 1:5 --json
@@ -103,7 +104,7 @@ agents stop <session-uri> --json
 agents send <target-uri> "Schema updated in PR #42" --from lap://codex/main --json
 agents inbox <my-uri> --ack --json
 
-# Adopt a legacy/desktop session (Codex queue/resume/fork, Claude --resume/--desktop, OpenCode attach)
+# Adopt a legacy/desktop session (Codex queue/resume/fork, Claude --resume/--desktop, OpenCode attach, Antigravity --resume)
 agents adopt <session-uri> --on-conflict queue --prompt "Continue with tests" --json
 ` + "```" + `
 
@@ -118,7 +119,7 @@ agents api describe turn.steer           # Inspect exact schema & error codes
 
 ## 5. Critical Rules & Pitfalls to Avoid
 
-- **Never read vendor internals directly**: Do NOT write to `+"`~/.codex/state_*.sqlite`"+` or read `+"`~/.claude/**/*.key`"+`. Let `+"`agents sync`"+` / `+"`agents inspect`"+` handle read-only access safely.
+- **Never read vendor internals directly**: Do NOT write to `+"`~/.codex/state_*.sqlite`"+` or `+"`~/.gemini/antigravity/conversation_summaries.db`"+`, and never read `+"`~/.claude/**/*.key`"+` or `+"`~/.gemini/**/oauth_creds.json`"+`. Let `+"`agents sync`"+` / `+"`agents inspect`"+` handle read-only access safely.
 - **Always pass `+"`--turn <turnId>`"+` on `+"`agents steer`"+`**: If the turn already finished, LAP returns `+"`rejected_turn_ended`"+` rather than silently corrupting the next turn.
 - **Always use `+"`--worktree`"+` for concurrent writers**: Clean worktrees are auto-pruned on `+"`agents stop --cleanup auto`"+`; dirty worktrees are preserved and returned in `+"`worktreeArtifact`"+`.
 - **Use `+"`--no-sync`"+` on rapid follow-up `+"`ls`"+` / `+"`search`"+` calls** once you have just synced in the same turn.
