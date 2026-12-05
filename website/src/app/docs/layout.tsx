@@ -11,11 +11,12 @@ export default function Layout({ children }: { children: ReactNode }) {
         title: <LapLogo compact />,
         url: '/',
       }}
-      links={[
-        { text: 'Home', url: '/' },
-        { text: 'Quickstart', url: '/docs/quickstart' },
-        { text: 'CLI Reference', url: '/docs/cli' },
-      ]}
+      sidebar={{
+        defaultOpenLevel: 1,
+      }}
+      containerProps={{
+        className: 'min-w-0 max-w-full overflow-x-clip',
+      }}
       githubUrl="https://github.com/OffloopHQ/local-agent-protocol"
     >
       {children}

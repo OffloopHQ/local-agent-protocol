@@ -1,5 +1,5 @@
 ---
-title: CLI Reference
+title: CLI Commands
 description: Complete command, subcommand, and flag reference for the agents CLI, including global flags and machine-readable JSON mode.
 ---
 
@@ -10,17 +10,17 @@ Every command accepts these root flags:
 | Flag | Default | Description |
 | --- | --- | --- |
 | `-o, --output <format>` | `text` | Output format: `text` (styled tables on TTY, plain when piped) or `json` (pure JSON with zero ANSI codes) |
-| `--json` | `false` | Shorthand alias for `--output json` supported on subcommands |
-| `-h, --help` | — | Show command help |
+| `--json` | `false` | Shorthand alias for `--output json` on subcommands |
+| `-h, --help` | — | Show help for any command |
 | `-v, --version` | — | Show installed CLI version and protocol version |
 
 ---
 
-## Session Discovery & Search
+## Discovery & Search
 
 ### `agents ls`
 
-List active sessions (or full local history across all detected tools with `--all`).
+List active sessions, or full local history across all detected coding agents with `--all`.
 
 ```bash
 agents ls
@@ -41,7 +41,7 @@ agents ls --all --include-subagents --output json
 
 ### `agents sync`
 
-Incrementally discover and index sessions and transcripts into `~/.agents/lap/state.db`.
+Incrementally update `~/.agents/lap/state.db` from local coding agent histories.
 
 ```bash
 agents sync
@@ -53,12 +53,12 @@ agents sync --full
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--full` | `false` | Index full-text bodies of all historical transcript files without cap |
-| `--max-files <n>` | `100` | Maximum newest transcript files for eager body indexing per tool |
+| `--max-files <n>` | `100` | Maximum newest transcript files indexed eagerly per agent |
 | `--cloud` | `false` | Also query Codex Cloud tasks via `codex cloud list --json` |
 
 ### `agents search <query>`
 
-Search normalized cross-tool transcripts via SQLite FTS5 BM25 ranking.
+Search normalized cross-agent transcripts via SQLite FTS5 BM25 ranking.
 
 ```bash
 agents search "rate limit" --limit 15
@@ -72,7 +72,7 @@ agents search '"oauth callback" AND redis' --no-sync --output json
 
 ### `agents inspect <session-uri>`
 
-Inspect a session progressively (`summary`, `outline`, or `slice`). Lazily indexes the underlying file on demand if not yet pre-indexed.
+Inspect a session at three zoom levels (`summary`, `outline`, or `slice`). Lazily indexes the underlying file on demand if not yet pre-indexed.
 
 ```bash
 agents inspect lap://codex/<id> --view summary
@@ -88,7 +88,7 @@ agents inspect lap://claude-code/<id> --view slice --turns 1:5 --max-chars 8192
 
 ### `agents handoff <session-uri>`
 
-Build a token-budgeted handoff packet (Markdown or JSON) including `cwd`, Git branch, `git diff --stat`, touched files, and condensed turns.
+Build a token-budgeted handoff packet (Markdown or JSON) containing `cwd`, Git branch, `git diff --stat`, touched files, and condensed recent turns.
 
 ```bash
 agents handoff lap://claude-code/<id> --to codex --budget 2000
@@ -97,20 +97,20 @@ agents handoff lap://codex/<id> --to antigravity --output json
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--to <driver>` / `--driver <driver>` | — | Target coding tool (`codex`, `claude-code`, `antigravity`, `opencode`, `gemini-cli`) |
+| `--to <driver>` / `--driver <driver>` | — | Target coding agent (`codex`, `claude-code`, `antigravity`, `opencode`, `gemini-cli`) |
 | `--budget <tokens>` | `4000` | Approximate token budget for condensed conversation history |
 
 ---
 
-## Running, Steering & Coordination
+## Execution, Steering & Coordination
 
 ### `agents run <prompt>`
 
-Execute a single turn (or continue an existing `--session`) with optional worktree isolation, JSON Schema validation, and deterministic verification gate.
+Execute a single turn (or continue an existing `--session`) with optional worktree isolation, JSON Schema validation, and verification gate.
 
 ```bash
 agents run --driver codex --workspace git_worktree --gate "go test ./..." "Fix cache.go"
-agents run --driver antigravity --output-schema '{"type":"object",...}' "Summarize endpoints"
+agents run --driver antigravity --output-schema '{"type":"object"}' "Summarize endpoints"
 agents run --session lap://claude-code/<id> "Now add unit tests for the fix"
 ```
 
@@ -123,11 +123,11 @@ agents run --session lap://claude-code/<id> "Now add unit tests for the fix"
 | `--model <name>` | — | Optional model override |
 | `--cwd <dir>` | current dir | Working directory |
 | `--output-schema <json>` | — | JSON Schema string for validated structured output |
-| `--gate <cmd-or-json>` | — | Deterministic gate shell command or JSON `GateSpec` |
+| `--gate <cmd-or-json>` | — | Shell command or JSON `GateSpec` verified after the turn |
 
 ### `agents spawn`
 
-Spawn a managed session with optional `--worktree` isolation and detached `--bg` `.sock` hosting.
+Spawn a managed session with optional `--worktree` isolation and detached `--bg` hosting.
 
 ```bash
 agents spawn --driver codex --worktree --role auth-fix --gate "go test ./..." --prompt "Fix tests"
@@ -144,11 +144,11 @@ agents spawn --driver antigravity --bg --prompt "Audit SQL queries" --output jso
 | `--worktree` | `false` | Isolate session in a dedicated `lap/*` Git worktree |
 | `--bg` | `false` | Host session in a detached per-session `.sock` process |
 | `--schema <json>` | — | Optional JSON Schema for structured output |
-| `--gate <cmd-or-json>` | — | Optional deterministic verification gate command or JSON |
+| `--gate <cmd-or-json>` | — | Optional verification gate command or JSON `GateSpec` |
 
 ### `agents steer <target-uri> <message>`
 
-Steer an active turn over its `.sock` socket (or Codex thread queue) with optimistic `--turn` concurrency protection.
+Steer an active turn with optimistic `--turn` concurrency protection.
 
 ```bash
 agents steer lap://codex/<id> "Focus on production paths" --turn <turnId> --strategy inject
@@ -156,10 +156,10 @@ agents steer lap://codex/<id> "Focus on production paths" --turn <turnId> --stra
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--turn <turnId>` | — | Expected active `turnId` for optimistic concurrency lock |
+| `--turn <turnId>` | — | Expected active `turnId` for optimistic concurrency guard |
 | `--strategy <mode>` | `inject` | Steering strategy: `inject`, `queue_next`, or `interrupt_and_replace` |
 
-### `agents interrupt <target-uri>` & `agents stop <target-uri>`
+### `agents interrupt` & `agents stop`
 
 Cancel an active turn or stop a managed session and finalize its Git worktree.
 
@@ -194,10 +194,10 @@ agents adopt lap://antigravity/<id> --prompt "Continue from the last step"
 ### `agents send`, `agents inbox`, & `agents task`
 
 ```bash
-agents send <target-uri> "Schema updated" --from lap://codex/main --delivery auto --channel direct
+agents send <target-uri> "Schema updated" --from lap://codex/main --delivery auto
 agents inbox <recipient-uri> --ack --limit 50
 
-agents task create --team core --subject "Audit auth" --description "..." --blocked-by '[]'
+agents task create --team core --subject "Audit auth" --blocked-by '[]'
 agents task claim <task-id> --owner lap://codex/main
 agents task update <task-id> --status completed --result '{"ok":true}'
 agents task list --team core --status pending
@@ -216,12 +216,12 @@ Run a pooled batch of parallel agents across CSV rows.
 | `--csv <path>` | — | Path to CSV file of target items |
 | `--id-column <name>` | `id` | CSV column used as item ID |
 | `--prompt <template>` | required | Prompt template with `{column}` placeholders |
-| `--driver <name>` | `codex` | Target coding tool |
+| `--driver <name>` | `codex` | Target coding agent |
 | `--workspace <mode>` | `shared` | `shared`, `git_worktree`, or `readonly` |
 | `--max-concurrency <n>` | `4` | Maximum parallel workers |
 | `--failure-policy <mode>` | `partial_ok` | `partial_ok` or `fail_fast` |
 | `--schema <json>` | — | Optional JSON Schema |
-| `--gate <cmd-or-json>` | — | Optional deterministic verification gate |
+| `--gate <cmd-or-json>` | — | Optional verification gate command or JSON |
 | `--cwd <dir>` | current dir | Working directory |
 
 ### `agents workflow run <file>`
@@ -236,11 +236,11 @@ Execute a `.yaml` DAG, `.py` Python script, or `.mjs` JavaScript/TypeScript work
 
 | Command | Flags & Purpose |
 | --- | --- |
-| `agents doctor` | Check detected coding tools, versions, terminal substrates, and `~/.agents/lap` health |
+| `agents doctor` | Check detected coding agents, versions, terminal substrates, and local state health |
 | `agents init` | `--dry-run`: Initialize `~/.agents/lap/state.db` and install `~/.agents/skills/agents/SKILL.md` |
 | `agents setup` | `--all`, `--skill`, `--claude`, `--codex`, `--antigravity`, `--dry-run`: Interactive or scripted onboarding |
 | `agents skill` | Print the full version-exact agent guide, or run `skill install [--claude]` / `skill remove` |
 | `agents hook-check` | `--event PreToolUse\|UserPromptSubmit`: Claude lifecycle hook handler for unread mailbox injection |
 | `agents update` | `--check`, `--prerelease`: Check for or apply SHA-256 verified GitHub releases |
-| `agents api list` / `describe <method>` | Inspect the embedded JSON-RPC catalog and schemas |
+| `agents api list` / `describe <method>` | Inspect the embedded JSON-RPC method catalog and schemas |
 | `agents completion <shell>` | Generate shell completions for `zsh`, `bash`, `fish`, or `powershell` |

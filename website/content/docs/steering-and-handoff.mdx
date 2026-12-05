@@ -1,40 +1,13 @@
 ---
-title: Steering, Messaging & Handoffs
-description: Hand off tasks between Claude Code, Codex, and Google Antigravity, steer detached background runs safely, adopt existing threads, and coordinate via mailbox and task boards.
+title: Steer & Coordinate Runs
+description: Launch detached background agents, redirect active turns safely without race conditions, exchange peer messages, and coordinate dependent tasks.
 ---
 
-## Cross-Harness Context Handoffs
+Long-running audits, migrations, and refactors don't need to block your terminal. Launch them in the background with `--bg`, check progress at any time, and redirect or stop them cleanly.
 
-Started debugging in **Claude Code** and want **Codex** or **Google Antigravity** to finish the patch — or vice versa? Generate a structured, token-budgeted handoff packet in one command:
+## Start a Detached Background Session
 
-```bash
-agents handoff lap://claude-code/<session-id> --to codex --budget 2000
-agents handoff lap://codex/<session-id> --to antigravity --budget 2500 --output json
-```
-
-Every handoff packet automatically captures:
-
-- **Workspace metadata**: working directory (`cwd`) and active Git branch
-- **Live Git state**: `git diff --stat` and the list of touched files
-- **Condensed history**: recent prompts, assistant conclusions, and tool errors trimmed to fit `--budget`
-
-Example `--output json` payload:
-
-```json
-{
-  "sourceSessionUri": "lap://claude-code/7f91c2a8",
-  "targetDriver": "codex",
-  "cwd": "/Users/dev/projects/api",
-  "gitBranch": "fix/oauth-refresh",
-  "touchedFiles": ["internal/auth/refresh.go", "internal/auth/refresh_test.go"],
-  "diffStat": "2 files changed, 48 insertions(+), 12 deletions(-)",
-  "markdownPrompt": "## Context Handoff\n- Source: lap://claude-code/7f91c2a8\n..."
-}
-```
-
-## Detached Background Runs & Mid-Turn Steering
-
-Start a detached session hosted on its own private `0600` `.sock` Unix socket with `--bg`:
+Add `--bg` to `agents spawn` to run a session in the background:
 
 ```bash
 agents spawn \
@@ -45,86 +18,82 @@ agents spawn \
   --output json
 ```
 
-The command returns immediately with `sessionUri`, `socketPath`, `pid`, and the active `turnId`:
+The command returns immediately with the session's `sessionUri` and active `turnId`:
 
 ```json
 {
   "sessionUri": "lap://codex/sess-1764957500",
   "driver": "codex",
   "ownership": "managed",
-  "socketPath": "/var/folders/.../lap-501/lap_codex_sess-1764957500.sock",
-  "pid": 48219,
   "turnId": "turn-2d27"
 }
 ```
 
-While the turn is executing, you can redirect, interrupt, or stop it cleanly:
+Check running background sessions at any time with `agents ls`.
+
+## Course-Correct an Active Turn (`steer`)
+
+If you realize mid-run that the agent should narrow its scope or keep an API backward-compatible, send a steering instruction with `agents steer`:
 
 ```bash
-# Redirect the active turn — guarded by --turn so stale steers never corrupt a later turn
 agents steer lap://codex/sess-1764957500 \
   "Skip test fixtures and focus only on production queries" \
   --turn turn-2d27 \
   --strategy inject
-
-# Cancel the active turn without shutting down the session host
-agents interrupt lap://codex/sess-1764957500
-
-# Stop the background host and finalize its worktree
-agents stop lap://codex/sess-1764957500 --cleanup auto
 ```
 
 ### Steering Strategies
 
-| `--strategy` | Behavior |
+| `--strategy` | When to Use |
 | --- | --- |
-| `inject` (default) | Delivers the steering instruction into the currently executing turn when supported |
-| `queue_next` | Queues the instruction to execute as the next turn (also works on Codex threads without a live `.sock`) |
-| `interrupt_and_replace` | Cancels the in-flight turn and immediately starts a replacement turn with your new instruction |
+| `inject` (default) | Deliver the guidance into the currently running turn |
+| `queue_next` | Queue the instruction to run right after the current turn finishes |
+| `interrupt_and_replace` | Cancel the current turn and immediately restart with the new instruction |
 
-<Callout title="Why --turn Matters">
-  If `turn-2d27` already finished before your steer arrives, `agents steer` returns `rejected_turn_ended` instead of silently injecting an out-of-date instruction into a later turn.
+<Callout title="Why Pass --turn?">
+  Always include `--turn <turnId>` when steering an active run. If that turn already finished before your command arrives, `agents steer` safely returns `rejected_turn_ended` instead of silently injecting an outdated instruction into a later turn.
 </Callout>
 
-## Adopting Existing CLI, IDE & Desktop Sessions
-
-Continue, queue into, fork, or reopen sessions originally created outside `agents` (such as Codex Desktop, Claude Code/Desktop, Google Antigravity, or OpenCode):
+## Interrupt or Stop a Background Run
 
 ```bash
-# Queue a follow-up into an existing Codex thread
-agents adopt lap://codex/<thread-id> --on-conflict queue --prompt "Now add integration tests"
+# Cancel the current turn but keep the session alive
+agents interrupt lap://codex/sess-1764957500
 
-# Fork a Claude Code session safely without disturbing the original thread
-agents adopt lap://claude-code/<session-id> --on-conflict fork --prompt "Try a simpler lock design"
-
-# Reopen a Claude session directly in the Claude Desktop App Code Tab
-agents adopt lap://claude-code/<session-id> --desktop
-
-# Resume an Antigravity conversation with a follow-up prompt
-agents adopt lap://antigravity/<conversation-id> --prompt "Summarize the remaining TODOs"
+# Stop the session and finalize its worktree (auto prunes clean, keeps dirty)
+agents stop lap://codex/sess-1764957500 --cleanup auto
 ```
 
-`--on-conflict` accepts `fork` (default — safe branch if another writer is active), `queue` (append to the thread queue when supported), or `error` (fail fast if active).
+## Send Messages Between Agents
 
-## Peer Mailbox & Shared DAG Task Board
-
-When multiple agents cooperate asynchronously, use the built-in mailbox and dependency-aware task board stored in `~/.agents/lap/state.db`:
+When multiple agents collaborate asynchronously — for example, a backend agent notifying a frontend agent that an API schema changed — use `agents send` and `agents inbox`:
 
 ```bash
-# Send a message (pushed live over .sock when online, otherwise queued in SQLite)
-agents send lap://claude-code/<id> "API schema updated in commit a1b2c3" \
-  --from lap://codex/main \
-  --delivery auto
+# Deliver immediately if the target is online, or queue it if offline
+agents send lap://claude-code/<id> \
+  "Updated /v2/sessions response schema in commit a1b2c3" \
+  --from lap://codex/main
 
 # Read and acknowledge unread messages
 agents inbox lap://claude-code/<id> --ack
+```
 
-# Create dependency-ordered tasks across a team
+## Coordinate Dependent Tasks
+
+For multi-step team work where one agent should wait until another finishes, use the built-in task board:
+
+```bash
+# Create tasks with optional prerequisites
 agents task create --team refactor --subject "Migrate auth middleware"
-agents task create --team refactor --subject "Update integration tests" --blocked-by '["task-1764957600"]'
+agents task create --team refactor --subject "Update integration tests" \
+  --blocked-by '["task-1764957600"]'
 
-# Atomically claim an unblocked task and update its status
+# Atomically claim an unblocked task
 agents task claim task-1764957600 --owner lap://codex/main
-agents task update task-1764957600 --status completed --result '{"pr":"ready"}'
+
+# Mark complete with an optional result payload
+agents task update task-1764957600 --status completed --result '{"branch":"lap/auth"}'
+
+# View current board status
 agents task list --team refactor
 ```

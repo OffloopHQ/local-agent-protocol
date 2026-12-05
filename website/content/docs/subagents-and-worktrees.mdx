@@ -1,83 +1,51 @@
 ---
-title: Parallel Agents & Worktrees
-description: Isolate concurrent coding tasks in dedicated Git worktrees, enforce deterministic test gates, request validated JSON outputs, and manage branch cleanup safely.
+title: Run Parallel Worktrees
+description: Isolate concurrent coding agents in dedicated Git worktrees, run automatic test checks before finishing, and review or merge branches cleanly.
 ---
 
-Running two coding agents in the same checkout inevitably leads to clobbered files and failing tests. With `--worktree`, `--gate`, and `--output-schema`, each agent operates in its own Git branch, proves its changes pass your test suite, and returns structured results.
+Running two coding agents on the same checkout causes overwritten files and noisy Git diffs. With `--worktree` and `--gate`, each agent works in its own branch and proves its changes pass your tests before returning.
 
-## Workspace Modes
+## Launch an Isolated Task
 
-`agents run` and `agents workflow` accept three `--workspace` modes:
-
-| Mode | Behavior | Best For |
-| --- | --- | --- |
-| `shared` (default) | Runs directly in your current working directory (`--cwd`) | Single sequential tasks or read-only checks |
-| `git_worktree` | Creates a fresh `lap/<role>-<id>` branch in `~/.agents/lap/worktrees/` | Parallel coding fixes, refactors, and automated patch loops |
-| `readonly` | Signals read-only intent for auditing and analysis steps | Code reviews, architecture audits, and search tasks |
-
-On `agents spawn`, pass the shorthand `--worktree` flag to enable `git_worktree` isolation:
+Add `--worktree` to `agents spawn` (or `--workspace git_worktree` to `agents run`) to create a dedicated `lap/<role>-<id>` branch under `~/.agents/lap/worktrees/`:
 
 ```bash
 agents spawn \
   --driver codex \
   --worktree \
-  --role auth-fix \
+  --role auth-tests \
   --prompt "Add unit tests for expired OAuth tokens in internal/auth/"
 ```
 
-## Automatic Cleanup & Reviewing Preserved Branches
-
-When a worktree session finishes or you stop it with `agents stop <uri> --cleanup auto` (the default):
-
-- **Clean worktree** (no modified files and no new commits): the worktree directory and temporary `lap/*` branch are removed automatically.
-- **Dirty or committed worktree**: the worktree and branch are **preserved** so work is never lost, and `agents` returns a `worktreeArtifact` object:
-
-```json
-{
-  "stopped": true,
-  "sessionUri": "lap://codex/sess-1764957401",
-  "pruned": false,
-  "worktreeArtifact": {
-    "path": "/Users/dev/.agents/lap/worktrees/auth-fix-codex-1764957401",
-    "branch": "lap/auth-fix-codex-1764957401",
-    "baseCommit": "a78be62",
-    "changedFiles": ["internal/auth/token_test.go"],
-    "diffStat": "1 file changed, 64 insertions(+)"
-  }
-}
-```
-
-Review and integrate the branch with normal Git commands, then remove the worktree when done:
+You can launch several tasks in parallel across different agents — your main checkout stays completely untouched on its current branch:
 
 ```bash
-# Inspect what the agent changed
-git diff HEAD..lap/auth-fix-codex-1764957401
+# Terminal 1: Codex writes auth unit tests
+agents spawn --driver codex --worktree --role auth-tests \
+  --prompt "Add unit tests for expired OAuth tokens in internal/auth/"
 
-# Merge or cherry-pick into your branch
-git merge lap/auth-fix-codex-1764957401
-
-# Override cleanup policy explicitly
-agents stop lap://codex/<id> --cleanup keep
-agents stop lap://codex/<id> --cleanup force
+# Terminal 2: Claude Code refactors the cache layer
+agents spawn --driver claude-code --worktree --role cache-cleanup \
+  --prompt "Simplify lock handling in internal/cache/store.go"
 ```
 
-## Deterministic Verification Gates
+## Auto-Verify Changes With Test Gates
 
-Pass `--gate` with any shell command (`go test ./...`, `pnpm test`, `pytest -q`, `cargo check`). After the agent finishes a turn, `agents` runs the gate command automatically inside the agent's workspace:
+Pass `--gate` with any shell command (`go test ./...`, `pnpm test`, `pytest -q`, `cargo check`). After the agent finishes editing, `agents` automatically runs your command inside that worktree:
 
-- If the command exits `0`, the run succeeds.
-- If it exits non-zero, `agents` feeds the failing stderr/stdout back into the same session for a bounded repair attempt.
-- If retries are exhausted, `agents` returns a `GATE_BLOCKED` (`-32007`) error instead of silently accepting broken code.
+- If the command exits `0`, the task succeeds.
+- If it fails, `agents` feeds the failing test output back into the agent for a bounded repair attempt.
+- If retries are exhausted, the run fails cleanly instead of handing you broken code.
 
 ```bash
-# Simple command string (default retry & timeout settings)
+# Simple command string
 agents spawn \
   --driver codex \
   --worktree \
   --gate "go test -race ./internal/auth/..." \
-  --prompt "Fix the race condition in cache.go and make sure all tests pass."
+  --prompt "Fix the race condition in token.go and ensure all tests pass"
 
-# Full JSON GateSpec to customize retries and timeout
+# Custom retry count and timeout
 agents run \
   --driver claude-code \
   --workspace git_worktree \
@@ -85,9 +53,37 @@ agents run \
   "Fix the failing billing calculation tests"
 ```
 
-## Structured JSON Outputs
+## Review, Merge, and Clean Up Branches
 
-When you need validated, machine-readable results for CI scripts, triage pipelines, or downstream workflow steps, pass `--output-schema` (on `agents run`) or `--schema` (on `agents spawn` / `agents workflow fanout`):
+When a worktree session stops with `agents stop <uri> --cleanup auto` (the default):
+
+- **No changes made**: the temporary worktree and `lap/*` branch are removed automatically.
+- **Files modified or committed**: the worktree and branch are **preserved** so you never lose work, and `agents` prints the branch name and diff summary.
+
+Review and integrate the branch with standard Git commands:
+
+```bash
+# Inspect the agent's changes
+git diff HEAD..lap/auth-tests-codex-1764957401
+
+# Merge into your current branch
+git merge lap/auth-tests-codex-1764957401
+
+# Remove the worktree afterward (or use --cleanup keep / force on agents stop)
+agents stop lap://codex/<id> --cleanup force
+```
+
+## Workspace Modes at a Glance
+
+| Mode | Flag | When to Use |
+| --- | --- | --- |
+| Shared (default) | `--workspace shared` | Quick single-agent tasks in your current directory |
+| Isolated Worktree | `--workspace git_worktree` / `--worktree` | Parallel coding tasks, refactors, and gated fixes |
+| Read-Only | `--workspace readonly` | Code audits, architecture reviews, and analysis steps |
+
+## Request Validated JSON Output
+
+When you want structured, machine-readable results (for CI checks, triage scripts, or downstream workflow steps), pass `--output-schema` (on `agents run`) or `--schema` (on `agents spawn`):
 
 ```bash
 agents run \
@@ -97,10 +93,4 @@ agents run \
   "Audit internal/auth for missing nil checks and report severity and affected files."
 ```
 
-- Drivers with native schema enforcement (`codex` via `--output-schema`, `antigravity` via `--json-schema`) enforce the schema directly at generation time.
-- All other drivers receive schema instructions and automatic local JSON Schema validation with a single repair retry on malformed output.
-- The validated JSON object is returned in `structuredOutput`.
-
-## Subagent Depth & Cycle Safety
-
-When agents spawn child agents recursively, `agents` enforces a built-in maximum call-stack depth (`defaultMaxDepth = 5`) and cycle detection (`MAX_DEPTH_EXCEEDED`, `-32005`) so runaway recursive delegation stops cleanly.
+`agents` validates the response against your schema (retrying once with the exact validation error if malformed) and returns the parsed object in `structuredOutput`.

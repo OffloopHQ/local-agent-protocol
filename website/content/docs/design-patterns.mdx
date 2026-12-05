@@ -1,0 +1,87 @@
+---
+title: Design Patterns & Lifecycle
+description: Core mental models and coordination patterns behind Local Agent Protocol — session ownership, progressive context disclosure, gated worktrees, and optimistic steering.
+---
+
+Understanding six core patterns makes it obvious how to combine `agents` primitives cleanly in daily terminal work, inside coding agents, and in automated pipelines.
+
+## 1. Session Ownership Lifecycle
+
+Every session in `agents` has a URI (`lap://<driver>/<id>`) and one of three ownership states:
+
+```text
+  External CLI / IDE / Desktop                    Spawned by `agents`
+  ────────────────────────────                    ───────────────────
+  ┌──────────────┐   live process   ┌──────────┐  ┌──────────────────┐
+  │   observed   │ ───────────────▶ │ attached │  │     managed      │
+  │  (archived)  │ ◀─────────────── │  (live)  │  │ (owns .sock UDS) │
+  └──────────────┘   process ends   └──────────┘  └──────────────────┘
+     search / inspect / handoff / adopt            + steer / interrupt / stop
+```
+
+- **`observed`**: Historical or idle sessions discovered passively from Codex, Claude, Antigravity, OpenCode, or Gemini. Always safe to search, inspect, hand off, or adopt.
+- **`attached`**: Active sessions currently running in an external terminal, IDE, or desktop app. Live status is reflected in `agents ls`; modifying them requires explicit conflict policy (`--on-conflict fork | queue | error`).
+- **`managed`**: Sessions spawned by `agents` (`run`, `spawn`, or `workflow`). When launched with `--bg`, they expose a live `.sock` endpoint supporting `steer`, `interrupt`, and `stop`.
+
+## 2. Progressive Context Disclosure
+
+Dumping a 500 KB raw conversation log into another agent's prompt wastes tokens and degrades reasoning quality ("context rot"). Instead, always narrow context in four cheap stages:
+
+```text
+agents search "oauth"        ──▶  Locate candidate sessions (~15 ms)
+        │
+        ▼
+agents inspect --view summary ──▶  First prompt, latest reply, files touched (~1 KB)
+        │
+        ▼
+agents inspect --view outline ──▶  Turn-by-turn index of messages & tools (~3 KB)
+        │
+        ▼
+agents inspect --view slice   ──▶  Exact turn range capped by --max-chars
+```
+
+This funnel lets both humans and AI agents inspect months of history while keeping context budgets 10–50× smaller.
+
+## 3. Isolated Worktree + Deterministic Gate Loop
+
+Asking one LLM whether another LLM's code "looks right" is unreliable. Local Agent Protocol pairs **Git isolation** with **objective shell verification**:
+
+```text
+  1. Branch     Create ~/.agents/lap/worktrees/<id> on lap/<role>-<id>
+        │
+        ▼
+  2. Edit       Agent runs inside isolated worktree (main checkout untouched)
+        │
+        ▼
+  3. Verify     Run --gate command (e.g. "go test ./...", "pytest -q")
+        │
+        ├── exit 0 ──▶ Succeed; preserve dirty/committed branch for review
+        │
+        └── non-0  ──▶ Feed stderr back to agent (up to maxRetries)
+                            │
+                            └── retries exhausted ──▶ Fail with GATE_BLOCKED
+```
+
+When you later run `agents stop <uri> --cleanup auto`:
+- If the agent made **no changes**, the worktree and branch are pruned automatically so disk clutter never accumulates.
+- If the agent **modified or committed files**, the branch is preserved and its diff summary is returned so you never lose work.
+
+## 4. Optimistic Turn-Guarded Steering
+
+Steering a background agent asynchronously has a classic race condition: you see the agent heading down the wrong path during **Turn 1**, you send a correction, and **Turn 1 finishes 50 ms before your message arrives**. Without a guard, your correction silently corrupts **Turn 2**.
+
+Local Agent Protocol solves this with optimistic concurrency via `--turn <expectedTurnId>`:
+
+- If `<expectedTurnId>` is still active, the steer is delivered (`accepted_in_turn` or `queued_next_turn`).
+- If `<expectedTurnId>` has already ended, the session rejects the steer cleanly with `rejected_turn_ended` (`-32002`) so the caller can decide whether to start a new turn.
+
+## 5. Workspace-Grounded Handoffs
+
+Switching between agents often fails when you only summarize chat text, because chat history drifts from what is actually on disk. `agents handoff` grounds every handoff packet in **live Git state first** (`cwd`, current branch, `git diff --stat`, exact touched files) and appends a token-budgeted digest of recent turns.
+
+## 6. Bounded Recursion & Failure Policies
+
+When orchestrating parallel or nested agents:
+
+- **Recursion & cycle safety**: Managed subagents track call-stack frames and enforce a default maximum depth (`5`), rejecting runaway cycles cleanly (`MAX_DEPTH_EXCEEDED`).
+- **Batch failure policy**: Use `--failure-policy partial_ok` (default) for wide audits/migrations where one failing file should not discard 19 successful fixes; use `fail_fast` for strict CI gates where any failure invalidates the run.

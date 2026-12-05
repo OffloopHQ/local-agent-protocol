@@ -1,124 +1,118 @@
 ---
-title: Sessions & Search
-description: List active sessions, filter thousands of historical conversations across CLI, IDE, and Desktop apps, search full transcripts with FTS5, and inspect them progressively.
+title: Find & Resume Sessions
+description: Locate past conversations across Claude Code, Codex, Antigravity, OpenCode, and Gemini CLI, read long threads progressively, and resume or fork existing sessions.
 ---
 
-Developers routinely accumulate thousands of conversations across terminal CLIs, desktop apps, and IDEs. `agents` indexes every local session into a fast SQLite WAL + FTS5 store (`~/.agents/lap/state.db`) so you can locate any thread in milliseconds — without modifying or locking your coding tools.
+When you need to remember how you solved a tricky bug last week — or pick up a thread you started in a desktop app — `agents` lets you search, inspect, and resume sessions across every coding agent on your machine.
 
-## What Gets Discovered Automatically
+## Browse Active and Past Sessions
 
-| Tool | Local Sources Scanned (Read-Only) | Session URI Format |
-| --- | --- | --- |
-| **OpenAI Codex** | `~/.codex/state_*.sqlite` (`mode=ro`), `~/.codex/sessions/**/*.jsonl` | `lap://codex/<thread-id>` |
-| **Claude Code & Cowork** | `~/.claude/projects/**/*.jsonl`, Claude Desktop Code Tab & Cowork metadata | `lap://claude-code/<id>`, `lap://claude-cowork/<id>` |
-| **Google Antigravity** | `~/.gemini/antigravity*/conversation_summaries.db` (`mode=ro`), `brain/*/transcript.jsonl` | `lap://antigravity/<conversation-id>` |
-| **OpenCode** | `~/.local/share/opencode/opencode.db` (`mode=ro`) & legacy JSON | `lap://opencode/<session-id>` |
-| **Gemini CLI** | `~/.gemini/tmp/*/chats/*.json` | `lap://gemini-cli/<session-id>` |
-
-## Listing Sessions
-
-By default, `agents ls` shows only **currently active** sessions:
+Run `agents ls` to see sessions currently running right now:
 
 ```bash
 agents ls
 ```
 
-Pass `--all` to browse your full historical catalog across every installed tool. By default, child subagent threads are hidden to keep your list clean; add `--include-subagents` when you want to see spawned children too:
+Add `--all` to browse your full history across terminal CLIs, IDEs, and desktop apps:
 
 ```bash
-# Recent top-level sessions across all tools
-agents ls --all --limit 25
+# Recent top-level sessions across every tool
+agents ls --all --limit 20
 
-# Filter by tool or working directory substring
-agents ls --all --driver codex --cwd my-repo --limit 20
-agents ls --all --driver antigravity --limit 20
-agents ls --all --driver claude-code --limit 20
+# Filter by coding agent
+agents ls --all --driver antigravity --limit 15
+agents ls --all --driver codex --limit 15
+agents ls --all --driver claude-code --limit 15
 
-# Include spawned subagent threads as well
-agents ls --all --include-subagents --limit 50
-
-# Machine-readable JSON (includes totalMatched and countsByDriver)
-agents ls --all --driver codex --output json
+# Filter by repository or directory name
+agents ls --all --cwd billing-service --limit 15
 ```
 
-Example JSON response:
-
-```json
-{
-  "sessions": [
-    {
-      "sessionUri": "lap://antigravity/1ce8f80f-42fb-4b0d-a0c4-658db7f1608d",
-      "driver": "antigravity",
-      "ownership": "attached",
-      "status": "running",
-      "cwd": "/Users/dev/projects/api",
-      "updatedAt": 1764957325000
-    }
-  ],
-  "totalMatched": 1,
-  "countsByDriver": {
-    "antigravity": 1
-  }
-}
-```
-
-## Full-Text Search (FTS5)
-
-Search across user prompts, assistant replies, tool names, and touched filenames with BM25 relevance ranking:
+By default, spawned child subagents are hidden so your list stays readable. Include them when needed:
 
 ```bash
-# Simple keyword search
+agents ls --all --include-subagents --limit 30
+```
+
+Need machine-readable output for a script? Append `--output json` (or `--json`).
+
+## Search Across Every Conversation
+
+Search prompts, replies, tool calls, and edited filenames with `agents search`:
+
+```bash
+# Simple keyword lookup
 agents search "token refresh"
 
-# FTS5 boolean queries, exact phrases, and prefix matching
+# Exact phrase or boolean operators (AND, OR, NOT, prefix*)
 agents search '"oauth callback" AND redis' --limit 15
-agents search "migrat* OR schema" --limit 20 --output json
-agents search "postgres NOT sqlite" --no-sync
+agents search "migrat* OR schema" --limit 20
+agents search "postgres NOT sqlite"
 ```
 
-<Callout title="Fast Repeated Queries With --no-sync">
-  By default, `agents ls` and `agents search` run a quick incremental sync before querying. When running several queries back-to-back inside a script or agent loop, pass `--no-sync` to query `~/.agents/lap/state.db` directly in ~15 ms.
+<Callout title="Faster Repeated Lookups">
+  `agents ls` and `agents search` check for newly updated sessions automatically. When running several searches back-to-back, pass `--no-sync` to query your local index immediately.
 </Callout>
 
-## Progressive Transcript Inspection
+## Read Long Sessions Without Noise
 
-Raw session logs can easily exceed 500 KB. Instead of dumping an entire file into your terminal or another agent's context window, `agents inspect` provides three progressive zoom levels:
-
-| View | Command | What It Returns |
-| --- | --- | --- |
-| **Summary** | `agents inspect <uri> --view summary` | Event counts, first user prompt, latest reply, tools called, errors, and files touched |
-| **Outline** | `agents inspect <uri> --view outline` | Compact turn-by-turn index with sequence numbers, roles, and tool names |
-| **Slice** | `agents inspect <uri> --view slice --turns 3:6 --max-chars 8192` | Exact content for only the sequence range you requested, capped by `--max-chars` |
-
-Example summary output:
-
-```json
-{
-  "sessionUri": "lap://codex/01a24571-7170-7162",
-  "eventCount": 42,
-  "firstUserPrompt": "Fix the race condition in internal/auth/token.go",
-  "latestAssistantReply": "Added mutex protection and 4 unit tests; go test -race ./... passes.",
-  "toolsCalled": ["shell", "apply_patch"],
-  "filesTouched": ["internal/auth/token.go", "internal/auth/token_test.go"]
-}
-```
-
-### Lazy On-Demand Indexing
-
-Initial sync discovers **100%** of session metadata on your machine (uncapped) and eagerly indexes full-text bodies for the newest 100 transcript files per tool. If you run `agents inspect` or `agents handoff` on an older session whose body was not pre-indexed yet, `agents` automatically parses and indexes that single file on demand before returning.
-
-## Manual & Full Backfill Sync
+Agent transcripts can easily grow to hundreds of kilobytes. Rather than dumping an entire log file into your terminal or another agent's prompt, read them in three zoom levels:
 
 ```bash
-# Fast incremental sync (discovers all sessions, indexes newest 100 transcript bodies per tool)
+# 1. Overview: first prompt, latest reply, tools used, errors, and files touched
+agents inspect lap://codex/<session-id> --view summary
+
+# 2. Compact turn-by-turn table of contents
+agents inspect lap://codex/<session-id> --view outline
+
+# 3. Exact text for only the turns you care about
+agents inspect lap://codex/<session-id> --view slice --turns 3:6 --max-chars 8192
+```
+
+Even if a conversation is months old, `agents inspect` automatically parses that session on demand so you never have to run a full re-index first.
+
+## Resume or Fork an Existing Session
+
+Once you find the right `sessionUri`, you can pick up the conversation directly — even if it started in Codex Desktop, Claude Desktop, or Google Antigravity:
+
+```bash
+# Queue a follow-up message into an existing Codex thread
+agents adopt lap://codex/<thread-id> \
+  --on-conflict queue \
+  --prompt "Add regression tests for the empty-token case"
+
+# Fork a Claude Code session safely without altering the original thread
+agents adopt lap://claude-code/<session-id> \
+  --on-conflict fork \
+  --prompt "Try a simpler retry strategy"
+
+# Reopen a Claude session directly in the Claude Desktop App
+agents adopt lap://claude-code/<session-id> --desktop
+
+# Continue an Antigravity conversation with a follow-up prompt
+agents adopt lap://antigravity/<conversation-id> \
+  --prompt "Summarize what is left before we open the PR"
+```
+
+### Handling Active-Session Conflicts (`--on-conflict`)
+
+| Policy | Behavior |
+| --- | --- |
+| `fork` (default) | Creates a safe branch of the session if another window is actively using it |
+| `queue` | Appends your prompt to the session queue when supported (such as Codex) |
+| `error` | Stops immediately if the session is currently busy |
+
+## Refreshing Your Local Index Manually
+
+Most users never need to run `agents sync` manually, because `ls` and `search` stay up to date automatically. Use `agents sync` when you want to include cloud tasks or index every historical file on disk:
+
+```bash
+# Refresh recently modified sessions
 agents sync
 
-# Customize how many newest transcript bodies to index eagerly per tool
-agents sync --max-files 250
-
-# Also include Codex Cloud tasks
+# Include Codex Cloud tasks
 agents sync --cloud
 
-# Backfill full-text search across every historical transcript file on disk
+# Index full text across every historical session on your machine
 agents sync --full
 ```

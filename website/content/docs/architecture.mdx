@@ -1,0 +1,83 @@
+---
+title: Architecture Overview
+description: Understand why Local Agent Protocol uses a daemonless peer architecture, read-only discovery adapters, native CLI execution, and uniform coordination primitives.
+---
+
+Local Agent Protocol (LAP) is designed to solve a structural problem on developer workstations: **every local coding agent lives in its own silo**.
+
+## The `N × M` Local Fragmentation Problem
+
+A developer's machine today runs multiple coding agents across terminals, desktop apps, and IDEs — **Claude Code**, **OpenAI Codex**, **Google Antigravity**, **OpenCode**, and **Gemini CLI**. Each stores conversation history differently, manages sessions differently, and assumes it is the only writer in your Git working tree.
+
+Without a shared local layer, every workflow (searching history, handing off context, isolating parallel edits, steering a running turn, or building a multi-agent script) has to be re-implemented per tool:
+
+```text
+  Before LAP (siloed tools)                 With LAP (`agents`)
+  ─────────────────────────                 ───────────────────
+  Claude Code  ──▶ ~/.claude/               ┌─────────────────────────────┐
+  Codex App    ──▶ ~/.codex/        ──▶     │   agents (single binary)    │
+  Antigravity  ──▶ ~/.gemini/               │  • Read-only discovery      │
+  OpenCode     ──▶ ~/.local/share/          │  • Worktrees & test gates   │
+  Gemini CLI   ──▶ ~/.gemini/tmp/           │  • Handoffs & steering      │
+                                            └─────────────────────────────┘
+```
+
+## Why Daemonless?
+
+Many local coordination tools install an always-on background daemon. In practice, global daemons create three recurring headaches: version skew after upgrades, stale file locks when apps crash, and idle memory/CPU consumption when you aren't running agents.
+
+Local Agent Protocol avoids a global daemon completely by splitting state into two minimal primitives:
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│                         Caller (You, Script, or Agent)                  │
+└───────────────┬─────────────────────────────────────────┬───────────────┘
+                │ 1. Discovery, search, handoff, tasks    │ 2. Live steer / interrupt
+                ▼                                         ▼
+┌───────────────────────────────┐         ┌───────────────────────────────┐
+│   ~/.agents/lap/state.db      │         │ $TMPDIR/lap-<uid>/<id>.sock   │
+│   SQLite WAL + FTS5 index     │         │ Ephemeral 0600 Unix socket    │
+│   (opened on demand, exits)   │         │ (exists only while --bg runs) │
+└───────────────┬───────────────┘         └───────────────┬───────────────┘
+                │ read-only (mode=ro)                     │ native CLI turn
+                ▼                                         ▼
+     Existing CLI / IDE / Desktop              Official local CLIs
+     histories (never modified)        (codex, claude, agy, opencode, gemini)
+```
+
+1. **Shared durable state (`~/.agents/lap/state.db`)**: An embedded SQLite database in WAL mode with FTS5 full-text search. Commands open it directly, run in milliseconds, and exit cleanly. Nothing stays resident when you are idle.
+2. **Ephemeral per-session sockets (`*.sock`)**: When you launch a detached background run (`agents spawn --bg`), only that specific session hosts a private `0600` Unix Domain Socket. The socket file is deleted automatically when the session stops.
+
+## The Three-Layer Adapter Model
+
+Every supported coding agent integrates through three clean boundaries:
+
+### 1. Read-Only Discovery Adapters
+Discovery scans local SQLite databases and JSONL logs **strictly read-only** (`mode=ro` with a short busy timeout):
+- Never locks or mutates Codex Desktop, Claude Desktop, Antigravity, or OpenCode databases.
+- Tracks incremental byte offsets so repeated `agents ls` and `agents search` calls only parse newly appended lines.
+- Discovers 100% of session metadata uncapped and lazily indexes older transcript bodies on demand when you run `agents inspect` or `agents handoff`.
+- Strictly skips credential files (`oauth_creds.json`, `google_accounts.json`, `.key`, cookies, and auth tokens).
+
+### 2. Native CLI Execution Backends
+When you run or spawn a turn, `agents` invokes the official local CLI (`codex`, `claude`, `agy`, `opencode`, `gemini`) you already have installed and authenticated:
+- Preserves your existing subscriptions, organization policies, and model access without asking you to paste API keys into a third-party proxy.
+- Applies tool-specific safeguards automatically — for example, keeping `claude-code` runs on your Claude subscription by stripping stray `ANTHROPIC_API_KEY` values by default, reusing native session IDs (`--resume`) for warm prompt caching, and passing native schema flags (`--output-schema` / `--json-schema`) where supported.
+
+### 3. Uniform Coordination Primitives
+On top of every backend, `agents` provides identical workflow controls regardless of which model or vendor you pick:
+- Isolated `lap/*` Git worktrees (`--worktree`)
+- Deterministic shell verification gates (`--gate`)
+- Validated structured JSON output (`--output-schema` / `--schema`)
+- Optimistic turn-guarded steering (`agents steer --turn`)
+- Durable peer mailbox (`send` / `inbox`) and dependency-aware task board (`task`)
+
+## Agent Capability Matrix
+
+| Driver | Read-Only Discovery | Native JSON Schema | Multi-Turn Resume | Session Adoption (`adopt`) |
+| --- | --- | --- | --- | --- |
+| `codex` | SQLite + JSONL + Cloud | Native (`--output-schema`) | Native | Queue, resume, fork |
+| `claude-code` | CLI + Desktop + Cowork | Prompt + validation retry | Native (`--resume`) | Fork, resume, reopen in Desktop |
+| `antigravity` | App + IDE + CLI SQLite & JSONL | Native (`--json-schema`) | Native (`--resume`) | Resume, fork |
+| `opencode` | SQLite v2 + legacy JSON | Prompt + validation retry | Managed session | Resume |
+| `gemini-cli` | Local chat JSON | Prompt + validation retry | Managed session | — |

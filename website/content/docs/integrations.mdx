@@ -1,9 +1,9 @@
 ---
-title: Using Inside Claude, Codex & Antigravity
-description: Connect the agents skill and local tool bridge so Claude Code, OpenAI Codex, Google Antigravity, OpenCode, and Gemini CLI can search history and coordinate work automatically.
+title: Use Inside Your Agent
+description: Connect agents into Claude Code, OpenAI Codex, Google Antigravity, OpenCode, and Gemini CLI so your coding agent can search history and delegate parallel work in plain English.
 ---
 
-You don't need to memorize CLI flags yourself. Once connected, you can ask **Claude Code**, **Codex**, or **Google Antigravity** in plain English to search past sessions, build cross-tool handoffs, or run isolated worktree fixes.
+You don't need to remember CLI flags to get value from `agents`. Once connected, you can simply tell **Claude Code**, **Codex**, or **Google Antigravity** what you want in natural language.
 
 ## One-Command Setup
 
@@ -13,94 +13,95 @@ Run the interactive setup wizard in your terminal:
 agents setup
 ```
 
-Or configure all detected coding agents non-interactively:
+Or configure everything non-interactively:
 
 ```bash
-# Preview every planned file and integration command without writing anything
+# Preview every planned change first without modifying any files
 agents setup --dry-run --all
 
-# Configure Skill stubs + local tool bridges for Claude Code, Codex, and Google Antigravity
+# Configure Skill stubs and local tool bridges for Claude Code, Codex, and Antigravity
 agents setup --all
-
-# Or target individual tools
-agents setup --skill
-agents setup --claude
-agents setup --codex
-agents setup --antigravity
 ```
 
-### What `agents setup --all` Configures
+Prefer installing only the cross-agent Skill stub via the open Skills CLI?
 
-| Target | What It Writes or Runs |
-| --- | --- |
-| Local State DB | Initializes `~/.agents/lap/state.db` (SQLite WAL + FTS5) |
-| Cross-Agent Skill | Writes the ~20-line progressive stub to `~/.agents/skills/agents/SKILL.md` (discovered automatically by Codex, Google Antigravity, OpenCode, and Gemini CLI) |
-| Claude Code | Installs `~/.claude/skills/agents/SKILL.md` and registers the `lap` local tool bridge in Claude Code |
-| OpenAI Codex | Registers the `lap` local tool bridge in Codex (CLI & Desktop) |
-| Google Antigravity | Registers the `lap` local tool bridge in Antigravity (`agy` CLI & `~/.gemini/config/mcp_config.json`) |
+```bash
+npx skills add OffloopHQ/local-agent-protocol
+```
 
-<Tabs items={['Skills CLI', 'Manual Skill Install', 'Minimal Init Only']}>
-  <Tab value="Skills CLI">
-    Install just the cross-agent Skill stub via the open Skills CLI:
+## Setup by Coding Agent
+
+<Tabs items={['Claude Code', 'OpenAI Codex', 'Google Antigravity', 'OpenCode & Gemini CLI']}>
+  <Tab value="Claude Code">
+    Configure Claude Code (Terminal CLI & Desktop Code Tab) in one command:
 
     ```bash
-    npx skills add OffloopHQ/local-agent-protocol
+    agents setup --claude
     ```
-  </Tab>
-  <Tab value="Manual Skill Install">
-    Install or remove the Skill stub directly from the `agents` binary:
 
-    ```bash
-    # Install to ~/.agents/skills/agents/SKILL.md (and ~/.claude/skills/agents/SKILL.md with --claude)
-    agents skill install --claude
+    This installs the lightweight `agents` skill at `~/.claude/skills/agents/SKILL.md` and registers the `lap` local tool bridge in Claude Code.
 
-    # Remove installed Skill stubs cleanly
-    agents skill remove
-    ```
-  </Tab>
-  <Tab value="Minimal Init Only">
-    Initialize `~/.agents/lap/state.db` and install only `~/.agents/skills/agents/SKILL.md` without registering any tool bridges:
+    **Optional live inbox hook**: If you want messages sent via `agents send` to appear automatically inside a running Claude Code session, add a `PreToolUse` (or `UserPromptSubmit`) hook to `~/.claude/settings.json`:
 
-    ```bash
-    agents init --dry-run
-    agents init
-    ```
-  </Tab>
-</Tabs>
-
-## How the Zero-Bloat Skill Works
-
-To avoid filling up your agent's context window on every startup, `agents` installs a tiny ~20-line stub at `~/.agents/skills/agents/SKILL.md`.
-
-When you ask your coding agent to search history or coordinate parallel work, it runs `agents skill` once to read the complete, version-exact guide directly from your installed `agents` binary — so instructions never drift out of date after `agents update`.
-
-## Example Prompts to Try
-
-Once connected, try typing these directly inside **Claude Code**, **Codex**, or **Google Antigravity**:
-
-- *"Use `agents` to search my recent Codex Desktop sessions for how we configured the database migration."*
-- *"Build a handoff packet from my latest Claude Code session so I can continue it in Antigravity."*
-- *"Inspect my Antigravity session about the OAuth bug and summarize which files changed."*
-- *"Spawn two parallel Codex subagents in isolated Git worktrees: one to add unit tests for `auth.go`, and one to refactor `store.go`. Require `go test ./...` to pass on both."*
-
-## Optional: Live Mailbox Hook for Claude Code
-
-If you want asynchronous messages sent via `agents send` to appear automatically inside a running Claude Code or Desktop Code Tab session, add a `PreToolUse` (or `UserPromptSubmit`) hook to `~/.claude/settings.json`:
-
-```json
-{
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "*",
-        "hooks": [
+    ```json
+    {
+      "hooks": {
+        "PreToolUse": [
           {
-            "type": "command",
-            "command": "agents hook-check --event PreToolUse"
+            "matcher": "*",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "agents hook-check --event PreToolUse"
+              }
+            ]
           }
         ]
       }
-    ]
-  }
-}
-```
+    }
+    ```
+  </Tab>
+
+  <Tab value="OpenAI Codex">
+    Configure OpenAI Codex (CLI & Desktop):
+
+    ```bash
+    agents setup --codex --skill
+    ```
+
+    This installs `~/.agents/skills/agents/SKILL.md` and registers the `lap` local tool bridge in Codex so you can search Claude or Antigravity history and spawn isolated worktrees directly from Codex.
+  </Tab>
+
+  <Tab value="Google Antigravity">
+    Configure Google Antigravity (Antigravity 2.0 App, IDE, and `agy` CLI):
+
+    ```bash
+    agents setup --antigravity --skill
+    ```
+
+    This ensures `~/.agents/skills/agents/SKILL.md` is installed (discovered natively by Antigravity) and registers the `lap` local tool bridge via `agy` (or `~/.gemini/config/mcp_config.json`).
+  </Tab>
+
+  <Tab value="OpenCode & Gemini CLI">
+    Install the shared `~/.agents/skills/agents/SKILL.md` skill stub:
+
+    ```bash
+    agents init
+    ```
+
+    Both OpenCode and Gemini CLI can invoke `agents` directly via shell commands and read the version-synced guide with `agents skill`.
+  </Tab>
+</Tabs>
+
+## Prompts to Try Right Away
+
+Once connected, open **Claude Code**, **Codex**, or **Google Antigravity** and try prompts like:
+
+- *"Use `agents` to search my recent Codex Desktop sessions for how we configured the database migration, and summarize the changes."*
+- *"Create a handoff packet from my latest Claude Code session so I can continue it in Antigravity."*
+- *"Inspect my Antigravity thread about the OAuth bug and list every file we touched."*
+- *"Spawn two parallel Codex subagents in isolated Git worktrees: one to add tests for `auth.go`, and one to refactor `store.go`. Require `go test ./...` to pass on both."*
+
+## Keeping Agent Instructions Always Up to Date
+
+Instead of pasting a huge static prompt file into every agent's startup context, `agents` installs a compact ~20-line skill stub. The first time an agent needs `agents` in a session, it runs `agents skill` to read the complete, version-exact guide directly from your installed binary — so upgrading via `agents update` automatically keeps every agent's instructions in sync.

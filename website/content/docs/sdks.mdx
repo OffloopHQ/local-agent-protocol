@@ -1,0 +1,117 @@
+---
+title: Python & TypeScript SDKs
+description: API reference for the zero-dependency Python (lap_workflow.py) and TypeScript (index.ts) workflow SDKs.
+---
+
+Both SDKs wrap the installed `agents` binary using only standard library APIs — **zero third-party packages** are required.
+
+- **Python SDK**: `sdk/python/lap_workflow.py` (Python 3.10+, `asyncio`)
+- **TypeScript SDK**: `sdk/typescript/index.ts` (Node.js 18+, ESM)
+
+When executed via `agents workflow run <script>`, `agents` automatically sets `LAP_AGENTS_BIN` (pointing to the exact binary) and `LAP_WORKFLOW_ARGS` (containing the JSON object passed to `--args`).
+
+---
+
+## `agent()` — Single-Turn & Stateful Multi-Turn Handles
+
+Create a lazy agent handle. Awaiting it directly executes a single turn; calling it repeatedly reuses the same `sessionUri` across turns.
+
+<Tabs items={['Python', 'TypeScript']}>
+  <Tab value="Python">
+    ```python
+    from lap_workflow import agent
+
+    # Single-turn call
+    summary = await agent(
+        "Summarize the auth flow in internal/auth/",
+        driver="codex",
+        workspace="readonly",
+    )
+
+    # Stateful multi-turn session
+    reviewer = agent(
+        "You are a senior Go security reviewer.",
+        driver="claude-code",
+        workspace="git_worktree",
+        gate={"command": "go test -race ./...", "maxRetries": 2},
+    )
+    findings = await reviewer("Audit internal/auth/token.go")
+    patch = await reviewer("Apply minimal fixes for those findings")
+    print(reviewer.session_uri)
+    ```
+  </Tab>
+
+  <Tab value="TypeScript">
+    ```ts
+    import { agent } from "./sdk/typescript/index.ts";
+
+    // Single-turn call
+    const summary = await agent("Summarize the auth flow in internal/auth/", {
+      driver: "codex",
+      workspace: "readonly",
+    });
+
+    // Stateful multi-turn session
+    const reviewer = agent("You are a senior Go security reviewer.", {
+      driver: "claude-code",
+      workspace: "git_worktree",
+      gate: { command: "go test -race ./...", maxRetries: 2 },
+    });
+    const findings = await reviewer("Audit internal/auth/token.go");
+    const patch = await reviewer("Apply minimal fixes for those findings");
+    console.log(reviewer.sessionUri);
+    ```
+  </Tab>
+</Tabs>
+
+### `agent()` Options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `driver` | `"codex"` | Target coding agent (`"codex"`, `"claude-code"`, `"antigravity"`, `"opencode"`, `"gemini-cli"`) |
+| `workspace` | `"shared"` | `"shared"`, `"git_worktree"`, or `"readonly"` |
+| `role` | `None` / `undefined` | Optional logical role name (also used as branch prefix in worktrees) |
+| `model` | `None` / `undefined` | Optional model override |
+| `schema` | `None` / `undefined` | JSON Schema dict/object; when set, the resolved return value is the validated `structuredOutput` |
+| `gate` | `None` / `undefined` | Shell command string or `{"command", "maxRetries", "timeoutSec"}` object |
+| `cwd` | current dir | Working directory for the turn |
+
+---
+
+## Concurrency & Pipeline Helpers
+
+| Python | TypeScript | Behavior |
+| --- | --- | --- |
+| `await parallel(items, fn, max_concurrency=6, fail_fast=True)` | `await parallel(items, fn, { maxConcurrency: 6, failFast: true })` | Runs `fn(item)` concurrently with a bounded semaphore, preserving input order. When `fail_fast=False`, failed slots return `{"error": "...", "index": i}`. |
+| `await pipeline(items, fn)` | `await pipeline(items, fn)` | Runs `fn(item)` sequentially in order and returns the list of results. |
+| `await fanout(items_or_csv, prompt_template, ...)` | `await fanout(itemsOrCsv, promptTemplate, options)` | Loads inline dicts or a CSV path, interpolates `{column}` placeholders into `prompt_template`, and runs `parallel(...)` (`fail_fast=False` by default). |
+
+---
+
+## History, Handoff & Lifecycle Helpers
+
+| Python | TypeScript | Behavior |
+| --- | --- | --- |
+| `await search_transcripts(query, limit=20)` | `await searchTranscripts(query, limit = 20)` | Runs `agents search <query> --json` and returns matching hit objects |
+| `await handoff(session_uri, target_driver="", budget=4000)` | `await handoff(sessionUri, targetDriver = "", budget = 4000)` | Runs `agents handoff` and returns the structured handoff packet |
+| `with phase("Name"): ...` | `const p = phase("Name"); ... p.end(true)` | Emits structured `phase.start` and `phase.end` JSON lines to stderr |
+| `workflow_args()` | `workflowArgs()` | Parses the JSON object from `LAP_WORKFLOW_ARGS` (passed via `--args`) |
+| `agents_bin()` | `agentsBin()` | Returns `LAP_AGENTS_BIN` or `"agents"` |
+
+---
+
+## Error Handling (`LAPCommandError`)
+
+When an underlying `agents` command exits non-zero, both SDKs raise `LAPCommandError`:
+
+- **Python**: `err.args_cmd`, `err.returncode`, `err.stderr`, `err.stdout`
+- **TypeScript**: `err.command`, `err.code`, `err.stderr`, `err.stdout`
+
+```python
+from lap_workflow import LAPCommandError, agent
+
+try:
+    result = await agent("Fix failing tests", driver="codex", gate="go test ./...")
+except LAPCommandError as err:
+    print(f"Exit {err.returncode}: {err.stderr}")
+```

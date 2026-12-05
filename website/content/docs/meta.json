@@ -7,12 +7,17 @@
     "quickstart",
     "---Guides---",
     "sessions-and-search",
+    "handoffs",
     "subagents-and-worktrees",
     "steering-and-handoff",
-    "workflows",
     "integrations",
+    "workflows",
+    "---Concepts & Patterns---",
+    "architecture",
+    "design-patterns",
     "---Reference---",
     "cli",
+    "sdks",
     "configuration",
     "protocol"
   ]

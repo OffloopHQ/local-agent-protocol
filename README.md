@@ -1,6 +1,6 @@
 # Local Agent Protocol (`agents`)
 
-**One CLI to search, coordinate, and run parallel local coding agents** across **Claude Code** (CLI, Desktop & Cowork), **OpenAI Codex** (CLI & Desktop), **Google Antigravity** (App, IDE & `agy` CLI), **OpenCode**, and **Gemini CLI** — with zero background daemon.
+**One local CLI and open protocol to search sessions, hand off context, run parallel Git worktrees, and orchestrate workflows** across **Claude Code** (CLI, Desktop & Cowork), **OpenAI Codex** (CLI & Desktop), **Google Antigravity** (App 2.0, IDE & `agy` CLI), **OpenCode**, and **Gemini CLI** — with zero background daemon.
 
 Full documentation: **https://local-agent-protocol.vercel.app**
 
@@ -8,13 +8,13 @@ Full documentation: **https://local-agent-protocol.vercel.app**
 
 ## Why `agents`?
 
-If you use more than one local coding agent — say Claude Code in your terminal, Codex in the desktop app, and Google Antigravity in your IDE — your sessions quickly fragment:
+If you use more than one local coding agent — say Claude Code in your terminal, Codex in the desktop app, and Google Antigravity in your IDE — your workflow quickly fragments:
 
-- **Lost history**: Past fixes are scattered across incompatible local folders, SQLite stores, and JSONL logs.
-- **Manual handoffs**: Moving a task from one tool to another means manually summarizing files, diffs, and conversation context.
-- **Git collisions**: Running two agents on the same checkout causes clobbered edits and broken test runs.
+- **Fragmented history**: Past fixes and decisions are scattered across separate apps, folders, and log formats.
+- **Manual handoffs**: Switching an in-progress task from one agent to another means manually summarizing diffs, files, and context.
+- **Workspace collisions**: Running two coding agents on the same repository causes clobbered edits and broken test runs.
 
-`agents` solves all three from a single self-contained binary — with **no always-on background daemon** and **strictly read-only** access to your existing agent databases.
+`agents` unifies all of your local coding agents from a single self-contained binary — with **no background daemon** and **strictly read-only** access to your existing agent databases.
 
 ## Install
 
@@ -26,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main
 agents setup --all
 ```
 
-Or install just the lightweight cross-agent Skill stub via the Skills CLI:
+Or install just the cross-agent Skill stub via the Skills CLI:
 
 ```bash
 npx skills add OffloopHQ/local-agent-protocol
@@ -34,142 +34,53 @@ npx skills add OffloopHQ/local-agent-protocol
 
 ## Quick Examples
 
-### 1. Discover and search every local session
-
 ```bash
-# Active sessions right now
-agents ls
+# 1. Check detected coding agents
+agents doctor
 
-# Full top-level history across Claude Code, Codex, Antigravity, OpenCode & Gemini CLI
+# 2. List active sessions (or full cross-agent history with --all)
+agents ls
 agents ls --all --limit 15
 
-# Filter by tool or project directory
-agents ls --all --driver antigravity --cwd my-repo --limit 10
-agents ls --all --driver codex --cwd my-repo --limit 10
-
-# Full-text search across prompts, replies, tool calls, and filenames
-agents search "token refresh" --limit 10
-```
-
-Example output:
-
-```text
-SESSION URI                         DRIVER       OWNERSHIP  STATUS   CWD
-lap://claude-code/7f91c2a8          claude-code  attached   running  ~/Projects/api
-lap://codex/01a24571-7170-7162      codex        attached   idle     ~/Projects/api
-lap://antigravity/1ce8f80f-42fb     antigravity  attached   running  ~/Projects/api
-lap://opencode/ses_019c8e12         opencode     observed   stopped  ~/Projects/web
-```
-
-### 2. Inspect long transcripts without dumping raw logs
-
-```bash
-# High-level overview: counts, first prompt, latest reply, tools called, files touched
+# 3. Search past conversations and inspect progressively without dumping huge logs
+agents search "token refresh"
 agents inspect lap://codex/<session-id> --view summary
+agents inspect lap://codex/<session-id> --view slice --turns 1:4
 
-# Compact turn-by-turn outline
-agents inspect lap://codex/<session-id> --view outline
-
-# Exact slice of turns capped to a character budget
-agents inspect lap://codex/<session-id> --view slice --turns 2:5 --max-chars 8192
-```
-
-### 3. Hand off context between coding tools
-
-```bash
-# Move a Claude Code debugging session into Codex or Google Antigravity
+# 4. Hand off an in-progress task between coding agents
 agents handoff lap://claude-code/<session-id> --to codex --budget 2000
-agents handoff lap://codex/<session-id> --to antigravity --budget 2000 --output json
-```
 
-The handoff packet automatically includes the working directory, active Git branch, live `git diff --stat`, touched files, and a token-budgeted summary of recent turns.
-
-### 4. Run parallel agents in isolated Git worktrees with test gates
-
-```bash
+# 5. Run a parallel agent in an isolated Git worktree with an automatic test gate
 agents spawn \
   --driver codex \
   --worktree \
   --role auth-fix \
   --gate "go test ./..." \
   --prompt "Fix the expired OAuth token edge case in internal/auth/"
-```
 
-- Your main checkout stays completely clean on its current branch.
-- If `go test ./...` fails, `agents` feeds stderr back into the agent for a bounded repair attempt.
-- Clean worktrees are pruned automatically on `agents stop`; dirty or committed `lap/*` branches are preserved with a diff summary for review.
-
-### 5. Steer detached background runs safely
-
-```bash
-# Start a background session hosted on its own private 0600 .sock socket
+# 6. Steer a detached background run safely
 agents spawn --driver codex --bg --prompt "Audit SQL queries in internal/store" --output json
-
-# Redirect the active turn (guarded by --turn so stale instructions never corrupt a later turn)
-agents steer lap://codex/<id> "Skip test fixtures and focus on production queries" \
-  --turn <turnId> \
-  --strategy inject
-
-# Interrupt or stop cleanly
-agents interrupt lap://codex/<id>
+agents steer lap://codex/<id> "Skip test fixtures" --turn <turnId> --strategy inject
 agents stop lap://codex/<id> --cleanup auto
 ```
 
-### 6. Orchestrate batch fan-outs & multi-agent workflows
+## Supported Coding Agents
 
-Run a pooled CSV fan-out directly from the CLI, a declarative `.yaml` DAG, or a zero-dependency Python / TypeScript script:
-
-```bash
-# Pooled CSV fan-out across isolated worktrees
-agents workflow fanout \
-  --csv targets.csv \
-  --driver codex \
-  --max-concurrency 4 \
-  --workspace git_worktree \
-  --gate "go test ./..." \
-  --prompt "Audit {file} for {focus} and add regression tests."
-
-# Declarative YAML DAG or Python / TypeScript workflow script
-agents workflow run pipeline.yaml
-agents workflow run audit_fix.py --args '{"env":"staging"}'
-```
-
-## Supported Local Agents
-
-| Tool | Driver ID | Surfaces Supported | What Works Out of the Box |
+| Coding Agent | Driver ID | Surfaces Supported | Highlights |
 | --- | --- | --- | --- |
-| **OpenAI Codex** | `codex` | CLI, ChatGPT & Codex Desktop, Cloud | Read-only SQLite + JSONL indexing, worktree runs, structured JSON, resume/queue |
-| **Claude Code** | `claude-code`, `claude-cowork` | CLI, Desktop Code Tab, Cowork | Live & historical discovery, subscription-safe runs, handoffs, optional hooks |
-| **Google Antigravity** | `antigravity` (`agy`) | Antigravity 2.0 App, IDE, `agy` CLI | Read-only SQLite + `transcript.jsonl` indexing, `agy` runs with `--json-schema` & `--resume` |
-| **OpenCode** | `opencode` | v2 SQLite & legacy JSON storage | Read-only session indexing & CLI execution |
-| **Gemini CLI** | `gemini-cli` | Local chat history & headless runs | Read-only chat indexing & CLI execution |
+| **Claude Code** | `claude-code`, `claude-cowork` | CLI, Desktop Code Tab, Cowork | Live & archived discovery, subscription-safe runs, handoffs, fork/reopen, optional hooks |
+| **OpenAI Codex** | `codex` | CLI, ChatGPT & Codex Desktop, Cloud | Read-only SQLite + JSONL discovery, worktree runs, structured JSON, queue/resume |
+| **Google Antigravity** | `antigravity` (`agy`) | Antigravity 2.0 App, IDE, `agy` CLI | Read-only SQLite + `transcript.jsonl` discovery, native `--json-schema`, multi-turn `--resume` |
+| **OpenCode** | `opencode` | Local CLI & desktop storage | Read-only session discovery & CLI execution |
+| **Gemini CLI** | `gemini-cli` | Local chat history & headless runs | Read-only chat discovery & CLI execution |
 
-## Safety & Privacy Guarantees
+## Documentation
 
-- **Zero background daemon**: Every command opens `~/.agents/lap/state.db` (SQLite WAL + FTS5) directly and exits cleanly. Detached runs host only a per-session `0600` `.sock` file that disappears when stopped.
-- **Strictly read-only host access**: Existing Codex, OpenCode, and Antigravity SQLite databases are opened in `mode=ro`. Credential files (`.key`, OAuth tokens, cookies) are never read.
-- **Claude subscription & cache protection**: When running `claude-code` turns, `agents` strips stray `ANTHROPIC_API_KEY` env vars by default (unless `LAP_ALLOW_ANTHROPIC_API_KEY=1`), disables prompt suggestions, and reuses native session IDs for warm prompt caching.
+- **Getting Started**: [Overview](https://local-agent-protocol.vercel.app/docs) · [Installation](https://local-agent-protocol.vercel.app/docs/installation) · [2-Minute Quickstart](https://local-agent-protocol.vercel.app/docs/quickstart)
+- **Guides**: [Find & Resume Sessions](https://local-agent-protocol.vercel.app/docs/sessions-and-search) · [Switch Between Agents](https://local-agent-protocol.vercel.app/docs/handoffs) · [Run Parallel Worktrees](https://local-agent-protocol.vercel.app/docs/subagents-and-worktrees) · [Steer & Coordinate Runs](https://local-agent-protocol.vercel.app/docs/steering-and-handoff) · [Use Inside Your Agent](https://local-agent-protocol.vercel.app/docs/integrations) · [Batch & Code Workflows](https://local-agent-protocol.vercel.app/docs/workflows)
+- **Concepts & Patterns**: [Architecture Overview](https://local-agent-protocol.vercel.app/docs/architecture) · [Design Patterns & Lifecycle](https://local-agent-protocol.vercel.app/docs/design-patterns)
+- **Reference**: [CLI Commands](https://local-agent-protocol.vercel.app/docs/cli) · [Python & TypeScript SDKs](https://local-agent-protocol.vercel.app/docs/sdks) · [Configuration & Troubleshooting](https://local-agent-protocol.vercel.app/docs/configuration) · [Wire Protocol](https://local-agent-protocol.vercel.app/docs/protocol)
 
-## Command Cheat Sheet
+## License
 
-| Command | Purpose |
-| --- | --- |
-| `agents doctor` | Check detected coding tools, versions, and local state health |
-| `agents setup --all` | Connect `agents` skill & local tool bridge into Claude Code, Codex, and Antigravity |
-| `agents ls [--all]` | List live active sessions or full cross-tool history |
-| `agents search <query>` | Full-text FTS5 search across all local transcripts |
-| `agents inspect <uri>` | Progressive transcript viewer (`summary`, `outline`, `slice`) |
-| `agents handoff <uri>` | Build a token-budgeted handoff packet for another coding tool |
-| `agents run <prompt>` | Run a single turn with optional `--workspace`, `--gate`, and `--output-schema` |
-| `agents spawn` | Start a managed `--worktree` or detached `--bg` session |
-| `agents steer <uri> <msg>` | Steer an active turn guarded by `--turn <turnId>` |
-| `agents adopt <uri>` | Resume, queue into, fork, or reopen an existing CLI/Desktop session |
-| `agents send` / `inbox` / `task` | Asynchronous peer messaging and dependency-aware task board |
-| `agents workflow fanout` / `run` | Pooled CSV fan-outs, YAML DAGs, and Python/TypeScript workflows |
-| `agents update [--check]` | Check for or apply checksum-verified GitHub releases |
-
-## Documentation & License
-
-- **User Documentation**: https://local-agent-protocol.vercel.app
-- **Contributor & Architecture Notes**: [AGENTS.md](AGENTS.md), [docs/research-and-architecture.md](docs/research-and-architecture.md), [docs/engineering-log.md](docs/engineering-log.md)
-- **License**: Apache-2.0 — see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](LICENSE).
