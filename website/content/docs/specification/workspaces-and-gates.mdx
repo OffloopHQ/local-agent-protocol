@@ -1,0 +1,125 @@
+---
+title: Workspaces, Deterministic Gates & Output Contracts
+description: Workspace isolation modes, Git worktree provisioning and cleanup policies, deterministic shell gates, and JSON Schema output validation.
+---
+
+Multi-agent orchestration fails silently when concurrent agents overwrite each other's working tree or return unverified claims. LAP v0.1 specifies three composable reliability contracts: **Workspace Isolation**, **Deterministic Shell Gates**, and **Structured Output Contracts**.
+
+## Workspace Isolation Modes
+
+A spawned session or workflow step declares one of three workspace modes:
+
+| Mode | Semantics | Recommended Use |
+| --- | --- | --- |
+| `shared` | Runs directly in the caller's `cwd`. | Read-only research, single-agent sequential edits. |
+| `git_worktree` | Provisions a dedicated Git worktree and branch under `<LAP_HOME>/worktrees/<sanitized-id>`. | Concurrent subagent edits, parallel fixes, speculative refactors. |
+| `readonly` | Signals that the session should not mutate workspace files (enforced via driver sandbox flags where supported). | Code review, security audits, architecture analysis. |
+
+### Git Worktree Provisioning Contract
+
+When `workspace` is `git_worktree` (or MCP `worktree: true`), the runtime `MUST`:
+
+1. Resolve the Git repository top-level directory (`git rev-parse --show-toplevel`) and current `HEAD` SHA (`baseCommit`).
+2. Sanitize the unique worktree identifier (retaining `[A-Za-z0-9_-]`, replacing other characters with `-`) to prevent path traversal or invalid ref names.
+3. Create the worktree and branch atomically via:
+   ```bash
+   git -C <repoRoot> worktree add -b lap/<sanitized-id> <LAP_HOME>/worktrees/<sanitized-id> <baseCommit>
+   ```
+4. Persist worktree metadata (`repoDir`, `path`, `branch`, `baseCommit`) inside `sessions.capabilities_json.worktree` so `session.stop` can finalize the worktree even from a separate process.
+5. Set the spawned session's `cwd` to the worktree `path`.
+
+### `WorktreeArtifact` Contract
+
+When a worktree is preserved at finalization, the runtime `MUST` return a `WorktreeArtifact` object (`spec/v0.1/schema.json` + `core-go/internal/worktree`):
+
+```json
+{
+  "path": "/Users/dev/.agents/lap/worktrees/mcp-1733442000",
+  "branch": "lap/mcp-1733442000",
+  "baseCommit": "a1b2c3d4e5f67890abcdef1234567890abcdef12",
+  "changedFiles": [
+    "core-go/internal/store/store.go",
+    "core-go/internal/store/store_test.go"
+  ],
+  "diffStat": " core-go/internal/store/store.go | 14 +++++++++-----\n 1 file changed, 9 insertions(+), 5 deletions(-)"
+}
+```
+
+Implementations `MAY` additionally include `headSha`, `commitCount`, and `dirty` boolean fields as diagnostic extensions. `changedFiles` `MUST` be the sorted deduplicated union of uncommitted porcelain paths (`git status --porcelain`) and committed diff paths (`git diff --name-only <baseCommit>`).
+
+### `CleanupPolicy` (`cleanupWorktree`)
+
+At `session.stop` (or step completion), worktree finalization evaluates `hasUncommitted` (`git status --porcelain` non-empty) and `commitsAhead` (`git rev-list --count <baseCommit>..HEAD`):
+
+| Policy | Behavior | Returns `WorktreeArtifact`? |
+| --- | --- | --- |
+| `auto` *(default)* | If `!hasUncommitted && commitsAhead == 0`, prunes the worktree (`git worktree remove --force`) and deletes the `lap/<id>` branch (`git branch -D`). Otherwise **preserves** the worktree and branch. | `null` if pruned (`pruned: true`); populated `WorktreeArtifact` if preserved (`pruned: false`). |
+| `force` | Always prunes the worktree and deletes the `lap/<id>` branch, even if dirty or committed. | `null` (`pruned: true`). |
+| `keep` | Never prunes; always preserves the worktree and branch. | Populated `WorktreeArtifact` (`pruned: false`). |
+
+## Deterministic Shell Gates (`GateSpec`)
+
+A **Gate** is a deterministic shell verification command executed after an agent finishes a turn. Gates prevent an orchestrator from accepting work that fails compilation, linting, tests, or policy checks.
+
+### `GateSpec` Schema
+
+```json
+{
+  "command": "go test ./internal/store/...",
+  "maxRetries": 2,
+  "timeoutSec": 120
+}
+```
+
+| Field | Type | Default | Semantics |
+| --- | --- | --- | --- |
+| `command` | `string` | *(required)* | Shell command executed via `sh -c <command>` in the session's `workspaceDir` (or `cwd`). |
+| `maxRetries` | `integer` | `2` | Maximum number of automated repair turns after an initial gate block (`0` means check once without retry). |
+| `timeoutSec` | `integer` | `0` *(context deadline)* | Optional per-execution timeout in seconds. |
+
+### Gate Decision Protocol
+
+`RunGate` determines pass/fail using two deterministic rules in order:
+
+1. **Structured JSON Decision (takes precedence)**: If `stdout` parses as a JSON object containing a non-empty `decision` field:
+   - `{ "decision": "allow" }` -> Gate **passes**.
+   - `{ "decision": "block", "reason": "..." }` -> Gate **blocks** with the provided `reason`.
+2. **Exit Code Fallback**:
+   - Exit code `0` -> Gate **passes**.
+   - Non-zero exit code (or `timeoutSec` exceeded) -> Gate **blocks**, capturing combined `stdout` + `stderr` as `reason`.
+
+### In-Place Repair Loop Contract
+
+```text
+  Step Execution (with outputSchema check)
+        |
+        v
+  RunGate(workspaceDir, gate)
+        |
+        +---- allow -----------------------------------------> Return StepResult
+        |
+        +---- block (attempt < maxRetries)
+        |       |
+        |       v
+        |     Append "[Gate Repair Attempt k/N]" + reason
+        |     Re-run repair turn in same workspace / session
+        |       |
+        +-------+
+        |
+        +---- block (attempt >= maxRetries) -----------------> Return -32007 GATE_BLOCKED
+```
+
+- Repair turns `SHOULD` preserve the same workspace (`worktree`) and session context so the agent fixes the exact failing diff incrementally rather than starting from scratch.
+- If `attempt >= maxRetries`, the runtime `MUST` fail with `-32007` (`GATE_BLOCKED`), including `command`, `reason`, and `attempts`.
+
+## Structured Output Contracts (`outputSchema`)
+
+When a caller supplies a JSON Schema in `outputSchema`:
+
+1. **Native Enforcement (Preferred)**: Drivers with `capabilities.outputSchema == "native"` pass the schema directly to the underlying harness:
+   - **Codex**: Normalizes object nodes to set `additionalProperties: false` (required by OpenAI Structured Outputs), writes a temporary schema file, and passes `--output-schema <tmpfile>`.
+   - **Claude Code**: Passes `--json-schema <json>`.
+   - **Google Antigravity**: Passes `--json-schema <json>`.
+2. **Host-Side Extraction & Validation**: Regardless of driver capability, the LAP control loop (`workflow.ExecuteWithControls`) extracts JSON from the turn output and validates it against `outputSchema`.
+3. **Single Automated Schema Repair**: If validation fails on the first attempt, the runtime `MUST` execute one automatic retry appending `[Schema Validation Retry]` and the exact validation error, instructing the agent to respond with only valid JSON matching the schema.
+4. **Terminal Failure**: If the retry still fails validation, the runtime `MUST` return `-32008` (`SCHEMA_VALIDATION_FAILED`) with the validation error and raw output.

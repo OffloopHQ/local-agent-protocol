@@ -1,0 +1,134 @@
+---
+title: Cross-Agent Context Handoffs
+description: Move in-progress tasks seamlessly between Claude Code, OpenAI Codex, Google Antigravity, OpenCode, and Gemini CLI with workspace-grounded session_handoff packets and session_adopt.
+---
+
+Different coding agents excel at different stages of a feature. You might diagnose a subtle production bug in **Claude Code**, hand off the verified root cause to **Codex** for a parallel worktree fix, and pass the branch to **Google Antigravity** for visual UI verification.
+
+LAP provides two complementary primitives for moving work across harnesses:
+- **`session_handoff`**: Builds a workspace-grounded, token-budgeted Markdown (or JSON) handoff packet from **any** source harness to **any** target harness.
+- **`session_adopt`**: Resumes, forks, queues into, or reopens an existing CLI, IDE, or Desktop session directly in its native harness.
+
+---
+
+## 1. Build a Workspace-Grounded Handoff Packet (`session_handoff`)
+
+Chat transcripts drift from reality when edits are reverted or files are modified manually. `session_handoff` grounds every packet in **live Git state first**, then appends a token-budgeted conversation digest:
+
+- **Workspace ground truth**: Project `cwd` and current Git branch.
+- **Live Git diff summary**: `git diff --stat` and deduplicated list of touched files.
+- **Condensed history**: Recent user prompts, assistant conclusions, and tool errors trimmed cleanly to `budget` (default `2500` tokens in MCP, `4000` in CLI).
+
+<Tabs items={['Via MCP (Recommended)', 'Via CLI']}>
+  <Tab value="Via MCP (Recommended)">
+    ```json
+    // 1. Extract a bounded handoff packet from a Claude Code session targeting Codex
+    session_handoff({
+      "sessionUri": "lap://claude-code/7f91c2a8",
+      "targetDriver": "codex",
+      "budget": 2500
+    })
+    ```
+
+    Pass `format: "json"` if you want structured fields (`cwd`, `gitBranch`, `touchedFiles`, `diffStat`, `markdownPrompt`).
+
+    Then launch the target harness directly with `agent_spawn` using the returned Markdown packet:
+
+    ```json
+    // 2. Spawn Codex in an isolated worktree with the handoff packet + verification gate
+    agent_spawn({
+      "driver": "codex",
+      "worktree": true,
+      "role": "oauth-fix",
+      "gateCommand": "go test -race ./internal/auth/...",
+      "prompt": "<markdownPrompt returned by session_handoff>"
+    })
+    ```
+  </Tab>
+
+  <Tab value="Via CLI">
+    ```bash
+    # Generate a compact handoff prompt
+    PROMPT=$(agents handoff lap://claude-code/7f91c2a8 --to codex --budget 2500)
+
+    # Spawn the target agent in an isolated worktree
+    agents spawn \
+      --driver codex \
+      --worktree \
+      --role oauth-fix \
+      --gate "go test -race ./internal/auth/..." \
+      --prompt "$PROMPT"
+
+    # Or inspect the structured JSON packet
+    agents handoff lap://claude-code/7f91c2a8 --to antigravity --output json
+    ```
+  </Tab>
+</Tabs>
+
+### Choosing a Handoff Token Budget
+
+| Task Type | Recommended `budget` | Why |
+| --- | --- | --- |
+| Focused bug fix or unit test addition | `1500` – `2500` | Keeps target agent fast and focused on live diff + root cause |
+| Multi-file refactor or architectural design | `3500` – `5000` | Preserves earlier design constraints and trade-off discussions |
+
+---
+
+## 2. Adopt, Fork, Queue, or Reopen Native Sessions (`session_adopt`)
+
+When you want to continue an existing conversation inside the **same** harness (for example, picking up a Codex Desktop thread from your terminal, or reopening a Claude CLI session in Claude Desktop), use `session_adopt`.
+
+<Tabs items={['Via MCP (Recommended)', 'Via CLI']}>
+  <Tab value="Via MCP (Recommended)">
+    ```json
+    // Queue a follow-up into an active or idle Codex Desktop thread
+    session_adopt({
+      "sessionUri": "lap://codex/01a24571-7170",
+      "onConflict": "queue",
+      "prompt": "Add regression tests for the empty refresh token edge case"
+    })
+
+    // Fork a Claude Code session safely without disturbing the original window
+    session_adopt({
+      "sessionUri": "lap://claude-code/7f91c2a8",
+      "onConflict": "fork",
+      "prompt": "Explore a lock-free retry approach instead"
+    })
+
+    // Reopen a Claude Code session inside the Claude Desktop App Code Tab
+    session_adopt({
+      "sessionUri": "lap://claude-code/7f91c2a8",
+      "desktop": true
+    })
+    ```
+  </Tab>
+
+  <Tab value="Via CLI">
+    ```bash
+    agents adopt lap://codex/01a24571-7170 --on-conflict queue --prompt "Add regression tests"
+    agents adopt lap://claude-code/7f91c2a8 --on-conflict fork --prompt "Explore lock-free retry"
+    agents adopt lap://claude-code/7f91c2a8 --desktop
+    agents adopt lap://antigravity/1ce8f80f-42fb --prompt "Verify mobile breakpoint spacing"
+    ```
+  </Tab>
+</Tabs>
+
+### Conflict Policies (`onConflict` / `--on-conflict`)
+
+If the target session is currently `attached` (actively open and running in another terminal, IDE, or desktop window), `onConflict` controls how LAP proceeds safely:
+
+| Policy | Behavior | Best For |
+| --- | --- | --- |
+| `fork` (default) | Creates a safe branch of the session so the active window is never disrupted | Exploring alternative fixes or parallel follow-ups |
+| `queue` | Appends your prompt to the session's turn queue (where supported, such as Codex) | Chaining a follow-up step onto an active run |
+| `error` | Fails fast with `ACTIVE_WRITER_CONFLICT` (`-32003`) | Scripts that require exclusive ownership of the session |
+
+---
+
+## Walkthrough: Claude Code -> Codex -> Antigravity
+
+A common 3-agent production workflow:
+
+1. **Root-cause in Claude Code**: Investigate a 401 token-refresh spike and confirm the exact mutex ordering issue.
+2. **Handoff to Codex (`session_handoff` + `agent_spawn`)**: Call `session_handoff({ "sessionUri": "lap://claude-code/<id>", "targetDriver": "codex", "budget": 2000 })`, then spawn Codex with `worktree: true` and `gateCommand: "go test -race ./internal/auth/..."` to implement and verify the fix cleanly on a `lap/*` branch.
+3. **Verify UI in Google Antigravity**: Merge or check out the verified branch and hand off to Antigravity (or adopt an existing Antigravity session) to run browser verification and capture before/after screenshots — which Claude Code or Codex can then inspect via `session_read(view="media", includeImages=true)`.

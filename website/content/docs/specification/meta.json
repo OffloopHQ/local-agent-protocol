@@ -1,0 +1,14 @@
+{
+  "title": "Specification",
+  "description": "Normative LAP v0.1 protocol specification, transports, lifecycle, and schemas",
+  "root": true,
+  "pages": [
+    "---Specification (v0.1)---",
+    "index",
+    "base-protocol",
+    "lifecycle",
+    "runtime-methods",
+    "workspaces-and-gates",
+    "data-and-errors"
+  ]
+}

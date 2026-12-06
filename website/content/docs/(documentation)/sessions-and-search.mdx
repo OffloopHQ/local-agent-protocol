@@ -1,0 +1,202 @@
+---
+title: Discovering, Searching & Inspecting Sessions
+description: List active and historical sessions across all local harnesses with agents_list, search full transcripts via FTS5 BM25 with sessions_search, and progressively inspect turns, files, and screenshots with session_read.
+---
+
+Whether you are recapping a week of work, hunting down a bug fix you solved in another tool last month, or checking a screenshot captured by Google Antigravity, LAP gives your active coding agent fast, token-efficient read access to every local session.
+
+All read tools (`agents_list`, `sessions_search`, `session_read`) declare `ReadOnlyHint: true`, `IdempotentHint: true`, and `OpenWorldHint: false`, and return compact Markdown by default (`format: "markdown"`).
+
+---
+
+## 1. List Active & Historical Sessions (`agents_list`)
+
+`agents_list` runs a watermarked incremental sync (skipped automatically if synced within the last 15 seconds or when `noSync: true`) and returns paginated session summaries across all detected harnesses.
+
+<Tabs items={['Via MCP (Recommended)', 'Via CLI']}>
+  <Tab value="Via MCP (Recommended)">
+    ```json
+    // 1. Currently active sessions only (default)
+    agents_list({})
+
+    // 2. Historical sessions from the last 7 days across all harnesses
+    agents_list({
+      "includeArchived": true,
+      "since": "7d",
+      "limit": 30
+    })
+
+    // 3. Narrow by driver + repository substring, and paginate rapidly with noSync
+    agents_list({
+      "includeArchived": true,
+      "driver": "antigravity",
+      "cwd": "billing-service",
+      "limit": 20,
+      "cursor": "20",
+      "noSync": true
+    })
+    ```
+
+    Example compact Markdown response:
+
+    ```markdown
+    ## Local Agent Sessions (3 of 18)
+    Drivers: antigravity: 6, claude-code: 7, codex: 5
+
+    - `lap://antigravity/1ce8f80f-42fb` [antigravity/app | idle | 2026-12-05T19:14Z] `billing-service` (feat/checkout) — Verify checkout drawer spacing
+    - `lap://codex/01a24571-7170` [codex/desktop | idle | 2026-12-05T16:40Z] `billing-service` (fix/oauth-refresh) — Fix race condition in token refresh
+    - `lap://claude-code/7f91c2a8` [claude-code/cli | idle | 2026-12-04T22:05Z] `billing-service` (fix/oauth-refresh) — Diagnose 401 spikes under concurrent refresh
+
+    _More results available: pass `cursor: "3"` (or `offset: 3`) with `noSync: true`._
+    ```
+  </Tab>
+
+  <Tab value="Via CLI">
+    ```bash
+    # Active sessions only
+    agents ls
+
+    # Recent top-level sessions from the last 7 days
+    agents ls --all --since 7d --limit 30
+
+    # Filter by driver and working directory substring
+    agents ls --all --driver antigravity --cwd billing-service --limit 20
+
+    # Include child subagent threads and emit flattened JSON
+    agents ls --all --include-subagents --output json
+    ```
+  </Tab>
+</Tabs>
+
+### Key `agents_list` Parameters
+
+| Parameter | Default | Notes |
+| --- | --- | --- |
+| `includeArchived` / `includeAll` | `false` | Set `true` to include idle, stopped, and archived historical sessions |
+| `includeSubagents` | `false` | Child subagent threads are hidden by default to keep listings focused |
+| `driver` | all | One of `codex`, `claude-code`, `claude-cowork`, `opencode`, `antigravity`, `gemini-cli` |
+| `cwd` | all | Case-insensitive working directory substring filter |
+| `since` / `sinceHours` | unbounded | Relative duration (`"7d"`, `"24h"`, `"168h"`), date (`"2026-11-30"`), or RFC3339 timestamp |
+| `limit` | `30` (max `100`) | Page size ceiling |
+| `cursor` / `offset` | `0` | Pass the returned `nextCursor` with `noSync: true` for instant pagination |
+| `includeCloud` | `false` | Also query Codex Cloud tasks via `codex cloud list --json` |
+| `format` | `"markdown"` | Use `"json"` when scripts need flattened JSON fields |
+
+---
+
+## 2. Full-Text Search Across Transcripts (`sessions_search`)
+
+`sessions_search` runs SQLite **FTS5 BM25** ranked search across prompts, assistant replies, tool calls, and touched filenames across every indexed harness.
+
+<Tabs items={['Via MCP (Recommended)', 'Via CLI']}>
+  <Tab value="Via MCP (Recommended)">
+    ```json
+    sessions_search({
+      "query": "\"oauth callback\" AND redis",
+      "driver": "codex",
+      "since": "30d",
+      "limit": 15
+    })
+    ```
+
+    Example compact Markdown response:
+
+    ```markdown
+    ## Search Results for "\"oauth callback\" AND redis" (2 hits)
+
+    - **`lap://codex/01a24571-7170` #14** [assistant/tool_call:apply_patch]: Updated oauth callback state TTL in redis store to prevent concurrent refresh races...
+    - **`lap://codex/01a24571-7170` #19** [assistant/message]: Verified oauth callback retries with redis mutex; go test -race passed...
+
+    _Use `session_read({sessionUri, view: "slice", turnStart, turnEnd})` to inspect surrounding turns._
+    ```
+  </Tab>
+
+  <Tab value="Via CLI">
+    ```bash
+    agents search "oauth refresh"
+    agents search '"oauth callback" AND redis' --limit 15
+    agents search "migrat* OR schema" --no-sync --output json
+    ```
+  </Tab>
+</Tabs>
+
+<Callout title="Searching Special Punctuation & Older History">
+  - If your query contains FTS5 operators or punctuation (like `lap/agents_list`, `auth-fix`, or `foo.bar`), wrap the phrase in double quotes (e.g. `"lap/agents_list"`).
+  - By default, incremental sync eagerly indexes the newest 100 transcript files per driver. Run `agents sync --full` once if you want full-text search across every historical transcript on disk.
+</Callout>
+
+---
+
+## 3. Progressive 5-View Inspection (`session_read`)
+
+Once you have a `sessionUri` (or unique ID suffix), `session_read` automatically triggers lazy indexing (`EnsureSessionIndexed`) if that older transcript body has not been indexed yet, and lets you zoom in across five bounded views:
+
+| `view` | Default Budget / Page Size | What It Returns |
+| --- | --- | --- |
+| `summary` (default) | `maxChars: 2400` | Driver, surface, status, ownership, `cwd`, branch, event/tool/error/file/media counts, first user prompt, last assistant reply, sample of top touched files, and media sample |
+| `outline` | `limit: 40`, `maxChars: 8000` | Paginated sequence index (`#seq`, `role/kind`, `toolName`, one-line preview) for locating the exact turn range |
+| `slice` | `maxChars: 8000` | Clean extracted message/tool text for `turnStart`..`turnEnd` (pass `raw: true` for raw JSONL lines) |
+| `files` | `limit: 50` | Paginated complete list of files touched during the session (`offset` / `cursor`) |
+| `media` | `limit: 20` | Discovered screenshots, uploaded images, and Markdown artifacts with `ResourceLink` URIs and optional inline `ImageContent` |
+
+<Tabs items={['Via MCP (Recommended)', 'Via CLI']}>
+  <Tab value="Via MCP (Recommended)">
+    ```json
+    // Step 1: Compact summary (~400 tokens)
+    session_read({
+      "sessionUri": "lap://codex/01a24571-7170",
+      "view": "summary"
+    })
+
+    // Step 2: Paginated outline to find relevant turn sequence numbers
+    session_read({
+      "sessionUri": "lap://codex/01a24571-7170",
+      "view": "outline",
+      "turnStart": 1,
+      "limit": 40
+    })
+
+    // Step 3: Read only turns 12..18 capped to 8,000 characters
+    session_read({
+      "sessionUri": "lap://codex/01a24571-7170",
+      "view": "slice",
+      "turnStart": 12,
+      "turnEnd": 18,
+      "maxChars": 8000
+    })
+
+    // Step 4: Paginate all touched files on demand
+    session_read({
+      "sessionUri": "lap://codex/01a24571-7170",
+      "view": "files",
+      "limit": 50
+    })
+    ```
+  </Tab>
+
+  <Tab value="Via CLI">
+    ```bash
+    agents inspect lap://codex/01a24571-7170 --view summary
+    agents inspect lap://codex/01a24571-7170 --view outline
+    agents inspect lap://codex/01a24571-7170 --view slice --turns 12:18 --max-chars 8000
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## 4. Inline Multimodal Screenshots & Artifacts
+
+When inspecting a UI session (for example, a Google Antigravity conversation with `.user_uploaded/` images, `browser_evidence/` captures, or top-level `.md` artifacts), pass `view: "media"` and `includeImages: true`:
+
+```json
+session_read({
+  "sessionUri": "lap://antigravity/1ce8f80f-42fb",
+  "view": "media",
+  "includeImages": true,
+  "maxImages": 2
+})
+```
+
+- Up to `maxImages` (default `2`, max `4`) safe images (`<= 2 MB`, non-symlink, non-dotfile) are attached directly as native MCP `ImageContent` blocks paired with text captions and `ResourceLink` URIs (`lap://antigravity/1ce8f80f-42fb/media/<name>`).
+- Additional items beyond `maxImages` are still returned as `ResourceLink` entries so your host agent can read them on demand via MCP Resources.

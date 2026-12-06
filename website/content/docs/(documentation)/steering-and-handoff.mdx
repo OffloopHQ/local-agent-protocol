@@ -1,0 +1,199 @@
+---
+title: Background Runs, Mid-Turn Steering & Shared Task Boards
+description: Run non-blocking background subagents, wait in bounded slices with agent_wait, steer running turns safely with expectedTurnId, exchange peer mailbox messages, and coordinate DAG tasks.
+---
+
+Long-running refactors, deep audits, and multi-agent collaborations should never block your chat window or hit MCP's 60-second tool timeout. LAP gives you asynchronous background execution, optimistic mid-turn steering over `.sock` UDS, a durable SQLite peer mailbox, and an atomic DAG task board.
+
+---
+
+## 1. Launch & Monitor Background Subagents (`agent_spawn` + `agent_wait`)
+
+Set `background: true` in `agent_spawn` (or `--bg` in `agents spawn`) to launch a detached per-session `.sock` PeerHost immediately. The call returns right away with `sessionUri`, `turnId`, `workspaceDir`, and `socketPath` while the turn executes in the background.
+
+<Tabs items={['Via MCP (Recommended)', 'Via CLI']}>
+  <Tab value="Via MCP (Recommended)">
+    ```json
+    // 1. Launch detached background run in an isolated worktree
+    agent_spawn({
+      "driver": "codex",
+      "worktree": true,
+      "background": true,
+      "role": "sql-audit",
+      "prompt": "Audit all SQL queries in internal/store for missing indexes and N+1 loops."
+    })
+    // Returns immediately: { sessionUri, turnId, workspaceDir, socketPath, background: true }
+
+    // 2. Wait in bounded slices (default 30,000 ms) so MCP clients never time out
+    agent_wait({
+      "sessionUri": "lap://codex/sess-1764957500",
+      "timeoutMs": 30000
+    })
+    // Returns: { session: { status, title, preview, ... }, timedOut: false | true }
+    ```
+  </Tab>
+
+  <Tab value="Via CLI">
+    ```bash
+    agents spawn \
+      --driver codex \
+      --worktree \
+      --bg \
+      --role sql-audit \
+      --prompt "Audit all SQL queries in internal/store for missing indexes" \
+      --output json
+    ```
+  </Tab>
+</Tabs>
+
+When `agent_wait` returns `timedOut: true`, the session is still running cleanly in the background — you can inspect partial progress with `session_read(view="summary")`, send a steering correction, or call `agent_wait` again.
+
+---
+
+## 2. Optimistic Mid-Turn Steering (`agent_steer` & `agent_interrupt`)
+
+If a running background agent starts going down the wrong path (for example, auditing test fixtures instead of production queries), redirect it mid-flight with `agent_steer` guarded by `expectedTurnId`:
+
+<Tabs items={['Via MCP (Recommended)', 'Via CLI']}>
+  <Tab value="Via MCP (Recommended)">
+    ```json
+    // Steer the active turn safely
+    agent_steer({
+      "sessionUri": "lap://codex/sess-1764957500",
+      "expectedTurnId": "turn-2d27",
+      "strategy": "inject",
+      "message": "Skip test fixtures and focus exclusively on production store queries."
+    })
+
+    // Or cancel the active turn cleanly without shutting down the session host
+    agent_interrupt({
+      "sessionUri": "lap://codex/sess-1764957500",
+      "turnId": "turn-2d27"
+    })
+    ```
+  </Tab>
+
+  <Tab value="Via CLI">
+    ```bash
+    agents steer lap://codex/sess-1764957500 \
+      "Skip test fixtures and focus exclusively on production store queries." \
+      --turn turn-2d27 \
+      --strategy inject
+
+    agents interrupt lap://codex/sess-1764957500 --turn turn-2d27
+    ```
+  </Tab>
+</Tabs>
+
+### Steering Strategies
+
+| `strategy` | Behavior |
+| --- | --- |
+| `inject` (default) | Deliver the guidance directly into the currently running turn |
+| `queue_next` | Queue the instruction to run immediately after the current turn completes |
+| `interrupt_and_replace` | Cancel the current turn and restart immediately with the new instruction |
+
+<Callout title="Why Always Pass expectedTurnId?">
+  If `turn-2d27` finished 50 ms before your steer arrived, the PeerHost rejects the stale steer cleanly with `TURN_MISMATCH_OR_ENDED` (`-32002`) instead of silently corrupting a subsequent turn. You can then start a fresh turn with `agent_send({ "mode": "turn", ... })`.
+</Callout>
+
+---
+
+## 3. Peer Messaging & Durable Mailbox (`agent_send` & `inbox_read`)
+
+`agent_send` supports two modes:
+- `mode: "message"` (default): Routes an asynchronous peer message. With `delivery: "auto"` (default), LAP pushes the message live over `.sock` UDS if the target session is online, or persists it to the SQLite mailbox in `~/.agents/lap/state.db` if offline.
+- `mode: "turn"`: Executes a synchronous follow-up turn on a hosted session and returns `{ turnId, status, output, structuredOutput }`.
+
+<Tabs items={['Via MCP (Recommended)', 'Via CLI']}>
+  <Tab value="Via MCP (Recommended)">
+    ```json
+    // Send a peer notification
+    agent_send({
+      "sessionUri": "lap://claude-code/7f91c2a8",
+      "fromUri": "lap://codex/sess-1764957500",
+      "mode": "message",
+      "delivery": "auto",
+      "message": "Updated /v2/sessions response schema in commit a1b2c3."
+    })
+
+    // Read and acknowledge unread inbox messages
+    inbox_read({
+      "sessionUri": "lap://claude-code/7f91c2a8",
+      "limit": 20,
+      "ack": true
+    })
+    ```
+  </Tab>
+
+  <Tab value="Via CLI">
+    ```bash
+    agents send lap://claude-code/7f91c2a8 \
+      "Updated /v2/sessions response schema in commit a1b2c3." \
+      --from lap://codex/sess-1764957500 \
+      --delivery auto
+
+    agents inbox lap://claude-code/7f91c2a8 --ack --limit 20
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## 4. Shared Atomic SQLite DAG Task Board (`task_board`)
+
+When multiple agents collaborate on a larger refactor, use `task_board` to create dependency-ordered tasks (`blockedBy`), atomically claim pending work (`claim`), and record completion results (`update`):
+
+<Tabs items={['Via MCP (Recommended)', 'Via CLI']}>
+  <Tab value="Via MCP (Recommended)">
+    ```json
+    // 1. Create a root task and a dependent task
+    task_board({
+      "action": "create",
+      "team": "auth-refactor",
+      "subject": "Add refresh mutex to token.go",
+      "description": "Eliminate concurrent refresh races in internal/auth/token.go"
+    })
+
+    task_board({
+      "action": "create",
+      "team": "auth-refactor",
+      "subject": "Add race regression tests",
+      "blockedBy": ["task-1764957600"]
+    })
+
+    // 2. Atomically claim a pending task
+    task_board({
+      "action": "claim",
+      "taskId": "task-1764957600",
+      "ownerUri": "lap://codex/sess-1764957500"
+    })
+
+    // 3. Mark completed with optional result payload
+    task_board({
+      "action": "update",
+      "taskId": "task-1764957600",
+      "status": "completed",
+      "result": "{\"branch\":\"lap/auth-mutex-1764957500\"}"
+    })
+
+    // 4. List tasks for a team (compact Markdown by default)
+    task_board({
+      "action": "list",
+      "team": "auth-refactor"
+    })
+    ```
+  </Tab>
+
+  <Tab value="Via CLI">
+    ```bash
+    agents task create --team auth-refactor --subject "Add refresh mutex to token.go"
+    agents task create --team auth-refactor --subject "Add race regression tests" --blocked-by '["task-1764957600"]'
+    agents task claim task-1764957600 --owner lap://codex/sess-1764957500
+    agents task update task-1764957600 --status completed --result '{"branch":"lap/auth-mutex-1764957500"}'
+    agents task list --team auth-refactor
+    ```
+  </Tab>
+</Tabs>
+
+Valid task statuses for `action: "update"` are `pending`, `claimed`, `in_progress`, `completed`, and `failed`.

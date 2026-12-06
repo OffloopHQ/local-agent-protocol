@@ -6,14 +6,19 @@ import { WindowShell } from '@/offloop/browser-shell';
 import { Button } from '@/offloop/button';
 import { uiMotionSpring } from '@/offloop/motion';
 
-type InstallTab = 'install' | 'skill' | 'setup';
+type InstallTab = 'mcp' | 'install' | 'skill';
 
 const installOptions: Record<
   InstallTab,
   { label: string; command: string; hint: string }
 > = {
+  mcp: {
+    label: 'Connect MCP (Recommended)',
+    command: 'agents setup --all',
+    hint: 'Registers the local lap MCP server + Skill in Claude Code, Codex, and Antigravity',
+  },
   install: {
-    label: 'One-line Install',
+    label: 'Install Binary',
     command:
       'curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main/scripts/install.sh | sh',
     hint: 'SHA-256 verified · atomic install to ~/.local/bin/agents · macOS & Linux',
@@ -21,17 +26,12 @@ const installOptions: Record<
   skill: {
     label: 'Agent Skill',
     command: 'npx skills add OffloopHQ/local-agent-protocol',
-    hint: 'Zero-bloat progressive Skill stub for Claude Code, Codex, OpenCode & Antigravity',
-  },
-  setup: {
-    label: 'Connect Agents',
-    command: 'agents setup --all',
-    hint: 'Installs the agents skill and local tool bridge into Claude Code, Codex, and Antigravity',
+    hint: 'Lightweight progressive Skill stub for Claude Code, Codex, OpenCode & Antigravity',
   },
 };
 
 export function InstallCommandBar() {
-  const [tab, setTab] = useState<InstallTab>('install');
+  const [tab, setTab] = useState<InstallTab>('mcp');
   const [copied, setCopied] = useState(false);
 
   const active = installOptions[tab];
@@ -50,7 +50,7 @@ export function InstallCommandBar() {
     <div className="w-full rounded-24 bg-text-strong-950/[0.035] p-2 text-left">
       <div className="flex items-center justify-between gap-x-4 px-1 pb-2 pt-0.5">
         <div
-          className="no-scrollbar flex min-w-0 items-center gap-1 overflow-x-auto"
+          className="flex min-w-0 flex-wrap items-center gap-1"
           role="group"
           aria-label="Install method"
         >
@@ -114,20 +114,20 @@ export const stageTabs: {
     label: 'Discover',
     summary:
       'Every Claude Code, Codex, Antigravity, OpenCode and Gemini session on the machine, in one read-only index.',
-    transport: 'state.db · SQLite WAL + FTS5',
-    latency: '41.4 ms',
-    command: 'agents ls --all --limit 4',
+    transport: 'lap MCP · SQLite WAL + FTS5',
+    latency: '18.4 ms',
+    command: 'mcp: lap/agents_list { includeArchived: true, since: "7d", limit: 4 }',
     lines: [
-      { tone: 'muted', text: 'SESSION URI                         OWNERSHIP   STATUS    CWD' },
-      { tone: 'ok', text: 'lap://claude-code/7f91c2a8          attached    idle      ~/code/web' },
-      { tone: 'ok', text: 'lap://codex/01a24571-7170-7162      attached    idle      ~/code/api' },
-      { tone: 'plain', text: 'lap://opencode/ses_019c8e12         observed    stopped   ~/code/infra' },
-      { tone: 'plain', text: 'lap://claude-cowork/local_8c92aa    observed    stopped   ~/code/docs' },
-      { tone: 'muted', text: 'Showing 4 of 3,514 top-level sessions (22,019 with --include-subagents)' },
+      { tone: 'muted', text: '# Sessions (showing 4 of 38 in last 7d · token-efficient Markdown)' },
+      { tone: 'ok', text: '- lap://claude-code/7f91c2a8  [attached · running]  "Fix OAuth refresh race"  ~/code/web' },
+      { tone: 'ok', text: '- lap://codex/01a24571-7170   [attached · idle]     "Add worktree gate tests" ~/code/api' },
+      { tone: 'plain', text: '- lap://antigravity/1ce8f80f  [attached · running]  "Redesign MCP server"     ~/code/lap' },
+      { tone: 'plain', text: '- lap://opencode/ses_019c8e   [observed · stopped]  "Terraform IAM audit"     ~/code/infra' },
+      { tone: 'muted', text: 'Next page: cursor="4" · Read summary or screenshots: lap/session_read' },
     ],
     metrics: [
       { label: 'Sessions discovered', value: '22,019' },
-      { label: 'Active ls latency', value: '41.4', suffix: 'ms' },
+      { label: 'MCP list latency', value: '18.4', suffix: 'ms' },
       { label: 'Idle daemons', value: '0' },
     ],
   },

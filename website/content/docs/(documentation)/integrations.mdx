@@ -1,0 +1,186 @@
+---
+title: Connecting Coding Agents via MCP
+description: Per-harness MCP server setup, exact configuration snippets, MCP Tools/Resources/Prompts support matrix, and live hooks for Claude Code, Codex, Google Antigravity, OpenCode, and Gemini CLI.
+---
+
+Connecting your coding agents to the local **`lap` MCP server** (`agents mcp`) is the primary way to use Local Agent Protocol. Once connected, every agent shares the same local session memory, screenshot inspection, handoff builder, and isolated worktree orchestration.
+
+---
+
+## Automatic Setup Across All Detected Agents
+
+Run `agents setup --all` to initialize `~/.agents/lap/state.db`, install the lightweight Skill stub (`~/.agents/skills/agents/SKILL.md`), and register `lap` in Claude Code, OpenAI Codex, and Google Antigravity in one step:
+
+```bash
+# Preview planned changes without writing files
+agents setup --dry-run --all
+
+# Apply MCP + Skill setup across all detected hosts
+agents setup --all
+```
+
+---
+
+## Per-Harness Configuration
+
+<Tabs items={['Claude Code', 'OpenAI Codex', 'Google Antigravity', 'Claude Desktop', 'OpenCode & Gemini CLI']}>
+  <Tab value="Claude Code">
+    Configure both the `lap` MCP server (user scope in `~/.claude.json`) and the Claude Skill stub (`~/.claude/skills/agents/SKILL.md`):
+
+    ```bash
+    agents setup --claude
+    ```
+
+    Or register the MCP server manually via the Claude CLI:
+
+    ```bash
+    claude mcp add -s user lap -- ~/.local/bin/agents mcp
+    ```
+
+    **Optional live peer-inbox hook**: To automatically surface unread peer messages sent via `agent_send` / `agents send` inside an active Claude Code turn, add a `PreToolUse` hook to `~/.claude/settings.json`:
+
+    ```json
+    {
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "*",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "agents hook-check --event PreToolUse"
+              }
+            ]
+          }
+        ]
+      }
+    }
+    ```
+  </Tab>
+
+  <Tab value="OpenAI Codex">
+    Register `lap` in `~/.codex/config.toml` (shared by both **Codex CLI** and **Codex Desktop**):
+
+    ```bash
+    agents setup --codex --skill
+    ```
+
+    Or register directly with the Codex CLI:
+
+    ```bash
+    codex mcp add lap -- ~/.local/bin/agents mcp
+    ```
+
+    Verify registration with `codex mcp list`. Equivalent TOML block in `~/.codex/config.toml`:
+
+    ```toml
+    [mcp_servers.lap]
+    command = "/Users/<you>/.local/bin/agents"
+    args = ["mcp"]
+    ```
+  </Tab>
+
+  <Tab value="Google Antigravity">
+    Register `lap` across **Antigravity 2.0 App**, **Antigravity IDE**, and the **`agy` CLI**:
+
+    ```bash
+    agents setup --antigravity --skill
+    ```
+
+    Or register directly via `agy`:
+
+    ```bash
+    agy mcp add lap -- ~/.local/bin/agents mcp
+    ```
+
+    If `agy` is not on your `PATH`, `agents setup --antigravity` automatically merges `mcpServers.lap` into `~/.gemini/antigravity/mcp_config.json` (or `~/.gemini/config/mcp_config.json`) while preserving your existing servers:
+
+    ```json
+    {
+      "mcpServers": {
+        "lap": {
+          "command": "/Users/<you>/.local/bin/agents",
+          "args": ["mcp"]
+        }
+      }
+    }
+    ```
+  </Tab>
+
+  <Tab value="Claude Desktop">
+    Add `lap` to your Claude Desktop MCP configuration file (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, or `%APPDATA%\Claude\claude_desktop_config.json` on Windows):
+
+    ```json
+    {
+      "mcpServers": {
+        "lap": {
+          "command": "/Users/<you>/.local/bin/agents",
+          "args": ["mcp"]
+        }
+      }
+    }
+    ```
+
+    Fully quit and relaunch Claude Desktop after saving so the new stdio server loads.
+  </Tab>
+
+  <Tab value="OpenCode & Gemini CLI">
+    Both **OpenCode** and **Gemini CLI** support standard stdio MCP server entries. Point the `lap` entry at your absolute `agents` binary path:
+
+    **Gemini CLI (`~/.gemini/settings.json`)**:
+
+    ```json
+    {
+      "mcpServers": {
+        "lap": {
+          "command": "/Users/<you>/.local/bin/agents",
+          "args": ["mcp"]
+        }
+      }
+    }
+    ```
+
+    **OpenCode (`opencode.json` / `~/.config/opencode/opencode.json`)**:
+
+    ```json
+    {
+      "mcp": {
+        "lap": {
+          "type": "local",
+          "command": ["/Users/<you>/.local/bin/agents", "mcp"]
+        }
+      }
+    }
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## MCP Capabilities & Surface Matrix
+
+| Harness | Config File | MCP Tools | MCP Resources | MCP Prompts | Multimodal `ImageContent` | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Claude Code** | `~/.claude.json` | Yes (all 14) | Yes | Yes | Yes | Supports optional `PreToolUse` inbox hook + `ReadOnlyHint` |
+| **Claude Desktop / Cowork** | `claude_desktop_config.json` | Yes (all 14) | Yes | Yes | Yes | Requires full app restart after config edits |
+| **OpenAI Codex (CLI & Desktop)** | `~/.codex/config.toml` | Yes (all 14) | Yes | Yes | Yes | Single `config.toml` powers both CLI and Desktop app |
+| **Google Antigravity** | `~/.gemini/antigravity/mcp_config.json` | Yes (all 14) | Yes | Yes | Yes | Automatically discovers `.user_uploaded/` and `browser_evidence/` screenshots |
+| **OpenCode** | `~/.config/opencode/opencode.json` | Yes (all 14) | Yes | Varies by version | Yes | Indexes SQLite v2 + legacy JSON session stores |
+| **Gemini CLI** | `~/.gemini/settings.json` | Yes (all 14) | Yes | Yes | Yes | Indexes local Gemini CLI chat history |
+
+---
+
+## Companion Skill Stub
+
+Alongside the MCP server, `agents setup --all` (or `npx skills add OffloopHQ/local-agent-protocol`) installs a tiny ~20-line Skill stub at `~/.agents/skills/agents/SKILL.md` (and `~/.claude/skills/agents/SKILL.md` when `--claude` is enabled). The stub teaches agents when to call `agents_list` vs. `sessions_search` vs. `session_read(view="summary")` without bloating startup context.
+
+---
+
+## Prompts to Try Right After Connecting
+
+1. **Weekly recap**: *"Use `lap` to summarize everything I worked on across all coding agents in the past 7 days, grouped by repo."*
+2. **Visual debugging across agents**: *"Search my Antigravity sessions for the checkout drawer fix and inspect the screenshots with `session_read(view=\"media\", includeImages=true)`."*
+3. **Cross-agent handoff**: *"Build a handoff packet from my latest Claude Code session so Codex can finish the unit tests."*
+4. **Parallel worktrees**: *"Spawn two Codex subagents in isolated Git worktrees: one to add tests for `auth.go`, and one to refactor `store.go`. Require `go test ./...` to pass on both."*
+
+Next: master cross-harness discovery and progressive transcript reads in [Discovering, Searching & Inspecting Sessions](/docs/sessions-and-search).

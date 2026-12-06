@@ -1,0 +1,16 @@
+{
+  "title": "Extensions",
+  "description": "Layered harness drivers, multimodal media, async hooks, and terminal extensions",
+  "root": true,
+  "pages": [
+    "---Extensions Overview---",
+    "index",
+    "---Official Extensions---",
+    "drivers",
+    "multimodal",
+    "tasks-and-hooks",
+    "terminal-osc7501",
+    "---Building Extensions---",
+    "custom-drivers"
+  ]
+}

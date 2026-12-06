@@ -105,10 +105,10 @@ export function LiftLink({
 }
 
 const navItems = [
-  { label: 'Quickstart', href: '/docs/quickstart' },
-  { label: 'Sessions', href: '/docs/sessions-and-search' },
-  { label: 'Worktrees', href: '/docs/subagents-and-worktrees' },
-  { label: 'Workflows', href: '/docs/workflows' },
+  { label: 'Documentation', href: '/docs' },
+  { label: 'MCP Tools', href: '/docs/mcp' },
+  { label: 'Specification', href: '/docs/specification' },
+  { label: 'Extensions', href: '/docs/extensions' },
   { label: 'CLI', href: '/docs/cli' },
 ];
 
@@ -125,13 +125,14 @@ export function SiteHeader() {
           <LapLogo />
         </Link>
 
-        <div className="flex items-center gap-7">
+        <div className="flex items-center gap-4 sm:gap-7">
           <nav className="hidden items-center gap-7 lg:flex" aria-label="Primary">
             {navItems.map((item) => (
               <RollLink key={item.href} href={item.href} label={item.label} />
             ))}
             <RollLink href={GITHUB_URL} label="GitHub" external />
           </nav>
+          <RollLink href="/docs" label="Docs" className="lg:hidden" />
           <SitePill href="/docs/quickstart" className="py-[7px]">
             Get started
           </SitePill>
@@ -143,28 +144,31 @@ export function SiteHeader() {
 
 const footerColumns = [
   {
-    title: 'Start',
+    title: 'Documentation',
     links: [
+      { label: 'Overview', href: '/docs' },
       { label: 'Quickstart', href: '/docs/quickstart' },
-      { label: 'Installation', href: '/docs/installation' },
-      { label: 'Integrations', href: '/docs/integrations' },
+      { label: 'Architecture', href: '/docs/architecture' },
+      { label: 'Local Security', href: '/docs/security' },
     ],
   },
   {
     title: 'Guides',
     links: [
-      { label: 'Sessions', href: '/docs/sessions-and-search' },
-      { label: 'Worktrees', href: '/docs/subagents-and-worktrees' },
-      { label: 'Steering', href: '/docs/steering-and-handoff' },
+      { label: 'MCP Tools', href: '/docs/mcp' },
+      { label: 'Sessions & Search', href: '/docs/sessions-and-search' },
+      { label: 'Worktrees & Gates', href: '/docs/subagents-and-worktrees' },
       { label: 'Workflows', href: '/docs/workflows' },
     ],
   },
   {
-    title: 'Reference',
+    title: 'Spec & Extensions',
     links: [
+      { label: 'LAP Specification', href: '/docs/specification' },
+      { label: 'Extensions Overview', href: '/docs/extensions' },
+      { label: 'Harness Drivers', href: '/docs/extensions/drivers' },
       { label: 'CLI Reference', href: '/docs/cli' },
-      { label: 'Configuration', href: '/docs/configuration' },
-      { label: 'Protocol', href: '/docs/protocol' },
+      { label: 'Python & TS SDKs', href: '/docs/sdks' },
     ],
   },
 ];
@@ -182,7 +186,7 @@ export function SiteFooter() {
           Local Agent Protocol
         </p>
         <p className="text-paragraph-13 text-text-soft-500">
-          One CLI for every local coding agent.
+          One local MCP server and CLI for every coding agent.
         </p>
       </div>
 

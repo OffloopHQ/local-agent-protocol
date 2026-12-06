@@ -1,0 +1,82 @@
+---
+title: Extensions & Layered Driver Architecture
+description: How LAP stays minimal at its core while supporting diverse local coding harnesses, multimodal artifacts, lifecycle hooks, and terminal protocols.
+---
+
+The core LAP v0.1 specification intentionally defines a small, portable foundation: canonical `lap://` URIs, a SQLite WAL state store, `0600` Peer UDS sockets, and normalized runtime RPCs. Everything specific to an individual coding harness or optional workstation capability lives in **Extensions**.
+
+This layered design mirrors the separation between a minimal core protocol and composable ecosystem extensions: new local coding agents, visual artifact viewers, lifecycle hooks, and terminal status badges can evolve rapidly without destabilizing the core wire contract.
+
+## Layered 3-Tier Driver Model
+
+Local coding harnesses vary widely — from pure CLI binaries and ACP subprocesses to Electron desktop apps with local SQLite databases and browser-evidence directories. LAP accommodates this diversity through a **3-tier driver architecture**:
+
+```text
++-------------------------------------------------------------------------+
+| Level 2: Native Go Adapter (`core-go/internal/driver` + `runtime` +     |
+|          `indexer`)                                                     |
+|   Full read-only SQLite/JSONL sync, native `--output-schema` /          |
+|   `--json-schema`, native steering/adoption, env safety filters.        |
+|   Examples: Codex, Claude Code/Desktop/Cowork, Antigravity, OpenCode    |
++-------------------------------------------------------------------------+
+                                   ^
+                                   | upgrades when native features needed
++-------------------------------------------------------------------------+
+| Level 1: Declarative YAML Manifest (`drivers/manifests/*.yaml`)         |
+|   Zero-code harness integration backed by `acp-generic` runtime +       |
+|   glob-based transcript sync + MCP config path detection.               |
+|   Examples: Gemini CLI (`gemini --acp`), OpenCode (`opencode acp`)      |
++-------------------------------------------------------------------------+
+                                   ^
+                                   | upgrades when spawning/ACP needed
++-------------------------------------------------------------------------+
+| Level 0: Presence & Read-Only Observation (`PresenceDriver`)            |
+|   Binary/version probing (`agents doctor`) and passive transcript       |
+|   discovery without mutating or spawning the harness.                   |
++-------------------------------------------------------------------------+
+```
+
+| Tier | Implementation Surface | Capabilities Unlocked | Maintenance Cost |
+| --- | --- | --- | --- |
+| **Level 0: Presence** | `PresenceDriver.Probe(ctx)` | Host detection (`agents doctor`), binary path, version, advertised capabilities, storage root discovery. | Minimal (~20 lines) |
+| **Level 1: Declarative YAML** | `drivers/manifests/<id>.yaml` | Level 0 + `acp-generic` subprocess spawning, capability declaration, MCP config path, glob transcript indexing. | Zero Go code |
+| **Level 2: Native Go Adapter** | `driver/*.go`, `indexer/*_sync.go`, `runtime/*_runtime.go` | Level 1 + watermarked SQLite/JSONL indexing, native JSON Schema enforcement, native `adopt`/`fork`/`queue`, in-turn steering, billing/credential safety guards. | Full adapter |
+
+## Official Extension Catalog
+
+LAP v0.1 ships with four official extension families:
+
+| Extension | Maturity | Namespace / Surface | Summary |
+| --- | --- | --- | --- |
+| **[Built-In Harness Drivers](/docs/extensions/drivers)** | `Beta` | `codex`, `claude-code`, `claude-cowork`, `antigravity`, `opencode`, `gemini-cli` | Read-only indexers and runtime backends for the five major local coding agent ecosystems. |
+| **[Multimodal Media & Artifacts](/docs/extensions/multimodal)** | `Beta` | `session_read(view="media")`, `lap://{driver}/{id}/media/{name}` | Safe discovery and bounded inline delivery (`ImageContent` + `ResourceLink`) of screenshots, uploads, and Markdown artifacts. |
+| **[Async Tasks, Mailbox & Lifecycle Hooks](/docs/extensions/tasks-and-hooks)** | `Beta` | `agents hook-check`, `inbox_read`, `task_board`, `agent_wait` | Zero-polling peer message injection into Claude Code / Codex hooks plus detached async turns and SQLite DAG coordination. |
+| **[Terminal Substrate & OSC 7501](/docs/extensions/terminal-osc7501)** | `Experimental` | `OSC 7501`, `OSC 133`, `substrate_ref` | Correlating sessions with `rex`, `cmux`, and `tmux` panes and emitting live terminal status badges. |
+
+### Extension Maturity Lifecycle
+
+- **`Experimental`**: Wire format or CLI flags may change between minor revisions. Vendor-specific RPC methods live under `_ext/<vendor>/<method>`.
+- **`Beta`**: Implemented in the reference Go binary (`core-go`) with automated test coverage and stable MCP/CLI ergonomics; minor additive fields may still appear.
+- **`Stable`**: Backward-compatible within the `v0.x` / `v1.x` major protocol line and covered by the conformance test suite (`conformance/`).
+
+## Capability Negotiation (`CapabilityManifest`)
+
+Clients never hardcode assumptions about what a harness can do. Every driver declares a `CapabilityManifest` (`spec/v0.1/schema.json`) surfaced through `identity.handshake`, `agents doctor`, and `sessions.capabilities_json`:
+
+```json
+{
+  "driver": "codex",
+  "driverVersion": "codex-cli 0.28.0",
+  "ownership": "managed",
+  "capabilities": {
+    "lifecycle": ["spawn", "resume", "fork", "stop", "adopt"],
+    "steering": "native_in_turn",
+    "inboundPush": "native_rpc",
+    "transcript": ["read", "watch", "search"],
+    "outputSchema": "native",
+    "osc7501": true
+  }
+}
+```
+
+Orchestrators use these fields to choose the highest-fidelity coordination path automatically — for example, using native `turn.steer` on Codex, falling back to `queue_next` or `agents hook-check` mailbox injection on Claude Code, and applying host-side JSON Schema retry when `outputSchema` is `prompt_enforced`.

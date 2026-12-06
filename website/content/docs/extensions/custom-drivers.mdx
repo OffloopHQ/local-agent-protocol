@@ -1,0 +1,146 @@
+---
+title: Authoring Custom Driver Manifests
+description: Complete Level 1 YAML manifest schema under drivers/manifests/*.yaml, discovery fields, transcript hooks, and a step-by-step custom driver guide.
+---
+
+**Extension Maturity:** `Beta`
+**Manifest Directory:** `drivers/manifests/*.yaml`
+**Go Loader:** `core-go/internal/driver/driver.go` (`driver.LoadManifest`)
+
+You do not need to write Go code to add a new local coding agent to LAP. If a harness exposes an Agent Client Protocol (`ACP`) command or writes JSON/JSONL session logs to disk, you can integrate it as a **Level 1 Declarative Driver Manifest** under `drivers/manifests/<driver-id>.yaml`.
+
+## Manifest YAML Schema
+
+```yaml
+id: <driver-slug>                     # Required: lowercase [a-z0-9._-]+, used in lap://<id>/<session>
+displayName: <Human Readable Name>    # Required: shown in `agents doctor` and UIs
+
+runtime:
+  base: acp-generic                   # Required for Level 1: delegates execution to ACPBackend
+  command: ["<binary>", "<arg1>"]     # Required: argv to launch the ACP subprocess
+  capabilities:                       # Optional: advertised CapabilityManifest fields
+    lifecycle: ["spawn", "resume", "stop"]
+    steering: queue_next              # native_in_turn | queue_next | interrupt_reprompt | pty_inject | ui_inject | none
+    inboundPush: mailbox_poll         # native_rpc | channel | hook_boundary | substrate | mailbox_poll | none
+    outputSchema: prompt_enforced     # native | prompt_enforced | none
+    osc7501: false                    # true | false
+
+presence:
+  detectBinary: <binary>              # Required: binary name checked via exec.LookPath
+  mcpConfigPath: ~/.config/...        # Optional: harness MCP config path for `agents setup`
+
+transcript:                           # Optional: passive transcript discovery
+  glob: ~/.<harness>/sessions/*.jsonl # File glob pattern (supports ~ expansion)
+  sourceKind: jsonl                   # jsonl | sqlite | api | dom
+```
+
+### Field Reference
+
+| Section / Field | Type | Required | Purpose |
+| --- | --- | --- | --- |
+| `id` | `string` | Yes | Canonical driver slug matching `^[a-z0-9._-]+$`. Forms `lap://<id>/<session-id>`. |
+| `displayName` | `string` | Yes | Human-readable label displayed by `agents doctor` and `agents list`. |
+| `runtime.base` | `string` | Yes | Base runtime adapter. Use `acp-generic` for any ACP-compatible CLI. |
+| `runtime.command` | `string[]` | Yes | Exact command and flags used to launch the ACP session (e.g. `["gemini", "--acp"]`). |
+| `runtime.capabilities` | `object` | No | Declares supported `lifecycle` verbs, `steering`, `inboundPush`, `outputSchema`, and `osc7501` flags. |
+| `presence.detectBinary` | `string` | Yes | Executable name resolved in `PATH` during host probing (`agents doctor`). |
+| `presence.mcpConfigPath` | `string` | No | Path to the harness's MCP client configuration file for automated registration. |
+| `transcript.glob` | `string` | No | Glob pattern locating on-disk chat/transcript logs for read-only indexing. |
+| `transcript.sourceKind` | `string` | No | Storage format (`jsonl`, `sqlite`, `api`, or `dom`) recorded in `transcript_sources.source_kind`. |
+
+## Built-In Reference Manifests
+
+LAP ships with two production Level 1 manifests in `drivers/manifests/`:
+
+### `drivers/manifests/gemini-cli.yaml`
+
+```yaml
+id: gemini-cli
+displayName: Gemini CLI
+runtime:
+  base: acp-generic
+  command: ["gemini", "--acp"]
+  capabilities:
+    lifecycle: ["spawn", "resume", "stop"]
+    steering: queue_next
+    inboundPush: mailbox_poll
+    outputSchema: prompt_enforced
+    osc7501: false
+presence:
+  detectBinary: gemini
+  mcpConfigPath: ~/.gemini/settings.json
+transcript:
+  glob: ~/.gemini/tmp/*/chats/*.json
+  sourceKind: jsonl
+```
+
+### `drivers/manifests/opencode.yaml`
+
+```yaml
+id: opencode
+displayName: OpenCode
+runtime:
+  base: acp-generic
+  command: ["opencode", "acp"]
+  capabilities:
+    lifecycle: ["spawn", "resume", "stop"]
+    steering: queue_next
+    inboundPush: native_rpc
+    outputSchema: prompt_enforced
+    osc7501: true
+presence:
+  detectBinary: opencode
+  mcpConfigPath: ~/.config/opencode/opencode.json
+```
+
+## Step-by-Step: Adding a Custom Local Driver
+
+Suppose you want to integrate a local ACP-compatible coding agent called **Acme Code** (`acme-code`) that runs `acme-code --acp`, stores its MCP config in `~/.acme-code/mcp.json`, and writes JSONL logs to `~/.acme-code/sessions/*.jsonl`.
+
+### Step 1: Create the Manifest File
+
+Create `drivers/manifests/acme-code.yaml`:
+
+```yaml
+id: acme-code
+displayName: Acme Code
+runtime:
+  base: acp-generic
+  command: ["acme-code", "--acp"]
+  capabilities:
+    lifecycle: ["spawn", "resume", "stop"]
+    steering: queue_next
+    inboundPush: mailbox_poll
+    outputSchema: prompt_enforced
+    osc7501: false
+presence:
+  detectBinary: acme-code
+  mcpConfigPath: ~/.acme-code/mcp.json
+transcript:
+  glob: ~/.acme-code/sessions/*.jsonl
+  sourceKind: jsonl
+```
+
+### Step 2: Verify Manifest Parsing & Presence
+
+Verify that `driver.LoadManifest("drivers/manifests/acme-code.yaml")` parses cleanly and that `acme-code` is on `PATH`:
+
+```bash
+which acme-code
+acme-code --version
+```
+
+### Step 3: Add Optional Transcript Parsing (Upgrading to Level 2)
+
+If your harness uses a custom SQLite schema, proprietary JSON layout, or native CLI flags (such as `--json-schema` or native in-turn steering), upgrade from Level 1 to a Level 2 Native Go Adapter:
+
+1. **Presence (`core-go/internal/driver/<id>.go`)**: Implement `PresenceDriver` (`ID()` and `Probe(ctx)`) and register it in `DefaultProbes`.
+2. **Read-Only Indexer (`core-go/internal/indexer/<id>_sync.go`)**:
+   - Open any external SQLite DB strictly with `mode=ro&_pragma=busy_timeout(3000)` and gate warm scans with `sqliteDBSignature(dbPath)`.
+   - Populate `raw_file`, `raw_offset`, `raw_len`, and truncate `text_snippet` to `<= 4096` bytes.
+   - Never read private credential or OAuth `.key` / `.pem` files.
+   - Register the sync function in `SyncAll` and lazy fallback in `EnsureSessionIndexed`.
+3. **Runtime Backend (`core-go/internal/runtime/<id>_runtime.go`)**:
+   - Implement `DriverBackend` (`Name()`, `RunTurn(ctx, session, prompt, outputSchema, steerCh)`).
+   - Register the backend in `runtime.NewManager(st)` and optional adoption handler in `Manager.Adopt`.
+4. **Tests**: Add fixture-based unit tests (`<id>_sync_test.go`, `<id>_runtime_test.go`) and run `go test ./...` inside `core-go/`.

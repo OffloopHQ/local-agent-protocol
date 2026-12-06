@@ -1,0 +1,217 @@
+---
+title: "Multi-Agent Workflows: YAML DAGs, Fan-Out & Code SDKs"
+description: Automate multi-stage review-and-fix pipelines and large batch migrations with declarative YAML DAGs, CSV fan-out pools, and zero-dependency Python & TypeScript SDKs.
+---
+
+When a task spans dozens of files or chains multiple specialized agents (*audit -> patch -> verify -> summarize*), LAP provides three progressive orchestration layers — all sharing the same Git worktree isolation, deterministic verification gates, and JSON Schema validation.
+
+---
+
+## Choosing the Right Workflow Layer
+
+| Layer | Best For | Entry Point |
+| --- | --- | --- |
+| **CSV Batch Fan-Out** | Running the same prompt template across 5–100 files, services, or issues in parallel | `agents workflow fanout` |
+| **Declarative YAML DAG** | Reproducible 2–8 stage pipelines with explicit `dependsOn` edges and `{{steps.<id>.output}}` interpolation | `agents workflow run pipeline.yaml` |
+| **Python / TypeScript SDK** | Loops, conditional branching, stateful multi-turn agents, and custom aggregation logic | `agents workflow run script.py` / `script.mjs` |
+
+---
+
+## 1. Declarative YAML DAG Pipelines
+
+Define dependent steps in a `.yaml` file. Independent steps run concurrently, and downstream steps interpolate upstream outputs via `{{steps.<id>.output}}` (or `${steps.<id>.output}`):
+
+```yaml
+name: audit-and-fix
+steps:
+  - id: find_bugs
+    driver: codex
+    workspace: readonly
+    prompt: "Scan internal/auth for race conditions and list exact file paths and line numbers."
+
+  - id: apply_fix
+    dependsOn: [find_bugs]
+    driver: claude-code
+    workspace: git_worktree
+    gate:
+      command: "go test -race ./internal/auth/..."
+      maxRetries: 2
+      timeoutSec: 120
+    prompt: "Fix the issues identified in {{steps.find_bugs.output}}."
+
+  - id: summarize
+    dependsOn: [apply_fix]
+    driver: antigravity
+    workspace: readonly
+    outputSchema:
+      type: object
+      required: [summary, risk]
+      properties:
+        summary: { type: string }
+        risk: { type: string, enum: [low, medium, high] }
+    prompt: "Summarize the patch and remaining risk from {{steps.apply_fix.output}}."
+```
+
+Run the pipeline from the CLI (or invoke it from any coding agent):
+
+```bash
+agents workflow run pipeline.yaml
+agents workflow run pipeline.yaml --output json
+```
+
+### Supported YAML Step Fields
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `id` | Yes | Unique step identifier referenced in `dependsOn` and `{{steps.<id>.output}}` |
+| `driver` | Yes | Target harness (`codex`, `claude-code`, `antigravity`, `opencode`, `gemini-cli`) |
+| `prompt` | Yes | Prompt template supporting upstream step interpolation |
+| `dependsOn` | No | List of prerequisite step IDs that must succeed first |
+| `workspace` | No | `shared` (default), `git_worktree`, or `readonly` |
+| `role` / `model` / `cwd` | No | Optional role name, model override, or working directory |
+| `gate` | No | Shell command string or `{ command, maxRetries, timeoutSec }` verification gate |
+| `outputSchema` | No | JSON Schema object for validated `structuredOutput` |
+
+---
+
+## 2. CSV Parallel Fan-Out (`agents workflow fanout`)
+
+For wide, uniform batches (migrating 30 handlers, auditing 50 endpoints, or adding tests across packages), define a CSV file (`targets.csv`):
+
+```csv
+id,file,focus
+auth,internal/auth/token.go,expiration and refresh race conditions
+store,internal/store/store.go,SQLite WAL transaction locking
+mcp,internal/mcp/server.go,pagination and maxChars truncation
+```
+
+Launch a bounded worker pool that substitutes `{column}` placeholders per row:
+
+```bash
+agents workflow fanout \
+  --csv targets.csv \
+  --id-column id \
+  --driver codex \
+  --max-concurrency 4 \
+  --workspace git_worktree \
+  --failure-policy partial_ok \
+  --gate "go test ./..." \
+  --prompt "Audit {file} for {focus} and add regression tests." \
+  --output json
+```
+
+- `--workspace git_worktree` isolates every CSV row on its own `lap/*` branch so parallel workers never overwrite each other.
+- `--failure-policy partial_ok` (default) lets remaining rows finish if one item fails; use `--failure-policy fail_fast` for strict CI runs where any single failure cancels the batch.
+
+---
+
+## 3. Code-Driven Python & TypeScript Pipelines
+
+When you need real control flow — filtering findings by severity, retrying conditionally, or running stateful multi-turn conversations — use the zero-dependency Python or TypeScript SDK:
+
+<Tabs items={['Python (lap_workflow.py)', 'TypeScript (index.ts)']}>
+  <Tab value="Python (lap_workflow.py)">
+    ```python
+    import asyncio
+    from lap_workflow import agent, parallel, phase, workflow_args
+
+    async def main():
+        args = workflow_args()
+        files = args.get("files", ["internal/auth/token.go", "internal/store/store.go"])
+
+        with phase("Parallel audit"):
+            findings = await parallel(
+                files,
+                lambda path: agent(
+                    f"Review {path} for concurrency bugs.",
+                    driver="codex",
+                    workspace="readonly",
+                    schema={
+                        "type": "object",
+                        "required": ["file", "issues"],
+                        "properties": {
+                            "file": {"type": "string"},
+                            "issues": {"type": "array", "items": {"type": "string"}},
+                        },
+                    },
+                ),
+                max_concurrency=4,
+            )
+
+        with phase("Fix and verify"):
+            fixer = agent(
+                "You are a senior Go engineer. Keep patches minimal.",
+                driver="claude-code",
+                workspace="git_worktree",
+                gate={"command": "go test -race ./...", "maxRetries": 2},
+            )
+            patch = await fixer(f"Fix these findings:\n{findings}")
+            review = await fixer("Double-check edge cases and summarize the diff.")
+            print({"patch": patch, "review": review})
+
+    asyncio.run(main())
+    ```
+
+    Run via `agents`:
+
+    ```bash
+    agents workflow run audit_fix.py --args '{"files":["internal/auth/token.go"]}'
+    ```
+  </Tab>
+
+  <Tab value="TypeScript (index.ts)">
+    ```ts
+    import { agent, parallel, phase, workflowArgs } from "./sdk/typescript/index.ts";
+
+    async function main() {
+      const args = workflowArgs();
+      const files = (args.files as string[]) ?? [
+        "internal/auth/token.go",
+        "internal/store/store.go",
+      ];
+
+      const audit = phase("Parallel audit");
+      const findings = await parallel(
+        files,
+        (path) =>
+          agent(`Review ${path} for concurrency bugs.`, {
+            driver: "codex",
+            workspace: "readonly",
+            schema: {
+              type: "object",
+              required: ["file", "issues"],
+              properties: {
+                file: { type: "string" },
+                issues: { type: "array", items: { type: "string" } },
+              },
+            },
+          }),
+        { maxConcurrency: 4 },
+      );
+      audit.end(true);
+
+      const fix = phase("Fix and verify");
+      const fixer = agent("You are a senior Go engineer. Keep patches minimal.", {
+        driver: "claude-code",
+        workspace: "git_worktree",
+        gate: { command: "go test -race ./...", maxRetries: 2 },
+      });
+      const patch = await fixer(`Fix these findings:\n${JSON.stringify(findings)}`);
+      const review = await fixer("Double-check edge cases and summarize the diff.");
+      fix.end(true);
+
+      console.log(JSON.stringify({ patch, review }, null, 2));
+    }
+
+    main();
+    ```
+
+    Run via `agents`:
+
+    ```bash
+    agents workflow run audit_fix.mjs --args '{"files":["internal/auth/token.go"]}'
+    ```
+  </Tab>
+</Tabs>
+
+See the [Python & TypeScript SDK Reference](/docs/sdks) for every helper, option, and error type.

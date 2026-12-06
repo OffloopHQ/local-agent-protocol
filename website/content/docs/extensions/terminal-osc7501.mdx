@@ -1,0 +1,82 @@
+---
+title: Terminal Substrate & OSC 7501 Extension
+description: Correlating LAP sessions with Rex, cmux, and tmux panes and emitting OSC 7501 live program status badges.
+---
+
+**Extension Maturity:** `Experimental`
+**Implementation:** `core-go/internal/substrate/substrate.go`, `core-go/internal/osc7501/osc7501.go`, `core-go/internal/runtime/peer_host.go`
+
+When developers run multiple local coding agents across split panes and terminal tabs, knowing *which pane* owns *which session* and *which agent is blocked waiting for approval* is critical. The **Terminal Substrate & OSC 7501 Extension** standardizes terminal multiplexer correlation and live inline status badges.
+
+## Terminal Substrate Detection (`substrate.Detect`)
+
+Whenever LAP spawns a managed session (`StartHostedSession`), it inspects environment variables and `PATH` to detect the active terminal multiplexer substrate and records it in `sessions.substrate_ref`:
+
+| Substrate | Active Detection Env Vars | Captured `BlockID` | Binary / App Probe |
+| --- | --- | --- | --- |
+| **`rex`** | `REX_SERVER` or `REX_BLOCK` non-empty | `$REX_BLOCK` | `exec.LookPath("rex")` or `/Applications/Rex.app` |
+| **`cmux`** | `CMUX_SOCKET` non-empty | *(none)* | `exec.LookPath("cmux")` |
+| **`tmux`** | `TMUX` non-empty | `$TMUX_PANE` | `exec.LookPath("tmux")` |
+| **`none`** | None of the above set | *(none)* | Headless / non-multiplexed terminal |
+
+Priority order when multiple environment variables are present is `rex` -> `cmux` -> `tmux` -> `none`.
+
+## OSC 7501 Program Status Protocol
+
+LAP adopts **OSC 7501** (`ESC ] 7501 ; ... ESC \`) to emit structured, terminal-native status updates on `stderr` whenever a `PeerHost` transitions state (`emitOSC7501: true`), and to parse live status from observed terminal byte streams.
+
+### Wire Grammar
+
+```text
+ESC ] 7501 ; <key>=<value> [ : <key>=<value> ... ] ( ESC \ | BEL )
+```
+
+- **Prefix**: `\x1b]7501;` (`ESC ] 7501 ;`)
+- **Field Separator**: `:` (`0x3A`)
+- **Terminator**: `ST` (`\x1b\\`, emitted by `osc7501.Encode`) or `BEL` (`\x07`, accepted by `osc7501.Parse` and `osc7501.ExtractAll`)
+
+### Field Reference
+
+| Key | Required | Encoding | Values / Semantics |
+| --- | --- | --- | --- |
+| `state` | **Yes** | Plain ASCII | Normalized status (`idle`, `working`, `blocked`, `done`, `error`). |
+| `kind` | No | Plain ASCII | Disambiguates `blocked` states (`permission`, `question`, `auth`). |
+| `app` | No | Plain ASCII | Producer identifier; `PeerHost` emits `lap-<driver>` (e.g. `lap-codex`). |
+| `id` | No | Plain ASCII | Session or hierarchical subagent ID (`:` replaced with `_` to avoid delimiter collisions). |
+| `progress` | No | Integer (`0..100`) | Optional completion percentage. |
+| `title` | No | Standard Base64 | UTF-8 short badge title (Base64-encoded so colons and control bytes never break framing). |
+| `msg` | No | Standard Base64 | UTF-8 status detail message (e.g. `turn turn-2d27a4`, `session ready`). |
+
+### Encoded Example
+
+When a managed `codex` `PeerHost` starts turn `turn-2d27`:
+
+```text
+\x1b]7501;state=working:app=lap-codex:id=sess-841c:msg=dHVybiB0dXJuLTJkMjc=\x1b\\
+```
+
+Decoded fields:
+
+```json
+{
+  "state": "working",
+  "app": "lap-codex",
+  "id": "sess-841c",
+  "msg": "turn turn-2d27"
+}
+```
+
+### Automatic Lifecycle Emissions
+
+When `EmitOSC7501` is enabled on a `PeerHost`, it writes OSC 7501 frames to `stderr` (never `stdout`, preserving MCP/JSON-RPC pipe cleanliness) at four lifecycle boundaries:
+
+1. **Ready**: `state=idle`, `msg="session ready"`
+2. **Turn Started**: `state=working`, `msg="turn <turnId>"`
+3. **Turn Finished**: `state=idle`, `msg="turn finished"`
+4. **Session Stopped**: `state=done`, `msg="session stopped"`
+
+## OSC 133 Shell Prompt Cleanup
+
+When observing raw terminal streams, an agent may exit abruptly without emitting a final `state=done` or `state=idle` OSC 7501 frame. LAP pairs OSC 7501 parsing with **OSC 133;A** shell prompt detection (`osc7501.HasOSC133Prompt`, matching `\x1b]133;A`):
+
+- When `OSC 133;A` (fresh shell prompt) appears in a pane's stream, observers `SHOULD` automatically clear transient `working` or `blocked` badges back to `idle` so terminal tabs never display stale spinners.

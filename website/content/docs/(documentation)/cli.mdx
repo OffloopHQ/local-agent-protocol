@@ -1,0 +1,213 @@
+---
+title: CLI Reference
+description: Complete command, subcommand, flag, and output contract reference for the agents CLI.
+---
+
+Every capability exposed by the `lap` MCP server is also available directly in your terminal via the **`agents`** CLI — ideal for shell scripts, CI jobs, Makefiles, and quick terminal lookups.
+
+---
+
+## Global Flags & Output Contract
+
+Every subcommand inherits these root flags:
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-o, --output <format>` | `text` | Output format: `text` (styled tables on TTY, plain text when piped) or `json` (pure JSON with zero ANSI codes) |
+| `--json` | `false` | Convenience shorthand for `--output json` supported across subcommands |
+| `-h, --help` | — | Show help for any command or subcommand |
+| `-v, --version` | — | Print installed CLI version and LAP protocol version |
+
+<Callout title="Clean Stdout & Automatic Stderr Progress">
+  Incremental sync operations (`agents ls`, `agents search`, `agents sync`) keep `stdout` 100% pure for piping and JSON parsing. If a sync pass takes longer than `250ms`, `agents` emits a live progress indicator exclusively on `stderr`.
+</Callout>
+
+---
+
+## Discovery & Search
+
+### `agents sync`
+
+Incrementally scan local harnesses and update `~/.agents/lap/state.db`.
+
+```bash
+agents sync
+agents sync --max-files 200
+agents sync --cloud
+agents sync --full
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--full` | `false` | Index full-text bodies of all historical transcript files without cap |
+| `--max-files <n>` | `100` | Maximum newest transcript files indexed eagerly per driver |
+| `--cloud` | `false` | Also query Codex Cloud tasks via `codex cloud list --json` |
+| `--json` | `false` | Emit machine-readable JSON sync report |
+
+### `agents ls`
+
+List active sessions (or historical sessions across all harnesses with `--all`).
+
+```bash
+agents ls
+agents ls --all --since 7d --limit 30
+agents ls --all --driver antigravity --cwd billing-service
+agents ls --all --include-subagents --output json
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--all` | `false` | Include idle, stopped, crashed, and archived sessions |
+| `--driver <name>` | all | Filter by `codex`, `claude-code`, `claude-cowork`, `antigravity`, `opencode`, or `gemini-cli` |
+| `--cwd <substring>` | all | Filter sessions whose working directory contains `<substring>` |
+| `--since <duration-or-date>` | unbounded | Only sessions updated since `"7d"`, `"24h"`, `"2026-11-30"`, or RFC3339 |
+| `--include-subagents` | `false` | Include child subagent threads when listing with `--all` |
+| `--limit <n>` | `100` (text) / unlimited (`json`) | Maximum rows to return |
+| `--no-sync` | `false` | Skip incremental discovery before listing |
+| `--cloud` | `false` | Also include Codex Cloud tasks |
+
+### `agents search <query>`
+
+Search normalized cross-agent transcripts via SQLite FTS5 BM25 ranking.
+
+```bash
+agents search "token refresh" --limit 15
+agents search '"oauth callback" AND redis' --no-sync --output json
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--limit <n>` | `20` | Maximum search hits to return |
+| `--no-sync` | `false` | Skip incremental discovery before searching |
+
+### `agents inspect <session-uri>`
+
+Progressively inspect a session transcript (`summary`, `outline`, `slice`, `files`, or `media`). Lazily indexes the session file on demand if not yet pre-indexed.
+
+```bash
+agents inspect lap://codex/<id> --view summary
+agents inspect lap://antigravity/<id> --view outline
+agents inspect lap://claude-code/<id> --view slice --turns 1:5 --max-chars 8192
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--view <level>` | `summary` | Granularity: `summary`, `outline`, `slice`, `files`, or `media` |
+| `--turns <start:end>` | — | Event sequence range for `--view slice` |
+| `--max-chars <n>` | `16384` | Maximum characters returned |
+
+### `agents handoff <session-uri>`
+
+Generate a workspace-grounded, token-budgeted handoff packet (`cwd`, branch, `git diff --stat`, touched files, condensed turns).
+
+```bash
+agents handoff lap://claude-code/<id> --to codex --budget 2500
+agents handoff lap://codex/<id> --to antigravity --output json
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--to <driver>` / `--driver <driver>` | — | Target harness (`codex`, `claude-code`, `antigravity`, `opencode`, `gemini-cli`) |
+| `--budget <tokens>` | `4000` | Approximate token budget for condensed conversation history |
+
+---
+
+## Execution, Steering & Coordination
+
+### `agents run <prompt>`
+
+Execute a single turn (or continue an existing `--session`) with optional Git worktree isolation, JSON Schema validation, and verification gate.
+
+```bash
+agents run --driver codex --workspace git_worktree --gate "go test ./..." "Fix cache.go"
+agents run --driver antigravity --output-schema '{"type":"object"}' "Summarize endpoints"
+agents run --session lap://claude-code/<id> "Now add unit tests for the fix"
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--driver <name>` | `codex` | Target harness (`codex`, `claude-code`, `antigravity`, `opencode`, `gemini-cli`) |
+| `--session <uri>` | — | Existing session URI to continue |
+| `--workspace <mode>` | `shared` | `shared`, `git_worktree`, or `readonly` |
+| `--role <name>` / `--model <name>` / `--cwd <dir>` | — | Optional role, model override, or working directory |
+| `--output-schema <json>` | — | JSON Schema string for validated structured output |
+| `--gate <cmd-or-json>` | — | Shell command or JSON `GateSpec` verified after the turn |
+
+### `agents spawn`
+
+Spawn a managed session with optional `--worktree` isolation and detached `--bg` PeerHost hosting.
+
+```bash
+agents spawn --driver codex --worktree --role auth-fix --gate "go test ./..." --prompt "Fix tests"
+agents spawn --driver antigravity --bg --prompt "Audit SQL queries" --output json
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--driver <name>` | `codex` | Target harness |
+| `--prompt <text>` | — | Initial turn prompt |
+| `--role <name>` / `--model <name>` / `--cwd <dir>` | — | Optional role (branch prefix), model override, or working directory |
+| `--worktree` | `false` | Isolate session in a dedicated `lap/*` Git worktree |
+| `--bg` | `false` | Host session in a detached per-session `0600` `.sock` process |
+| `--schema <json>` | — | Optional JSON Schema for structured output |
+| `--gate <cmd-or-json>` | — | Optional verification gate command or JSON `GateSpec` |
+
+### `agents steer`, `agents interrupt`, `agents stop` & `agents adopt`
+
+```bash
+# Optimistic mid-turn steering
+agents steer lap://codex/<id> "Focus on production paths" --turn <turnId> --strategy inject
+
+# Cancel active turn without stopping host
+agents interrupt lap://codex/<id> --turn <turnId>
+
+# Stop managed session and finalize worktree (auto, keep, or force)
+agents stop lap://codex/<id> --cleanup auto
+
+# Adopt an observed or desktop session (fork, queue, or error)
+agents adopt lap://codex/<id> --on-conflict queue --prompt "Add tests"
+agents adopt lap://claude-code/<id> --desktop
+```
+
+### `agents send`, `agents inbox` & `agents task`
+
+```bash
+agents send <target-uri> "Schema updated" --from lap://codex/main --delivery auto
+agents inbox <recipient-uri> --ack --limit 50
+
+agents task create --team core --subject "Audit auth" --blocked-by '[]'
+agents task claim <task-id> --owner lap://codex/main
+agents task update <task-id> --status completed --result '{"ok":true}'
+agents task list --team core --status pending
+```
+
+---
+
+## Workflows, Onboarding & System
+
+### `agents workflow fanout` & `agents workflow run`
+
+```bash
+# Parallel CSV batch fan-out
+agents workflow fanout --csv targets.csv --id-column id --driver codex \
+  --workspace git_worktree --max-concurrency 4 --failure-policy partial_ok \
+  --gate "go test ./..." --prompt "Audit {file} for {focus}" --output json
+
+# Execute YAML DAG, Python (.py), or JavaScript/TypeScript (.mjs) workflow
+agents workflow run pipeline.yaml
+agents workflow run audit_fix.py --args '{"files":["internal/auth/token.go"]}'
+```
+
+### Onboarding, MCP, Diagnostics & Maintenance
+
+| Command | Flags & Purpose |
+| --- | --- |
+| `agents setup` | `--all`, `--skill`, `--claude`, `--codex`, `--antigravity`, `--dry-run`, `--json`: Wire `lap` MCP server + Skill across local harnesses (interactive wizard on TTY with no flags) |
+| `agents mcp` | Start the local `lap` MCP server over stdio (invoked automatically by MCP host clients) |
+| `agents doctor` | `--json`: Diagnose installed harnesses, versions, terminal substrates, `LAP_HOME`, and `Runtime Dir` |
+| `agents init` | `--dry-run`: Initialize `~/.agents/lap/state.db` and install `~/.agents/skills/agents/SKILL.md` |
+| `agents skill` | Print the full version-exact agent guide, or run `skill install [--claude]` / `skill remove` |
+| `agents hook-check` | `--event PreToolUse` or `--event UserPromptSubmit`: Claude Code lifecycle hook for unread peer mailbox injection |
+| `agents api` | `api list [--output json]` and `api describe <method>`: Inspect embedded LAP v0.1 JSON-RPC schemas |
+| `agents update` | `--check`, `--prerelease`: Check for or apply SHA-256 verified GitHub releases |
+| `agents completion <shell>` | Generate shell completions for `zsh`, `bash`, `fish`, or `powershell` |

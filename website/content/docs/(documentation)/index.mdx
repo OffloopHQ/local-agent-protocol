@@ -1,0 +1,97 @@
+---
+title: What is Local Agent Protocol?
+description: One local MCP server, CLI, and protocol to search sessions, inspect screenshots, hand off context, and run parallel Git worktrees across Claude Code, Codex, Google Antigravity, OpenCode, and Gemini CLI.
+---
+
+**Local Agent Protocol (LAP)** is an open local coordination layer for AI coding agents. It gives every coding agent on your workstation — **Claude Code** (CLI, Desktop, Cowork), **OpenAI Codex** (CLI, Desktop, Cloud), **Google Antigravity** (App, IDE, `agy` CLI), **OpenCode**, and **Gemini CLI** — a shared local **MCP server** (`agents mcp`), a companion **CLI** (`agents`), and zero-dependency **Python & TypeScript SDKs**.
+
+Instead of installing an always-on background daemon or asking you to paste API keys into a third-party proxy, `lap` ships as a single self-contained binary that reads existing agent histories strictly **read-only** (`mode=ro`), coordinates state through an embedded SQLite WAL/FTS5 database, and executes turns through the official local CLIs you are already signed into.
+
+---
+
+## Why Local Agent Protocol Exists
+
+Modern engineering workflows rarely happen inside a single coding agent. You might design an architecture in **Claude Code**, run a parallel refactor in **Codex**, debug a UI flow with screenshots in **Google Antigravity**, and run quick checks in **OpenCode** or **Gemini CLI**.
+
+Without a shared local coordination layer, three structural problems show up immediately:
+
+1. **Fragmented memory** — Prompts, tool outputs, diffs, and browser screenshots live in incompatible local SQLite databases and JSONL logs across five different directories.
+2. **Manual, lossy handoffs** — Moving an in-progress task from one agent to another forces you to copy-paste files, summarize diffs by hand, and hope the new agent does not repeat finished work.
+3. **Concurrent workspace collisions** — Running two coding agents against the same Git checkout causes overwritten edits, broken builds, and unverified changes with no deterministic test gate.
+
+### How LAP Complements MCP
+
+**Model Context Protocol (MCP)** standardizes how a single AI host connects to external tools, resources, and prompts. **Local Agent Protocol (LAP)** builds directly on top of MCP to standardize **agent-to-agent coordination on your local machine**:
+
+- **MCP is the primary interface**: Connect the local `lap` MCP server (`agents mcp`, built on the official Go MCP SDK) to Claude Code, Codex, or Antigravity once via `agents setup --all`. Your agent immediately gains 14 token-efficient MCP tools, 3 URI Resource Templates, and 3 built-in Prompts.
+- **LAP adds local multi-agent primitives**: Cross-harness session URIs (`lap://<driver>/<id>`), read-only watermarked indexing, progressive 5-view transcript disclosure, inline multimodal screenshot inspection, isolated `lap/*` Git worktrees with deterministic test gates, optimistic `expectedTurnId` mid-turn steering over ephemeral `0600` `.sock` Unix Domain Sockets, and a shared SQLite DAG task board.
+
+---
+
+## Recommended Path: Connect via MCP
+
+For daily development, install the binary and wire the `lap` MCP server into your installed coding agents in two commands:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main/scripts/install.sh | sh
+agents setup --all
+```
+
+Once connected, open **Claude Code**, **OpenAI Codex**, or **Google Antigravity** and drive everything in natural language:
+
+> *"Recap what I worked on across all coding agents over the last 7 days, inspect the screenshots from my latest Antigravity UI session, and spawn a Codex subagent in an isolated worktree to add regression tests guarded by `go test ./...`."*
+
+---
+
+## Supported Harnesses & Capability Matrix
+
+Every supported coding agent is discovered strictly read-only and controlled through its official local binary:
+
+| Harness | Surfaces | Read-Only Discovery | Native JSON Schema | Multi-Turn Resume | Session Adoption (`session_adopt`) |
+| --- | --- | --- | --- | --- | --- |
+| **Claude Code** | Terminal CLI, Desktop Code Tab, Cowork | JSONL + Desktop metadata | Prompt + validation retry | Native (`--resume`) | Fork, resume, reopen in Desktop |
+| **OpenAI Codex** | Terminal CLI, Codex Desktop, Cloud | SQLite + JSONL + Cloud | Native (`--output-schema`) | Native | Queue, resume, fork |
+| **Google Antigravity** | Antigravity 2.0 App, IDE, `agy` CLI | SQLite + JSONL + screenshots | Native (`--json-schema`) | Native (`--resume`) | Resume, fork |
+| **OpenCode** | Local CLI & desktop storage | SQLite v2 + legacy JSON | Prompt + validation retry | Managed session | Resume |
+| **Gemini CLI** | Local CLI chat history | Local chat JSON | Prompt + validation retry | Managed session | — |
+
+<Callout title="Local-First, Read-Only & Subscription-Safe">
+  `lap` runs 100% on your workstation. It opens host SQLite databases with `mode=ro`, skips dotfiles and credential files (`.key`, OAuth tokens, cookies), and protects your Claude Pro/Max subscription by stripping stray `ANTHROPIC_API_KEY` values from subprocesses by default. See [Local Server Security](/docs/security) for the full trust model.
+</Callout>
+
+---
+
+## How the Documentation Is Organized
+
+The LAP documentation is organized into three top-level pillars:
+
+- **Documentation** *(you are here)* — Practical installation, MCP-first quickstart, architecture, coordination design patterns, security guidance, task guides, and complete MCP/CLI/SDK references.
+- **[Specification](/docs/specification)** — The normative LAP v0.1 protocol specification covering session URIs, `.sock` JSON-RPC 2.0 wire framing, ownership state transitions, optimistic steering semantics, and error codes.
+- **[Extensions](/docs/extensions)** — Optional ecosystem specifications for editor integrations, terminal substrates, and harness-specific adapters.
+
+---
+
+## Where to Start
+
+<Cards>
+  <Card
+    title="Installation & Host Setup"
+    description="Install the single binary on macOS, Linux, or Windows and wire MCP + Skill across your coding agents with agents setup --all."
+    href="/docs/installation"
+  />
+  <Card
+    title="2-Minute Quickstart"
+    description="Walk through four end-to-end MCP recipes: weekly recaps, multimodal screenshot reads, cross-agent handoffs, and gated worktree fixes."
+    href="/docs/quickstart"
+  />
+  <Card
+    title="Architecture Overview"
+    description="Understand the daemonless SQLite WAL + ephemeral .sock architecture, watermarked sync, and session ownership lifecycle."
+    href="/docs/architecture"
+  />
+  <Card
+    title="MCP Server Reference"
+    description="Complete reference for all 14 MCP tools, compact Markdown responses, ImageContent media reads, Resources, and Prompts."
+    href="/docs/mcp"
+  />
+</Cards>

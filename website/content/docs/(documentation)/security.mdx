@@ -1,0 +1,75 @@
+---
+title: Local Server Security & Subscription Safeguards
+description: Security model for the local lap MCP server — stdio trust boundaries, read-only SQLite access, 0600 UDS permissions, media secret filtering, ToolAnnotations, and subscription protection.
+---
+
+Because `agents mcp` runs locally on your workstation with access to your coding agent histories and Git repositories, LAP is designed with **defense-in-depth**, **least privilege**, and **zero credential handling** from the ground up.
+
+---
+
+## 1. Local Stdio Trust Boundary
+
+- **No network listeners**: `agents mcp` communicates exclusively over standard input/output (`stdio`) with the parent coding agent process. It never binds a TCP port or exposes an HTTP server.
+- **No global privileged daemon**: There is no root service, `launchd` agent, or shared system socket. Every operation runs strictly as your local OS user (`uid`).
+- **Panic-recovery middleware**: All incoming MCP requests pass through panic-recovery middleware in `core-go/internal/mcp/server.go`. An unexpected error returns a structured `isError: true` response instead of crashing the stdio transport or leaking stack traces to the model (diagnostics go only to `stderr`).
+
+---
+
+## 2. Read-Only Host Database Inspection (`mode=ro`)
+
+LAP never writes to, locks, or migrates the internal databases of **Codex Desktop**, **Claude Desktop / Cowork**, **Google Antigravity**, **OpenCode**, or **Gemini CLI**:
+
+- Host SQLite databases are opened strictly with **`mode=ro`** (read-only) and a short busy timeout so LAP never contends with active desktop apps.
+- All LAP-owned state (session index, FTS5 search index, peer mailbox, DAG task board, and `lap/*` worktrees) lives strictly inside your isolated `LAP_HOME` directory (`~/.agents/lap/` by default), created with `0700` permissions.
+- Credential and session-auth files (`oauth_creds.json`, `google_accounts.json`, `.key`, cookies, and auth token stores) are explicitly excluded from discovery and indexing.
+
+---
+
+## 3. Socket & Worktree Filesystem Permissions (`0600` / `0700`)
+
+When a managed background session is running:
+- The runtime socket directory (`$TMPDIR/lap-<uid>` on macOS, `$XDG_RUNTIME_DIR/lap` on Linux) is created with mode **`0700`** (owner-only).
+- Each per-session PeerHost Unix Domain Socket (`<safe-id>.sock`) is created with mode **`0600`**, ensuring no other local user on a multi-user machine can connect, steer, or interrupt your running agent.
+- Socket files are unlinked automatically when the session stops.
+
+---
+
+## 4. Media & Artifact Security Filtering
+
+When `session_read(view="media", includeImages=true)` or the `lap://{driver}/{id}/media/{name}` MCP Resource reads session screenshots or artifacts, `core-go/internal/store/media.go` enforces four strict checks:
+
+1. **No symlink traversal**: Every candidate file and directory is inspected with `os.Lstat`. Symlinks (`os.ModeSymlink`) and non-regular files are unconditionally skipped so a crafted symlink inside a workspace can never exfiltrate `/etc/passwd` or `~/.ssh/id_rsa`.
+2. **Dotfile & sensitive filename blocking**: Hidden files (leading `.`) and sensitive filenames (`.env`, private keys, credentials, secrets) are filtered out before listing or reading.
+3. **Strict 2 MB inline byte cap (`MaxInlineImageBytes = 2 * 1024 * 1024`)**: Prevents memory spikes or oversized base64 payloads over MCP stdio.
+4. **MIME allow-listing**: Only recognized image formats (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`) and Markdown artifacts (`.md`) are surfaced.
+
+---
+
+## 5. MCP `ToolAnnotations` Safety Metadata
+
+Every tool registered by `agents mcp` declares explicit MCP `ToolAnnotations` so host clients (Claude Code, Codex, Antigravity, Claude Desktop) can apply accurate approval policies without unnecessary permission fatigue:
+
+| Category | Tools | `ReadOnlyHint` | `DestructiveHint` | `IdempotentHint` | `OpenWorldHint` |
+| --- | --- | --- | --- | --- | --- |
+| **Read-Only Discovery & Inspection** | `agents_list`, `sessions_search`, `session_read`, `session_handoff`, `agent_wait`, `lap_api_describe` | `true` | — | `true` | `false` |
+| **Non-Destructive Coordination** | `session_adopt`, `agent_spawn`, `agent_send`, `agent_steer`, `task_board` | `false` | `false` | `false` | `false` |
+| **Idempotent Control & Inbox** | `agent_interrupt`, `inbox_read` | `false` | `false` | `true` | `false` |
+| **Destructive Lifecycle** | `agent_stop` | `false` | `true` | `true` | `false` |
+
+Notice that **`OpenWorldHint` is `false` on every tool**: `lap` operates strictly on your local workstation and local coding agents rather than arbitrary external web endpoints.
+
+---
+
+## 6. Subscription & Prompt-Cache Safeguards
+
+LAP invokes the official local CLIs (`claude`, `codex`, `agy`, `opencode`, `gemini`) you are already authenticated with — it never scrapes tokens or routes traffic through a proxy.
+
+For **Claude Code** (`claude -p`), `core-go/internal/runtime/claude_runtime.go` applies three automatic safeguards:
+
+1. **Subscription protection (`filteredClaudeEnv()`)**: Strips any stray `ANTHROPIC_API_KEY` from the subprocess environment by default so spawned subagents continue using your Claude Pro/Max subscription instead of unexpectedly billing an API key. To opt into API-key billing intentionally, set `LAP_ALLOW_ANTHROPIC_API_KEY=1`.
+2. **Warm prompt-cache reuse**: Passes `--exclude-dynamic-system-prompt-sections` and reuses the native `session_id` via `--resume` across multi-turn sessions so follow-up turns hit the warm prompt cache.
+3. **No wasted suggestion calls**: Passes `--prompt-suggestions=false` so headless subagent runs never spend extra tokens predicting follow-up prompts.
+
+<Callout title="Verify Before Deploying in Shared Environments">
+  Run `agents setup --dry-run --all` to audit every config file path LAP plans to touch, and run `agents doctor` to confirm `state.db` and `Runtime Dir` paths reside in your expected user-private directories.
+</Callout>

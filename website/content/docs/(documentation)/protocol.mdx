@@ -1,0 +1,97 @@
+---
+title: Protocol Overview
+description: Executive overview of Local Agent Protocol (LAP) v0.1 — session URIs, .sock JSON-RPC 2.0 wire framing, core PeerHost methods, semantic error codes, and links to the normative Specification and Extensions.
+---
+
+While most developers interact with LAP through the local **`lap` MCP server**, the **`agents` CLI**, or the **Python & TypeScript SDKs**, LAP itself is an open, versioned local wire protocol (**LAP v0.1**). Editor extensions, terminal multiplexers, and custom runners can speak directly to any managed session's Unix Domain Socket.
+
+---
+
+## Addressing & Wire Framing
+
+- **Canonical Session URI**: `lap://<driver>/<session_id>`
+  - Examples: `lap://codex/01a24571-7170`, `lap://claude-code/7f91c2a8`, `lap://antigravity/1ce8f80f-42fb`, `lap://opencode/ses_019c8e12`
+- **Transport**: Ephemeral Unix Domain Stream Socket (`0600` permissions, owner-only) at `$TMPDIR/lap-<uid>/<safe-id>.sock` (macOS) or `$XDG_RUNTIME_DIR/lap/<safe-id>.sock` (Linux), unlinked automatically on shutdown.
+- **Framing**: Newline-delimited JSON-RPC 2.0 (single-line UTF-8 JSON objects terminated by `\n`).
+
+---
+
+## Session Lifecycle Over the Wire
+
+```text
+  Client                                       PeerHost (.sock)
+    │                                                 │
+    ├──── status.get ────────────────────────────────▶│
+    │◀─── { status: "idle", activeTurnId: "", pid } ──┤
+    │                                                 │
+    ├──── turn.send { prompt } ──────────────────────▶│
+    │                                                 │ (turn-2d27 active)
+    ├──── turn.steer { expectedTurnId, message } ────▶│
+    │◀─── { deliveryStatus: "accepted_in_turn" } ─────┤
+    │                                                 │
+    ├──── session.stop ──────────────────────────────▶│
+    │◀─── { stopped: true } ──────────────────────────┤ (socket unlinked)
+```
+
+---
+
+## Core PeerHost JSON-RPC Methods
+
+Inspect the authoritative embedded v0.1 catalog at any time via `lap_api_describe` (MCP) or `agents api list` / `agents api describe <method>` (CLI):
+
+| Method | Kind | Purpose |
+| --- | --- | --- |
+| `status.get` | request | Return live status, `activeTurnId`, `pid`, and `socketPath` |
+| `turn.send` | request | Execute a new turn on the hosted session |
+| `turn.steer` | request | Optimistically steer an active turn guarded by `expectedTurnId` |
+| `turn.interrupt` | request | Cancel the currently executing turn |
+| `message.push` | request | Deliver a peer message live over the socket |
+| `session.stop` | request | Stop the session host gracefully and unlink the `.sock` file |
+
+### Example Wire Exchange (`turn.steer`)
+
+Request (`\n`-terminated):
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"turn.steer","params":{"expectedTurnId":"turn-2d27","message":"Keep the public API unchanged","strategy":"inject"}}
+```
+
+Response (`\n`-terminated):
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"turnId":"turn-2d27","deliveryStatus":"accepted_in_turn","effectiveStrategy":"in_turn"}}
+```
+
+---
+
+## Semantic Error Codes
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| `-32001` | `SESSION_NOT_FOUND` | Session URI does not exist or its `.sock` file is gone |
+| `-32002` | `TURN_MISMATCH_OR_ENDED` | `expectedTurnId` does not match the currently active turn |
+| `-32003` | `ACTIVE_WRITER_CONFLICT` | Another turn is already executing on this session |
+| `-32004` | `CAPABILITY_UNSUPPORTED` | Target harness does not support the requested operation |
+| `-32005` | `MAX_DEPTH_EXCEEDED` | Recursive subagent depth or call-stack cycle guard triggered |
+| `-32006` | `WORKTREE_DIRTY_OR_CONFLICT` | Git worktree conflict or dirty-state refusal |
+| `-32007` | `GATE_BLOCKED` | Deterministic verification gate failed after exhausting retries |
+| `-32008` | `SCHEMA_VALIDATION_FAILED` | Agent output failed `outputSchema` validation after repair retry |
+
+---
+
+## Normative Specification & Extensions
+
+For full normative requirements (`MUST` / `SHOULD` / `MAY`), state transition tables, JSON schemas, and ecosystem extensions, read the two companion documentation pillars:
+
+<Cards>
+  <Card
+    title="LAP v0.1 Specification"
+    description="Normative wire protocol, session URI grammar, ownership state machine, steering semantics, worktree contract, and error codes."
+    href="/docs/specification"
+  />
+  <Card
+    title="LAP Extensions"
+    description="Optional extension specifications for terminal substrates, editor integrations, harness adapters, and multimodal artifacts."
+    href="/docs/extensions"
+  />
+</Cards>

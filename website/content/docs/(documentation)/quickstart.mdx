@@ -1,0 +1,157 @@
+---
+title: Quickstart
+description: Connect the local lap MCP server in two minutes and run four end-to-end workflows — weekly cross-agent recaps, multimodal screenshot inspection, context handoffs, and gated worktree fixes.
+---
+
+The most ergonomic way to use Local Agent Protocol is through its built-in **MCP server** (`agents mcp`) inside **Claude Code**, **OpenAI Codex**, or **Google Antigravity**. Once connected, you can orchestrate every local coding agent in plain English while LAP keeps token usage low and your Git working tree safe.
+
+<Steps>
+  <Step>
+    ### Install and connect the `lap` MCP server
+
+    ```bash
+    curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main/scripts/install.sh | sh
+    agents setup --all
+    agents doctor
+    ```
+
+    Restart your coding agent (or reload MCP servers in Desktop/IDE hosts) so the `lap` server tools appear.
+  </Step>
+
+  <Step>
+    ### Recipe 1: Weekly recap across all harnesses
+
+    Ask your agent in plain English (or invoke the built-in `weekly_recap` MCP prompt):
+
+    > *"Summarize everything I worked on across Claude Code, Codex, and Antigravity over the last 7 days, grouped by repository."*
+
+    Behind the scenes, your agent calls `agents_list` with a bounded window and inspects the top sessions with `session_read`:
+
+    ```json
+    // 1. Discover sessions from the last 7 days across all harnesses
+    agents_list({
+      "includeArchived": true,
+      "since": "7d",
+      "limit": 30
+    })
+    ```
+
+    `lap` returns compact, token-efficient Markdown (saving 60%+ tokens compared to raw JSON):
+
+    ```markdown
+    ## Local Agent Sessions (4 of 4)
+    Drivers: antigravity: 1, claude-code: 2, codex: 1
+
+    - `lap://antigravity/1ce8f80f-42fb` [antigravity/app | idle | 2026-12-05T19:14Z] `billing-ui` (feat/checkout) — Verify checkout drawer spacing
+    - `lap://codex/01a24571-7170` [codex/desktop | idle | 2026-12-05T16:40Z] `api-server` (fix/oauth-refresh) — Fix race condition in token refresh
+    - `lap://claude-code/7f91c2a8` [claude-code/cli | idle | 2026-12-04T22:05Z] `api-server` (fix/oauth-refresh) — Diagnose 401 spikes under concurrent refresh
+    ```
+
+    Your agent then drills into the most relevant sessions using `session_read({ "sessionUri": "lap://codex/01a24571-7170", "view": "summary" })` without pulling megabytes of raw logs into context.
+  </Step>
+
+  <Step>
+    ### Recipe 2: Inspect screenshots & artifacts multimodally
+
+    If a previous Antigravity or coding session captured browser verification screenshots, uploaded mockups, or generated Markdown artifacts, ask your agent:
+
+    > *"Show me the screenshots and artifacts from session `lap://antigravity/1ce8f80f-42fb` and check if the checkout button is clipped."*
+
+    Your agent calls `session_read` with `view: "media"` and `includeImages: true`:
+
+    ```json
+    session_read({
+      "sessionUri": "lap://antigravity/1ce8f80f-42fb",
+      "view": "media",
+      "includeImages": true,
+      "maxImages": 2
+    })
+    ```
+
+    `lap` validates each file (skipping symlinks, dotfiles, secrets, and files over 2 MB) and returns native MCP `ImageContent` blocks paired with text captions and `ResourceLink` URIs (`lap://antigravity/1ce8f80f-42fb/media/checkout_after.png`) so vision-capable models inspect the actual screenshot directly.
+  </Step>
+
+  <Step>
+    ### Recipe 3: Hand off an in-progress task to another agent
+
+    Suppose you diagnosed a tricky concurrency bug in **Claude Code** and now want **Codex** to implement the patch and regression tests. Ask your agent:
+
+    > *"Build a handoff packet from `lap://claude-code/7f91c2a8` targeting Codex so I can continue cleanly without repeating investigation."*
+
+    ```json
+    session_handoff({
+      "sessionUri": "lap://claude-code/7f91c2a8",
+      "targetDriver": "codex",
+      "budget": 2500
+    })
+    ```
+
+    `session_handoff` grounds the packet in **live workspace reality** (`cwd`, active Git branch, `git diff --stat`, top touched files) plus a token-budgeted digest of recent turns. You can pass the returned Markdown directly into `agent_spawn` or paste it into another agent window.
+  </Step>
+
+  <Step>
+    ### Recipe 4: Worktree-isolated subagent fix with a verification gate
+
+    Delegate a code change safely without touching your main working tree:
+
+    > *"Spawn a Codex subagent in an isolated Git worktree to add regression tests for OAuth token refresh, and require `go test -race ./internal/auth/...` to pass."*
+
+    ```json
+    agent_spawn({
+      "driver": "codex",
+      "worktree": true,
+      "role": "oauth-tests",
+      "gateCommand": "go test -race ./internal/auth/...",
+      "prompt": "Add regression tests for concurrent expired OAuth token refreshes in internal/auth/token_test.go."
+    })
+    ```
+
+    What happens automatically:
+    1. `lap` creates an isolated `lap/oauth-tests-*` branch under `~/.agents/lap/worktrees/`.
+    2. Codex edits files inside that worktree while your main checkout stays clean.
+    3. `lap` executes `go test -race ./internal/auth/...` inside the worktree. If the gate exits non-zero, stderr is fed back to the same subagent session for an automated repair attempt (up to 2 retries by default).
+    4. `agent_spawn` returns `sessionUri`, `output`, `workspaceDir`, and `worktreeArtifact` (branch name and diff summary) so you can inspect and merge cleanly with `git diff` / `git merge`.
+  </Step>
+</Steps>
+
+---
+
+## Companion CLI Equivalents
+
+Every MCP workflow has a 1-to-1 scriptable CLI equivalent whenever you are working directly in a terminal:
+
+```bash
+# 1. List recent sessions from the last 7 days
+agents ls --all --since 7d --limit 30
+
+# 2. Full-text search across all harnesses
+agents search "oauth refresh" --limit 15
+
+# 3. Generate a cross-agent handoff packet
+agents handoff lap://claude-code/7f91c2a8 --to codex --budget 2500
+
+# 4. Run an isolated worktree fix with a deterministic test gate
+agents spawn --driver codex --worktree --role oauth-tests \
+  --gate "go test -race ./internal/auth/..." \
+  --prompt "Add regression tests for concurrent expired OAuth token refreshes."
+```
+
+## Next Steps
+
+<Cards>
+  <Card
+    title="Architecture Overview"
+    description="Learn how the daemonless SQLite WAL index, watermarked sync, and ephemeral .sock PeerHosts work."
+    href="/docs/architecture"
+  />
+  <Card
+    title="MCP & Coordination Design Patterns"
+    description="Master progressive disclosure, bounded async execution, worktree gate loops, and optimistic steering."
+    href="/docs/design-patterns"
+  />
+  <Card
+    title="MCP Server Reference"
+    description="Inspect exact parameters, defaults, ToolAnnotations, Resources, and Prompts for all 15 tools."
+    href="/docs/mcp"
+  />
+</Cards>

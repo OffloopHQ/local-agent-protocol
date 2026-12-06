@@ -1,0 +1,28 @@
+{
+  "title": "Documentation",
+  "description": "Guides, architecture, security, and MCP/CLI/SDK reference",
+  "root": true,
+  "pages": [
+    "---Getting Started---",
+    "index",
+    "installation",
+    "quickstart",
+    "---Core Concepts---",
+    "architecture",
+    "design-patterns",
+    "security",
+    "---Guides---",
+    "integrations",
+    "sessions-and-search",
+    "handoffs",
+    "subagents-and-worktrees",
+    "steering-and-handoff",
+    "workflows",
+    "---Reference---",
+    "mcp",
+    "cli",
+    "sdks",
+    "configuration",
+    "protocol"
+  ]
+}

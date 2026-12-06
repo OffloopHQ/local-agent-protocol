@@ -1,0 +1,118 @@
+---
+title: MCP & Coordination Design Patterns
+description: Core engineering patterns behind LAP — token-efficient Markdown responses, 5-view progressive disclosure, multimodal ImageContent, bounded async execution, gated worktree repair loops, and optimistic steering.
+---
+
+Building reliable multi-agent workflows over MCP requires solving practical constraints that break naive integrations: context window bloat, stdio transport limits, MCP client timeouts, concurrent file edits, and mid-turn race conditions.
+
+This guide documents the seven core design patterns built into Local Agent Protocol so you can compose them cleanly in prompts, MCP chains, and automated scripts.
+
+---
+
+## 1. Token Efficiency & Markdown-First MCP Responses
+
+A naive MCP server that dumps raw SQLite rows or escaped JSON blobs can easily emit 100 KB–32 MB on a single `list` or `read` call — causing context rot, high token bills, or stdio transport failures.
+
+LAP enforces strict token discipline across every read tool:
+- **Compact Markdown by default (`format: "markdown"`)**: `agents_list`, `sessions_search`, `session_read`, `session_handoff`, `inbox_read`, and `task_board` return dense, human- and LLM-readable Markdown that saves **60%+ tokens** compared to pretty-printed or nested JSON.
+- **Zero nested JSON strings**: Even when you pass `format: "json"` for scripting, LAP flattens metadata (`title`, `preview`, `driver`, `surface`, `status`, `cwd`, `gitBranch`, `updatedAtISO`) instead of returning escaped `capabilitiesJson` blobs.
+- **Hard character & page ceilings**: Every Markdown response is capped at `24,000` characters (`maxMarkdownChars`), `agents_list` defaults to `limit=30` (max `100`) with `cursor` pagination, and `sessions_search` defaults to `limit=15` (max `50`).
+
+---
+
+## 2. Progressive Transcript Disclosure (5-View Funnel)
+
+Never dump an entire multi-hour conversation into another agent's context. Instead, narrow down through `session_read`'s five bounded views:
+
+```text
+  1. sessions_search / agents_list   ──▶  Locate candidate sessionUri (~15 ms)
+                │
+                ▼
+  2. session_read(view="summary")    ──▶  Title, counts, first prompt, latest reply,
+                │                         top 8 files, media count (default 2,400 chars)
+                ▼
+  3. session_read(view="outline")    ──▶  Paginated seq index of turns & tools (limit 40)
+                │
+                ▼
+  4. session_read(view="slice")      ──▶  Exact turnStart..turnEnd range (default 8,000 chars)
+                │
+                ▼
+  5. view="files" or view="media"    ──▶  On-demand full file list or inline screenshots
+```
+
+This funnel keeps context usage **10–50× smaller** while preserving 100% fidelity when you need exact tool output from a specific turn.
+
+---
+
+## 3. Multimodal `ImageContent` + `ResourceLink` + MCP Resources
+
+Visual debugging (UI regressions, layout screenshots, browser verification captures) often happens in one agent (like Google Antigravity) while the fix happens in another (like Claude Code or Codex).
+
+LAP exposes session media through two complementary MCP mechanisms:
+- **Inline tool blocks (`session_read`)**: Passing `view: "media"` and `includeImages: true` returns native MCP `ImageContent` blocks (capped at `maxImages` default `2`, max `4`, and `<= 2 MB` per image) paired with descriptive `TextContent` captions and `ResourceLink` pointers.
+- **Addressable MCP Resource Templates**: Hosts that support MCP Resources can directly fetch:
+  - `lap://{driver}/{id}` — compact Markdown summary
+  - `lap://{driver}/{id}/files` — complete touched files list
+  - `lap://{driver}/{id}/media/{name}` — binary image `Blob` or artifact `Text`
+
+---
+
+## 4. Bounded Async Execution (Avoiding MCP Client Timeouts)
+
+Most MCP clients (Claude Code, Claude Desktop, Codex, IDE hosts) enforce a **60-second** per-tool-call timeout. Long-running refactors, full test suites, or deep codebase audits can easily exceed 60 seconds.
+
+LAP handles long runs cleanly through detached hosting and bounded polling:
+1. Spawn long tasks with `background: true` in `agent_spawn` — the tool returns immediately with `sessionUri`, `turnId`, `workspaceDir`, and `socketPath` while the initial turn executes asynchronously.
+2. Monitor progress with `agent_wait({ "sessionUri": "...", "timeoutMs": 30000 })`. If the session is still running when `timeoutMs` elapses, `agent_wait` returns `{ "session": ..., "timedOut": true }` cleanly (never an error) so your host agent can check status, steer, or wait another slice.
+3. Inspect partial progress at any time using `session_read({ "sessionUri": "...", "view": "summary" })`.
+
+---
+
+## 5. Isolated Worktree + Deterministic Gate Auto-Repair Loop
+
+Asking one LLM whether another LLM's code "looks right" is unreliable. LAP pairs **Git worktree isolation** with **objective shell verification**:
+
+```text
+  1. Branch     Create ~/.agents/lap/worktrees/<id> on lap/<role>-<id>
+        │
+        ▼
+  2. Edit       Subagent edits files inside isolated worktree (main checkout clean)
+        │
+        ▼
+  3. Verify     Run gateCommand (e.g. "go test -race ./...", "pytest -q")
+        │
+        ├── exit 0 ──▶ Succeed; return output + worktreeArtifact for review
+        │
+        └── non-0  ──▶ Feed stdout/stderr back to the SAME worktree & session
+                            │  (up to maxRetries, default 2)
+                            └── retries exhausted ──▶ Fail with GATE_BLOCKED (-32007)
+```
+
+Key properties of this loop:
+- **In-place repair**: Retries reuse the same worktree and session so the agent sees its own previous edit and the exact compiler/test failure instead of starting from scratch.
+- **Safe branch cleanup (`cleanupWorktree: "auto"`)**: When you call `agent_stop`, clean worktrees (zero edits or commits) are pruned automatically, while dirty or committed branches are **preserved** so work is never lost.
+
+---
+
+## 6. Optimistic `expectedTurnId` Mid-Turn Steering
+
+Asynchronous steering has a classic race condition: you observe a background agent heading down the wrong path during **Turn 1**, you send a correction, and **Turn 1 finishes 50 ms before your steer arrives**. Without a guard, your stale correction silently corrupts **Turn 2**.
+
+LAP eliminates this race with optimistic concurrency locking via `expectedTurnId`:
+
+- Pass `expectedTurnId` to `agent_steer` alongside your chosen `strategy` (`inject`, `queue_next`, or `interrupt_and_replace`).
+- If `expectedTurnId` is still active on the PeerHost, the steer is delivered and LAP returns `deliveryStatus: "accepted_in_turn"` or `"queued_next_turn"`.
+- If `expectedTurnId` already ended, the PeerHost rejects the steer cleanly with `TURN_MISMATCH_OR_ENDED` (`-32002`) so the caller can decide whether to start a fresh turn via `agent_send(mode="turn")`.
+
+---
+
+## 7. Workspace-Grounded Handoffs
+
+Summarizing only chat messages causes drift: agents frequently claim they edited a file that was later reverted, or forget untracked files left on disk.
+
+`session_handoff` always grounds the handoff packet in **live workspace reality first**:
+1. Current working directory (`cwd`) and active Git branch.
+2. Live `git diff --stat` and deduplicated list of touched files.
+3. Token-budgeted digest (`budget`, default `2500` in MCP / `4000` in CLI) of recent user prompts, assistant conclusions, and tool errors.
+
+This guarantees the receiving agent starts from the true state of the repository rather than stale conversation claims.

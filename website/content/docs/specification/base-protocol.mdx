@@ -1,0 +1,143 @@
+---
+title: Base Protocol, Addressing & Transports
+description: Canonical lap:// URI grammar, dual-plane MCP stdio and Peer UDS transports, NDJSON framing, and bounded execution invariants.
+---
+
+This document defines the canonical addressing scheme, dual-plane transport architecture, wire framing, and resource-budget invariants for Local Agent Protocol (`LAP`) v0.1.
+
+## Canonical Session URI Grammar
+
+Every session known to LAP `MUST` be identified by a globally unique Canonical URI matching the regex `^lap://[a-z0-9._-]+/[A-Za-z0-9._:-]+$` (`spec/v0.1/schema.json`).
+
+### ABNF Definition (RFC 5234)
+
+```text
+lap-uri        = "lap://" driver "/" session-id [ sub-resource ]
+
+driver         = 1*( lcalpha / DIGIT / "." / "_" / "-" )
+session-id     = 1*( ALPHA / DIGIT / "." / "_" / ":" / "-" )
+
+sub-resource   = "/files"
+               / "/media/" media-name
+
+media-name     = 1*( pchar ) ; percent-encoded basename (RFC 3986)
+lcalpha        = %x61-7A     ; lowercase a-z
+```
+
+- Implementations `MUST` normalize driver slugs to lowercase.
+- Lookup APIs (`GetSession`, `session_read`, `session_adopt`) `MAY` accept an unambiguous `<session-id>` suffix and resolve it via `session_uri LIKE '%/' || id`. If more than one session matches the suffix, the implementation `MUST` return an ambiguity error rather than guessing.
+- Sessions participating in a delegation tree `SHOULD` also carry a hierarchical logical `path` (for example, `/root` or `/root/codex-reviewer`) for cycle and recursion-depth detection.
+
+### Reserved Driver Slugs
+
+The following driver slugs are reserved in LAP v0.1:
+
+| Driver Slug | Target Harness | Ownership Support |
+| --- | --- | --- |
+| `codex` | OpenAI Codex (CLI, Desktop App, Cloud) | `managed`, `attached`, `observed` |
+| `claude-code` | Claude Code CLI & Claude Desktop Code Tab | `managed`, `attached`, `observed` |
+| `claude-cowork` | Claude Desktop Cowork local-agent-mode | `observed` |
+| `opencode` | OpenCode (ACP & HTTP Serve) | `managed`, `attached`, `observed` |
+| `antigravity` | Google Antigravity (App, IDE & `agy` CLI) | `managed`, `attached`, `observed` |
+| `gemini-cli` | Gemini CLI (ACP & local JSON chats) | `managed`, `observed` |
+| `acp-generic` | Generic Agent Client Protocol (ACP) subprocess | `managed` |
+| `mock` | In-process deterministic test backend | `managed` |
+
+Vendor-specific or experimental RPC methods outside the core namespaces `MUST` use the `_ext/<vendor>/<method>` namespace.
+
+### Sub-Resource URIs
+
+LAP defines three canonical MCP Resource URI templates rooted at a session URI:
+
+| URI Template | MIME Type | Representation |
+| --- | --- | --- |
+| `lap://{driver}/{id}` | `text/markdown` | Compact Markdown summary of the session (`maxChars: 2400`). |
+| `lap://{driver}/{id}/files` | `text/markdown` | Paginated list of files touched during the session (`limit: 200`, `maxChars: 16000`). |
+| `lap://{driver}/{id}/media/{name}` | Image MIME or `text/markdown` | Binary `Blob` for images (`image/png`, `image/jpeg`, `image/webp`, `image/gif`) or UTF-8 `Text` for Markdown artifacts, capped at `2 MB`. |
+
+## Dual-Plane Transport Architecture
+
+LAP separates **client-facing orchestration** from **peer-to-peer live control** across two local transports:
+
+```text
+Plane 1: MCP stdio (`agents mcp`)                 Plane 2: Peer UDS (`.sock`)
+---------------------------------                 ---------------------------
+AI Client <--stdin/stdout--> LAP MCP Server       Coordinator <--UNIX stream--> PeerHost
+  - Official MCP SDK (JSON-RPC 2.0)                 - Mode 0600 inside 0700 dir
+  - Tools, Resources, Prompts                       - Single-line NDJSON JSON-RPC 2.0
+  - ToolAnnotations & NotifyProgress                - 4 MiB scanner frame limit
+  - TextContent, ImageContent, ResourceLink         - 5s default client dial/IO deadline
+```
+
+### Plane 1: MCP Stdio Transport (`agents mcp`)
+
+The reference MCP server is launched via `agents mcp` and communicates over standard input/output using the official Go MCP SDK (`github.com/modelcontextprotocol/go-sdk/mcp`).
+
+1. **Server Metadata & Instructions**: The server advertises name `lap`, title `Local Agent Protocol`, and concise operational instructions guiding clients toward progressive disclosure (`agents_list` -> `session_read` -> `session_handoff` / `agent_spawn`).
+2. **Tool Annotations**: Every registered tool `MUST` populate `mcp.ToolAnnotations`:
+   - Read-only tools (`agents_list`, `sessions_search`, `session_read`, `session_handoff`, `agent_wait`, `lap_api_describe`) set `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false`.
+   - Mutating tools (`session_adopt`, `agent_spawn`, `agent_send`, `agent_steer`, `agent_interrupt`, `agent_stop`, `inbox_read`, `task_board`, `workflow_run`) set `readOnlyHint: false`, `openWorldHint: false`, and declare explicit `destructiveHint` (for example, `true` on `agent_stop`) and `idempotentHint`.
+3. **Progress Notifications**: When a client supplies a `progressToken` in `tools/call` metadata, foreground index sync `SHOULD` emit `notifications/progress` (`NotifyProgress`) as each driver (`codex`, `claude`, `gemini`, `opencode`, `antigravity`) is scanned.
+4. **Multimodal Content Blocks**: Tools `MAY` return mixed content arrays combining `TextContent`, `ImageContent` (raw bytes + `mimeType`), and `ResourceLink` (`uri`, `name`, `mimeType`, `size`).
+5. **Resources & Prompts**: The server exposes the three URI-templated Resources above and three built-in Prompts (`weekly_recap`, `cross_agent_handoff`, `parallel_worktree_fix`).
+6. **Panic Isolation**: The server `MUST` install receiving middleware that recovers unexpected panics, logs stack traces to `stderr` (never `stdout`), and returns a structured `isError: true` tool result rather than crashing the stdio pipe.
+
+### Plane 2: Peer Unix Domain Socket (`.sock`)
+
+Managed sessions host a dedicated local Unix stream socket (`PeerHost`) for direct, low-latency peer RPC without a central broker.
+
+1. **Runtime Directory & Permissions**:
+   - On Linux, sockets `MUST` be created under `$XDG_RUNTIME_DIR/lap/` if `XDG_RUNTIME_DIR` is set, otherwise `$TMPDIR/lap-<uid>/`.
+   - On macOS, sockets `MUST` be created under `$TMPDIR/lap-<uid>/`.
+   - The runtime directory `MUST` be created with mode `0700`.
+   - Each socket file `<safe-session-id>.sock` (where `/`, `:`, and spaces are replaced with `_`) `MUST` be `chmod`ed to `0600` immediately after `listen`.
+   - Implementations `MUST` unlink stale socket files before binding and upon graceful shutdown (`session.stop`).
+2. **NDJSON JSON-RPC 2.0 Framing**:
+   - Every message `MUST` be a single JSON-RPC 2.0 object serialized without embedded unescaped newlines and terminated by a single `\n` (`0x0A`).
+   - Request `id` values `MUST` be non-empty strings or integers; `null` IDs `MUST NOT` be used.
+   - JSON-RPC batch arrays `MUST NOT` be used.
+   - Messages without an `id` field are treated as JSON-RPC notifications and produce no response.
+   - Mutating RPC requests `SHOULD` accept an optional `clientRequestId` for idempotency.
+3. **Frame Size & Deadline Limits**:
+   - Peer UDS readers `MUST` enforce a bounded line buffer (reference implementation: `64 KiB` initial buffer, `4 MiB` maximum frame size).
+   - Peer UDS clients `SHOULD` apply a default `5s` deadline when the caller context does not specify one.
+
+#### Wire Envelope Example (Peer UDS)
+
+Request (`\n`-terminated):
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"status.get"}
+```
+
+Response (`\n`-terminated):
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"activeTurnId":"turn-9f31a","driver":"codex","ownership":"managed","pid":48210,"sessionUri":"lap://codex/sess-841c","socketPath":"/var/folders/.../lap-501/sess-841c.sock","status":"running"}}
+```
+
+Parse Error Response:
+
+```json
+{"jsonrpc":"2.0","id":0,"error":{"code":-32700,"message":"parse error"}}
+```
+
+## Resource-Budget & Bounded-Latency Invariants
+
+To prevent stdio buffer exhaustion, LLM context blowup, and MCP client tool-call timeouts, LAP enforces strict numeric bounds:
+
+| Invariant | Normative Limit | Behavior When Exceeded |
+| --- | --- | --- |
+| **MCP Markdown Cap** | `maxMarkdownChars = 24,000` | Truncates output cleanly and appends `...[truncated to 24,000 char cap]`. |
+| **Per-View `maxChars`** | `summary`: `2400` default; `outline` / `slice`: `8000` default | Truncates formatted output to `min(maxChars, 24000)` and appends pagination hint (`turnStart`, `offset`, `cursor`). |
+| **FTS5 Snippet Cap** | `<= 4096` bytes per `transcript_events.text_snippet` | Truncated at UTF-8 boundary during indexing; full content remains accessible via `(raw_file, raw_offset, raw_len)`. |
+| **Inline Image Cap** | `<= 2 MiB` (`2,097,152` bytes) per file; `maxImages` default `2`, max `4` | Oversized images are omitted from inline `ImageContent` and linked via `ResourceLink` only. |
+| **Foreground Sync TTL** | `syncTTL = 15s` | Repeated `agents_list` / `sessions_search` calls within `15s` (or with `noSync: true`) skip host rescans and read `state.db` directly. |
+| **Foreground Sync Timeout** | `syncTimeout = 2s` | If `SyncAll` exceeds `2s`, the call returns cached index data immediately with a `syncNote` warning rather than blocking the MCP client. |
+| **Bounded `waitSec` / `timeoutMs`** | `agent_wait` defaults to `30,000 ms`; CLI/async waits `SHOULD` stay `<= 50s` | Returns `{ "timedOut": true, "session": ... }` cleanly before typical `60s` MCP client tool timeouts, allowing callers to re-wait or inspect progress. |
+
+## Security Considerations
+
+- **No Network Listeners by Default**: Peer UDS sockets are strictly local filesystem objects protected by `0700` directory and `0600` socket permissions.
+- **No Stdout Pollution**: An MCP stdio server `MUST` reserve `stdout` exclusively for JSON-RPC 2.0 frames. Diagnostics, warnings, OSC 7501 sequences, and panic traces `MUST` be written to `stderr`.
+- **Single Namespace Isolation**: All LAP-owned persistent files `MUST` reside inside `LAP_HOME` (`~/.agents/lap/`). Implementations `MUST NOT` mutate external harness databases or configuration files during read or sync operations.

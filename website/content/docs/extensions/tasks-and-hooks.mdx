@@ -1,0 +1,116 @@
+---
+title: Async Tasks, Mailbox & Lifecycle Hooks Extension
+description: Bounded waitSec detached turns, Peer UDS vs SQLite mailbox routing, and zero-polling PreToolUse / UserPromptSubmit hook injection.
+---
+
+**Extension Maturity:** `Beta`
+**Implementation:** `core-go/internal/runtime/hooks.go`, `core-go/internal/runtime/manager.go`, `core-go/internal/mcp/server.go`
+
+Long-running coding tasks frequently outlast a single `60s` MCP tool call, and interactive sessions (like Claude Code or Codex in a developer's terminal) rarely poll an inbox manually. This extension combines **detached async execution**, **dual-path peer messaging**, and **harness lifecycle hooks** so agents collaborate asynchronously with zero polling overhead.
+
+## Detached Async Turns & Bounded `waitSec`
+
+When spawning a subagent whose task may take several minutes, pass `background: true` to `agent_spawn`:
+
+```json
+{
+  "driver": "codex",
+  "worktree": true,
+  "background": true,
+  "prompt": "Refactor the SQLite migration runner and run the full test suite."
+}
+```
+
+1. `agent_spawn` provisions the Git worktree and `PeerHost` `.sock`, persists the session in `state.db`, dispatches the initial turn in a background goroutine, and returns immediately with `{ "sessionUri": "lap://codex/sess-...", "background": true, "socketPath": "..." }`.
+2. The coordinator monitors progress using bounded waits (`agent_wait` with `timeoutMs`, defaulting to `30,000 ms`, keeping waits `<= 50s` to stay safely below `60s` MCP client timeouts).
+3. `agent_wait` polls `state.db` every `100ms` until `status` leaves `running` / `starting` (reaching `idle`, `stopped`, or `crashed`), or returns `{ "timedOut": true, "session": ... }` cleanly so the caller can inspect intermediate state, steer the running turn (`agent_steer`), or wait again.
+
+## Live `.sock` Push vs. SQLite Mailbox Fallback
+
+`agent_send` (`message.send`) automatically adapts to whether the recipient has a live Peer UDS listener:
+
+```text
+  Sender calls agent_send(sessionUri, message, delivery="auto")
+        |
+        +---> Recipient has in-process PeerHost or live `.sock`?
+        |       YES -> RPC `message.push` over UDS
+        |              Marks delivered_at = now
+        |              Returns { deliveryActual: "pushed_live" }
+        |
+        +---> delivery == "push" and driver == "codex"?
+        |       YES -> `codex queue --thread <id> --message <body>`
+        |              Returns { deliveryActual: "pushed_live" }
+        |
+        +---> Otherwise (offline, observed, or hook-attached session)
+                Inserts into SQLite `messages` (acked_at = NULL)
+                Returns { deliveryActual: "queued_mailbox" }
+```
+
+Recipients without a live Peer UDS retrieve queued messages either explicitly via `inbox_read({ sessionUri, ack: true })` or automatically at hook boundaries via `agents hook-check`.
+
+## Zero-Polling Lifecycle Hooks (`agents hook-check`)
+
+Claude Code and Claude Desktop Code Tab support lifecycle hooks (`UserPromptSubmit`, `PreToolUse`) that invoke a local command and inject its JSON `additionalContext` directly into the model's next step.
+
+`agents hook-check` (`runtime.HandleHookCheck`) bridges these hooks to the LAP SQLite mailbox in a single sub-millisecond SQLite read/write:
+
+1. Reads Claude's hook JSON payload from `stdin`:
+   ```json
+   {
+     "session_id": "7f91c2a8-4b10",
+     "cwd": "/Users/dev/project",
+     "hook_event_name": "PreToolUse"
+   }
+   ```
+2. Registers or refreshes `lap://claude-code/<session_id>` in `state.db` with `ownership: "attached"` and `status: "idle"` so peers can immediately discover the live session.
+3. Fetches up to `20` unacknowledged messages (`to_uri = uri AND acked_at IS NULL`) ordered chronologically.
+4. If the inbox is empty, writes `{}` to `stdout` and exits cleanly (zero token overhead).
+5. If unread messages exist, acknowledges them (`AckMessages`) and emits Claude's hook output contract to `stdout`:
+   ```json
+   {
+     "hookSpecificOutput": {
+       "hookEventName": "PreToolUse",
+       "additionalContext": "[LAP Peer Messages]\n- [lap://codex/sess-841c] Schema migration merged; rebase before running tests."
+     }
+   }
+   ```
+
+### Hook Configuration Example (`~/.claude/settings.json`)
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agents hook-check"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agents hook-check"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+With this configuration in place, any peer agent (Codex, Antigravity, OpenCode, or another Claude instance) can call `agent_send` targeting `lap://claude-code/<session_id>` and have its message injected seamlessly before the next tool call or prompt — with zero polling loops and zero background daemon.
+
+## Shared Task-Board DAG Coordination
+
+For multi-agent teams dividing a larger feature or audit, combine `task_board` with `agent_spawn`:
+
+1. **Coordinator creates a DAG**: Calls `task_board(action="create", team="auth-audit", subject="...", blockedBy=["task-..."])`.
+2. **Workers claim unblocked tasks atomically**: Each subagent calls `task_board(action="claim", taskId="...", ownerUri="...")`. SQLite guarantees at most one worker claims a task and only when all `blockedBy` prerequisites are `completed`.
+3. **Crash safety**: If a worker crashes while holding a `claimed` or `in_progress` task, LAP's lazy liveness check automatically resets its tasks to `pending` with `owner_uri = ''` so another worker can pick them up.

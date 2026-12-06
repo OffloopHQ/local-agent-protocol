@@ -73,10 +73,10 @@ const capabilities = [
     href: '/docs/handoffs',
   },
   {
-    title: 'Skill and tool bridge',
-    body: 'Install the agents skill and tool bridge so the agent you are already talking to can search history or delegate work in plain English.',
+    title: 'Native MCP server',
+    body: 'Connect Claude Code, Codex, and Antigravity to one local MCP server with token-efficient Markdown outputs, ReadOnlyHint safety, and multimodal screenshot reads.',
     code: 'agents setup --all',
-    href: '/docs/integrations',
+    href: '/docs/mcp',
   },
   {
     title: 'Workflows and SDKs',
@@ -88,25 +88,25 @@ const capabilities = [
 
 const usageModes = [
   {
-    mode: 'Terminal CLI',
-    command: 'agents ls · search · handoff',
-    detail: 'Use directly from any shell to find past sessions, inspect transcripts, or spawn parallel bugfixes.',
-    href: '/docs/cli',
-    cta: 'CLI reference',
-  },
-  {
-    mode: 'Inside Claude & Codex',
-    command: 'npx skills add OffloopHQ/local-agent-protocol',
-    detail: 'Ask your active agent in plain English to search your Codex history, hand off a thread, or fan out work.',
-    href: '/docs/integrations',
-    cta: 'Integrations',
+    mode: 'MCP Server (Recommended)',
+    command: 'agents setup --all  # Claude · Codex · Antigravity',
+    detail: 'Ask your active agent in plain English to search history, inspect screenshots, hand off threads, or spawn isolated worktree fixes via native MCP tools.',
+    href: '/docs/mcp',
+    cta: 'MCP tools reference',
   },
   {
     mode: 'Workflows & SDKs',
     command: 'agents workflow fanout · lap_workflow.py',
-    detail: 'Run CSV batch audits, YAML pipelines, or Python scripts with isolated Git worktrees and test gates.',
+    detail: 'Run CSV batch audits, YAML pipelines, or zero-dependency Python and TypeScript scripts with isolated Git worktrees and test gates.',
     href: '/docs/workflows',
     cta: 'Workflows',
+  },
+  {
+    mode: 'Terminal CLI',
+    command: 'agents ls --all --since 7d · search · handoff',
+    detail: 'Use directly from any shell or CI script when you want fast terminal tables, JSON output, or shell pipelines.',
+    href: '/docs/cli',
+    cta: 'CLI reference',
   },
 ];
 
@@ -125,7 +125,7 @@ function SectionCopy({ title, children }: { title: string; children?: ReactNode 
 
 function InlineCode({ children }: { children: ReactNode }) {
   return (
-    <code className="rounded-4 bg-bg-weak-50 px-1.5 py-0.5 font-mono text-[0.88em] text-text-strong-950">
+    <code className="whitespace-nowrap rounded-4 bg-bg-weak-50 px-1.5 py-0.5 font-mono text-[0.88em] text-text-strong-950">
       {children}
     </code>
   );
@@ -262,7 +262,7 @@ export default function HomePage() {
 
         {/* Ways to use: three columns side by side */}
         <section className={section}>
-          <SectionCopy title="From your terminal, or from your agent." />
+          <SectionCopy title="MCP-first inside your agent, CLI when you want it." />
 
           <div className="mt-10 grid grid-cols-1 gap-x-8 gap-y-10 sm:mt-14 lg:grid-cols-3">
             {usageModes.map((m, i) => (
@@ -292,8 +292,8 @@ export default function HomePage() {
                 One binary. Every local agent in sync.
               </h2>
               <p className={SCENE_COPY_DESCRIPTION_CLASS}>
-                Install in ten seconds, run <InlineCode>agents ls --all</InlineCode>, and see every
-                coding session on your machine.
+                Install in ten seconds, run <InlineCode>agents setup --all</InlineCode>, and every
+                coding agent on your machine shares one local MCP server.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-3">

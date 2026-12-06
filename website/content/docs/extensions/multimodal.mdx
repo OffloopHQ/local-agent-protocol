@@ -1,0 +1,84 @@
+---
+title: Multimodal Media & Artifacts Extension
+description: Safe discovery, security filtering, bounded inline ImageContent delivery, and MCP Resource reading for session screenshots and Markdown artifacts.
+---
+
+**Extension Maturity:** `Beta`
+**Implementation:** `core-go/internal/store/media.go`, `core-go/internal/mcp/server.go`
+
+Coding agents routinely produce visual verification evidence — browser screenshots, design mockups, UI diffs, user-uploaded images, and structured Markdown reports. Embedding raw base64 images blindly into transcripts would rapidly exhaust LLM context windows. The **Multimodal Media & Artifacts Extension** lets clients discover visual assets cheaply in text and pull bounded inline images or binary MCP Resources only on demand.
+
+## Discovery Sources (`DiscoverSessionMedia`)
+
+When inspecting a session, LAP discovers media items deterministically (sorted images first, then artifacts, then alphabetically by name) from four sources:
+
+1. **Antigravity User Uploads**: `<convDir>/.user_uploaded/*` — images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`) as `kind: "image"` and Markdown files (`.md`) as `kind: "artifact"`.
+2. **Antigravity Browser Evidence**: `<convDir>/browser_evidence/**/*.{png,jpg,jpeg,webp,gif}` — recursive walk of browser subagent screenshots.
+3. **Antigravity Top-Level Artifacts**: `<convDir>/*.md` — plans, walkthroughs, and reports written directly in the conversation directory.
+4. **Cross-Harness `files_touched` Images**: For **any** driver (`codex`, `claude-code`, `opencode`, `antigravity`, `gemini-cli`), any existing image path recorded in `transcript_events.files_touched` (relative paths resolved against `session.cwd`).
+
+Each discovered item is assigned a unique basename (deduplicated with `_2`, `_3`, ... suffixes if needed) and a canonical MCP Resource URI:
+
+```text
+lap://{driver}/{session-id}/media/{percent-encoded-name}
+```
+
+## Security & Size Filters
+
+To guarantee that multimodal discovery can never exfiltrate sensitive host files or blow up MCP stdio frames, `DiscoverSessionMedia` and `ReadMediaBytes` enforce five hard rules:
+
+| Filter | Enforcement |
+| --- | --- |
+| **No Symlinks** | Every file and traversed directory is checked via `os.Lstat`. Symlinks (`ModeSymlink != 0`) and non-regular files are unconditionally skipped and rejected on read. |
+| **No Dotfiles / Hidden Dirs** | Files and subdirectories whose basename begins with `.` are skipped (except the explicitly scoped `.user_uploaded` root). |
+| **Sensitive Filename Blocklist** | Any filename whose lowercase name contains `secret`, `credential`, `oauth`, `token`, `private_key`, `id_rsa`, `.env`, `.key`, or `.pem` is unconditionally excluded. |
+| **2 MiB Inline Cap** | `MaxInlineImageBytes = 2 * 1024 * 1024` (`2,097,152` bytes). Files larger than `2 MiB` are never read into inline `ImageContent` or `Blob` payloads; they remain discoverable as metadata only. |
+| **Inline Image Count Cap** | `session_read` attaches at most `maxImages` inline images per call (default `2`, hard max `4`). Remaining items are returned as lightweight `ResourceLink` pointers. |
+
+## Progressive Inspection Over MCP
+
+### Step 1: Discover Media Counts in `summary`
+
+Calling `session_read({ sessionUri, view: "summary" })` includes `Media: N` and a compact `Media & Artifacts (sample)` section listing filenames, MIME types, byte sizes, and `lap://.../media/...` URIs — consuming zero image tokens.
+
+### Step 2: Fetch Inline Images with `view: "media"`
+
+Calling `session_read` with `view: "media"` and `includeImages: true`:
+
+```json
+{
+  "sessionUri": "lap://antigravity/1ce8f80f-42fb",
+  "view": "media",
+  "includeImages": true,
+  "maxImages": 2
+}
+```
+
+Returns a multi-block `CallToolResult.content` array pairing:
+
+1. A primary `TextContent` block with the Markdown index of discovered media.
+2. For each inline image (up to `maxImages`, each `<= 2 MiB`):
+   - `TextContent` caption: `Image: screenshot.png (image/png, 148290 bytes)`
+   - `ImageContent`: raw image bytes + `mimeType` (`image/png`, `image/jpeg`, `image/webp`, or `image/gif`)
+   - `ResourceLink`: `{ "uri": "lap://antigravity/1ce8f80f-42fb/media/screenshot.png", "name": "screenshot.png", "mimeType": "image/png", "size": 148290 }`
+3. For remaining images beyond `maxImages` and all Markdown artifacts: a `ResourceLink` block without inline bytes.
+
+### Step 3: Read Individual Assets via MCP Resources
+
+Any client supporting MCP Resources can fetch a specific image or Markdown artifact directly via `resources/read` against the template `lap://{driver}/{id}/media/{name}`:
+
+```json
+// resources/read request
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "resources/read",
+  "params": {
+    "uri": "lap://antigravity/1ce8f80f-42fb/media/walkthrough.md"
+  }
+}
+```
+
+- When `item.Kind == "image"`, the server populates `ResourceContents.Blob` (binary bytes) and `MIMEType`.
+- When `item.Kind == "artifact"`, the server populates `ResourceContents.Text` (UTF-8 Markdown) and `MIMEType: "text/markdown"`.
+- If the asset does not exist or fails security validation, the server returns standard MCP `ResourceNotFoundError`.

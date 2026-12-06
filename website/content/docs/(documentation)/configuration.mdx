@@ -1,0 +1,99 @@
+---
+title: Configuration, Storage Layout & Troubleshooting
+description: Configuration precedence, LAP_HOME storage layout, sync watermarks, environment variables, and solutions to common MCP and CLI issues.
+---
+
+Local Agent Protocol requires zero config files to start. When you need custom paths or runtime overrides, configuration follows a strict three-tier precedence (highest priority first):
+
+1. **Tool parameters / CLI flags** (e.g., `driver`, `cwd`, `limit`, `--output json`)
+2. **Environment variables** (e.g., `LAP_HOME`, `CODEX_HOME`, `LAP_ANTIGRAVITY_HOME`)
+3. **Built-in defaults** (`~/.agents/lap`, standard OS runtime directories, standard harness locations)
+
+---
+
+## Local Storage Layout (`LAP_HOME`)
+
+All LAP-owned state is isolated under `~/.agents/lap` (overridable via `LAP_HOME`). LAP never writes to your Claude Code, Codex, Antigravity, OpenCode, or Gemini databases.
+
+```text
+~/.agents/lap/                      # LAP_HOME (mode 0700)
+├── state.db                        # SQLite WAL database: sessions, watermarks, FTS5, mailbox, task board
+├── state.db-wal / state.db-shm     # SQLite Write-Ahead Log files
+└── worktrees/                      # Isolated lap/* Git worktrees created by worktree=true / --worktree
+
+~/.agents/skills/agents/SKILL.md    # Cross-agent lightweight Skill stub (overridable via LAP_SKILL_PATH)
+~/.claude/skills/agents/SKILL.md    # Claude Code Skill stub (overridable via LAP_CLAUDE_SKILL_PATH)
+
+$TMPDIR/lap-<uid>/                  # macOS transient PeerHost sockets (mode 0700)
+$XDG_RUNTIME_DIR/lap/               # Linux transient PeerHost sockets (mode 0700)
+└── <safe-session-id>.sock          # Per-session 0600 UDS (deleted automatically on stop)
+```
+
+---
+
+## Environment Variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `LAP_HOME` | `~/.agents/lap` | Override root directory for `state.db` and `worktrees/` |
+| `LAP_AGENTS_BIN` | `agents` | Override binary path invoked by Python and TypeScript workflow SDKs |
+| `LAP_SKILL_PATH` | `~/.agents/skills/agents/SKILL.md` | Override shared Skill stub install path |
+| `LAP_CLAUDE_SKILL_PATH` | `~/.claude/skills/agents/SKILL.md` | Override Claude Code Skill stub install path |
+| `CODEX_HOME` | `~/.codex` | Override Codex state directory scanned read-only |
+| `CLAUDE_CONFIG_DIR` | `~/.claude` | Override Claude Code config and project transcripts directory |
+| `LAP_ANTIGRAVITY_HOME` | `~/.gemini` | Override parent directory containing `antigravity`, `antigravity-cli`, and `antigravity-ide` data |
+| `LAP_OPENCODE_DATA_DIR` | `~/.local/share/opencode` | Override OpenCode data directory scanned read-only |
+| `LAP_ALLOW_ANTHROPIC_API_KEY` | unset | Set to `1` only if you intentionally want `claude-code` subagents to bill `ANTHROPIC_API_KEY` instead of your Claude subscription |
+| `LAP_AGY_SKIP_PERMISSIONS` | unset (`1`) | Set to `0` if you do not want headless `agy` runs to pass `--dangerously-skip-permissions` |
+| `NO_COLOR` | unset | Set to `1` to disable ANSI color styling in terminal output |
+| `GITHUB_TOKEN` / `GH_TOKEN` | unset | Used by `agents update` when fetching releases from private repositories |
+
+---
+
+## Sync Watermarks & Indexing Behavior
+
+- **Warm SQLite skipping**: `sqliteDBSignature()` hashes `(size, mtimeMs)` of both host `.db` and `-wal` files so unchanged databases are skipped in microseconds.
+- **Byte-offset JSONL tracking**: Incremental sync reads only newly appended bytes of JSONL transcripts.
+- **MCP 15s TTL & 2s cap**: Inside `agents mcp`, `syncCoordinator` skips redundant syncs within 15 seconds and caps foreground sync at 2 seconds so tool calls stay responsive. Pass `noSync: true` on rapid paginated calls.
+- **Full historical backfill**: Run `agents sync --full` once if you want FTS5 full-text search across every older transcript beyond the default newest 100 files per driver.
+
+---
+
+## Troubleshooting Cookbook
+
+<Accordions>
+  <Accordion title="agents: command not found after installing">
+    The installer writes the binary to `~/.local/bin/agents`. Add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` or `~/.bashrc`, reload your shell, and verify with `agents --version`.
+  </Accordion>
+
+  <Accordion title="MCP tools do not appear in Claude Desktop, Codex, or Antigravity">
+    1. Run `agents doctor` to confirm the binary works and `state.db` is healthy.
+    2. Run `agents setup --dry-run --all` to check which config file each host reads (`~/.claude.json`, `~/.codex/config.toml`, `~/.gemini/antigravity/mcp_config.json`, or `claude_desktop_config.json`).
+    3. Make sure the `command` points to an **absolute path** (e.g. `/Users/<you>/.local/bin/agents`) because Desktop apps often do not inherit your shell `PATH`.
+    4. Fully quit and relaunch Desktop apps after editing their MCP JSON config.
+  </Accordion>
+
+  <Accordion title="agents_list / agents ls returns empty even though I have past sessions">
+    By default, `agents_list` and `agents ls` show only **currently active** sessions. Pass `includeArchived: true` (e.g. `agents_list({ includeArchived: true, since: "7d" })`) or `agents ls --all` to list historical sessions across all harnesses.
+  </Accordion>
+
+  <Accordion title="sessions_search misses an older session from two months ago">
+    Incremental sync discovers 100% of session metadata uncapped, but eagerly indexes full-text bodies for the newest 100 files per driver. Run `agents sync --full` once to backfill FTS5 full-text bodies for all historical transcripts.
+  </Accordion>
+
+  <Accordion title="Long agent_spawn calls hit my MCP client's 60-second timeout">
+    For long refactors, audits, or large test suites, pass `background: true` to `agent_spawn` so it returns immediately with `sessionUri` and `turnId`. Then poll cleanly in 30-second slices using `agent_wait({ sessionUri, timeoutMs: 30000 })`.
+  </Accordion>
+
+  <Accordion title="agent_steer returned TURN_MISMATCH_OR_ENDED (-32002)">
+    This is intentional optimistic concurrency protection: the `expectedTurnId` you targeted finished before your steer arrived. Rather than silently corrupting a later turn, LAP rejects it cleanly so you can inspect the completed turn with `session_read` or start a new turn with `agent_send({ mode: "turn" })`.
+  </Accordion>
+
+  <Accordion title="Stale .sock files after a machine crash or SIGKILL">
+    Run `agents doctor` to locate your `Runtime Dir` (`$TMPDIR/lap-<uid>` or `$XDG_RUNTIME_DIR/lap`). LAP automatically detects dead PeerHosts when dialing, and you can safely remove orphaned `*.sock` files when no background `agents` processes are running.
+  </Accordion>
+
+  <Accordion title="How do I clean up preserved dirty worktrees?">
+    `agent_stop({ cleanupWorktree: "auto" })` intentionally preserves dirty or committed `lap/*` worktrees so you never lose work. After reviewing or merging the branch, remove it with `agent_stop({ sessionUri, cleanupWorktree: "force" })` or `git worktree remove <path>`.
+  </Accordion>
+</Accordions>

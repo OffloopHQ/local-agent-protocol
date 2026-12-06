@@ -1,0 +1,141 @@
+---
+title: Built-In Harness Drivers Deep Dive
+description: Technical reference for LAP's five built-in harness drivers — storage paths, read-only indexing, CLI flags, env safety filters, and capability matrix.
+---
+
+LAP ships with Level 2 native adapters and Level 1 manifests covering the five primary local coding agent ecosystems. Every driver strictly obeys the LAP safety boundary: external SQLite databases are opened read-only (`mode=ro`), and private credential or OAuth key files are never read.
+
+## 1. OpenAI Codex (`codex`)
+
+**Surfaces:** Codex CLI, Codex / ChatGPT Desktop App (shared `~/.codex` + `app-server-daemon`), and Codex Cloud.
+**Home Override:** `$CODEX_HOME` (default `~/.codex`).
+
+### Discovery & Indexing (`codex_sync.go`)
+
+- **State SQLite DB**: Automatically selects the newest `~/.codex/state_*.sqlite` file by `(mtime, version)` and opens it with `mode=ro&_pragma=busy_timeout(3000)`.
+  - Warm sync computes `sqliteDBSignature` over `state_*.sqlite` and `state_*.sqlite-wal` (`source_id = "codex:sqlite:threads:sig"`). If unchanged, skips the full table scan and only checks `loaded-threads.json`.
+  - Queries the `threads` table (`id`, `rollout_path`, `cwd`, `title`, `archived`, `git_branch`, `git_origin_url`, `agent_path`, `source`, `originator`, `updated_at_ms`, `preview`).
+- **Live Attached Detection**: Reads `~/.codex/app-server-daemon/loaded-threads.json`. Threads present in `loaded-threads.json` are marked `ownership: "attached"`, `status: "idle"`; others are `ownership: "observed"`, `status: "stopped"`.
+- **JSONL Transcripts**: Scans `~/.codex/sessions/YYYY/MM/DD/*.jsonl` and `~/.codex/archived_sessions/*.jsonl`, indexing newest-first up to `defaultMaxFilesPerDriver` (`100`) with byte-offset cursors. Older sessions are indexed lazily via `capabilities_json.rolloutPath`.
+- **Codex Cloud (Opt-In)**: When `includeCloud: true` and `LAP_DISABLE_LIVE_CLI_PROBE != 1`, queries `codex cloud list`.
+
+### Runtime Execution & Control (`codex_runtime.go`)
+
+- **Turn Execution**:
+  ```bash
+  codex exec --json --skip-git-repo-check -s workspace-write [-C <cwd>] [-m <model>] [--output-schema <tmpfile>] <prompt>
+  ```
+  - Captures `thread_id` from JSONL stdout and persists it in `capabilities_json.nativeThreadId`. On Turn 2+, `CodexBackend.RunTurn` passes `codex exec resume <nativeThreadId> --json --full-auto --skip-git-repo-check` so multi-turn memory is preserved.
+  - When `outputSchema` is provided, `normalizeOpenAISchema` recursively injects `additionalProperties: false` on every object node as required by OpenAI Structured Outputs.
+- **Native In-Turn Steering**: `CodexAppServerProxySteer` sends JSON-RPC `turn/steer` over `codex app-server proxy [--sock <sockPath>]` with `threadId` and `expectedTurnId`; hosted sessions also support `queue_next` and `interrupt_and_replace` via `PeerHost`.
+- **Queueing**: `codex queue --thread <threadId> --message <msg> [--resume]`.
+- **Adoption (`session.adopt`)**:
+  - `onConflict: "error"` -> fails fast if an active writer is detected.
+  - `onConflict: "fork"` -> `codex exec fork <threadId> --json --skip-git-repo-check [prompt]`
+  - `onConflict: "queue"` -> `codex queue --thread <threadId> --message <prompt> --resume`
+  - default (`resume`) -> `codex exec resume <threadId> --json --skip-git-repo-check [prompt]`
+
+---
+
+## 2. Claude Code / Desktop / Cowork (`claude-code`, `claude-cowork`)
+
+**Surfaces:** Claude Code CLI, Claude Desktop Code Tab (`claude-code`), and Claude Desktop Cowork (`claude-cowork`).
+**Home Overrides:** `$LAP_CLAUDE_HOME` -> `$CLAUDE_CONFIG_DIR` -> `~/.claude`; macOS App Support `$LAP_CLAUDE_APPSUPPORT` -> `~/Library/Application Support/Claude`.
+
+### Security Boundary
+
+The Claude driver **never** reads private credential key files under `~/.claude/daemon/*.key` or `~/.claude/sessions/*.key`. Live session discovery uses only official CLI interfaces and lifecycle hooks.
+
+### Discovery & Indexing (`claude_sync.go`)
+
+- **Live CLI Probe (30s Throttle)**: Runs `claude agents --json --all` with a `2s` command timeout, throttled by a `30,000 ms` watermark (`source_id = "claude:live:watermark"`) so slow or missing binaries never block interactive reads.
+- **Project JSONL Transcripts**: Walks `~/.claude/projects/*/*.jsonl` with directory-mtime watermark pruning (`watermark - 2000ms`). Sidechain/subagent files under `.../subagents/...` or with `isSidechain: true` receive distinct URIs and `capabilities_json.isSubagent = true` so they never collide with parent sessions.
+- **Desktop & Cowork Metadata**: Reads `~/Library/Application Support/Claude/claude-code-sessions` (mapped to `lap://claude-code/<id>`) and `~/Library/Application Support/Claude/local-agent-mode-sessions` (mapped to `lap://claude-cowork/<id>`).
+
+### Runtime Execution & Billing Guard (`claude_runtime.go`)
+
+- **Turn Execution**:
+  ```bash
+  claude -p --output-format json --permission-mode dontAsk \
+    --exclude-dynamic-system-prompt-sections --prompt-suggestions=false \
+    [--json-schema <json>] [--resume <nativeSessionId>] <prompt>
+  ```
+- **Subscription Billing Safety (`filteredClaudeEnv()`)**: Subprocess environments automatically strip `ANTHROPIC_API_KEY` by default so Claude Pro/Max subscription users are not accidentally billed on pay-as-you-go API Console credits. Set `LAP_ALLOW_ANTHROPIC_API_KEY=1` to explicitly pass through an API key.
+- **Adoption (`session.adopt`)**:
+  - `onConflict: "error"` -> fails fast if an active writer is detected.
+  - `desktop: true` -> `claude --desktop --resume <sessionId>`
+  - `background: true` -> `claude --bg --resume <sessionId> [prompt]`
+  - `onConflict: "fork"` -> `claude -p --output-format json --permission-mode dontAsk --exclude-dynamic-system-prompt-sections --prompt-suggestions=false --resume <sessionId> --fork-session [prompt]` (with `filteredClaudeEnv()`)
+  - default (`resume`) -> `claude -p --output-format json --permission-mode dontAsk --exclude-dynamic-system-prompt-sections --prompt-suggestions=false --resume <sessionId> [prompt]` (with `filteredClaudeEnv()`)
+
+---
+
+## 3. Google Antigravity (`antigravity`)
+
+**Surfaces:** Antigravity App (`app`), Antigravity CLI (`cli`), and Antigravity IDE (`ide`).
+**Home Override:** `$LAP_ANTIGRAVITY_HOME` (default `~/.gemini`), scanning `<base>/antigravity`, `<base>/antigravity-cli`, and `<base>/antigravity-ide`.
+**Binary Resolution:** `$LAP_AGY_BIN` -> `PATH` (`agy`) -> `~/.local/bin/agy`.
+
+### Discovery & Indexing (`antigravity_sync.go`)
+
+- **SQLite Summary DB**: Opens `<root>/conversation_summaries.db` read-only (`mode=ro`) using `sqliteDBSignature` (`source_id = "antigravity:sqlite:<surface>:sig"`). Reads `conversation_summaries` (`conversation_id`, `title`, `preview`, `last_modified_time`, `workspace_uris`, `status`, `parent_conversation_id`, `not_fully_idle`, `killed`) plus optional `conversation_parents`.
+- **Brain Directory Fallback**: Scans `<root>/brain/<convId>/.system_generated/logs/transcript.jsonl` with per-surface watermark pruning (`antigravity:brain:<surface>:watermark`).
+- **Multimodal Evidence**: Exposes `<convDir>/.user_uploaded/*`, `<convDir>/browser_evidence/**/*.png`, and top-level `<convDir>/*.md` artifacts via the [Multimodal Extension](/docs/extensions/multimodal).
+
+### Runtime Execution (`antigravity_runtime.go`)
+
+- **Turn Execution**:
+  ```bash
+  agy -p <prompt> --output-format json --mode auto \
+    [--dangerously-skip-permissions] [--model <model>] \
+    [--json-schema <json>] [--resume <nativeConversationId>]
+  ```
+  - `--dangerously-skip-permissions` is enabled for non-interactive headless turns unless `LAP_AGY_SKIP_PERMISSIONS=0`.
+  - Captures `conversation_id` / `session_id` into `capabilities_json.nativeConversationId`.
+- **Adoption**: `agy --resume <convId> -p <prompt> --output-format json --mode auto`.
+
+---
+
+## 4. OpenCode (`opencode`)
+
+**Surfaces:** OpenCode ACP (`opencode acp`), HTTP Serve (`opencode serve`), and CLI (`opencode run`).
+**Data Dir Override:** `$LAP_OPENCODE_DATA_DIR` (default `~/.local/share/opencode`).
+
+### Discovery & Indexing (`opencode_sync.go`)
+
+- **SQLite + WAL**: Opens `~/.local/share/opencode/opencode.db` strictly read-only (`mode=ro`) gated by `sqliteDBSignature` (`opencode:sqlite:sessions:sig`).
+  - Reads `session_v2` (`id`, `parent_id`, `directory`, `title`, `model`, `time_updated`, `time_created`, `time_archived`).
+  - Incrementally indexes `session_message` rows where `time_created > watermark` (`source_id = "opencode:sqlite:messages"`).
+- **Legacy JSON Storage**: Also scans `~/.local/share/opencode/storage/session/` for older session files.
+
+### Runtime Execution (`opencode_runtime.go`)
+
+- **Turn Execution**: `opencode run --format json [-s <sessionId>] [-m <model>] <prompt>`.
+- **Adoption**: `opencode run --format json -s <sessionId> [prompt]`.
+- **Level 1 Manifest**: `drivers/manifests/opencode.yaml` declares `base: acp-generic`, `command: ["opencode", "acp"]`, `mcpConfigPath: ~/.config/opencode/opencode.json`, and `osc7501: true`.
+
+---
+
+## 5. Gemini CLI (`gemini-cli`)
+
+**Surfaces:** Gemini CLI ACP (`gemini --acp`) and local JSON chat logs.
+**Home Override:** `$LAP_GEMINI_HOME` (default `~/.gemini`).
+
+### Discovery & Indexing (`acp_sync.go` + `drivers/manifests/gemini-cli.yaml`)
+
+- **Manifest**: Declared as a Level 1 YAML manifest (`drivers/manifests/gemini-cli.yaml`) with `base: acp-generic`, `command: ["gemini", "--acp"]`, `detectBinary: gemini`, `mcpConfigPath: ~/.gemini/settings.json`.
+- **Chat JSON Indexing**: Globs `~/.gemini/tmp/*/chats/*.json`, sorts newest-first (capped at `defaultMaxFilesPerDriver`), and tracks per-file `mtime_ms` in `transcript_sources` (`source_id = "gemini-cli:json:<filePath>"`). Deduplicates already-indexed message counts when a JSON file is rewritten with appended turns.
+
+## Driver Capability Matrix
+
+| Capability | `codex` | `claude-code` | `claude-cowork` | `antigravity` | `opencode` | `gemini-cli` |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Driver Tier** | Level 2 (Native) | Level 2 (Native) | Level 2 (Observer) | Level 2 (Native) | Level 2 + L1 YAML | Level 1 (YAML + Sync) |
+| **Session Discovery** | SQLite + JSONL + Cloud | CLI probe + JSONL + Desktop | Desktop JSONL | SQLite + Brain JSONL | SQLite + JSON | Glob JSON |
+| **Spawn (`agent_spawn`)** | `codex exec` | `claude -p` | Read-only | `agy -p` | `opencode run` | `acp-generic` (`gemini --acp`) |
+| **Adopt (`session_adopt`)** | `fork`, `queue`, `resume` | `fork`, `resume`, `desktop`, `bg` | Not supported | `resume`, `fork` | `resume` | Not supported |
+| **Steering** | `native_in_turn` | `queue_next` | `none` | Peer UDS + `--resume` | `queue_next` | `queue_next` |
+| **Inbound Push** | `native_rpc` / `codex queue` | `hook_boundary` (`hook-check`) | `none` | Peer UDS / mailbox | `native_rpc` | `mailbox_poll` |
+| **JSON `outputSchema`** | `native` (`--output-schema`) | `native` (`--json-schema`) | `none` | `native` (`--json-schema`) | `prompt_enforced` | `prompt_enforced` |
+| **Multimodal Evidence** | `files_touched` images | `files_touched` images | `files_touched` images | `.user_uploaded`, `browser_evidence`, `*.md` | `files_touched` images | `files_touched` images |
+| **OSC 7501 Support** | Supported | Supported | No | Supported | Declared (`true`) | Declared (`false`) |

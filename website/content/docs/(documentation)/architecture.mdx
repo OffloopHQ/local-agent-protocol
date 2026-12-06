@@ -1,0 +1,120 @@
+---
+title: Architecture Overview
+description: Conceptual architecture of Local Agent Protocol — participants, daemonless SQLite WAL + ephemeral .sock PeerHost model, watermarked sync, and the session ownership state machine.
+---
+
+Local Agent Protocol (LAP) is engineered around a single architectural conviction: **local multi-agent coordination should require zero always-on global daemons, zero writes to third-party agent databases, and zero credential proxies.**
+
+This page explains the core participants, the split between the Data Layer and Transport Layer, how watermarked incremental indexing keeps warm reads under 50 ms, and how session ownership transitions work.
+
+---
+
+## Participants
+
+A typical LAP deployment on a developer workstation involves five participants:
+
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│ 1. Host Agent (Claude Code, Codex, Antigravity, Claude Desktop, or CLI)    │
+└───────────────────────────────┬────────────────────────────────────────────┘
+                                │ MCP over stdio (`agents mcp`) or CLI
+                                ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│ 2. Local `lap` MCP Server / `agents` Binary (Go, zero CGO, panic-safe)     │
+│    • SyncCoordinator (15s TTL, 2s foreground cap, progress notifications)  │
+│    • 14 MCP Tools, 3 Resource Templates, 3 Built-In Prompts                │
+└───────────────┬─────────────────────────────────────────┬──────────────────┘
+                │                                         │
+                │ SQLite WAL + FTS5                       │ Newline JSON-RPC 2.0
+                ▼                                         ▼
+┌───────────────────────────────┐         ┌──────────────────────────────────┐
+│ 3. Local State Store          │         │ 4. Ephemeral PeerHost (.sock)    │
+│    ~/.agents/lap/state.db     │         │    $TMPDIR/lap-<uid>/<id>.sock   │
+│    • Sessions & watermarks    │         │    • Mode 0600 (user-only)       │
+│    • FTS5 transcript index    │         │    • Alive only during managed   │
+│    • Mailbox & DAG task board │         │      or --bg runs                │
+└───────────────┬───────────────┘         └───────────────┬──────────────────┘
+                │ read-only (`mode=ro`)                   │ native CLI exec
+                ▼                                         ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│ 5. Native Harnesses (Claude Code/Desktop, Codex, Antigravity, OpenCode,    │
+│    Gemini CLI) — read-only local storage + official signed-in CLI binaries │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+1. **Host Agent**: The coding agent or terminal user initiating coordination (for example, Claude Code or Antigravity calling `lap` MCP tools, or a developer running `agents` in a shell).
+2. **`lap` MCP Server (`agents mcp`)**: Built on the official Go MCP SDK (`github.com/modelcontextprotocol/go-sdk/mcp`) over stdio, wrapped in panic-recovery middleware so unexpected faults return structured `isError: true` responses instead of crashing the host connection.
+3. **Local SQLite WAL Store (`~/.agents/lap/state.db`)**: Embedded pure-Go SQLite database in Write-Ahead Logging (WAL) mode with FTS5 full-text search. Holds normalized session metadata, incremental sync watermarks, transcript events, peer mailbox messages, and the shared DAG task board.
+4. **Ephemeral `.sock` PeerHosts**: Per-session `0600` Unix Domain Sockets created only when a managed session is actively hosted (`agent_spawn` / `agents spawn --bg`). Unlinked automatically on stop.
+5. **Native Harnesses**: The official coding agents already installed on your machine. LAP scans their local logs/SQLite stores read-only and invokes their official CLIs (`codex`, `claude`, `agy`, `opencode`, `gemini`) for execution.
+
+---
+
+## Why Daemonless?
+
+Traditional local orchestrators install a background daemon (`launchd` / `systemd`). In practice, global daemons introduce three recurring failure modes on developer laptops:
+- **Version skew** after upgrading the CLI while an old daemon remains resident in memory.
+- **Stale lock files** and zombie processes after sleep/wake cycles or abrupt kills.
+- **Background resource drain** when no agents are running.
+
+LAP eliminates the global daemon by separating **durable state** from **live control**:
+- **Durable queries** (`agents_list`, `sessions_search`, `session_read`, `session_handoff`, `inbox_read`, `task_board`) read and write `~/.agents/lap/state.db` directly under SQLite WAL concurrency and exit immediately (or stay lightweight inside the host's stdio MCP server).
+- **Live session control** (`agent_steer`, `agent_interrupt`, live `agent_send`, `agent_stop`) dials only the target session's ephemeral `.sock` file. When no managed background session is running, zero PeerHost processes exist.
+
+---
+
+## Data Layer vs. Transport Layer
+
+LAP maintains a clean boundary between **what is exchanged** (Data Layer) and **how it moves** (Transport Layer):
+
+| Layer | Responsibility | Concrete Mechanism |
+| --- | --- | --- |
+| **Data Layer (Canonical Model)** | Session URIs (`lap://<driver>/<id>`), normalized transcript events, media artifacts, handoff packets, steering receipts, and semantic error codes (`-32001` to `-32008`) | Embedded LAP v0.1 JSON Schema catalog (`agents api list` / `lap_api_describe`) + SQLite WAL tables |
+| **MCP Transport (Primary Agent UX)** | Stdio JSON-RPC 2.0 between Host Agent and `agents mcp`, with `ToolAnnotations`, `ImageContent`, `ResourceLink`, Resources, Prompts, and `notifications/progress` | Official Go MCP SDK (`mcp.StdioTransport`) |
+| **Peer UDS Transport (Live Control)** | Low-latency mid-turn steering, interrupts, and live message push to an active managed session | Newline-delimited JSON-RPC 2.0 over `0600` Unix Domain Socket |
+| **SQLite Mailbox & DAG Store** | Offline-capable asynchronous messaging and atomic task claiming across processes | SQLite WAL transactions in `~/.agents/lap/state.db` |
+
+---
+
+## Watermarked Incremental Sync (`<50ms` Warm Reads)
+
+Scanning gigabytes of JSONL logs across five coding agents on every `agents_list` call would destroy latency. LAP uses a multi-tier watermarking pipeline inside `core-go/internal/indexer` and `syncCoordinator`:
+
+1. **SQLite DB Signature (`sqliteDBSignature`)**: For harnesses that store state in SQLite (Codex, Antigravity, OpenCode), LAP computes a lightweight signature combining `(size, mtimeMs)` of both the main `.db` file and its companion `-wal` file (`db:<size>:<mtime>|wal:<size>:<mtime>`). If unchanged since the last sync, the entire database is skipped in microseconds.
+2. **File & Byte-Offset Watermarks**: For JSONL transcripts (Claude Code, Codex rollouts, Antigravity logs), LAP tracks file modification times and exact byte offsets so incremental sync parses only newly appended lines.
+3. **Uncapped Metadata, Lazy Body Indexing**: Session metadata discovery is always uncapped (every historical session is visible in `agents_list`), while eager full-text body indexing defaults to the newest 100 files per driver (`--max-files 100`). Whenever you inspect or hand off an older session, `EnsureSessionIndexed` lazily indexes that exact file on demand.
+4. **MCP `syncCoordinator` Guardrails**:
+   - **15-second TTL (`syncTTL = 15s`)**: Rapid follow-up MCP tool calls reuse the warm index without re-scanning disk (or pass `noSync: true` to skip explicitly).
+   - **2-second foreground cap (`syncTimeout = 2s`)**: Foreground sync inside `agents_list` or `sessions_search` never blocks an MCP client indefinitely; if a cold scan exceeds 2 seconds, LAP returns the cached index with a clear note while emitting `notifications/progress` updates whenever the client supplies a `progressToken`.
+
+---
+
+## Session Ownership State Machine
+
+Every session URI (`lap://<driver>/<id>`) has one of three ownership states:
+
+```text
+  External CLI / IDE / Desktop                    Spawned by LAP (`agent_spawn`)
+  ────────────────────────────                    ──────────────────────────────
+  ┌──────────────┐   live process   ┌──────────┐  ┌────────────────────────────┐
+  │   observed   │ ───────────────▶ │ attached │  │          managed           │
+  │  (archived)  │ ◀─────────────── │  (live)  │  │  (owns 0600 .sock UDS)     │
+  └──────────────┘   process ends   └──────────┘  └────────────────────────────┘
+    search / read / handoff / adopt                 + steer / interrupt / stop
+```
+
+- **`observed`**: Historical or idle sessions discovered passively from Codex, Claude Code/Desktop/Cowork, Antigravity, OpenCode, or Gemini CLI. Always safe to list, search, inspect (`session_read`), hand off (`session_handoff`), or adopt (`session_adopt`).
+- **`attached`**: Live sessions currently owned by an external terminal, IDE, or desktop application. LAP reflects their live status without interfering; adopting an attached session requires an explicit conflict policy (`onConflict: "fork"`, `"queue"`, or `"error"`).
+- **`managed`**: Sessions spawned by LAP (`agent_spawn`, `agents run`, `agents spawn`, or workflows). Managed sessions can run in isolated `lap/*` Git worktrees, enforce deterministic verification gates and JSON schemas, and expose a live `.sock` PeerHost for mid-turn steering and interrupts.
+
+---
+
+## Three-Layer Harness Adapter Boundary
+
+Every supported coding agent plugs into LAP through three decoupled layers:
+
+1. **Read-Only Discovery Adapters**: Open host databases with `mode=ro` and short busy timeouts, extract normalized `TranscriptEvent` rows, discover safe media/screenshots, and skip all credential files.
+2. **Native CLI Execution Backends**: Invoke the official local binary (`codex`, `claude`, `agy`, `opencode`, `gemini`) with harness-specific safeguards (such as Claude subscription protection and native `--output-schema` / `--json-schema` flags).
+3. **Uniform Coordination Primitives**: Layer Git worktrees, gate loops, optimistic steering, peer mailboxes, and DAG task boards identically across every harness.
+
+Next: explore the engineering patterns that make MCP tool calls fast and reliable in [MCP & Coordination Design Patterns](/docs/design-patterns).

@@ -1,0 +1,351 @@
+---
+title: Runtime RPC Methods
+description: Normative JSON-RPC 2.0 request/response schemas, wire examples, and concurrency semantics for LAP v0.1 runtime methods.
+---
+
+This document specifies the normative wire contracts for LAP v0.1 runtime control methods across both Peer UDS (`.sock`) and orchestrator RPC surfaces (`spec/v0.1/methods.json`).
+
+All mutating requests `SHOULD` accept an optional `clientRequestId` string for idempotent retry handling.
+
+## `session.spawn`
+
+Creates a new `managed` session hosted by a `PeerHost` with an ephemeral `0600` Peer UDS socket, optional Git worktree isolation, recursion/cycle guards, and optional initial prompt execution.
+
+### Recursion & Cycle Guards
+
+Implementations `MUST` enforce a `maxDepth` ceiling (default: `5`) against `callStack`:
+
+- If `len(callStack) >= maxDepth`, the server `MUST` reject the request with `-32005` (`MAX_DEPTH_EXCEEDED`).
+- If the target logical `path` (derived from `path`, `role`, or `driver`) already appears in `callStack`, the server `MUST` reject the request with `-32005` (`MAX_DEPTH_EXCEEDED`).
+
+### Request & Response Schema
+
+```json
+// Request
+{
+  "jsonrpc": "2.0",
+  "id": "req-spawn-1",
+  "method": "session.spawn",
+  "params": {
+    "driver": "codex",
+    "role": "security-reviewer",
+    "path": "/root/security-reviewer",
+    "cwd": "/Users/dev/project",
+    "workspace": {
+      "mode": "git_worktree"
+    },
+    "contextMode": "fresh",
+    "substrate": "auto",
+    "gate": {
+      "command": "go test ./...",
+      "maxRetries": 2,
+      "timeoutSec": 120
+    },
+    "clientRequestId": "spawn-9c41"
+  }
+}
+```
+
+```json
+// Response
+{
+  "jsonrpc": "2.0",
+  "id": "req-spawn-1",
+  "result": {
+    "sessionUri": "lap://codex/sess-841c2f",
+    "path": "/root/security-reviewer",
+    "ownership": "managed",
+    "workspaceDir": "/Users/dev/.agents/lap/worktrees/mcp-1733442000",
+    "branch": "lap/mcp-1733442000"
+  }
+}
+```
+
+| Error Code | Condition |
+| --- | --- |
+| `-32004` (`CAPABILITY_UNSUPPORTED`) | Unknown or unsupported `driver`. |
+| `-32005` (`MAX_DEPTH_EXCEEDED`) | `callStack` depth reaches `maxDepth` or contains a cycle. |
+| `-32006` (`WORKTREE_DIRTY_OR_CONFLICT`) | Git worktree creation failed or branch collision occurred. |
+
+---
+
+## `session.adopt`
+
+Upgrades an `observed` historical or desktop UI session into an interactive session.
+
+### Conflict Policy (`onConflict`)
+
+When the target session may already have an active writer (such as an open Desktop tab or terminal):
+
+| Policy | Normative Behavior |
+| --- | --- |
+| `fork` *(default)* | Branches the session without contending for the active writer lock (e.g. `codex exec fork <threadId>`, `claude --resume <id> --fork-session`). |
+| `queue` | Enqueues the follow-up prompt into the driver's native queue (e.g. `codex queue --thread <threadId> --message <prompt> --resume`). |
+| `error` | Refuses adoption if an active writer exists and returns `-32003` (`ACTIVE_WRITER_CONFLICT`). |
+
+Drivers `MAY` also support driver-specific adoption targets such as `desktop: true` (`claude --desktop --resume <id>`) or `background: true` (`claude --bg --resume <id>`).
+
+### Wire Example
+
+```json
+// Request
+{
+  "jsonrpc": "2.0",
+  "id": "req-adopt-1",
+  "method": "session.adopt",
+  "params": {
+    "sessionUri": "lap://codex/019c8e12-4a10",
+    "onConflict": "fork",
+    "prompt": "Continue fixing the failing OAuth refresh test"
+  }
+}
+```
+
+```json
+// Response
+{
+  "jsonrpc": "2.0",
+  "id": "req-adopt-1",
+  "result": {
+    "sessionUri": "lap://codex/019c8e12-4a10",
+    "mode": "forked"
+  }
+}
+```
+
+| Error Code | Condition |
+| --- | --- |
+| `-32001` (`SESSION_NOT_FOUND`) | Session URI does not exist. |
+| `-32003` (`ACTIVE_WRITER_CONFLICT`) | Active writer detected when `onConflict` is `error`. |
+| `-32004` (`CAPABILITY_UNSUPPORTED`) | Target driver does not support session adoption. |
+
+---
+
+## `turn.send`
+
+Starts a new turn on a session with single-active-writer protection, optional synchronous wait, and optional JSON `outputSchema` validation.
+
+### Single-Active-Writer Invariant
+
+Only the owning `PeerHost` process `MAY` write directly to the underlying harness stream. Other peers `MUST` forward `turn.send` over the session's Peer UDS (`socket_path`). If `activeTurnId` is already non-empty on the target `PeerHost`, the host `MUST` reject the request with `-32003` (`ACTIVE_WRITER_CONFLICT`).
+
+### Wire Example
+
+```json
+// Request
+{
+  "jsonrpc": "2.0",
+  "id": "req-turn-1",
+  "method": "turn.send",
+  "params": {
+    "sessionUri": "lap://claude-code/sess-7f91",
+    "input": [
+      { "type": "text", "text": "Audit auth/token.go and return findings as JSON." }
+    ],
+    "wait": true,
+    "timeoutMs": 45000,
+    "outputSchema": {
+      "type": "object",
+      "required": ["findings"],
+      "properties": {
+        "findings": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "clientRequestId": "turn-a18b"
+  }
+}
+```
+
+```json
+// Response
+{
+  "jsonrpc": "2.0",
+  "id": "req-turn-1",
+  "result": {
+    "turnId": "turn-2d27a4",
+    "status": "completed",
+    "output": "{\"findings\":[\"Refresh token rotation lacks mutex lock\"]}",
+    "structuredOutput": {
+      "findings": ["Refresh token rotation lacks mutex lock"]
+    }
+  }
+}
+```
+
+| Error Code | Condition |
+| --- | --- |
+| `-32001` (`SESSION_NOT_FOUND`) | Session URI not found or `PeerHost` is already stopped. |
+| `-32003` (`ACTIVE_WRITER_CONFLICT`) | Session already has an active running turn. |
+| `-32007` (`GATE_BLOCKED`) | Configured deterministic gate blocked completion after exhausting `maxRetries`. |
+| `-32008` (`SCHEMA_VALIDATION_FAILED`) | Output failed `outputSchema` validation after auto-retry. |
+
+---
+
+## `turn.steer`
+
+Injects mid-turn guidance into a currently running turn using **optimistic concurrency control** (`expectedTurnId`) and explicit delivery receipts (`SteerReceipt`).
+
+`turn.steer` `MUST` remain semantically distinct from asynchronous peer messaging (`message.send`) and turn cancellation (`turn.interrupt`).
+
+### Steering Strategies & Degradation Rules
+
+| Requested `strategy` | Intended Behavior | Degradation / Receipt Behavior |
+| --- | --- | --- |
+| `inject` *(or `in_turn`)* | Deliver guidance directly into the active turn stream (`steerCh` or native RPC like `codex app-server proxy` `turn/steer`). | Returns `deliveryStatus: "accepted_in_turn"`. If the driver lacks native in-turn steering, returns `-32004` (`CAPABILITY_UNSUPPORTED`) unless degraded to `queue_next` or `interrupt_and_replace`. |
+| `queue_next` | Enqueue guidance to execute immediately after the active turn completes (e.g. `codex queue`). | Returns `deliveryStatus: "queued_for_next_turn"` (`effectiveStrategy: "queue_next"`). |
+| `interrupt_and_replace` | Cancel the active turn and start a replacement turn with the new guidance. | Returns `deliveryStatus: "degraded_interrupt"` (`effectiveStrategy: "interrupt_and_replace"`). |
+
+### Optimistic Locking (`expectedTurnId`)
+
+1. If `activeTurnId` is empty, OR if `expectedTurnId` is non-empty and `expectedTurnId != activeTurnId`:
+   - The host `MUST NOT` inject the steering message into a different turn.
+   - The host `MUST` return a `SteerReceipt` with `deliveryStatus: "rejected_turn_ended"` (or error `-32002` `TURN_MISMATCH_OR_ENDED`).
+2. If the in-turn steer channel (`steerCh`) cannot accept the message within `200ms`, the host `MUST` return `deliveryStatus: "rejected_turn_ended"`.
+
+### Wire Example
+
+```json
+// Request
+{
+  "jsonrpc": "2.0",
+  "id": "req-steer-1",
+  "method": "turn.steer",
+  "params": {
+    "sessionUri": "lap://codex/sess-841c2f",
+    "expectedTurnId": "turn-2d27a4",
+    "input": [
+      { "type": "text", "text": "Keep the public Go API backwards-compatible; do not rename exported structs." }
+    ],
+    "strategy": "inject"
+  }
+}
+```
+
+```json
+// Response (SteerReceipt)
+{
+  "jsonrpc": "2.0",
+  "id": "req-steer-1",
+  "result": {
+    "turnId": "turn-2d27a4",
+    "deliveryStatus": "accepted_in_turn",
+    "effectiveStrategy": "inject"
+  }
+}
+```
+
+---
+
+## `turn.interrupt`
+
+Cancels the active turn on a `managed` session without tearing down the session or its Peer UDS socket.
+
+- If `turnId` is supplied and does not match `activeTurnId` (or no turn is active), the host `MUST` return `-32002` (`TURN_MISMATCH_OR_ENDED`).
+- If `turnId` is omitted and no turn is active, the host `SHOULD` return `{ "interrupted": true }` idempotently (no-op).
+
+```json
+// Request
+{
+  "jsonrpc": "2.0",
+  "id": "req-int-1",
+  "method": "turn.interrupt",
+  "params": {
+    "sessionUri": "lap://codex/sess-841c2f",
+    "turnId": "turn-2d27a4"
+  }
+}
+```
+
+```json
+// Response
+{
+  "jsonrpc": "2.0",
+  "id": "req-int-1",
+  "result": {
+    "interrupted": true
+  }
+}
+```
+
+---
+
+## `session.stop`
+
+Gracefully stops a `managed` session, cancels any in-flight turn, closes and unlinks its `.sock` UDS, marks `status = 'stopped'` in `state.db`, emits OSC 7501 `done`, and applies the requested `cleanupWorktree` policy (`auto`, `force`, or `keep`).
+
+```json
+// Request
+{
+  "jsonrpc": "2.0",
+  "id": "req-stop-1",
+  "method": "session.stop",
+  "params": {
+    "sessionUri": "lap://codex/sess-841c2f",
+    "cleanupWorktree": "auto"
+  }
+}
+```
+
+```json
+// Response (dirty worktree preserved)
+{
+  "jsonrpc": "2.0",
+  "id": "req-stop-1",
+  "result": {
+    "stopped": true,
+    "pruned": false,
+    "worktreeArtifact": {
+      "path": "/Users/dev/.agents/lap/worktrees/mcp-1733442000",
+      "branch": "lap/mcp-1733442000",
+      "baseCommit": "a1b2c3d4e5f67890",
+      "changedFiles": ["auth/token.go", "auth/token_test.go"],
+      "diffStat": " auth/token.go | 18 +++++++++++++-----\n 1 file changed, 13 insertions(+), 5 deletions(-)"
+    }
+  }
+}
+```
+
+---
+
+## `message.send`
+
+Delivers an asynchronous peer-to-peer or channel message with **honest delivery reporting** (`deliveryActual`).
+
+### Routing & Delivery Modes (`delivery`)
+
+| Requested `delivery` | Resolution Order | Honest `deliveryActual` |
+| --- | --- | --- |
+| `auto` *(default)* | 1. In-process `PeerHost.PushMessage` -> 2. Remote Peer UDS `message.push` -> 3. SQLite `messages` table fallback. | `pushed_live` if steps 1–2 succeed; `queued_mailbox` if step 3 is used. |
+| `push` | Same as `auto`, plus driver-native live queue fallback (e.g. `codex queue`) before falling back to SQLite mailbox. | `pushed_live` or `queued_mailbox`. |
+| `queue` *(or `mailbox`)* | Persists directly to SQLite `messages` (`delivered_at = NULL`, `acked_at = NULL`) for retrieval via `message.inbox` or `agents hook-check`. | `queued_mailbox`. |
+
+Implementations `MUST NOT` report `pushed_live` unless the message was actually delivered to an active peer socket or live driver queue.
+
+### Wire Example
+
+```json
+// Request
+{
+  "jsonrpc": "2.0",
+  "id": "req-msg-1",
+  "method": "message.send",
+  "params": {
+    "from": "lap://antigravity/1ce8f80f",
+    "to": "lap://claude-code/7f91c2a8",
+    "body": "API schema migration is merged on main; please rebase your branch.",
+    "delivery": "auto"
+  }
+}
+```
+
+```json
+// Response
+{
+  "jsonrpc": "2.0",
+  "id": "req-msg-1",
+  "result": {
+    "messageId": "msg-51e90a",
+    "deliveryActual": "queued_mailbox"
+  }
+}
+```

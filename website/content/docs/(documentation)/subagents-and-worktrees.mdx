@@ -1,0 +1,155 @@
+---
+title: Parallel Git Worktrees & Verification Gates
+description: Isolate concurrent subagents in dedicated lap/* Git worktrees, enforce deterministic shell test gates with automatic in-place repair loops, validate structured JSON output, and clean up branches safely.
+---
+
+Running two coding agents in the same working tree leads to overwritten edits, dirty index conflicts, and flaky test runs. With **Git worktree isolation** and **deterministic verification gates**, every subagent edits its own `lap/*` branch and must prove its changes pass your real test command before returning.
+
+---
+
+## 1. Spawn an Isolated Subagent With a Verification Gate
+
+Pass `worktree: true` (or `workspace: "git_worktree"`) and `gateCommand` to `agent_spawn`:
+
+<Tabs items={['Via MCP (Recommended)', 'Via CLI']}>
+  <Tab value="Via MCP (Recommended)">
+    ```json
+    agent_spawn({
+      "driver": "codex",
+      "worktree": true,
+      "role": "auth-tests",
+      "gateCommand": "go test -race ./internal/auth/...",
+      "prompt": "Fix the race condition in internal/auth/token.go and add regression tests for expired OAuth tokens."
+    })
+    ```
+
+    Example response upon passing the gate:
+
+    ```json
+    {
+      "sessionUri": "lap://codex/sess-1764957401",
+      "output": "Fixed mutex acquisition order in RefreshToken and added TestConcurrentExpiredRefresh. All race tests pass.",
+      "workspaceDir": "/Users/you/.agents/lap/worktrees/auth-tests-1764957401",
+      "worktreeArtifact": {
+        "branch": "lap/auth-tests-1764957401",
+        "path": "/Users/you/.agents/lap/worktrees/auth-tests-1764957401",
+        "dirty": true,
+        "diffStat": " internal/auth/token.go      | 14 +++++-----\n internal/auth/token_test.go | 48 ++++++++++++++++++++++++++++\n 2 files changed, 57 insertions(+), 5 deletions(-)"
+      }
+    }
+    ```
+  </Tab>
+
+  <Tab value="Via CLI">
+    ```bash
+    # Spawn with a shell gate command
+    agents spawn \
+      --driver codex \
+      --worktree \
+      --role auth-tests \
+      --gate "go test -race ./internal/auth/..." \
+      --prompt "Fix the race condition in internal/auth/token.go and add regression tests"
+
+    # Or customize retries and timeout with a JSON GateSpec via `agents run`
+    agents run \
+      --driver claude-code \
+      --workspace git_worktree \
+      --gate '{"command":"pytest -q","maxRetries":3,"timeoutSec":120}' \
+      "Fix the failing billing calculation tests"
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## 2. How the In-Place Gate Repair Loop Works
+
+When `gateCommand` (or `--gate`) is supplied, `core-go/internal/workflow/gate.go` executes a deterministic verification loop inside the subagent's workspace:
+
+1. **Create isolated worktree**: LAP creates `~/.agents/lap/worktrees/<id>` on a dedicated `lap/<role>-<id>` branch from your current `HEAD`. Your main checkout is never touched.
+2. **Execute agent turn**: The chosen driver (`codex`, `claude-code`, `antigravity`, `opencode`, `gemini-cli`) implements the requested change inside the worktree.
+3. **Run shell gate**: LAP executes `gateCommand` inside the worktree directory.
+4. **In-place repair on failure**: If the gate exits non-zero, LAP feeds the captured failure output back to **the exact same worktree and session** so the agent fixes its own mistake rather than starting over (up to `maxRetries`, default `2` in `agent_spawn`).
+5. **Fail cleanly if exhausted**: If retries are exhausted, LAP returns `GATE_BLOCKED` (`-32007`) and preserves the worktree artifact so you can inspect the partial attempt.
+
+---
+
+## 3. Enforcing Structured JSON Output (`outputSchema`)
+
+Need machine-readable findings from an audit or classification subagent? Pass a JSON Schema via `outputSchema` (MCP) or `--output-schema` / `--schema` (CLI):
+
+```json
+agent_spawn({
+  "driver": "antigravity",
+  "workspace": "readonly",
+  "outputSchema": {
+    "type": "object",
+    "required": ["severity", "files", "summary"],
+    "properties": {
+      "severity": { "type": "string", "enum": ["low", "medium", "high"] },
+      "files": { "type": "array", "items": { "type": "string" } },
+      "summary": { "type": "string" }
+    }
+  },
+  "prompt": "Audit internal/auth for missing nil checks and unchecked errors."
+})
+```
+
+- Drivers with native schema support (**Codex** via `--output-schema`, **Google Antigravity** via `--json-schema`) enforce the schema natively.
+- All other drivers enforce the schema via prompt instructions plus automatic validation and bounded repair retry (`SCHEMA_VALIDATION_FAILED`, `-32008`, if still invalid).
+- Validated JSON is returned in `structuredOutput`.
+
+---
+
+## 4. Reviewing, Merging & Cleaning Up Worktrees (`agent_stop`)
+
+Review and merge preserved `lap/*` branches with standard Git commands:
+
+```bash
+# Inspect exact diff against your current HEAD
+git diff HEAD..lap/auth-tests-1764957401
+
+# Merge or cherry-pick when satisfied
+git merge lap/auth-tests-1764957401
+```
+
+When you are finished with a managed session, call `agent_stop` with a `cleanupWorktree` policy:
+
+<Tabs items={['Via MCP (Recommended)', 'Via CLI']}>
+  <Tab value="Via MCP (Recommended)">
+    ```json
+    // Default safe policy: prune clean worktrees, preserve dirty/committed branches
+    agent_stop({
+      "sessionUri": "lap://codex/sess-1764957401",
+      "cleanupWorktree": "auto"
+    })
+
+    // Force-delete the worktree after you have merged its branch
+    agent_stop({
+      "sessionUri": "lap://codex/sess-1764957401",
+      "cleanupWorktree": "force"
+    })
+    ```
+  </Tab>
+
+  <Tab value="Via CLI">
+    ```bash
+    agents stop lap://codex/sess-1764957401 --cleanup auto
+    agents stop lap://codex/sess-1764957401 --cleanup force
+    ```
+  </Tab>
+</Tabs>
+
+### Cleanup & Workspace Policies
+
+| `cleanupWorktree` / `--cleanup` | Behavior |
+| --- | --- |
+| `auto` (default) | Automatically prunes the worktree and branch if there are zero edits/commits; **preserves** dirty or committed worktrees so work is never lost |
+| `keep` | Always preserves the worktree directory and branch on disk |
+| `force` | Unconditionally removes the worktree and branch even if dirty |
+
+| Workspace Mode | MCP `workspace` | CLI `--workspace` | Recommended Use |
+| --- | --- | --- | --- |
+| Shared (default) | `"shared"` | `shared` | Single-agent edits in your current checkout |
+| Isolated Worktree | `"git_worktree"` (or `worktree: true`) | `git_worktree` (or `--worktree`) | Parallel fixes, refactors, and gated subagent runs |
+| Read-Only | `"readonly"` | `readonly` | Code audits, security reviews, and read-only analysis |

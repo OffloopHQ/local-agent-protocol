@@ -7,6 +7,7 @@ export default function Layout({ children }: { children: ReactNode }) {
   return (
     <DocsLayout
       tree={source.pageTree}
+      tabMode="top"
       nav={{
         title: <LapLogo compact />,
         url: '/',

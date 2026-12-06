@@ -1,0 +1,167 @@
+---
+title: Installation & Host Setup
+description: Install the agents binary on macOS, Linux, or Windows, wire the local lap MCP server across Claude Code, Codex, Antigravity, OpenCode, and Gemini CLI, and verify health with agents doctor.
+---
+
+`agents` ships as a single self-contained Go binary with zero runtime dependencies (no Node.js, Python, or C compiler required). Prebuilt binaries are published for **macOS** (`arm64`, `amd64`), **Linux** (`arm64`, `amd64`), and **Windows** (`arm64`, `amd64`).
+
+---
+
+## 1. Install the `agents` Binary
+
+<Tabs items={['macOS & Linux (curl)', 'Go Install / From Source', 'Windows', 'Upgrade & Uninstall']}>
+  <Tab value="macOS & Linux (curl)">
+    Run the one-line installer. It detects your OS and architecture, verifies the `SHA-256` checksum, and installs atomically to `~/.local/bin/agents`:
+
+    ```bash
+    curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main/scripts/install.sh | sh
+    ```
+
+    If your organization mirrors LAP in a private GitHub repository, fetch the installer through the authenticated GitHub CLI:
+
+    ```bash
+    gh api repos/OffloopHQ/local-agent-protocol/contents/scripts/install.sh \
+      -H "Accept: application/vnd.github.raw" | sh
+    ```
+
+    Optional installer environment variables:
+
+    ```bash
+    # Pin a specific release or custom install directory
+    LAP_VERSION=v0.1.0-beta.1 LAP_INSTALL_DIR="$HOME/bin" sh install.sh
+
+    # Skip automatic PATH updates in ~/.zshrc, ~/.bashrc, or fish
+    LAP_NO_MODIFY_PATH=1 sh install.sh
+    ```
+  </Tab>
+
+  <Tab value="Go Install / From Source">
+    Requires **Go 1.26+** (pure Go SQLite, no CGO required):
+
+    ```bash
+    # Install directly via go install
+    go install github.com/OffloopHQ/local-agent-protocol/core-go/cmd/agents@latest
+
+    # Or clone and install atomically to ~/.local/bin/agents
+    git clone https://github.com/OffloopHQ/local-agent-protocol.git
+    cd local-agent-protocol
+    make install
+    ```
+  </Tab>
+
+  <Tab value="Windows">
+    Download the latest `agents_windows_amd64.zip` (or `arm64`) archive from GitHub Releases, extract `agents.exe`, and place it in a directory on your `PATH`.
+
+    Or compile from source with Go 1.26+:
+
+    ```powershell
+    git clone https://github.com/OffloopHQ/local-agent-protocol.git
+    cd local-agent-protocol
+    go build -o "$env:USERPROFILE\.local\bin\agents.exe" ./core-go/cmd/agents
+    ```
+  </Tab>
+
+  <Tab value="Upgrade & Uninstall">
+    Check for or apply checksum-verified GitHub Releases from the CLI:
+
+    ```bash
+    agents update --check
+    agents update
+    ```
+
+    Uninstall cleanly without touching any Claude Code, Codex, Antigravity, OpenCode, or Gemini data:
+
+    ```bash
+    agents skill remove
+    rm -f ~/.local/bin/agents
+    rm -rf ~/.agents/lap
+    ```
+  </Tab>
+</Tabs>
+
+### Ensure `~/.local/bin` Is on `PATH`
+
+If `agents` is not found in a new shell, add `~/.local/bin` to `~/.zshrc` or `~/.bashrc`:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+agents --version
+```
+
+---
+
+## 2. Wire the Local `lap` MCP Server & Skill
+
+The fastest way to configure every detected coding agent on your machine is `agents setup --all`:
+
+```bash
+# Preview every planned config change without modifying disk
+agents setup --dry-run --all
+
+# Initialize ~/.agents/lap/state.db, install the Skill stub, and register `lap` MCP
+agents setup --all
+```
+
+Running `agents setup` with no flags in an interactive terminal launches a guided multi-select wizard so you can pick individual hosts.
+
+### What `agents setup --all` Configures
+
+| Host | Config Target | Registration Mechanism |
+| --- | --- | --- |
+| **SQLite State Store** | `~/.agents/lap/state.db` | Initializes WAL + FTS5 schema lazily (`0700` directory) |
+| **Shared Skill Stub** | `~/.agents/skills/agents/SKILL.md` | Installs a ~20-line progressive discovery stub (also via `npx skills add OffloopHQ/local-agent-protocol`) |
+| **Claude Code** | `~/.claude.json` & `~/.claude/skills/agents/SKILL.md` | Runs `claude mcp add -s user lap -- <agents> mcp` and writes Claude Skill stub |
+| **OpenAI Codex** | `~/.codex/config.toml` | Runs `codex mcp add lap -- <agents> mcp` (shared by Codex CLI & Codex Desktop) |
+| **Google Antigravity** | `~/.gemini/antigravity/mcp_config.json` / `~/.gemini/config/mcp_config.json` | Runs `agy mcp add lap -- <agents> mcp` (or safely merges `mcpServers.lap` JSON) |
+| **Claude Desktop / OpenCode / Gemini CLI** | Host MCP JSON config | Add `mcpServers.lap` pointing to `~/.local/bin/agents mcp` (see [Connecting Coding Agents](/docs/integrations)) |
+
+<Callout title="Existing Config Entries Are Preserved">
+  `agents setup` never overwrites unrelated MCP servers or settings. Always run `agents setup --dry-run --all` first if you want to inspect exact target paths before writing.
+</Callout>
+
+---
+
+## 3. Verify Health With `agents doctor`
+
+Run `agents doctor` to confirm that `state.db`, your runtime socket directory, terminal substrate, and installed coding agent binaries are all detected properly:
+
+```bash
+agents doctor
+```
+
+Example output:
+
+```text
+agents v0.1.0-beta.1 (LAP v0.1)
+LAP Home   : /Users/you/.agents/lap (state.db exists: true)
+Runtime Dir: /var/folders/.../T/lap-501
+Substrate  : active=rex available=[rex tmux]
+
+DRIVER       STATUS       STEERING              OUTPUT SCHEMA
+codex        0.118.0      native_in_turn        native
+claude-code  2.1.89       queue_next            native
+antigravity  1.5.24       Peer UDS + --resume   native (--json-schema)
+opencode     2.0.32       queue_next            prompt_enforced
+gemini-cli   0.66.0       queue_next            prompt_enforced
+```
+
+Pass `--json` (`agents doctor --json`) in scripts or CI health checks to get a machine-readable report containing `cliVersion`, `protocolVersion`, `lapHome`, `runtimeDir`, `stateDbExists`, `substrate`, and `drivers`.
+
+---
+
+## 4. Optional: Shell Completions
+
+Enable tab completion for `agents` subcommands and flags:
+
+```bash
+# zsh
+agents completion zsh > "${fpath[1]}/_agents"
+
+# bash
+agents completion bash > /etc/bash_completion.d/agents
+
+# fish
+agents completion fish > ~/.config/fish/completions/agents.fish
+```
+
+Next: run through four realistic MCP workflows in the [2-Minute Quickstart](/docs/quickstart), or check per-host setup snippets in [Connecting Coding Agents](/docs/integrations).

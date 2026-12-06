@@ -1,24 +1,7 @@
 {
-  "title": "Documentation",
   "pages": [
-    "---Getting Started---",
-    "index",
-    "installation",
-    "quickstart",
-    "---Guides---",
-    "sessions-and-search",
-    "handoffs",
-    "subagents-and-worktrees",
-    "steering-and-handoff",
-    "integrations",
-    "workflows",
-    "---Concepts & Patterns---",
-    "architecture",
-    "design-patterns",
-    "---Reference---",
-    "cli",
-    "sdks",
-    "configuration",
-    "protocol"
+    "(documentation)",
+    "specification",
+    "extensions"
   ]
 }

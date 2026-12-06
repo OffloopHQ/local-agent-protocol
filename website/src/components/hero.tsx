@@ -47,8 +47,8 @@ export function Hero() {
             '[animation-delay:80ms]'
           )}
         >
-          One CLI to search, hand off and run Claude Code, Codex, Antigravity, OpenCode and Gemini
-          sessions on your machine.
+          One local MCP server and CLI to search, hand off, and run Claude Code, Codex, Antigravity,
+          OpenCode, and Gemini sessions on your machine.
         </p>
         <div
           className={cn(
@@ -57,9 +57,9 @@ export function Hero() {
             '[animation-delay:160ms]'
           )}
         >
-          <SitePill href="/docs/quickstart">Get started</SitePill>
-          <SitePill href="/docs/cli" variant="soft">
-            Read the docs
+          <SitePill href="/docs/quickstart">Connect via MCP</SitePill>
+          <SitePill href="/docs/mcp" variant="soft">
+            MCP tools
           </SitePill>
           <div
             ref={setRailSlot}
