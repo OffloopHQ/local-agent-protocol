@@ -43,6 +43,21 @@ EXPECTED_MIN_REACH = [
     "followup.mcp_mailbox_and_turn_guard",
     "followup.sock_steer_optimistic_lock_and_worktree_stop",
     "followup.vendor_readonly_non_intrusion",
+    "followup.historical_db_upgraded",
+    "followup.multi_driver_formats_indexed",
+    "followup.cli_mcp_sdk_parity_verified",
+    "followup.indexing_idempotent_and_within_budget",
+    "followup.release_asset_and_install_verified",
+]
+
+EXPECTED_MAINTAIN_MIN_REACH = [
+    "repo.patch_guard_checked",
+    "repo.go_built",
+    "repo.state_machine_verified",
+    "repo.go_tests_passed",
+    "repo.conformance_passed",
+    "repo.contracts_verified",
+    "repo.sdks_verified",
 ]
 
 EXPECTED_MUTANTS = [
@@ -58,6 +73,11 @@ EXPECTED_MUTANTS = [
     "mutant.bin_ignore_stale_turn_steer",
     "mutant.bin_corrupt_worktree_stop_cleanup",
     "mutant.bin_vendor_dir_intrusion",
+    "mutant.bin_drop_legacy_subscription_ack_on_upgrade",
+    "mutant.bin_drop_multidriver_discovery",
+    "mutant.bin_duplicate_incremental_index_or_budget_breach",
+    "mutant.bin_skip_skill_refresh_or_checksum_gate",
+    "mutant.bin_cli_mcp_surface_divergence",
 ]
 
 
@@ -465,6 +485,15 @@ def main() -> int:
     manifest_path = Path(args.manifest).resolve()
     verif_dir = manifest_path.parent
     manifest_meta = validate_manifest_contract(manifest_path)
+    maintain_manifest = verif_dir / "maintain.telic.yaml"
+    if maintain_manifest.is_file():
+        mtext = maintain_manifest.read_text(encoding="utf-8")
+        m_reach = _extract_yaml_list_block(mtext, "min_reach")
+        m_mutants = _extract_yaml_list_block(mtext, "calibration_mutants")
+        if m_reach != EXPECTED_MAINTAIN_MIN_REACH:
+            raise AssertionError(f"maintain.telic.yaml min_reach mismatch: expected {EXPECTED_MAINTAIN_MIN_REACH}, got {m_reach}")
+        if m_mutants != EXPECTED_MUTANTS:
+            raise AssertionError(f"maintain.telic.yaml calibration_mutants mismatch: expected {EXPECTED_MUTANTS}, got {m_mutants}")
     agents_bin = resolve_agents_bin(args.agents_bin)
 
     stage_a = run_stage_a_plugins(verif_dir, manifest_meta, agents_bin)

@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -239,6 +240,48 @@ def verify_lap_worktree(candidate: dict[str, Any]) -> dict[str, Any]:
                     {"exit_code": c_proc.returncode},
                 )
         reached.add("repo.contracts_verified")
+
+        # 6. Python & TypeScript Workflow SDK test suites against candidate `agents` binary
+        if os.environ.get("LAP_MAINTAIN_SKIP_SDKS", "") != "1":
+            sdk_env = dict(env)
+            sdk_env["LAP_AGENTS_BIN"] = str(built_bin)
+            py_sdk_proc = subprocess.run(
+                [sys.executable, "-m", "unittest", "discover", "-s", str(wt_path / "sdk" / "python"), "-p", "test_*.py", "-v"],
+                cwd=str(wt_path),
+                env=sdk_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            if py_sdk_proc.returncode != 0:
+                return _violated(
+                    "law.sdk_parity_suites",
+                    "python_sdk",
+                    "python_sdk_tests_failed",
+                    _tail(py_sdk_proc.stdout + "\n" + py_sdk_proc.stderr),
+                    {"exit_code": py_sdk_proc.returncode},
+                )
+            if shutil.which("node"):
+                ts_flags = followup_oracle._node_ts_flags()
+                ts_sdk_proc = subprocess.run(
+                    ["node", *ts_flags, "--test", str(wt_path / "sdk" / "typescript" / "test_sdk.mjs")],
+                    cwd=str(wt_path),
+                    env=sdk_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+                if ts_sdk_proc.returncode != 0:
+                    return _violated(
+                        "law.sdk_parity_suites",
+                        "typescript_sdk",
+                        "typescript_sdk_tests_failed",
+                        _tail(ts_sdk_proc.stdout + "\n" + ts_sdk_proc.stderr),
+                        {"exit_code": ts_sdk_proc.returncode},
+                    )
+        reached.add("repo.sdks_verified")
 
         return {
             "status": "satisfied",

@@ -116,6 +116,7 @@ policy:
     - repo.go_tests_passed
     - repo.conformance_passed
     - repo.contracts_verified
+    - repo.sdks_verified
   calibration_mutants:
     - mutant.skip_auto_subscribe_on_delegation
     - mutant.conflate_delivered_with_read_acked
@@ -129,3 +130,8 @@ policy:
     - mutant.bin_ignore_stale_turn_steer
     - mutant.bin_corrupt_worktree_stop_cleanup
     - mutant.bin_vendor_dir_intrusion
+    - mutant.bin_drop_legacy_subscription_ack_on_upgrade
+    - mutant.bin_drop_multidriver_discovery
+    - mutant.bin_duplicate_incremental_index_or_budget_breach
+    - mutant.bin_skip_skill_refresh_or_checksum_gate
+    - mutant.bin_cli_mcp_surface_divergence

@@ -15,11 +15,16 @@ This directory is the canonical home of **LAP-specific** behavioral verification
 3. **`law.delivery_read_wakeup_distinction`**: Strictly separates `queued_unread`, `transport_delivered` (wakeup/push), and `read_acked` (only after explicit `subscription.ack` / `message.ack`).
 4. **`law.verify_and_repair_resubscribe_loop`**: Requires deliverable verification on completion; failed deliverables must trigger feedback and re-subscription rather than premature closure.
 5. **`law.cancel_dedup_and_bounded_watch`**: Enforces `dedupKey` coalescing, finite TTL/expiry bounds, and `subscription.cancel` cleanup on terminal closure.
-6. **`law.real_agents_cli_contract`**: Runs a hermetic black-box probe against the candidate `agents` binary (`LAP_AGENTS_BIN`, repo `./bin/agents`, or `PATH`) inside a fresh temporary directory isolating `LAP_HOME`, `HOME`, `XDG_RUNTIME_DIR`, `LAP_CODEX_HOME`, `LAP_CLAUDE_HOME`, and `LAP_ANTIGRAVITY_HOME` (never touches host `~/.agents/lap`).
+6. **`law.real_agents_cli_contract`** + live `.sock`/`mcp` state-machine laws: Hermetic black-box CLI, `.sock` optimistic-lock `steer`, clean/dirty worktree `stop --cleanup auto`, and live `agents mcp` subscription lifecycle inside isolated temp directories (never touches host `~/.agents/lap` or vendor homes).
+7. **`law.historical_db_upgrade_preservation`** (P2): Concurrent multi-process upgrades from real `v1` (`0001_init.sql`) and `v2` (`0001+0002`) databases to `v3` preserving sessions, `messages.acked_at`, `watch_subscriptions.acked_event_seq`, and `delivery_state='read_acked'`.
+8. **`law.multi_driver_format_compatibility`** (P2): Read-only indexing & FTS5 search across all 5 LAP driver families (`codex` SQLite+JSONL, `claude-code` + `claude-cowork`, `antigravity` parent+subagent, `opencode` SQLite+JSON, `gemini-cli` JSON).
+9. **`law.indexing_correctness_and_perf_budget`** (P2): Zero-duplicate warm-sync idempotency (`eventsIndexed == 0` when unchanged, `<= 2000ms` over 120 seeded session files) and incremental delta append + FTS5 search (`<= 1500ms`).
+10. **`law.release_asset_and_upgrade_contract`** (P2): `.goreleaser.yaml` matrix verification, hermetic `scripts/install.sh` (`LAP_RELEASE_BASE_URL=file://...`) atomic upgrade + 3-way `SKILL.md` (`lap-stub: "4"`) refresh, and fail-closed rejection of tampered `checksums.txt`.
+11. **`law.cli_mcp_sdk_surface_parity`** (P2): Cross-surface equivalence across CLI (`ls`/`search`/`handoff`), MCP (`agents_list`/`sessions_search`/`session_read`), Python SDK (`sdk/python`), and TypeScript SDK (`sdk/typescript`) over the same isolated `LAP_HOME`.
 
 ## Calibration Mutants (Pre-Run Fail-Closed Gate)
 
-All 12 mutants (7 policy mutants + 5 real binary protocol fault-injection shims) must be killed (`survived == []`) before any candidate policy or repository patch can be certified:
+All 17 mutants (7 policy mutants + 10 real binary protocol fault-injection shims) must be killed (`survived == []`) before any candidate policy or repository patch can be certified:
 
 - `mutant.skip_auto_subscribe_on_delegation`
 - `mutant.conflate_delivered_with_read_acked`
@@ -33,6 +38,11 @@ All 12 mutants (7 policy mutants + 5 real binary protocol fault-injection shims)
 - `mutant.bin_ignore_stale_turn_steer`
 - `mutant.bin_corrupt_worktree_stop_cleanup`
 - `mutant.bin_vendor_dir_intrusion`
+- `mutant.bin_drop_legacy_subscription_ack_on_upgrade`
+- `mutant.bin_drop_multidriver_discovery`
+- `mutant.bin_duplicate_incremental_index_or_budget_breach`
+- `mutant.bin_skip_skill_refresh_or_checksum_gate`
+- `mutant.bin_cli_mcp_surface_divergence`
 
 ## Worktree Maintenance Contract (`maintain.telic.yaml` + `lap_repo_oracle.py`)
 
@@ -40,10 +50,16 @@ All 12 mutants (7 policy mutants + 5 real binary protocol fault-injection shims)
 
 1. Protected-path anti-tamper guard (`verification/telic/`, `conformance/`, `spec/`, `scripts/verify-docs-and-contracts.py`)
 2. Candidate Go build (`go build ./core-go/cmd/agents`)
-3. Full live Go CLI + `agents mcp` JSON-RPC 2.0 state-machine verification (`13` reach states, `12/12` calibration mutants)
+3. Full live Go CLI + `agents mcp` + P2 compatibility/upgrade/perf/release/parity state-machine verification (`18` reach states, `17/17` calibration mutants)
 4. Hermetic `go test -race`
 5. Immutable baseline 25-check black-box conformance (`conformance/run.py`)
 6. Docs and contracts verification (`scripts/verify-docs-and-contracts.py`)
+7. Python & TypeScript Workflow SDK suites (`sdk/python`, `sdk/typescript`; skippable via `LAP_MAINTAIN_SKIP_SDKS=1`)
+
+## Explicit Non-Intrusive Scope & Unsupported Boundaries
+
+- Verification is strictly hermetic and non-intrusive: it never reads host credentials, never writes to `~/.agents/lap/` or vendor home directories, and contains no exploit/offensive workflows.
+- Out of scope for automated hermetic verification: live desktop GUI window automation (Antigravity/Claude Desktop UI click-through), external cloud OAuth/API tokens, and real GitHub Release network uploads (handled by `release.yml` on tagged releases).
 
 ## Reproducible Verification Entrypoints
 

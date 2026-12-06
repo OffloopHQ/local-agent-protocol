@@ -22,14 +22,22 @@ import run as runner  # noqa: E402
 class TestLAPTelicVerification(unittest.TestCase):
     def test_manifest_and_plugin_descriptors(self) -> None:
         meta = runner.validate_manifest_contract(VERIF_DIR / "telic.yaml")
-        self.assertEqual(len(meta["min_reach"]), 13)
-        self.assertEqual(len(meta["calibration_mutants"]), 12)
+        self.assertEqual(len(meta["min_reach"]), 18)
+        self.assertEqual(len(meta["calibration_mutants"]), 17)
 
         maintain_text = (VERIF_DIR / "maintain.telic.yaml").read_text(encoding="utf-8")
         self.assertIn('manifest_version: "telic.manifest/1"', maintain_text)
         self.assertIn("independent_binding: true", maintain_text)
         self.assertIn("dispatch: on_scope_commit", maintain_text)
         self.assertIn("oracle.verify_lap_worktree", maintain_text)
+        self.assertEqual(
+            runner._extract_yaml_list_block(maintain_text, "min_reach"),
+            runner.EXPECTED_MAINTAIN_MIN_REACH,
+        )
+        self.assertEqual(
+            runner._extract_yaml_list_block(maintain_text, "calibration_mutants"),
+            runner.EXPECTED_MUTANTS,
+        )
 
         env = dict(os.environ)
         cand = runner.invoke_plugin(VERIF_DIR / "lap_followup_candidate.py", {"type": "describe"}, env)
@@ -42,7 +50,7 @@ class TestLAPTelicVerification(unittest.TestCase):
         self.assertEqual(orac["manifest"]["implementation_id"], "telic.plugin.lap-followup-oracle")
         self.assertEqual(repo_orac["manifest"]["implementation_id"], "telic.plugin.lap-repo-oracle")
 
-    def test_calibration_kills_all_twelve_mutants_and_shrinks(self) -> None:
+    def test_calibration_kills_all_seventeen_mutants_and_shrinks(self) -> None:
         agents_bin = runner.resolve_agents_bin(None)
         prev = os.environ.get("LAP_AGENTS_BIN")
         os.environ["LAP_AGENTS_BIN"] = str(agents_bin)
@@ -107,7 +115,7 @@ class TestLAPTelicVerification(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"run.py failed:\nstdout={proc.stdout}\nstderr={proc.stderr}")
             summary = json.loads(proc.stdout)
             self.assertEqual(summary["stageA"]["status"], "passed")
-            self.assertEqual(summary["stageA"]["mutantsKilled"], 12)
+            self.assertEqual(summary["stageA"]["mutantsKilled"], 17)
             self.assertEqual(summary["stageA"]["mutantsSurvived"], 0)
             for tag in runner.EXPECTED_MIN_REACH:
                 self.assertIn(tag, summary["stageA"]["reachedStates"])
@@ -159,7 +167,7 @@ class TestLAPTelicVerification(unittest.TestCase):
         self.assertEqual(res["status"], "passed")
         self.assertEqual(res["outcome"], "completed")
         self.assertEqual(res["attempts"], 2)
-        self.assertEqual(res["mutantsKilled"], 12)
+        self.assertEqual(res["mutantsKilled"], 17)
         self.assertTrue(res["independentBinding"])
         self.assertTrue(res["failClosedChecked"])
 
