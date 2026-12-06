@@ -149,7 +149,7 @@ func fastDiscoverCodex(ctx context.Context, limit int) []store.Session {
 	}
 	dbPath := findNewestCodexStateDB(home)
 	if dbPath == "" {
-		return nil
+		return fastDiscoverCodexJSONL(home, limit)
 	}
 	loaded := loadCodexLoadedThreads(home)
 
@@ -242,6 +242,75 @@ func fastDiscoverCodex(ctx context.Context, limit int) []store.Session {
 			Status:           status,
 			CapabilitiesJSON: capsJSON,
 			UpdatedAt:        updatedAt,
+		})
+	}
+	return out
+}
+
+func fastDiscoverCodexJSONL(codexHome string, limit int) []store.Session {
+	files := collectFiles(filepath.Join(codexHome, "sessions"), ".jsonl", limit)
+	if len(files) == 0 {
+		return nil
+	}
+	var out []store.Session
+	seen := map[string]struct{}{}
+	for _, fp := range files {
+		f, err := os.Open(fp)
+		if err != nil {
+			continue
+		}
+		buf := make([]byte, 4096)
+		n, _ := f.Read(buf)
+		fi, statErr := f.Stat()
+		_ = f.Close()
+		if n == 0 || statErr != nil {
+			continue
+		}
+		var id, cwd string
+		for _, line := range strings.Split(string(buf[:n]), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || !strings.HasPrefix(line, "{") {
+				continue
+			}
+			var obj map[string]any
+			if json.Unmarshal([]byte(line), &obj) != nil {
+				continue
+			}
+			if payload, ok := obj["payload"].(map[string]any); ok {
+				if id == "" {
+					id = stringFromMap(payload, "id", "thread_id", "session_id")
+				}
+				if cwd == "" {
+					cwd = stringFromMap(payload, "cwd")
+				}
+			}
+			if id == "" {
+				id = stringFromMap(obj, "thread_id", "session_id", "id")
+			}
+			if id != "" {
+				break
+			}
+		}
+		if id == "" {
+			id = strings.TrimSuffix(filepath.Base(fp), ".jsonl")
+		}
+		uri := "lap://codex/" + id
+		if _, dup := seen[uri]; dup {
+			continue
+		}
+		seen[uri] = struct{}{}
+		capsJSON := "{}"
+		if b, err := json.Marshal(map[string]any{"rolloutPath": fp}); err == nil {
+			capsJSON = string(b)
+		}
+		out = append(out, store.Session{
+			SessionURI:       uri,
+			Driver:           "codex",
+			Ownership:        "observed",
+			Status:           "stopped",
+			Cwd:              cwd,
+			CapabilitiesJSON: capsJSON,
+			UpdatedAt:        fi.ModTime().UnixMilli(),
 		})
 	}
 	return out
