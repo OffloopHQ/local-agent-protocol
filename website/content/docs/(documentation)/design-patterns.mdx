@@ -5,7 +5,7 @@ description: Core engineering patterns behind LAP — token-efficient Markdown r
 
 Building reliable multi-agent workflows over MCP requires solving practical constraints that break naive integrations: context window bloat, stdio transport limits, MCP client timeouts, concurrent file edits, and mid-turn race conditions.
 
-This guide documents the seven core design patterns built into Local Agent Protocol so you can compose them cleanly in prompts, MCP chains, and automated scripts.
+This guide documents the eight core design patterns built into Local Agent Protocol so you can compose them cleanly in prompts, MCP chains, and automated scripts.
 
 ---
 
@@ -116,3 +116,25 @@ Summarizing only chat messages causes drift: agents frequently claim they edited
 3. Token-budgeted digest (`budget`, default `2500` in MCP / `4000` in CLI) of recent user prompts, assistant conclusions, and tool errors.
 
 This guarantees the receiving agent starts from the true state of the repository rather than stale conversation claims.
+
+---
+
+## 8. Proactive Closed-Loop Follow-Up SOP (Authorized Delegation & Patrol)
+
+Long-running delegated work across local agents fails silently when a coordinator sends a prompt and forgets to track blockers, stalls, or incomplete deliverables. Whenever the user authorizes cross-agent delegation or ongoing monitoring, LAP prescribes a 6-step closed-loop SOP:
+
+1. **Auto-subscribe immediately**: right after `agent_spawn` or `agent_send`, arm a durable patrol subscription via `agent_wait({ sessionUri, notifyOnComplete: true, continuous: true, includeProgress: true })` (default `progressIntervalMs: 60000`, `stallTimeoutMs: 180000`) without waiting to be reminded.
+2. **Distinguish Delivery vs. Wakeup vs. Read Ack**: inspect `deliveryActual` (`pushed_live`, `codex_queue_resume`, `codex_queued_only`, `queued_mailbox`), `wakeupTriggered`, and `recipientRead` via `session_read({ sessionUri, view: "inbox", messageId, includeAcked: true })`; never claim a queued mailbox message woke an idle peer.
+3. **Ack once & prevent notification loops**: acknowledge processed inbound messages (`agent_send({ sessionUri, mode: "ack", messageIds })`) and lifecycle events (`agent_wait({ action: "ack", subscriptionId, ackEventSeq })`); never re-execute `read_acked` messages and **never** auto-reply via `agent_send` to automated `[LAP Lifecycle]` `channel="watch"` notifications.
+4. **Handle progress, blockers, replies & stalls**: surface `session_blocked` immediately, read `peer_reply`, inspect `slice`/`files` on `stall_detected`, and summarize throttled `turn_progress` milestones.
+5. **Verify deliverables before closing (`session_quiescent` != task done)**: on `session_quiescent` / `turn_completed`, inspect actual output, touched files, and tests (`session_read(view="summary" | "files" | "slice")`). If incomplete or failing, send targeted repair instructions via `agent_send` while keeping the continuous subscription active until acceptance criteria pass.
+6. **Cancel cleanly on closure**: once the goal passes verification (or is aborted), cancel the watch subscription (`agent_wait({ action: "cancel", subscriptionId })`) and stop managed worktrees (`agent_stop`).
+
+### Host Observation & Wakeup Capability Boundaries
+
+| Host Surface | `observationMode` | `wakeupCapability` | `canWakeFromIdle` | Practical Behavior |
+| --- | --- | --- | --- | --- |
+| LAP-managed `PeerHost` (`.sock`) | `native_push` | `live_socket_push` | `true` | Real-time push & wakeup over `0600` Peer UDS. |
+| Codex CLI / Desktop (attached) | `polled_degraded` | `codex_queue_resume` | `true` (when resume succeeds) | Resumes via `codex queue --resume`; downgrades honestly to `codex_queued_only` (`wakeupTriggered: false`) if resume cannot wake. |
+| Claude Code (hook-attached) | `polled_degraded` | `claude_hook_next_turn` | `false` | Persists to SQLite mailbox; injects on next turn/tool boundary via `agents hook-check`. |
+| Antigravity App / IDE / Claude Cowork | `polled_degraded` | `none` | `false` | Cannot wake from idle externally; inspect via `session_read(view="inbox")` or `agent_wait(action="events")`. |

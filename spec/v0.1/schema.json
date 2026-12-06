@@ -296,17 +296,25 @@
       "type": "string",
       "enum": [
         "turn_started",
+        "turn_progress",
         "turn_completed",
         "turn_failed",
         "turn_interrupted",
         "turn_paused",
         "session_quiescent",
         "session_blocked",
+        "peer_reply",
+        "stall_detected",
         "session_stopped",
         "session_crashed",
         "status_changed"
       ],
       "description": "Canonical durable lifecycle event discriminator persisted in lifecycle_events."
+    },
+    "ObservationMode": {
+      "type": "string",
+      "enum": ["native_push", "polled_degraded"],
+      "description": "Observation transport mode backing a watch or patrol loop: 'native_push' (live PeerHost .sock/RPC stream) or 'polled_degraded' (periodic transcript/SQLite refresh)."
     },
     "WatchDeliveryState": {
       "type": "string",
@@ -729,6 +737,9 @@
           "type": "array",
           "items": { "type": "string" }
         },
+        "observationMode": { "$ref": "#/$defs/ObservationMode" },
+        "milestoneSummary": { "type": "string" },
+        "stalledForMs": { "type": "integer", "minimum": 0 },
         "tailSummary": { "type": "string" }
       }
     },
@@ -779,6 +790,9 @@
         "waitUntil": { "$ref": "#/$defs/WaitUntil" },
         "continuous": { "type": "boolean" },
         "once": { "type": "boolean" },
+        "includeProgress": { "type": "boolean" },
+        "progressIntervalMs": { "type": "integer", "minimum": 0 },
+        "stallTimeoutMs": { "type": "integer", "minimum": 0 },
         "lastDeliveredEventSeq": { "type": "integer", "minimum": 0 },
         "lastAckedEventSeq": { "type": "integer", "minimum": 0 },
         "wakeupCapability": { "$ref": "#/$defs/WakeupCapability" },
@@ -813,6 +827,9 @@
         "activeChildren": { "type": "integer", "minimum": 0 },
         "alreadyTerminal": { "type": "boolean" },
         "evidenceFreshness": { "$ref": "#/$defs/EvidenceFreshness" },
+        "observationMode": { "$ref": "#/$defs/ObservationMode" },
+        "milestoneSummary": { "type": "string" },
+        "stalledForMs": { "type": "integer", "minimum": 0 },
         "refreshError": { "type": "string" },
         "evidence": { "$ref": "#/$defs/ObservationEvidence" },
         "wakeupCapability": { "$ref": "#/$defs/WakeupCapability" },
@@ -917,6 +934,9 @@
         "subscriptionId": { "type": "string", "minLength": 1 },
         "continuous": { "type": "boolean", "default": false },
         "once": { "type": "boolean", "default": true },
+        "includeProgress": { "type": "boolean", "default": true },
+        "progressIntervalMs": { "type": "integer", "minimum": 0, "default": 60000 },
+        "stallTimeoutMs": { "type": "integer", "minimum": 0, "default": 180000 },
         "afterEventSeq": { "type": "integer", "minimum": 0, "default": 0 },
         "ackEventSeq": { "type": "integer", "minimum": 0 },
         "notifyOnComplete": { "type": "boolean", "default": false },

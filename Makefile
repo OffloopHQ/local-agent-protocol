@@ -60,6 +60,7 @@ install: build
 	@mkdir -p $(PREFIX)
 	install -m 0755 $(BINARY) $(PREFIX)/.agents.new
 	mv -f $(PREFIX)/.agents.new $(PREFIX)/agents
+	@$(PREFIX)/agents skill install --if-present
 	@echo "Installed agents to $(PREFIX)/agents"
 
 release-snapshot:

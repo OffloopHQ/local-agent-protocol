@@ -195,6 +195,7 @@ tar -xzf "${tmp_dir}/${archive}" -C "${tmp_dir}/extract"
 mkdir -p "$install_dir"
 install -m 0755 "${tmp_dir}/extract/agents" "${install_dir}/.agents.new"
 mv -f "${install_dir}/.agents.new" "${install_dir}/agents"
+"${install_dir}/agents" skill install --if-present || true
 step "Installed agents (${version}) to ${install_dir}/agents"
 
 case ":${PATH}:" in

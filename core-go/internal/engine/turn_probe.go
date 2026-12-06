@@ -21,44 +21,55 @@ import (
 
 // TurnRecord captures a single observed turn's lifecycle state and output.
 type TurnRecord struct {
-	TurnSeq     int64  `json:"turnSeq"`
-	TurnID      string `json:"turnId"`
-	Status      string `json:"status"` // running | completed | failed | interrupted | crashed | blocked
-	EndReason   string `json:"endReason,omitempty"`
-	Output      string `json:"output,omitempty"`
-	WorkPending bool   `json:"workPending,omitempty"`
-	StartedAt   int64  `json:"startedAt,omitempty"`
-	EndedAt     int64  `json:"endedAt,omitempty"`
+	TurnSeq          int64  `json:"turnSeq"`
+	TurnID           string `json:"turnId"`
+	Status           string `json:"status"` // running | completed | failed | interrupted | crashed | blocked
+	EndReason        string `json:"endReason,omitempty"`
+	Output           string `json:"output,omitempty"`
+	WorkPending      bool   `json:"workPending,omitempty"`
+	StepCount        int    `json:"stepCount,omitempty"`
+	MilestoneSummary string `json:"milestoneSummary,omitempty"`
+	MilestoneFP      string `json:"milestoneFp,omitempty"`
+	BlockerDetail    string `json:"blockerDetail,omitempty"`
+	StartedAt        int64  `json:"startedAt,omitempty"`
+	EndedAt          int64  `json:"endedAt,omitempty"`
 }
 
 // ObservationEvidence records the authoritative source and freshness of a turn probe.
 type ObservationEvidence struct {
-	Freshness      string   `json:"freshness"` // fresh | refresh_failed | source_missing | stale_cached
-	SourceKind     string   `json:"sourceKind,omitempty"`
-	SourcePath     string   `json:"sourcePath,omitempty"`
-	RawOffset      int64    `json:"rawOffset,omitempty"`
-	TurnID         string   `json:"turnId,omitempty"`
-	TurnSeq        int64    `json:"turnSeq,omitempty"`
-	EndReason      string   `json:"endReason,omitempty"`
-	WorkPending    bool     `json:"workPending,omitempty"`
-	ActiveChildren []string `json:"activeChildren,omitempty"`
-	ObservedAtMs   int64    `json:"observedAtMs"`
-	RefreshError   string   `json:"refreshError,omitempty"`
+	Freshness        string   `json:"freshness"` // fresh | refresh_failed | source_missing | stale_cached
+	ObservationMode  string   `json:"observationMode,omitempty"`
+	SourceKind       string   `json:"sourceKind,omitempty"`
+	SourcePath       string   `json:"sourcePath,omitempty"`
+	RawOffset        int64    `json:"rawOffset,omitempty"`
+	TurnID           string   `json:"turnId,omitempty"`
+	TurnSeq          int64    `json:"turnSeq,omitempty"`
+	EndReason        string   `json:"endReason,omitempty"`
+	WorkPending      bool     `json:"workPending,omitempty"`
+	StepCount        int      `json:"stepCount,omitempty"`
+	MilestoneSummary string   `json:"milestoneSummary,omitempty"`
+	ActiveChildren   []string `json:"activeChildren,omitempty"`
+	ObservedAtMs     int64    `json:"observedAtMs"`
+	RefreshError     string   `json:"refreshError,omitempty"`
 }
 
 // TurnProbeSnapshot is the authoritative, freshness-verified snapshot of a session's turn state.
 type TurnProbeSnapshot struct {
-	Session             *store.Session      `json:"session"`
-	Freshness           string              `json:"freshness"`
-	RefreshError        string              `json:"refreshError,omitempty"`
-	TurnState           string              `json:"turnState"`
-	ActiveTurnID        string              `json:"activeTurnId,omitempty"`
-	LastCompletedTurnID string              `json:"lastCompletedTurnId,omitempty"`
-	LastTurnStatus      string              `json:"lastTurnStatus,omitempty"`
-	EndReason           string              `json:"endReason,omitempty"`
-	WorkPending         bool                `json:"workPending,omitempty"`
-	ActiveChildren      []string            `json:"activeChildren,omitempty"`
-	TurnSeq             int64               `json:"turnSeq,omitempty"`
+	Session                     *store.Session      `json:"session"`
+	Freshness                   string              `json:"freshness"`
+	ObservationMode             string              `json:"observationMode,omitempty"`
+	RefreshError                string              `json:"refreshError,omitempty"`
+	TurnState                   string              `json:"turnState"`
+	ActiveTurnID                string              `json:"activeTurnId,omitempty"`
+	LastCompletedTurnID         string              `json:"lastCompletedTurnId,omitempty"`
+	LastTurnStatus              string              `json:"lastTurnStatus,omitempty"`
+	EndReason                   string              `json:"endReason,omitempty"`
+	WorkPending                 bool                `json:"workPending,omitempty"`
+	MilestoneSummary            string              `json:"milestoneSummary,omitempty"`
+	MilestoneFP                 string              `json:"milestoneFp,omitempty"`
+	BlockerDetail               string              `json:"blockerDetail,omitempty"`
+	ActiveChildren              []string            `json:"activeChildren,omitempty"`
+	TurnSeq                     int64               `json:"turnSeq,omitempty"`
 	Turns                       []TurnRecord        `json:"turns,omitempty"`
 	LastTurnOutput              string              `json:"lastTurnOutput,omitempty"`
 	Evidence                    ObservationEvidence `json:"evidence"`
@@ -120,10 +131,28 @@ func ProbeSessionTurnState(ctx context.Context, st *store.Store, mgr *runtime.Ma
 
 	// Synchronize ObservationEvidence with snapshot fields.
 	snap.Evidence.Freshness = snap.Freshness
+	snap.Evidence.ObservationMode = snap.ObservationMode
 	snap.Evidence.RefreshError = snap.RefreshError
 	snap.Evidence.TurnSeq = snap.TurnSeq
 	snap.Evidence.EndReason = snap.EndReason
 	snap.Evidence.WorkPending = snap.WorkPending
+	snap.Evidence.MilestoneSummary = snap.MilestoneSummary
+	if len(snap.Turns) > 0 {
+		last := snap.Turns[len(snap.Turns)-1]
+		if snap.Evidence.StepCount == 0 {
+			snap.Evidence.StepCount = last.StepCount
+		}
+		if snap.MilestoneSummary == "" && last.MilestoneSummary != "" {
+			snap.MilestoneSummary = last.MilestoneSummary
+			snap.Evidence.MilestoneSummary = last.MilestoneSummary
+		}
+		if snap.MilestoneFP == "" && last.MilestoneFP != "" {
+			snap.MilestoneFP = last.MilestoneFP
+		}
+		if snap.BlockerDetail == "" && last.BlockerDetail != "" {
+			snap.BlockerDetail = last.BlockerDetail
+		}
+	}
 	snap.Evidence.ActiveChildren = snap.ActiveChildren
 	snap.Evidence.ObservedAtMs = now
 	if snap.ActiveTurnID != "" {
@@ -150,6 +179,7 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 			var info runtime.PeerStatusInfo
 			if jErr := json.Unmarshal(raw, &info); jErr == nil {
 				snap.Freshness = "fresh"
+				snap.ObservationMode = "native_push"
 				snap.Evidence.SourceKind = "peer_uds"
 				snap.Evidence.SourcePath = sock
 				snap.WorkPending = info.QueuedTurnCount > 0
@@ -222,6 +252,7 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 		}
 		if sess.Status == "stopped" {
 			snap.Freshness = "fresh"
+			snap.ObservationMode = "polled_degraded"
 			snap.Evidence.SourceKind = "store_managed"
 			snap.Evidence.SourcePath = sock
 			snap.TurnState = "stopped"
@@ -235,6 +266,7 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 			_ = st.UpsertSession(ctx, sess)
 			snap.Session = sess
 			snap.Freshness = "fresh"
+			snap.ObservationMode = "polled_degraded"
 			snap.Evidence.SourceKind = "peer_uds"
 			snap.Evidence.SourcePath = sock
 			snap.TurnState = "crashed"
@@ -253,6 +285,7 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 
 		// Temporary UDS error while PID is alive: NEVER declare completion!
 		snap.Freshness = "refresh_failed"
+		snap.ObservationMode = "polled_degraded"
 		snap.RefreshError = uErr.Error()
 		snap.Evidence.SourceKind = "peer_uds"
 		snap.Evidence.SourcePath = sock
@@ -261,6 +294,7 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 	}
 
 	// Managed session without a socket path (e.g. stopped or seeded in unit tests).
+	snap.ObservationMode = "polled_degraded"
 	if freshSess, gErr := st.GetSession(ctx, sess.SessionURI); gErr == nil && freshSess != nil {
 		sess = freshSess
 		snap.Session = sess
@@ -397,6 +431,7 @@ func applyStatusToManagedSnap(sess *store.Session, snap *TurnProbeSnapshot) {
 }
 
 func probeExternalSession(ctx context.Context, st *store.Store, sess *store.Session, snap *TurnProbeSnapshot, now int64) {
+	snap.ObservationMode = "polled_degraded"
 	// Keep state.db fresh via indexer.
 	if refreshed, rErr := indexer.RefreshSession(ctx, st, sess.SessionURI); rErr == nil && refreshed != nil {
 		sess = refreshed
@@ -536,6 +571,11 @@ func applyParsedTurnsToSnapshot(sess *store.Session, snap *TurnProbeSnapshot, _ 
 	snap.TurnSeq = last.TurnSeq
 	snap.WorkPending = last.WorkPending
 	snap.EndReason = last.EndReason
+	snap.MilestoneSummary = last.MilestoneSummary
+	snap.MilestoneFP = last.MilestoneFP
+	snap.BlockerDetail = last.BlockerDetail
+	snap.Evidence.StepCount = last.StepCount
+	snap.Evidence.MilestoneSummary = last.MilestoneSummary
 
 	for i := len(snap.Turns) - 1; i >= 0; i-- {
 		if snap.Turns[i].Status != "running" {
@@ -698,6 +738,9 @@ func parseCodexRollout(r io.Reader) ([]TurnRecord, int64, error) {
 				LastAgentMessage string `json:"last_agent_message"`
 				Message          string `json:"message"`
 				Text             string `json:"text"`
+				Name             string `json:"name"`
+				ToolName         string `json:"tool_name"`
+				ItemType         string `json:"item_type"`
 			}
 			if json.Unmarshal(env.Payload, &p) != nil {
 				return
@@ -714,11 +757,26 @@ func parseCodexRollout(r io.Reader) ([]TurnRecord, int64, error) {
 					tid = fmt.Sprintf("turn-%d", seq)
 				}
 				turns = append(turns, TurnRecord{
-					TurnSeq:   seq,
-					TurnID:    tid,
-					Status:    "running",
-					StartedAt: ts,
+					TurnSeq:          seq,
+					TurnID:           tid,
+					Status:           "running",
+					MilestoneSummary: "task started",
+					MilestoneFP:      fmt.Sprintf("t%d-started", seq),
+					StartedAt:        ts,
 				})
+			case "item_completed", "tool_call", "exec_command_begin", "exec_command_end":
+				toolLabel := strings.TrimSpace(p.Name)
+				if toolLabel == "" {
+					toolLabel = strings.TrimSpace(p.ToolName)
+				}
+				if toolLabel == "" {
+					toolLabel = strings.TrimSpace(p.ItemType)
+				}
+				if toolLabel == "" {
+					toolLabel = p.Type
+				}
+				recordCodexStepMilestone(turns, toolLabel)
+				recordCodexStepMilestone(fallbackTurns, toolLabel)
 			case "task_complete":
 				sawExplicitTaskEvents = true
 				idx := findTurnIndex(turns, tid)
@@ -802,9 +860,20 @@ func parseCodexRollout(r io.Reader) ([]TurnRecord, int64, error) {
 			var p struct {
 				Type    string          `json:"type"`
 				Role    string          `json:"role"`
+				Name    string          `json:"name"`
 				Content json.RawMessage `json:"content"`
 			}
 			if json.Unmarshal(env.Payload, &p) != nil {
+				return
+			}
+			itemType := strings.ToLower(strings.TrimSpace(p.Type))
+			if itemType == "function_call" || itemType == "custom_tool_call" {
+				toolLabel := strings.TrimSpace(p.Name)
+				if toolLabel == "" {
+					toolLabel = itemType
+				}
+				recordCodexStepMilestone(turns, toolLabel)
+				recordCodexStepMilestone(fallbackTurns, toolLabel)
 				return
 			}
 			role := strings.ToLower(strings.TrimSpace(p.Role))
@@ -914,6 +983,35 @@ func parseClaudeJSONL(r io.Reader) ([]TurnRecord, int64, error) {
 			stopReason := strings.TrimSpace(row.Message.StopReason)
 			if stopReason == "" {
 				stopReason = strings.TrimSpace(row.StopReason)
+			}
+			toolUses := extractClaudeToolUseNames(rawContent)
+			if len(toolUses) > 0 || stopReason == "tool_use" {
+				last.StepCount++
+				isBlockedQuestion := false
+				for _, tn := range toolUses {
+					lower := strings.ToLower(tn)
+					if lower == "ask_question" || lower == "askuserquestion" {
+						isBlockedQuestion = true
+						last.Status = "blocked"
+						last.EndReason = "question"
+						last.WorkPending = false
+						last.BlockerDetail = extractClaudeToolUseInputPreview(rawContent, tn)
+						break
+					}
+				}
+				if isBlockedQuestion {
+					return
+				}
+				if last.StepCount > 0 && (last.StepCount == 1 || last.StepCount%5 == 0) {
+					firstTool := "tool_use"
+					summaryNames := "tool_use"
+					if len(toolUses) > 0 {
+						firstTool = toolUses[0]
+						summaryNames = strings.Join(toolUses, ",")
+					}
+					last.MilestoneSummary = fmt.Sprintf("step %d: %s", last.StepCount, summaryNames)
+					last.MilestoneFP = fmt.Sprintf("s%d-%s", last.StepCount/5, firstTool)
+				}
 			}
 			switch stopReason {
 			case "end_turn", "stop_sequence", "max_tokens", "refusal":
@@ -1031,16 +1129,39 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 			}
 
 			if len(row.ToolCalls) > 0 {
+				last.StepCount++
 				toolNames := extractToolCallNames(row.ToolCalls)
 				hasPlanHandoff := false
 				hasSubagent := false
+				hasAskQuestion := false
+				milestoneTool := ""
 				for _, name := range toolNames {
 					switch strings.ToLower(name) {
+					case "ask_question":
+						hasAskQuestion = true
+					case "update_focus", "update_steps":
+						milestoneTool = strings.ToLower(name)
 					case "exit_plan_mode", "enter_plan_mode":
 						hasPlanHandoff = true
 					case "invoke_subagent":
 						hasSubagent = true
 					}
+				}
+				if hasAskQuestion {
+					last.Status = "blocked"
+					last.EndReason = "question"
+					last.WorkPending = false
+					last.BlockerDetail = extractToolArgPreview(row.ToolCalls, "ask_question")
+					return
+				}
+				if milestoneTool != "" {
+					if summary := extractToolArgPreview(row.ToolCalls, milestoneTool); summary != "" {
+						last.MilestoneSummary = summary
+						last.MilestoneFP = milestoneHash(summary)
+					}
+				} else if last.StepCount > 0 && (last.StepCount == 1 || last.StepCount%5 == 0) && len(toolNames) > 0 {
+					last.MilestoneSummary = fmt.Sprintf("step %d: %s", last.StepCount, strings.Join(toolNames, ","))
+					last.MilestoneFP = fmt.Sprintf("s%d-%s", last.StepCount/5, toolNames[0])
 				}
 				if hasPlanHandoff {
 					last.Status = "running"
@@ -1251,6 +1372,173 @@ func extractToolCallNames(calls []json.RawMessage) []string {
 		}
 	}
 	return names
+}
+
+func milestoneHash(summary string) string {
+	sum := sha1.Sum([]byte(strings.TrimSpace(summary)))
+	return fmt.Sprintf("m-%x", sum[:6])
+}
+
+func recordCodexStepMilestone(turns []TurnRecord, toolLabel string) {
+	if len(turns) == 0 {
+		return
+	}
+	last := &turns[len(turns)-1]
+	if last.Status != "running" {
+		return
+	}
+	last.StepCount++
+	if last.StepCount == 1 || last.StepCount%5 == 0 {
+		if toolLabel == "" {
+			toolLabel = "tool"
+		}
+		last.MilestoneSummary = fmt.Sprintf("step %d: %s", last.StepCount, toolLabel)
+		last.MilestoneFP = fmt.Sprintf("s%d-%s", last.StepCount/5, toolLabel)
+	}
+}
+
+func extractToolArgPreview(calls []json.RawMessage, targetTool string) string {
+	targetLower := strings.ToLower(strings.TrimSpace(targetTool))
+	for _, raw := range calls {
+		var obj struct {
+			Name      string          `json:"name"`
+			ToolName  string          `json:"tool_name"`
+			Args      json.RawMessage `json:"args"`
+			Arguments json.RawMessage `json:"arguments"`
+			Input     json.RawMessage `json:"input"`
+			Function  struct {
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
+			} `json:"function"`
+		}
+		if json.Unmarshal(raw, &obj) != nil {
+			continue
+		}
+		name := obj.Name
+		if name == "" {
+			name = obj.ToolName
+		}
+		if name == "" {
+			name = obj.Function.Name
+		}
+		if strings.ToLower(strings.TrimSpace(name)) != targetLower {
+			continue
+		}
+		rawArgs := obj.Args
+		if len(rawArgs) == 0 {
+			rawArgs = obj.Arguments
+		}
+		if len(rawArgs) == 0 {
+			rawArgs = obj.Input
+		}
+		if len(rawArgs) == 0 {
+			rawArgs = obj.Function.Arguments
+		}
+		return summarizeToolArgs(targetLower, rawArgs)
+	}
+	return ""
+}
+
+func summarizeToolArgs(toolLower string, rawArgs json.RawMessage) string {
+	if len(rawArgs) == 0 {
+		return ""
+	}
+	// Handle JSON-encoded string arguments (e.g. OpenAI/function-call style).
+	var asStr string
+	if json.Unmarshal(rawArgs, &asStr) == nil {
+		trimmed := strings.TrimSpace(asStr)
+		if strings.HasPrefix(trimmed, "{") {
+			rawArgs = json.RawMessage(trimmed)
+		} else {
+			return truncateOutput(trimmed, 200)
+		}
+	}
+	var m map[string]any
+	if json.Unmarshal(rawArgs, &m) == nil && m != nil {
+		switch toolLower {
+		case "update_focus":
+			if f, ok := m["focus"].(string); ok && strings.TrimSpace(f) != "" {
+				return truncateOutput(f, 200)
+			}
+		case "update_steps":
+			if steps, ok := m["steps"].([]any); ok && len(steps) > 0 {
+				var inProg string
+				doneCount := 0
+				for _, item := range steps {
+					if sm, ok := item.(map[string]any); ok {
+						st, _ := sm["status"].(string)
+						title, _ := sm["title"].(string)
+						if st == "done" {
+							doneCount++
+						}
+						if st == "in_progress" && inProg == "" && strings.TrimSpace(title) != "" {
+							inProg = strings.TrimSpace(title)
+						}
+					}
+				}
+				if inProg != "" {
+					return truncateOutput(fmt.Sprintf("%s (%d/%d done)", inProg, doneCount, len(steps)), 200)
+				}
+				return fmt.Sprintf("steps updated (%d/%d done)", doneCount, len(steps))
+			}
+		case "ask_question", "askuserquestion":
+			if q, ok := m["question"].(string); ok && strings.TrimSpace(q) != "" {
+				return truncateOutput(q, 200)
+			}
+			if qs, ok := m["questions"].([]any); ok && len(qs) > 0 {
+				if qm, ok := qs[0].(map[string]any); ok {
+					if q, ok := qm["question"].(string); ok && strings.TrimSpace(q) != "" {
+						return truncateOutput(q, 200)
+					}
+				}
+			}
+			if p, ok := m["prompt"].(string); ok && strings.TrimSpace(p) != "" {
+				return truncateOutput(p, 200)
+			}
+		}
+	}
+	return truncateOutput(string(rawArgs), 200)
+}
+
+func extractClaudeToolUseNames(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return nil
+	}
+	var names []string
+	for _, b := range blocks {
+		if b.Type == "tool_use" && strings.TrimSpace(b.Name) != "" {
+			names = append(names, strings.TrimSpace(b.Name))
+		}
+	}
+	return names
+}
+
+func extractClaudeToolUseInputPreview(raw json.RawMessage, targetTool string) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	targetLower := strings.ToLower(strings.TrimSpace(targetTool))
+	var blocks []struct {
+		Type  string          `json:"type"`
+		Name  string          `json:"name"`
+		Input json.RawMessage `json:"input"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return ""
+	}
+	for _, b := range blocks {
+		if b.Type == "tool_use" && strings.ToLower(strings.TrimSpace(b.Name)) == targetLower {
+			return summarizeToolArgs(targetLower, b.Input)
+		}
+	}
+	return ""
 }
 
 func isPureToolResultContent(raw json.RawMessage) bool {

@@ -2,25 +2,39 @@ package skill
 
 import "fmt"
 
-// StubMarkdown returns the minimal Version-Synced Skill Stub installed at
+// StubMarkdown returns the canonical Version-Synced Skill Stub installed at
 // ~/.agents/skills/agents/SKILL.md (and optionally ~/.claude/skills/agents/SKILL.md).
+// skills/agents/SKILL.md in the repository MUST remain byte-for-byte identical to this output.
 func StubMarkdown() string {
 	return `---
 name: agents
 description: Coordinate local coding agents across Claude Code, Codex (CLI & Desktop), Claude Desktop/Cowork, OpenCode, Google Antigravity (` + "`agy`" + `), and Gemini/ACP via the Local Agent Protocol (LAP) MCP server (` + "`lap`" + `) and CLI (` + "`agents`" + `). Use to discover and search all local sessions, progressively inspect transcripts and screenshots/artifacts, hand off context across harnesses, spawn worktree-isolated subagents, steer running turns over .sock UDS, or manage the shared task board. ALWAYS load this skill before coordinating local sessions.
 metadata:
-  lap-stub: "3"
+  lap-stub: "4"
 ---
 <!-- Installed by "agents skill install" / "agents setup". Remove with "agents skill remove". -->
 
-## Prefer ` + "`lap`" + ` MCP Tools First (CLI Fallback)
+## Prefer ` + "`lap`" + ` MCP Tools First (7 Core Tools)
 
-When the ` + "`lap`" + ` MCP server is connected, **call its MCP tools directly** instead of shelling out to ` + "`agents`" + `:
+When the ` + "`lap`" + ` MCP server is connected, **call its 7 core MCP tools directly** instead of shelling out to ` + "`agents`" + `:
 
-- **Discover sessions**: ` + "`agents_list({includeArchived: true, since: \"7d\", limit: 30})`" + ` (compact Markdown by default; pass ` + "`noSync: true`" + ` on follow-up calls)
+- **Discover sessions**: ` + "`agents_list({includeArchived: true, since: \"7d\", limit: 25})`" + ` (compact Markdown by default; pass ` + "`noSync: true`" + ` on rapid follow-up calls)
 - **Full-text search**: ` + "`sessions_search({query: \"...\", driver, cwd, since, limit: 15})`" + `
 - **Progressive read, handoff, inbox & media**: ` + "`session_read({sessionUri, view: \"summary\" | \"outline\" | \"slice\" | \"files\" | \"media\" | \"handoff\" | \"inbox\", includeImages: true})`" + `
-- **Subagent orchestration & steering**: ` + "`agent_spawn({driver, worktree: true, prompt, gateCommand})`" + `, ` + "`agent_send({sessionUri, mode: \"message\" | \"turn\" | \"steer\" | \"ack\", body})`" + `, ` + "`agent_wait({sessionUri, timeoutSec})`" + `, ` + "`agent_stop({sessionUri})`" + `
+- **Subagent spawn & stop**: ` + "`agent_spawn({driver, worktree: true, prompt, gateCommand})`" + `, ` + "`agent_stop({sessionUri, cleanupWorktree: \"auto\"})`" + `
+- **Send, turn, steer & ack**: ` + "`agent_send({sessionUri, mode: \"message\" | \"turn\" | \"steer\" | \"ack\", message, expectedTurnId, messageIds})`" + `
+- **Wait, patrol & durable watch subscriptions**: ` + "`agent_wait({sessionUri, timeoutMs, notifyOnComplete: true, continuous: true, includeProgress: true, progressIntervalMs, stallTimeoutMs, action: \"wait\" | \"status\" | \"list\" | \"events\" | \"ack\" | \"cancel\", subscriptionId, ackEventSeq})`" + `
+
+## Proactive Closed-Loop Follow-Up SOP (Authorized Delegation & Monitoring)
+
+Whenever the user authorizes cross-agent delegation or ongoing monitoring, follow all 6 steps automatically:
+
+1. **Auto-subscribe immediately**: right after delegating (` + "`agent_spawn`" + ` / ` + "`agent_send`" + `) or being asked to track a session, arm a durable patrol subscription via ` + "`agent_wait({sessionUri, notifyOnComplete: true, continuous: true, includeProgress: true})`" + ` (or CLI ` + "`agents wait <uri> --bg --notify <my-uri>`" + `) without waiting to be reminded.
+2. **Distinguish Delivery vs Wakeup vs Read Ack**: inspect ` + "`deliveryActual`" + ` (` + "`pushed_live`" + ` | ` + "`codex_queue_resume`" + ` | ` + "`codex_queued_only`" + ` | ` + "`queued_mailbox`" + `), ` + "`wakeupTriggered`" + `, and ` + "`recipientRead`" + ` via ` + "`session_read({sessionUri, view: \"inbox\", messageId, includeAcked: true})`" + `; never claim a queued message was received or woke an idle peer.
+3. **Ack once & prevent notification loops**: acknowledge processed inbound messages (` + "`agent_send({sessionUri: <my-uri>, mode: \"ack\", messageIds: [...]})`" + `) and lifecycle events (` + "`agent_wait({action: \"ack\", subscriptionId, ackEventSeq})`" + `); never re-execute ` + "`read_acked`" + ` messages; **never** auto-reply via ` + "`agent_send`" + ` to automated ` + "`[LAP Lifecycle]`" + ` ` + "`channel=\"watch\"`" + ` notifications.
+4. **Handle progress, blockers, replies & stalls**: surface ` + "`session_blocked`" + ` immediately, read ` + "`peer_reply`" + `, inspect ` + "`slice`" + `/` + "`files`" + ` on ` + "`stall_detected`" + `, and summarize throttled ` + "`turn_progress`" + ` milestones.
+5. **Verify deliverables before closing (` + "`turn_quiescent`" + ` != task done)**: on ` + "`turn_quiescent`" + ` / ` + "`session_quiescent`" + `, inspect actual output, files, and tests (` + "`session_read({sessionUri, view: \"summary\" | \"files\" | \"slice\"})`" + `); if incomplete or failing, send targeted repair instructions via ` + "`agent_send`" + ` while keeping the subscription active until the user's goal passes acceptance.
+6. **Cancel cleanly on closure**: once the goal is verified closed (or aborted), cancel the watch subscription (` + "`agent_wait({action: \"cancel\", subscriptionId})`" + `) and stop managed worktrees (` + "`agent_stop`" + `).
 
 ## CLI Fallback & Full Version-Synced Guide
 
@@ -37,6 +51,7 @@ agents search "query" --json
 agents inspect <uri> --view summary --json
 agents handoff <uri> --to codex --json
 agents spawn --driver codex --worktree --prompt "..." --json
+agents wait <uri> --bg --notify <my-uri> --json
 ` + "```" + `
 `
 }
@@ -55,9 +70,9 @@ LAP coordinates local coding agents across **Codex (CLI + Desktop)**, **Claude C
    Fast, token-budgeted Markdown responses by default (`+"`format: \"markdown\"`"+`, or `+"`format: \"json\"`"+` for flattened JSON), built-in 15s sync TTL, MCP progress notifications, and native multimodal `+"`ImageContent`"+` + `+"`ResourceLink`"+` support for session screenshots and artifacts:
    - `+"`agents_list`"+` (`+"`includeArchived`"+`, `+"`since`"+`, `+"`driver`"+`, `+"`cwd`"+`, `+"`limit`"+`, `+"`cursor`"+`, `+"`noSync`"+`)
    - `+"`sessions_search`"+` (`+"`query`"+`, `+"`driver`"+`, `+"`cwd`"+`, `+"`since`"+`, `+"`limit`"+`)
-   - `+"`session_read`"+` (`+"`sessionUri`"+`, `+"`view: \"summary\"|\"outline\"|\"slice\"|\"files\"|\"media\"|\"handoff\"|\"inbox\"`"+`, `+"`turnStart`"+`, `+"`turnEnd`"+`, `+"`maxChars`"+`, `+"`includeImages`"+`)
-   - `+"`agent_wait`"+` (`+"`sessionUri`"+`, `+"`timeoutSec`"+`, `+"`notifySessionUri`"+`)
-   - `+"`agent_spawn`"+`, `+"`agent_send`"+` (`+"`mode: \"message\"|\"turn\"|\"steer\"|\"ack\"`"+`), `+"`agent_stop`"+`
+   - `+"`session_read`"+` (`+"`sessionUri`"+`, `+"`view: \"summary\"|\"outline\"|\"slice\"|\"files\"|\"media\"|\"handoff\"|\"inbox\"`"+`, `+"`turnStart`"+`, `+"`turnEnd`"+`, `+"`maxChars`"+`, `+"`includeImages`"+`, `+"`messageId`"+`, `+"`includeAcked`"+`)
+   - `+"`agent_wait`"+` (`+"`sessionUri`"+`, `+"`timeoutMs`"+`, `+"`notifyOnComplete`"+`, `+"`notifySessionUri`"+`, `+"`continuous`"+`, `+"`includeProgress`"+`, `+"`progressIntervalMs`"+`, `+"`stallTimeoutMs`"+`, `+"`action: \"wait\"|\"status\"|\"list\"|\"events\"|\"ack\"|\"cancel\"`"+`, `+"`subscriptionId`"+`, `+"`ackEventSeq`"+`)
+   - `+"`agent_spawn`"+`, `+"`agent_send`"+` (`+"`mode: \"message\"|\"turn\"|\"steer\"|\"ack\"`"+`, `+"`message`"+`, `+"`expectedTurnId`"+`, `+"`messageIds`"+`), `+"`agent_stop`"+`
    - Need legacy CLI-overlap MCP aliases? Start the server with `+"`agents mcp --all-tools`"+` (or `+"`LAP_MCP_ALL_TOOLS=1`"+`).
    - MCP Resources & Templates: `+"`lap://inbox/unread`"+`, `+"`lap://{driver}/{id}`"+`, `+"`lap://{driver}/{id}/files`"+`, `+"`lap://{driver}/{id}/media/{name}`"+`
    - MCP Prompts: `+"`weekly_recap`"+`, `+"`cross_agent_handoff`"+`, `+"`parallel_worktree_fix`"+`
@@ -69,7 +84,27 @@ LAP coordinates local coding agents across **Codex (CLI + Desktop)**, **Claude C
    agents workflow fanout --input items.csv --driver codex --concurrency 4 --prompt "Audit {{row.file}}" --json
    ` + "```" + `
 
-## 2. CLI Fallback Reference: Discovery, Search & Progressive Inspection
+## 2. Proactive Closed-Loop Follow-Up Playbook (Authorized Delegation & Monitoring)
+
+Whenever the user authorizes cross-agent delegation or ongoing follow-up, execute the full 6-step closed loop without waiting to be reminded:
+
+1. **Auto-subscribe immediately**: right after `+"`agent_spawn`"+` or `+"`agent_send`"+`, subscribe via `+"`agent_wait({sessionUri, notifyOnComplete: true, continuous: true, includeProgress: true})`"+` (default `+"`progressIntervalMs: 60000`"+`, `+"`stallTimeoutMs: 180000`"+`).
+2. **Distinguish Delivery vs Wakeup vs Read Ack**: check `+"`deliveryActual`"+` (`+"`pushed_live`"+` | `+"`codex_queue_resume`"+` | `+"`codex_queued_only`"+` | `+"`queued_mailbox`"+`), `+"`wakeupTriggered`"+`, and `+"`recipientRead`"+` via `+"`session_read({sessionUri, view: \"inbox\", messageId, includeAcked: true})`"+`. Never claim a queued message woke an idle recipient.
+3. **Ack once & prevent notification loops**: acknowledge processed inbound mail (`+"`agent_send({sessionUri: <my-uri>, mode: \"ack\", messageIds: [...]})`"+`) and lifecycle events (`+"`agent_wait({action: \"ack\", subscriptionId, ackEventSeq})`"+`). Never re-execute `+"`read_acked`"+` messages and **never** auto-reply via `+"`agent_send`"+` to automated `+"`[LAP Lifecycle]`"+` `+"`channel=\"watch\"`"+` notifications.
+4. **Handle progress, blockers, replies & stalls**: surface `+"`session_blocked`"+` immediately, read `+"`peer_reply`"+`, inspect `+"`slice`"+`/`+"`files`"+` on `+"`stall_detected`"+`, and summarize throttled `+"`turn_progress`"+` milestones.
+5. **Verify deliverables before closing (`+"`turn_quiescent`"+` != task done)**: on `+"`turn_quiescent`"+` / `+"`session_quiescent`"+`, inspect actual output, touched files, and tests (`+"`session_read(view=\"summary\"|\"files\"|\"slice\")`"+`). If incomplete or failing, send targeted repair instructions via `+"`agent_send`"+` while keeping the subscription active until the user's goal passes acceptance.
+6. **Cancel cleanly on closure**: once the goal passes acceptance (or is aborted), cancel the subscription (`+"`agent_wait({action: \"cancel\", subscriptionId})`"+`) and stop managed worktrees (`+"`agent_stop`"+`).
+
+### Honest Host Wakeup & Observation Capability Matrix
+
+| Target / Subscriber Host | `+"`observationMode`"+` | `+"`wakeupCapability`"+` | `+"`canWakeFromIdle`"+` | Practical Follow-Up Behavior |
+| --- | --- | --- | --- | --- |
+| LAP-managed `+"`PeerHost`"+` (`+"`.sock`"+`) | `+"`native_push`"+` | `+"`live_socket_push`"+` | `+"`true`"+` | Instant live push & wakeup over `+"`0600`"+` Peer UDS. |
+| Codex CLI / Desktop (attached) | `+"`polled_degraded`"+` | `+"`codex_queue_resume`"+` | `+"`true`"+` (when resume succeeds) | Wakes via `+"`codex queue --resume`"+`; honestly downgrades to `+"`codex_queued_only`"+` (`+"`wakeupTriggered=false`"+`) if resume cannot wake. |
+| Claude Code (hook-attached) | `+"`polled_degraded`"+` | `+"`claude_hook_next_turn`"+` | `+"`false`"+` | Persists to mailbox; injects automatically on the next turn/tool boundary via `+"`agents hook-check`"+`. |
+| Antigravity App / IDE / Claude Cowork | `+"`polled_degraded`"+` | `+"`none`"+` | `+"`false`"+` | Cannot wake from idle externally; inspect mailbox via `+"`session_read(view=\"inbox\")`"+` or replay `+"`agent_wait(action=\"events\")`"+`. |
+
+## 3. CLI Fallback Reference: Discovery, Search & Progressive Inspection
 
 ` + "```bash" + `
 # Refresh local host index (watermarked incremental sync)
@@ -97,7 +132,7 @@ agents inspect <session-uri> --view media --json
 agents handoff <session-uri> --to codex --budget 2500 --json
 ` + "```" + `
 
-## 3. Spawning, Worktree Isolation & Optimistic Steering
+## 4. Spawning, Worktree Isolation, Patrol Subscriptions & Optimistic Steering
 
 ` + "```bash" + `
 # Isolated parallel write subagent in its own Git worktree (branch prefix lap/)
@@ -107,9 +142,15 @@ agents stop <session-uri> --cleanup auto --json   # Prunes clean worktree; prese
 # Detached background peer hosted on its own 0600 .sock UDS
 agents spawn --driver claude-code --bg --prompt "Refactor auth module" --json
 # Mid-turn steering REQUIRES expectedTurnId (--turn) for optimistic concurrency:
-agents steer <session-uri> "Keep backward-compatible API" --turn <turnId> --strategy inject --json
+agents steer <session-uri> "Keep backward-compatible API" --turn <turnId> --json
 agents interrupt <session-uri> --json
 agents stop <session-uri> --json
+
+# Durable background patrol & lifecycle event management
+agents wait <target-uri> --bg --notify <my-uri> --progress-interval 60s --stall-timeout 180s --json
+agents wait <target-uri> --events --json
+agents wait --ack-seq <seq> --subscription <sub-id> --json
+agents wait --cancel --subscription <sub-id> --json
 
 # Asynchronous peer mailbox & task board
 agents send <target-uri> "Schema updated in PR #42" --from lap://codex/main --json
@@ -119,16 +160,17 @@ agents inbox <my-uri> --ack --json
 agents adopt <session-uri> --on-conflict queue --prompt "Continue with tests" --json
 ` + "```" + `
 
-## 4. Setup, Diagnostics & Self-Describing RPC Schema
+## 5. Setup, Diagnostics & Self-Describing RPC Schema
 
 ` + "```bash" + `
 agents doctor --json                     # Detect installed harnesses, terminal substrates & DB health
 agents setup --all --json                # Wire Skill + Claude/Codex/Antigravity MCP + Hooks
+agents skill install --if-present        # Refresh existing installed Skill stubs in place (no-op if absent)
 agents api list --json                   # List all LAP v0.1 JSON-RPC methods
 agents api describe turn.steer           # Inspect exact schema & error codes
 ` + "```" + `
 
-## 5. Critical Rules & Pitfalls to Avoid
+## 6. Critical Rules & Pitfalls to Avoid
 
 - **Never read vendor internals directly**: Do NOT write to `+"`~/.codex/state_*.sqlite`"+` or `+"`~/.gemini/antigravity/conversation_summaries.db`"+`, and never read `+"`~/.claude/**/*.key`"+` or `+"`~/.gemini/**/oauth_creds.json`"+`. Let LAP MCP tools or `+"`agents sync`"+` / `+"`agents inspect`"+` handle read-only access safely.
 - **Always pass `+"`expectedTurnId`"+` / `+"`--turn <turnId>`"+` on steer**: If the turn already finished, LAP returns `+"`rejected_turn_ended`"+` rather than silently corrupting the next turn.

@@ -161,6 +161,30 @@ def check_mcp_docs_and_skill(repo_root: Path, live_surface: dict[str, Any], erro
                         f"outside an explicit --all-tools note"
                     )
 
+    # 3. Check skills/agents/SKILL.md
+    repo_skill_md = repo_root / "skills/agents/SKILL.md"
+    if not repo_skill_md.exists():
+        errors.append(f"Missing {repo_skill_md}")
+    else:
+        repo_skill_text = repo_skill_md.read_text(encoding="utf-8")
+        if 'lap-stub: "4"' not in repo_skill_text:
+            errors.append('skills/agents/SKILL.md missing metadata `lap-stub: "4"`')
+        for tool in sorted(live_tools):
+            if tool not in repo_skill_text:
+                errors.append(f"skills/agents/SKILL.md does not document live core tool `{tool}`")
+        for req_tok in ("notifyOnComplete", "continuous", "ack", "cancel"):
+            if req_tok not in repo_skill_text:
+                errors.append(f"skills/agents/SKILL.md missing required proactive follow-up token `{req_tok}`")
+        for lineno, line in enumerate(repo_skill_text.splitlines(), start=1):
+            if "--all-tools" in line or "LAP_MCP_ALL_TOOLS" in line:
+                continue
+            for legacy in sorted(LEGACY_TOOLS):
+                if re.search(rf"\b{re.escape(legacy)}\b", line):
+                    errors.append(
+                        f"skills/agents/SKILL.md:{lineno} lists legacy/non-default MCP tool `{legacy}` "
+                        f"outside an explicit --all-tools note"
+                    )
+
 
 def check_meta_json_files(docs_root: Path, errors: list[str]) -> None:
     meta_files = sorted(docs_root.rglob("meta.json"))

@@ -53,10 +53,18 @@ type WatchSubscription struct {
 	DeliveryChannel   string `bun:"delivery_channel" json:"deliveryChannel,omitempty"`
 	DeliveryState     string `bun:"delivery_state" json:"deliveryState,omitempty"`
 	WakeupTriggered   bool   `bun:"wakeup_triggered,notnull" json:"wakeupTriggered"`
-	NotificationMsgID string `bun:"notification_msg_id" json:"notificationMsgId,omitempty"`
-	LastError         string `bun:"last_error" json:"lastError,omitempty"`
-	CreatedAt         int64  `bun:"created_at,notnull" json:"createdAt"`
-	UpdatedAt         int64  `bun:"updated_at,notnull" json:"updatedAt"`
+	NotificationMsgID  string `bun:"notification_msg_id" json:"notificationMsgId,omitempty"`
+	LastError          string `bun:"last_error" json:"lastError,omitempty"`
+	IncludeProgress    bool   `bun:"include_progress,notnull" json:"includeProgress"`
+	ProgressIntervalMs int64  `bun:"progress_interval_ms,notnull" json:"progressIntervalMs"`
+	StallTimeoutMs     int64  `bun:"stall_timeout_ms,notnull" json:"stallTimeoutMs"`
+	LastProgressAtMs   int64  `bun:"last_progress_at_ms,notnull" json:"lastProgressAtMs,omitempty"`
+	LastStallAtMs      int64  `bun:"last_stall_at_ms,notnull" json:"lastStallAtMs,omitempty"`
+	StallAlertCount    int    `bun:"stall_alert_count,notnull" json:"stallAlertCount,omitempty"`
+	LastMilestoneFP    string `bun:"last_milestone_fp,notnull" json:"lastMilestoneFp,omitempty"`
+	LastReplyMsgID     string `bun:"last_reply_msg_id,notnull" json:"lastReplyMsgId,omitempty"`
+	CreatedAt          int64  `bun:"created_at,notnull" json:"createdAt"`
+	UpdatedAt          int64  `bun:"updated_at,notnull" json:"updatedAt"`
 }
 
 // AppendLifecycleEvent appends a lifecycle event idempotently on event_id.
@@ -175,6 +183,17 @@ func (s *Store) CreateOrReuseSubscription(ctx context.Context, sub *WatchSubscri
 		}
 		if sub.DeliveryState == "" {
 			sub.DeliveryState = "pending"
+		}
+		if sub.ProgressIntervalMs == 0 {
+			sub.ProgressIntervalMs = 60000
+		} else if sub.ProgressIntervalMs < 0 {
+			sub.ProgressIntervalMs = 0
+			sub.IncludeProgress = false
+		}
+		if sub.StallTimeoutMs == 0 {
+			sub.StallTimeoutMs = 180000
+		} else if sub.StallTimeoutMs < 0 {
+			sub.StallTimeoutMs = 0
 		}
 		if sub.CreatedAt == 0 {
 			sub.CreatedAt = now
@@ -454,6 +473,80 @@ func (s *Store) MarkSubscriptionTimedOut(ctx context.Context, id, lastErr string
 		Where("id = ? AND status = 'active'", id).
 		Exec(ctx)
 	return err
+}
+
+// UpdateSubscriptionPatrolState persists mid-flight progress, stall patrol, and direct-reply cursors.
+func (s *Store) UpdateSubscriptionPatrolState(
+	ctx context.Context,
+	id string,
+	lastProgressAtMs, lastStallAtMs int64,
+	stallAlertCount int,
+	lastMilestoneFP, lastReplyMsgID string,
+) error {
+	now := time.Now().UnixMilli()
+	_, err := s.db.NewUpdate().
+		Model((*WatchSubscription)(nil)).
+		Set("last_progress_at_ms = ?", lastProgressAtMs).
+		Set("last_stall_at_ms = ?", lastStallAtMs).
+		Set("stall_alert_count = ?", stallAlertCount).
+		Set("last_milestone_fp = ?", lastMilestoneFP).
+		Set("last_reply_msg_id = ?", lastReplyMsgID).
+		Set("updated_at = ?", now).
+		Where("id = ?", id).
+		Exec(ctx)
+	return err
+}
+
+// ListDirectRepliesSince returns direct peer messages from fromURI to toURI with
+// channel != 'watch' and created_at >= createdAfterMs, ordered by created_at ASC, id ASC.
+// If afterMsgID is non-empty and appears in the result set, all messages up to and including
+// afterMsgID are skipped so every direct peer reply is processed at most once.
+func (s *Store) ListDirectRepliesSince(
+	ctx context.Context,
+	fromURI, toURI string,
+	createdAfterMs int64,
+	afterMsgID string,
+	limit int,
+) ([]Message, error) {
+	fromURI = strings.TrimSpace(fromURI)
+	toURI = strings.TrimSpace(toURI)
+	if fromURI == "" || toURI == "" {
+		return []Message{}, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	var all []Message
+	err := s.db.NewSelect().
+		Model(&all).
+		Where("from_uri = ?", fromURI).
+		Where("to_uri = ?", toURI).
+		Where("COALESCE(channel, '') != 'watch'").
+		Where("created_at >= ?", createdAfterMs).
+		Order("created_at ASC", "id ASC").
+		Scan(ctx)
+	if err != nil {
+		return nil, err
+	}
+	afterMsgID = strings.TrimSpace(afterMsgID)
+	if afterMsgID != "" {
+		for i, m := range all {
+			if m.ID == afterMsgID {
+				all = all[i+1:]
+				break
+			}
+		}
+	}
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	if all == nil {
+		all = []Message{}
+	}
+	return all, nil
 }
 
 // AckSubscription advances acked_event_seq (defaulting to last_event_seq if ackSeq <= 0),

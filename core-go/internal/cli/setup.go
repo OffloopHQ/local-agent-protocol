@@ -142,6 +142,7 @@ func newSkillCmd() *cobra.Command {
 	}
 
 	var withClaude bool
+	var ifPresent bool
 	installCmd := &cobra.Command{
 		Use:   "install",
 		Short: "Install the lightweight LAP Skill stub into ~/.agents/skills/agents/SKILL.md",
@@ -150,13 +151,30 @@ func newSkillCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			ui := newTerminalUI(os.Stdout)
+			if ifPresent {
+				if _, err := os.Stat(stubPath); err == nil {
+					if err := os.WriteFile(stubPath, []byte(skill.StubMarkdown()), 0o644); err != nil {
+						return err
+					}
+					ui.linef("%s Refreshed LAP Skill stub at %s", ui.style(ui.ok, "✓"), stubPath)
+				}
+				if cp := claudeSkillStubPath(); cp != "" {
+					if _, err := os.Stat(cp); err == nil {
+						if err := os.WriteFile(cp, []byte(skill.StubMarkdown()), 0o644); err != nil {
+							return err
+						}
+						ui.linef("%s Refreshed Claude Skill stub at %s", ui.style(ui.ok, "✓"), cp)
+					}
+				}
+				return nil
+			}
 			if err := paths.EnsureDir(filepath.Dir(stubPath)); err != nil {
 				return err
 			}
 			if err := os.WriteFile(stubPath, []byte(skill.StubMarkdown()), 0o644); err != nil {
 				return err
 			}
-			ui := newTerminalUI(os.Stdout)
 			ui.linef("%s Installed LAP Skill stub at %s", ui.style(ui.ok, "✓"), stubPath)
 			if withClaude {
 				if cp := claudeSkillStubPath(); cp != "" {
@@ -173,6 +191,7 @@ func newSkillCmd() *cobra.Command {
 		},
 	}
 	installCmd.Flags().BoolVar(&withClaude, "claude", false, "Also install stub into ~/.claude/skills/agents/SKILL.md")
+	installCmd.Flags().BoolVar(&ifPresent, "if-present", false, "Refresh existing ~/.agents and ~/.claude Skill stubs only if already present (silent no-op otherwise)")
 
 	removeCmd := &cobra.Command{
 		Use:   "remove",

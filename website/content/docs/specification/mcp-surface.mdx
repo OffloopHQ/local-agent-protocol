@@ -221,7 +221,7 @@ Progressively inspects one session across 7 views (`summary`, `outline`, `slice`
 
 Waits (up to `50s`) for a managed or external session to reach a requested completion boundary (`quiescent`, `turn`, or `stopped`) with fresh evidence (`evidenceFreshness == "fresh"`), emitting MCP progress heartbeats every `3s` when a `progressToken` is supplied. Also manages durable one-shot and continuous multi-turn watch subscriptions (`action`: `wait`, `status`, `list`, `events`, `ack`, `cancel`) persisted in `watch_subscriptions` and `lifecycle_events`.
 
-#### Parameters (14)
+#### Parameters (17)
 
 | Parameter | Type | Required | Default / Bounds | Normative Semantics |
 | --- | --- | --- | --- | --- |
@@ -232,11 +232,14 @@ Waits (up to `50s`) for a managed or external session to reach a requested compl
 | `turnScope` | `string` | No | `"auto"` | `TurnScope` enum: `auto`, `current`, `next`, or `turn_id`. |
 | `waitUntil` | `string` | No | `"quiescent"` | `WaitUntil` enum: `quiescent` (idle with `workPending == false` and `evidenceFreshness == "fresh"`), `turn` (next turn boundary), or `stopped` (terminal session state). |
 | `subscriptionId` | `string` | Conditional | `""` | Durable subscription identifier (`sub-*`). Required for `action="ack"` and `action="cancel"`; optional selector for `status`/`events`. |
-| `continuous` | `boolean` | No | `false` | When `true`, keeps the durable watch subscription `active` across multiple subsequent turns until cancelled or expired. |
-| `once` | `boolean` | No | `true` | When `true` (and `continuous: false`), completes the subscription after the first matching boundary. |
+| `continuous` | `boolean` | No | `true` *(when `notifyOnComplete: true` unless `once: true`)* | When `true`, keeps the durable watch subscription `active` across multiple subsequent turns until cancelled or expired. |
+| `once` | `boolean` | No | `false` | When `true`, completes the subscription after the first matching boundary (sets `continuous: false`). |
+| `includeProgress` | `boolean` | No | `true` *(on background subscriptions)* | Emit throttled `turn_progress`, `session_blocked`, `peer_reply`, and `stall_detected` patrol notifications. |
+| `progressIntervalMs` | `integer` | No | `60000` | Minimum throttle interval in ms between `turn_progress` notifications (`>= 0`). |
+| `stallTimeoutMs` | `integer` | No | `180000` | Inactivity threshold in ms before emitting `stall_detected` during a running turn (`>= 0`). |
 | `afterEventSeq` | `integer` | No | `0` | For `action="events"`: return durable `lifecycle_events` with `seq > afterEventSeq`. |
 | `ackEventSeq` | `integer` | No | *(latest delivered)* | For `action="ack"`: highest `lifecycle_events.seq` processed by the recipient. |
-| `notifyOnComplete` | `boolean` | No | `false` | If still running after `timeoutMs` (or when `continuous: true`), arm a durable background watcher (`watch_subscriptions`) and push completion back to the calling session (auto-inferred via `InferCallerSessionURI`). |
+| `notifyOnComplete` | `boolean` | No | `false` | If still running after `timeoutMs` (or when `continuous: true`), arm a durable background watcher (`watch_subscriptions`) and push completion/patrol events back to the calling session (auto-inferred via `InferCallerSessionURI`). |
 | `notifySessionUri` | `string` | No | *(auto-inferred)* | Explicit override recipient URI (implies `notifyOnComplete: true`). |
 | `format` | `string` | No | `"markdown"` | `"markdown"` or `"json"`. |
 
@@ -302,6 +305,9 @@ LAP strictly separates **mailbox persistence** (`queued_unread`), **transport wa
   "workPending": true,
   "activeChildren": 1,
   "evidenceFreshness": "fresh",
+  "observationMode": "native_push",
+  "milestoneSummary": "Running unit tests (3/4 packages)",
+  "stalledForMs": 0,
   "wakeupCapability": "codex_queue_resume",
   "wakeupTriggered": false,
   "deliveryState": "pending",
@@ -364,8 +370,8 @@ Unified coordination tool supporting four modes: peer messaging (`message`), fol
 
 | `mode` | Required Fields & Capability Gate | JSON Output (`format: "json"`) |
 | --- | --- | --- |
-| `message` | `sessionUri`, `message` | `{ messageId, sessionUri, deliveryActual ("pushed_live"\|"queued_mailbox"), livePushSupported, recipientRead: false, deliveryNote }` — never claims a queued mailbox message was read or woke an idle GUI session. |
-| `turn` | `sessionUri`, `message`; requires `canSendTurn == true` | `{ turnId, status, output, structuredOutput }` |
+| `message` | `sessionUri`, `message` | `{ messageId, sessionUri, deliveryActual ("pushed_live"\|"queued_mailbox"), livePushSupported, recipientRead: false, deliveryNote, activeSubscriptionId? \| followUpHint? }` — never claims a queued mailbox message was read or woke an idle GUI session; surfaces `activeSubscriptionId` if a patrol watch already exists or `followUpHint` otherwise. |
+| `turn` | `sessionUri`, `message`; requires `canSendTurn == true` | `{ sessionUri, turnId, status, output, structuredOutput, activeSubscriptionId? \| followUpHint? }` |
 | `steer` | `sessionUri`, `message`; requires `canSteer == true` | `{ turnId, deliveryStatus, effectiveStrategy, messageId }` |
 | `ack` | `sessionUri` or `messageIds` | `{ sessionUri, acked, messageIds }` |
 

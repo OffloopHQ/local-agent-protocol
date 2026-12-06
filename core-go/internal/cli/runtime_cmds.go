@@ -403,7 +403,7 @@ func newInterruptCmd() *cobra.Command {
 }
 
 func newWaitCmd() *cobra.Command {
-	var timeoutStr, notifyURI, turnID, scope, waitUntil, subID, cancelSubID string
+	var timeoutStr, progressIntervalStr, stallTimeoutStr, notifyURI, turnID, scope, waitUntil, subID, cancelSubID string
 	var bg, once, listSubs, showEvents, asJSON bool
 	var afterSeq, ackSeq int64
 	cmd := &cobra.Command{
@@ -414,6 +414,14 @@ func newWaitCmd() *cobra.Command {
 			timeout, err := time.ParseDuration(timeoutStr)
 			if err != nil {
 				return fmt.Errorf("invalid --timeout %q: %w", timeoutStr, err)
+			}
+			progressInterval, err := time.ParseDuration(progressIntervalStr)
+			if err != nil || progressInterval < 0 {
+				return fmt.Errorf("invalid --progress-interval %q (expected non-negative duration like '60s' or '0s')", progressIntervalStr)
+			}
+			stallTimeout, err := time.ParseDuration(stallTimeoutStr)
+			if err != nil || stallTimeout < 0 {
+				return fmt.Errorf("invalid --stall-timeout %q (expected non-negative duration like '3m' or '0s')", stallTimeoutStr)
 			}
 			switch strings.ToLower(strings.TrimSpace(scope)) {
 			case "", "auto", "current", "next":
@@ -557,18 +565,30 @@ func newWaitCmd() *cobra.Command {
 				} else {
 					expiresAt = time.Now().Add(2 * time.Hour).UnixMilli()
 				}
+				includeProgress := progressInterval > 0
+				progressIntervalMs := progressInterval.Milliseconds()
+				if !includeProgress {
+					progressIntervalMs = -1
+				}
+				stallTimeoutMs := stallTimeout.Milliseconds()
+				if stallTimeout == 0 {
+					stallTimeoutMs = -1
+				}
 				sub, _, sErr := st.CreateOrReuseSubscription(cmd.Context(), &store.WatchSubscription{
-					ID:               engine.NewSubscriptionID(),
-					DedupKey:         engine.SubscriptionDedupKey(snap.Session.SessionURI, notifyURI, normScope, normUntil, turnID, once),
-					TargetURI:        snap.Session.SessionURI,
-					SubscriberURI:    notifyURI,
-					TurnScope:        normScope,
-					WaitUntil:        normUntil,
-					TargetTurnID:     turnID,
-					BaselineTurnSeq:  snap.TurnSeq,
-					BaselineEventSeq: lastEvSeq,
-					Once:             once,
-					ExpiresAtMs:      expiresAt,
+					ID:                 engine.NewSubscriptionID(),
+					DedupKey:           engine.SubscriptionDedupKey(snap.Session.SessionURI, notifyURI, normScope, normUntil, turnID, once),
+					TargetURI:          snap.Session.SessionURI,
+					SubscriberURI:      notifyURI,
+					TurnScope:          normScope,
+					WaitUntil:          normUntil,
+					TargetTurnID:       turnID,
+					BaselineTurnSeq:    snap.TurnSeq,
+					BaselineEventSeq:   lastEvSeq,
+					Once:               once,
+					IncludeProgress:    includeProgress,
+					ProgressIntervalMs: progressIntervalMs,
+					StallTimeoutMs:     stallTimeoutMs,
+					ExpiresAtMs:        expiresAt,
 				})
 				if sErr != nil {
 					return sErr
@@ -589,6 +609,9 @@ func newWaitCmd() *cobra.Command {
 					"continuous":           !sub.Once,
 					"targetUri":            sub.TargetURI,
 					"notifySessionUri":     sub.SubscriberURI,
+					"includeProgress":      sub.IncludeProgress,
+					"progressIntervalMs":   sub.ProgressIntervalMs,
+					"stallTimeoutMs":       sub.StallTimeoutMs,
 					"pid":                  child.Process.Pid,
 					"timeout":              timeout.String(),
 				}
@@ -641,6 +664,8 @@ func newWaitCmd() *cobra.Command {
 	cmd.Flags().StringVar(&scope, "scope", "auto", "Turn scope: auto | current | next")
 	cmd.Flags().StringVar(&waitUntil, "until", "quiescent", "Completion boundary: quiescent | turn | stopped")
 	cmd.Flags().StringVar(&timeoutStr, "timeout", "30m", "Maximum time to wait (e.g. '5m', '1h', '0s' for no timeout)")
+	cmd.Flags().StringVar(&progressIntervalStr, "progress-interval", "60s", "Throttled milestone progress interval (e.g. '60s'; '0s' disables progress updates)")
+	cmd.Flags().StringVar(&stallTimeoutStr, "stall-timeout", "3m", "No-progress stall patrol threshold (e.g. '3m'; '0s' disables stall alerts)")
 	cmd.Flags().StringVar(&notifyURI, "notify", "", "Optional recipient session URI to notify upon completion")
 	cmd.Flags().BoolVar(&bg, "bg", false, "Run watcher in a detached background process (requires --notify; continuous by default unless --once)")
 	cmd.Flags().BoolVar(&once, "once", false, "Deliver only a single notification and stop watching (disables continuous mode)")

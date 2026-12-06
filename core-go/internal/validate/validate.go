@@ -89,16 +89,20 @@ var (
 	SubscriptionStatuses = []string{"active", "delivered", "acked", "cancelled", "timed_out", "failed"}
 	LifecycleEventKinds  = []string{
 		"turn_started",
+		"turn_progress",
 		"turn_completed",
 		"turn_failed",
 		"turn_interrupted",
 		"turn_paused",
 		"session_quiescent",
 		"session_blocked",
+		"peer_reply",
+		"stall_detected",
 		"session_stopped",
 		"session_crashed",
 		"status_changed",
 	}
+	ObservationModes = []string{"native_push", "polled_degraded"}
 	WatchDeliveryStates = []string{
 		"pending",
 		"transport_delivered",
@@ -393,4 +397,9 @@ func ValidateWaitUntil(raw string) (string, error) {
 // ValidateWaitAction validates agent_wait operation action ("wait" default).
 func ValidateWaitAction(raw string) (string, error) {
 	return validateEnum("action", raw, "wait", WaitActions, nil)
+}
+
+// ValidateObservationMode validates observation transport mode ("polled_degraded" default).
+func ValidateObservationMode(raw string) (string, error) {
+	return validateEnum("observationMode", raw, "polled_degraded", ObservationModes, nil)
 }

@@ -604,6 +604,26 @@
           "required": false,
           "default": false,
           "description": "When true, create or maintain a durable multi-turn watch subscription across subsequent turns."
+        },
+        "includeProgress": {
+          "type": "boolean",
+          "required": false,
+          "default": true,
+          "description": "When true on a subscription, emit throttled turn_progress, session_blocked, peer_reply, and stall_detected patrol notifications."
+        },
+        "progressIntervalMs": {
+          "type": "integer",
+          "required": false,
+          "default": 60000,
+          "minimum": 0,
+          "description": "Minimum throttle interval in milliseconds between turn_progress notifications."
+        },
+        "stallTimeoutMs": {
+          "type": "integer",
+          "required": false,
+          "default": 180000,
+          "minimum": 0,
+          "description": "Inactivity threshold in milliseconds before emitting stall_detected while a turn is running."
         }
       },
       "result": {
@@ -648,6 +668,22 @@
           "$ref": "schema.json#/$defs/EvidenceFreshness",
           "required": false,
           "description": "Freshness of the observation evidence backing the completion decision."
+        },
+        "observationMode": {
+          "$ref": "schema.json#/$defs/ObservationMode",
+          "required": false,
+          "description": "Observation transport mode ('native_push' or 'polled_degraded')."
+        },
+        "milestoneSummary": {
+          "type": "string",
+          "required": false,
+          "description": "Concise summary of the latest observed progress milestone."
+        },
+        "stalledForMs": {
+          "type": "integer",
+          "required": false,
+          "minimum": 0,
+          "description": "Milliseconds elapsed without progress when stall_detected is observed."
         },
         "subscriptionId": {
           "type": "string",
@@ -702,6 +738,26 @@
           "required": false,
           "default": true,
           "description": "When true (and continuous=false), complete the subscription after the first matching event."
+        },
+        "includeProgress": {
+          "type": "boolean",
+          "required": false,
+          "default": true,
+          "description": "Emit throttled turn_progress, session_blocked, peer_reply, and stall_detected patrol notifications."
+        },
+        "progressIntervalMs": {
+          "type": "integer",
+          "required": false,
+          "default": 60000,
+          "minimum": 0,
+          "description": "Minimum throttle interval in milliseconds between turn_progress notifications (default 60000)."
+        },
+        "stallTimeoutMs": {
+          "type": "integer",
+          "required": false,
+          "default": 180000,
+          "minimum": 0,
+          "description": "Inactivity threshold in milliseconds before emitting stall_detected while a turn is running (default 180000)."
         },
         "ttlMs": {
           "type": "integer",
@@ -1442,6 +1498,22 @@
           "required": false,
           "description": "True if delegated work or queued turns remain pending at this turn boundary."
         },
+        "observationMode": {
+          "$ref": "schema.json#/$defs/ObservationMode",
+          "required": false,
+          "description": "Observation transport mode ('native_push' or 'polled_degraded')."
+        },
+        "milestoneSummary": {
+          "type": "string",
+          "required": false,
+          "description": "Concise milestone summary for turn_progress patrol events."
+        },
+        "stalledForMs": {
+          "type": "integer",
+          "required": false,
+          "minimum": 0,
+          "description": "Elapsed inactivity duration in ms for stall_detected events."
+        },
         "evidence": {
           "$ref": "schema.json#/$defs/ObservationEvidence",
           "required": false,
@@ -1519,6 +1591,22 @@
           "type": "boolean",
           "required": false,
           "description": "True when delegated work, plan-mode handoff, or queued turns remain pending."
+        },
+        "observationMode": {
+          "$ref": "schema.json#/$defs/ObservationMode",
+          "required": false,
+          "description": "Observation transport mode ('native_push' or 'polled_degraded')."
+        },
+        "milestoneSummary": {
+          "type": "string",
+          "required": false,
+          "description": "Concise milestone summary when reporting throttled progress."
+        },
+        "stalledForMs": {
+          "type": "integer",
+          "required": false,
+          "minimum": 0,
+          "description": "Elapsed inactivity duration in ms when kind='stall_detected'."
         },
         "evidence": {
           "$ref": "schema.json#/$defs/ObservationEvidence",

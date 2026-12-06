@@ -82,14 +82,26 @@ Progressively inspect a session transcript, touched files, multimodal screenshot
 
 ### 4. `agent_wait`
 
-Wait (up to `50s`) for a managed or external session to reach `idle`, `stopped`, or `crashed`, returning `latestOutput` and a read-only `worktree` diff summary. Set `notifyOnComplete: true` to watch in background after `timeoutMs` and automatically push completion back to the calling session (no URI required).
+Wait (up to `50s`) for a managed or external session to reach `quiescent`, `turn`, or `stopped`, returning `latestOutput`, `observationMode`, and a read-only `worktree` diff summary, or manage durable multi-turn patrol subscriptions (`action: "wait" | "status" | "list" | "events" | "ack" | "cancel"`). Set `notifyOnComplete: true` (which defaults to `continuous: true` and `includeProgress: true`) to keep watching in background and push `turn_progress`, `session_blocked`, `peer_reply`, `stall_detected`, and `session_quiescent` notifications back to the calling session.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `sessionUri` | `string` *(required)* | — | Target session URI, full ID, or unambiguous `>= 4`-char prefix/suffix |
-| `timeoutMs` | `integer` | `25000` (max `50000`) | Inline wait duration in milliseconds; transitions to background watch if `notifyOnComplete: true` |
-| `notifyOnComplete` | `boolean` | `false` | Watch in background after `timeoutMs` and auto-push completion back to the calling session (auto-inferred via `clientInfo` + JSONL tool-call tail fingerprint; uses `codex queue --resume` for Codex, `.sock` live push for managed sessions, or mailbox/hooks for Claude & Antigravity) |
-| `notifySessionUri` | `string` | auto-inferred | Optional override session URI to receive the completion pushback (e.g. forwarding to a third session) |
+| `action` | `string` | `"wait"` | Operation: `"wait"`, `"status"`, `"list"`, `"events"`, `"ack"`, or `"cancel"` |
+| `sessionUri` | `string` | — | Target session URI, full ID, or unambiguous `>= 4`-char prefix/suffix (required for `action: "wait" \| "events"`) |
+| `timeoutMs` | `integer` | `25000` (max `50000`) | Inline wait duration in milliseconds; transitions to durable background watch if `notifyOnComplete: true` |
+| `turnId` | `string` | — | Optional specific turn ID to bind when `turnScope: "turn_id"` |
+| `turnScope` | `string` | `"auto"` | `"auto"`, `"current"`, or `"next"` |
+| `waitUntil` | `string` | `"quiescent"` | `"quiescent"` (no pending delegated work), `"turn"`, or `"stopped"` |
+| `notifyOnComplete` | `boolean` | `false` | Watch in background after `timeoutMs` via a durable `watch_subscriptions` row and push lifecycle updates back to the calling session (auto-inferred via `clientInfo` + JSONL tool-call tail fingerprint) |
+| `notifySessionUri` | `string` | auto-inferred | Optional override session URI to receive notifications |
+| `continuous` | `boolean` | `true` (when `notifyOnComplete: true`) | Keep the background watch active across subsequent turns until cancelled or expired |
+| `once` | `boolean` | `false` | Complete after a single matching boundary (sets `continuous: false`) |
+| `includeProgress` | `boolean` | `true` (when `notifyOnComplete: true`) | Emit throttled `turn_progress`, `session_blocked`, `peer_reply`, and `stall_detected` patrol notifications |
+| `progressIntervalMs` | `integer` | `60000` | Minimum throttle interval in milliseconds between `turn_progress` notifications |
+| `stallTimeoutMs` | `integer` | `180000` | Inactivity threshold in milliseconds before emitting `stall_detected` during a running turn |
+| `subscriptionId` | `string` | — | Durable subscription ID for `action: "status" \| "ack" \| "cancel"` |
+| `afterEventSeq` | `integer` | `0` | For `action: "events"`: replay durable `lifecycle_events` with `seq > afterEventSeq` |
+| `ackEventSeq` | `integer` | latest delivered | For `action: "ack"`: acknowledge lifecycle events up to `ackEventSeq` |
 | `format` | `string` | `"markdown"` | `"markdown"` or `"json"` |
 
 ---
@@ -117,7 +129,7 @@ Wait (up to `50s`) for a managed or external session to reach `idle`, `stopped`,
 
 ### 6. `agent_send`
 
-Unified session communication, follow-up turn, mid-turn steering, and mailbox acknowledgement tool.
+Unified session communication, follow-up turn, mid-turn steering, and mailbox acknowledgement tool. In `mode: "message"` and `mode: "turn"`, responses also include `activeSubscriptionId` (if an active patrol subscription already watches the target) or a concise `followUpHint` guiding proactive subscription. Never auto-reply via `agent_send` to automated `[LAP Lifecycle]` `channel="watch"` notifications.
 
 *Annotations:* `ReadOnlyHint: false`, `DestructiveHint: false`, `IdempotentHint: false`, `OpenWorldHint: false`.
 

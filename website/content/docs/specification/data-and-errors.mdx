@@ -1,9 +1,9 @@
 ---
 title: "Transcript Index, Mailbox, Task DAG & Error Codes"
-description: "Column-by-column SQLite WAL schema (0001_init.sql and 0002_lifecycle_subscriptions.sql), FTS5 auto-sanitization and deduplication, 3-state mailbox lifecycle, atomic task claiming, and JSON-RPC/MCP error mappings."
+description: "Column-by-column SQLite WAL schema (0001_init.sql, 0002_lifecycle_subscriptions.sql, and 0003_progress_and_patrol.sql), FTS5 auto-sanitization and deduplication, 3-state mailbox lifecycle, atomic task claiming, and JSON-RPC/MCP error mappings."
 ---
 
-This document specifies the canonical SQLite storage schema (`spec/v0.1/migrations/0001_init.sql` and `spec/v0.1/migrations/0002_lifecycle_subscriptions.sql`), FTS5 BM25 search sanitization, 3-state peer mailbox lifecycle, atomic task-board concurrency, and error code mappings between JSON-RPC 2.0 and MCP.
+This document specifies the canonical SQLite storage schema (`spec/v0.1/migrations/0001_init.sql`, `spec/v0.1/migrations/0002_lifecycle_subscriptions.sql`, and `spec/v0.1/migrations/0003_progress_and_patrol.sql`), FTS5 BM25 search sanitization, 3-state peer mailbox lifecycle, atomic task-board concurrency, and error code mappings between JSON-RPC 2.0 and MCP.
 
 ## Canonical SQLite WAL Schema (`state.db`)
 
@@ -137,7 +137,7 @@ Append-only durable log of normalized turn and session lifecycle transitions, ba
 | `turn_id` | `TEXT` | nullable | Associated turn identifier, if applicable. |
 | `turn_seq` | `INTEGER` | `NOT NULL DEFAULT 0` | 1-based monotonic turn sequence number within the session. |
 | `method` | `TEXT` | `NOT NULL` | Notification method name (`event.turn` or `event.status`). |
-| `kind` | `TEXT` | `NOT NULL` | `LifecycleEventKind` enum (`turn_started`, `turn_completed`, `turn_failed`, `turn_interrupted`, `turn_paused`, `session_quiescent`, `session_blocked`, `session_stopped`, `session_crashed`, `status_changed`). |
+| `kind` | `TEXT` | `NOT NULL` | `LifecycleEventKind` enum (`turn_started`, `turn_progress`, `turn_completed`, `turn_failed`, `turn_interrupted`, `turn_paused`, `session_quiescent`, `session_blocked`, `peer_reply`, `stall_detected`, `session_stopped`, `session_crashed`, `status_changed`). |
 | `status` | `TEXT` | `NOT NULL` | Normalized `SessionStatus` at emission time. |
 | `end_reason` | `TEXT` | nullable | Machine-readable reason (e.g., `completed`, `awaiting_subagents`, `plan_mode_handoff`, `queued_turn_pending`). |
 | `work_pending` | `INTEGER` | `NOT NULL DEFAULT 0` | Boolean (`0` or `1`) indicating whether delegated work or queued turns remain pending. |
@@ -147,7 +147,7 @@ Append-only durable log of normalized turn and session lifecycle transitions, ba
 
 **Indexes:** `idx_lifecycle_events_session_seq ON lifecycle_events(session_uri, seq)`, `idx_lifecycle_events_turn ON lifecycle_events(session_uri, turn_id)`.
 
-### 8. `watch_subscriptions` (`0002_lifecycle_subscriptions.sql`)
+### 8. `watch_subscriptions` (`0002_lifecycle_subscriptions.sql` + `0003_progress_and_patrol.sql`)
 
 Durable one-shot and continuous watch subscriptions with time-bounded leases for zero-daemon crash recovery.
 
@@ -163,6 +163,13 @@ Durable one-shot and continuous watch subscriptions with time-bounded leases for
 | `baseline_turn_seq` | `INTEGER` | `NOT NULL DEFAULT 0` | Turn sequence baseline captured when the subscription was created. |
 | `baseline_event_seq` | `INTEGER` | `NOT NULL DEFAULT 0` | Lifecycle event sequence baseline captured when the subscription was created. |
 | `once` | `INTEGER` | `NOT NULL DEFAULT 0` | Boolean (`0` or `1`); when `1`, completes after first matching event; when `0`, continuous multi-turn watch. |
+| `include_progress` | `INTEGER` | `NOT NULL DEFAULT 1` | (`0003_progress_and_patrol.sql`) Boolean (`0` or `1`); when `1`, enables throttled `turn_progress`, `session_blocked`, `peer_reply`, and `stall_detected` patrol notifications. |
+| `progress_interval_ms` | `INTEGER` | `NOT NULL DEFAULT 60000` | (`0003_progress_and_patrol.sql`) Minimum throttle interval in ms between `turn_progress` emissions. |
+| `stall_timeout_ms` | `INTEGER` | `NOT NULL DEFAULT 180000` | (`0003_progress_and_patrol.sql`) Inactivity threshold in ms before emitting `stall_detected` while running. |
+| `last_progress_at_ms` | `INTEGER` | `NOT NULL DEFAULT 0` | (`0003_progress_and_patrol.sql`) Unix ms timestamp of the last emitted `turn_progress` notification. |
+| `last_milestone_sig` | `TEXT` | `NOT NULL DEFAULT ''` | (`0003_progress_and_patrol.sql`) Deduplication signature of the last reported progress milestone. |
+| `last_reply_msg_id` | `TEXT` | `NOT NULL DEFAULT ''` | (`0003_progress_and_patrol.sql`) Highest inbound peer reply message ID surfaced as `peer_reply`. |
+| `last_stall_turn_id` | `TEXT` | `NOT NULL DEFAULT ''` | (`0003_progress_and_patrol.sql`) Turn ID for which `stall_detected` was already emitted (prevents duplicate stall alerts per turn). |
 | `status` | `TEXT` | `NOT NULL` | `SubscriptionStatus` enum (`active`, `delivered`, `acked`, `cancelled`, `timed_out`, `failed`). |
 | `watcher_pid` | `INTEGER` | `NOT NULL DEFAULT 0` | OS PID of the background watcher holding the active lease (`0` when unleased). |
 | `lease_until_ms` | `INTEGER` | `NOT NULL DEFAULT 0` | Unix ms lease expiration timestamp for opportunistic crash recovery. |

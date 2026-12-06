@@ -159,6 +159,7 @@ func TestSchemaEnumsMatchValidatePackage1To1(t *testing.T) {
 		"WakeupCapability":          WakeupCapabilities,
 		"SubscriptionStatus":        SubscriptionStatuses,
 		"LifecycleEventKind":        LifecycleEventKinds,
+		"ObservationMode":           ObservationModes,
 		"WatchDeliveryState":        WatchDeliveryStates,
 		"ReadView":                  ReadViews,
 		"SendMode":                  SendModes,

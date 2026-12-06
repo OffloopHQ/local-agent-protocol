@@ -3,7 +3,9 @@ package engine
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -51,6 +53,11 @@ type WatchResult struct {
 	ActiveChildren    []string             `json:"activeChildren,omitempty"`
 	AlreadyTerminal   bool                 `json:"alreadyTerminal,omitempty"`
 	EvidenceFreshness string               `json:"evidenceFreshness,omitempty"`
+	ObservationMode   string               `json:"observationMode,omitempty"`
+	MilestoneSummary  string               `json:"milestoneSummary,omitempty"`
+	StalledForMs      int64                `json:"stalledForMs,omitempty"`
+	BlockerDetail     string               `json:"blockerDetail,omitempty"`
+	ReplyMessageID    string               `json:"replyMessageId,omitempty"`
 	RefreshError      string               `json:"refreshError,omitempty"`
 	Evidence          *ObservationEvidence `json:"evidence,omitempty"`
 	WakeupCapability  string               `json:"wakeupCapability,omitempty"`
@@ -465,6 +472,9 @@ func buildWatchResultFromProbe(
 		ActiveChildren:    snap.ActiveChildren,
 		AlreadyTerminal:   alreadyTerminal,
 		EvidenceFreshness: snap.Freshness,
+		ObservationMode:   snap.ObservationMode,
+		MilestoneSummary:  snap.MilestoneSummary,
+		BlockerDetail:     snap.BlockerDetail,
 		RefreshError:      snap.RefreshError,
 		Evidence:          &evCopy,
 		WakeupCapability:  summary.WakeupCapability,
@@ -737,7 +747,37 @@ func formatWatchNotificationBody(res *WatchResult, sub *store.WatchSubscription)
 		endReason = turnStatus
 	}
 
+	obsMode := res.ObservationMode
+	if obsMode == "" && res.Evidence != nil {
+		obsMode = res.Evidence.ObservationMode
+	}
+	if obsMode == "" {
+		obsMode = "polled_degraded"
+	}
+
 	switch {
+	case res.EventKind == "peer_reply":
+		fmt.Fprintf(&b, "[LAP Lifecycle] Peer reply from %s (event=peer_reply, replyMessageId=%s)",
+			res.Session.SessionURI, res.ReplyMessageID)
+	case res.EventKind == "session_blocked":
+		detail := strings.TrimSpace(res.BlockerDetail)
+		if detail != "" {
+			fmt.Fprintf(&b, "[LAP Lifecycle] Session %s BLOCKED (event=session_blocked, reason=%s, detail=%s)",
+				res.Session.SessionURI, endReason, detail)
+		} else {
+			fmt.Fprintf(&b, "[LAP Lifecycle] Session %s BLOCKED (event=session_blocked, reason=%s)",
+				res.Session.SessionURI, endReason)
+		}
+	case res.EventKind == "turn_progress":
+		fmt.Fprintf(&b, "[LAP Lifecycle] Milestone progress on %s (event=turn_progress, turn=%s#%d, observationMode=%s, milestone=%s)",
+			res.Session.SessionURI, turnID, res.TurnSeq, obsMode, res.MilestoneSummary)
+	case res.EventKind == "stall_detected":
+		var rawOff int64
+		if res.Evidence != nil {
+			rawOff = res.Evidence.RawOffset
+		}
+		fmt.Fprintf(&b, "[LAP Lifecycle] No-progress patrol alert on %s (event=stall_detected, turn=%s#%d, stalledFor=%s, observationMode=%s, rawOffset=%d)",
+			res.Session.SessionURI, turnID, res.TurnSeq, (time.Duration(res.StalledForMs) * time.Millisecond).Round(time.Millisecond), obsMode, rawOff)
 	case res.EventKind == "session_stopped" || res.EventKind == "session_crashed" || turnStatus == "stopped" || turnStatus == "crashed":
 		fmt.Fprintf(&b, "[LAP Lifecycle] Session %s terminated (event=%s, status=%s, reason=%s, lastTurn=%s#%d)",
 			res.Session.SessionURI, res.EventKind, turnStatus, endReason, turnID, res.TurnSeq)
@@ -773,7 +813,7 @@ func formatWatchNotificationBody(res *WatchResult, sub *store.WatchSubscription)
 	if freshness == "" {
 		freshness = "fresh"
 	}
-	fmt.Fprintf(&b, "\nEvidence: freshness=%s source=%s offset=%d", freshness, sourceKind, rawOffset)
+	fmt.Fprintf(&b, "\nEvidence: freshness=%s source=%s observationMode=%s offset=%d", freshness, sourceKind, obsMode, rawOffset)
 
 	if sub != nil && !sub.Once {
 		fmt.Fprintf(&b, "\nSubscription: %s (status=active, continuous=true — continues watching subsequent turns; cancel via agents wait --cancel %s)",
@@ -878,6 +918,13 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 	currentBaseline := sub.BaselineTurnSeq
 	targetTurnID := sub.TargetTurnID
 	waitUntil := normalizeWaitUntil(sub.WaitUntil)
+	patrolState := subscriptionPatrolState{
+		lastActivityAtMs:        time.Now().UnixMilli(),
+		lastObservedOffset:      -1,
+		lastObservedTurnSeq:     currentBaseline,
+		lastObservedMilestoneFP: sub.LastMilestoneFP,
+		lastChildCount:          -1,
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -896,12 +943,29 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 		expired := sub.ExpiresAtMs > 0 && now >= sub.ExpiresAtMs
 
 		sliceTimeout := 1 * time.Second
+		if sub.ProgressIntervalMs > 0 && time.Duration(sub.ProgressIntervalMs)*time.Millisecond < sliceTimeout {
+			sliceTimeout = time.Duration(sub.ProgressIntervalMs) * time.Millisecond
+		}
+		if sub.StallTimeoutMs > 0 && time.Duration(sub.StallTimeoutMs)*time.Millisecond < sliceTimeout {
+			sliceTimeout = time.Duration(sub.StallTimeoutMs) * time.Millisecond
+		}
+		if sliceTimeout < 50*time.Millisecond {
+			sliceTimeout = 50 * time.Millisecond
+		}
 		if expired {
 			sliceTimeout = 10 * time.Millisecond
 		} else if sub.ExpiresAtMs > 0 {
 			rem := time.Duration(sub.ExpiresAtMs-now) * time.Millisecond
 			if rem < sliceTimeout {
 				sliceTimeout = rem
+			}
+		}
+
+		pollInterval := 100 * time.Millisecond
+		if sliceTimeout < pollInterval {
+			pollInterval = sliceTimeout / 2
+			if pollInterval < 15*time.Millisecond {
+				pollInterval = 15 * time.Millisecond
 			}
 		}
 
@@ -912,7 +976,7 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 			WaitUntil:       waitUntil,
 			BaselineTurnSeq: currentBaseline,
 			Timeout:         sliceTimeout,
-			PollInterval:    100 * time.Millisecond,
+			PollInterval:    pollInterval,
 			RefreshInterval: 250 * time.Millisecond,
 		})
 		if wErr != nil {
@@ -940,6 +1004,9 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 				_ = st.MarkSubscriptionTimedOut(ctx, subID, lastErr)
 				return nil
 			}
+			if snap, pErr := ProbeSessionTurnState(ctx, st, mgr, sub.TargetURI); pErr == nil && snap != nil && snap.Freshness == "fresh" {
+				patrolSubscriptionMidFlight(ctx, st, mgr, sub, snap, &patrolState)
+			}
 			continue
 		}
 
@@ -949,6 +1016,24 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 			return nil
 		}
 		sub = latestSub
+
+		// Check any pending direct peer replies before delivering turn completion/blocker.
+		if snap, pErr := ProbeSessionTurnState(ctx, st, mgr, sub.TargetURI); pErr == nil && snap != nil && snap.Freshness == "fresh" {
+			deliverDirectPeerReplies(ctx, st, mgr, sub, snap)
+		}
+
+		if res.EventKind == "session_blocked" {
+			blockerKey := fmt.Sprintf("%d:%s:%s", res.TurnSeq, res.EndReason, res.BlockerDetail)
+			if blockerKey == patrolState.lastBlockedKey {
+				if res.TurnSeq > currentBaseline {
+					currentBaseline = res.TurnSeq
+				}
+				currentScope = "next"
+				targetTurnID = ""
+				continue
+			}
+			patrolState.lastBlockedKey = blockerKey
+		}
 
 		evSeq := res.LastEventSeq
 		if evSeq <= 0 {
@@ -984,7 +1069,7 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 		}
 
 		isManagedStop := res.Session.Ownership == "managed" && res.TurnStatus == "stopped"
-		markDelivered := sub.Once || res.TurnStatus == "crashed" || waitUntil == "stopped" || isManagedStop
+		markDelivered := (sub.Once && res.EventKind != "session_blocked") || res.TurnStatus == "crashed" || waitUntil == "stopped" || isManagedStop
 		_ = st.RecordSubscriptionNotification(
 			ctx,
 			sub.ID,
@@ -1004,7 +1089,7 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 			return nil
 		}
 
-		// Continuous mode: advance baseline and keep watching subsequent turns!
+		// Continuous mode (or resumed after session_blocked): advance baseline and keep watching subsequent turns!
 		if res.TurnSeq > currentBaseline {
 			currentBaseline = res.TurnSeq
 		} else {
@@ -1012,6 +1097,248 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 		}
 		currentScope = "next"
 		targetTurnID = ""
+		patrolState.lastActivityAtMs = time.Now().UnixMilli()
+		if sub.StallAlertCount != 0 {
+			sub.StallAlertCount = 0
+			_ = st.UpdateSubscriptionPatrolState(ctx, sub.ID, sub.LastProgressAtMs, sub.LastStallAtMs, 0, sub.LastMilestoneFP, sub.LastReplyMsgID)
+		}
+	}
+}
+
+type subscriptionPatrolState struct {
+	lastActivityAtMs        int64
+	lastObservedOffset      int64
+	lastObservedTurnSeq     int64
+	lastObservedMilestoneFP string
+	lastChildCount          int
+	lastBlockedKey          string
+}
+
+func patrolSubscriptionMidFlight(
+	ctx context.Context,
+	st *store.Store,
+	mgr *runtime.Manager,
+	sub *store.WatchSubscription,
+	snap *TurnProbeSnapshot,
+	state *subscriptionPatrolState,
+) {
+	if st == nil || sub == nil || snap == nil || snap.Session == nil || state == nil {
+		return
+	}
+	now := time.Now().UnixMilli()
+
+	// 1. Activity tracking: reset stall timer & alert counter whenever forward progress is observed.
+	if state.lastObservedOffset < 0 {
+		state.lastObservedOffset = snap.Evidence.RawOffset
+		state.lastObservedTurnSeq = snap.TurnSeq
+		state.lastChildCount = len(snap.ActiveChildren)
+		if snap.MilestoneFP != "" && state.lastObservedMilestoneFP == "" {
+			state.lastObservedMilestoneFP = snap.MilestoneFP
+		}
+	} else if snap.Evidence.RawOffset != state.lastObservedOffset ||
+		snap.TurnSeq != state.lastObservedTurnSeq ||
+		snap.MilestoneFP != state.lastObservedMilestoneFP ||
+		len(snap.ActiveChildren) != state.lastChildCount {
+		state.lastActivityAtMs = now
+		state.lastObservedOffset = snap.Evidence.RawOffset
+		state.lastObservedTurnSeq = snap.TurnSeq
+		state.lastObservedMilestoneFP = snap.MilestoneFP
+		state.lastChildCount = len(snap.ActiveChildren)
+		if sub.StallAlertCount != 0 {
+			sub.StallAlertCount = 0
+			_ = st.UpdateSubscriptionPatrolState(ctx, sub.ID, sub.LastProgressAtMs, sub.LastStallAtMs, 0, sub.LastMilestoneFP, sub.LastReplyMsgID)
+		}
+	}
+
+	// 2. Immediate loop-safe direct peer_reply correlation.
+	deliverDirectPeerReplies(ctx, st, mgr, sub, snap)
+
+	summary := store.SummarizeSession(*snap.Session)
+	turnID := snap.ActiveTurnID
+	if turnID == "" {
+		turnID = snap.LastCompletedTurnID
+	}
+	evBytes, _ := json.Marshal(snap.Evidence)
+	sum := sha1.Sum([]byte(sub.TargetURI))
+
+	// 3. Immediate session_blocked (deduplicated per blockerKey; keeps subscription active).
+	if snap.TurnState == "blocked" {
+		blockerKey := fmt.Sprintf("%d:%s:%s", snap.TurnSeq, snap.EndReason, snap.BlockerDetail)
+		if blockerKey != state.lastBlockedKey {
+			state.lastBlockedKey = blockerKey
+			evSeq := snap.LastRecordedSessionEventSeq
+			if evSeq <= 0 {
+				evSeq, _ = st.LatestLifecycleEventSeq(ctx, sub.TargetURI)
+			}
+			evCopy := snap.Evidence
+			blockedRes := &WatchResult{
+				Session:           summary,
+				ObservedTurnID:    turnID,
+				TurnSeq:           snap.TurnSeq,
+				TurnStatus:        "blocked",
+				EventKind:         "session_blocked",
+				EndReason:         snap.EndReason,
+				BlockerDetail:     snap.BlockerDetail,
+				LatestOutput:      snap.LastTurnOutput,
+				EvidenceFreshness: snap.Freshness,
+				ObservationMode:   snap.ObservationMode,
+				Evidence:          &evCopy,
+				LastEventSeq:      evSeq,
+			}
+			if rep, dErr := DeliverWatchNotificationForSub(ctx, st, mgr, blockedRes, sub.SubscriberURI, sub, evSeq); dErr == nil && rep != nil {
+				_ = st.RecordSubscriptionNotification(ctx, sub.ID, evSeq, snap.TurnSeq, turnID, "blocked", snap.EndReason, rep.DeliveryChannel, rep.DeliveryState, rep.WakeupTriggered, rep.MessageID, false)
+			}
+		}
+	}
+
+	// 4. Throttled semantic turn_progress milestones.
+	lastProgressRef := sub.LastProgressAtMs
+	if sub.CreatedAt > lastProgressRef {
+		lastProgressRef = sub.CreatedAt
+	}
+	if sub.IncludeProgress && sub.ProgressIntervalMs > 0 &&
+		(snap.TurnState == "running" || snap.WorkPending) &&
+		snap.MilestoneFP != "" && snap.MilestoneFP != sub.LastMilestoneFP &&
+		now-lastProgressRef >= sub.ProgressIntervalMs {
+		evID := fmt.Sprintf("ev-%x-t%d-turn_progress-%s", sum[:6], snap.TurnSeq, snap.MilestoneFP)
+		_, evSeq, _ := st.AppendLifecycleEvent(ctx, &store.LifecycleEvent{
+			EventID:       evID,
+			SessionURI:    sub.TargetURI,
+			TurnID:        turnID,
+			TurnSeq:       snap.TurnSeq,
+			Method:        "event.turn",
+			Kind:          "turn_progress",
+			Status:        snap.TurnState,
+			EndReason:     snap.EndReason,
+			WorkPending:   snap.WorkPending,
+			OutputSnippet: truncateOutput(snap.MilestoneSummary, 500),
+			EvidenceJSON:  string(evBytes),
+			CreatedAt:     now,
+		})
+		sub.LastProgressAtMs = now
+		sub.LastMilestoneFP = snap.MilestoneFP
+		_ = st.UpdateSubscriptionPatrolState(ctx, sub.ID, sub.LastProgressAtMs, sub.LastStallAtMs, sub.StallAlertCount, sub.LastMilestoneFP, sub.LastReplyMsgID)
+		evCopy := snap.Evidence
+		progRes := &WatchResult{
+			Session:           summary,
+			ObservedTurnID:    turnID,
+			TurnSeq:           snap.TurnSeq,
+			TurnStatus:        snap.TurnState,
+			EventKind:         "turn_progress",
+			EndReason:         snap.EndReason,
+			WorkPending:       snap.WorkPending,
+			MilestoneSummary:  snap.MilestoneSummary,
+			LatestOutput:      snap.MilestoneSummary,
+			EvidenceFreshness: snap.Freshness,
+			ObservationMode:   snap.ObservationMode,
+			Evidence:          &evCopy,
+			LastEventSeq:      evSeq,
+		}
+		_, _ = DeliverWatchNotificationForSub(ctx, st, mgr, progRes, sub.SubscriberURI, sub, evSeq)
+	}
+
+	// 5. No-progress stall patrol with exponential backoff (1x, 2x, 4x; max 3 alerts per stall).
+	if sub.StallTimeoutMs > 0 && (snap.TurnState == "running" || snap.WorkPending) && sub.StallAlertCount < 3 {
+		window := sub.StallTimeoutMs << uint(sub.StallAlertCount)
+		stalledFor := now - state.lastActivityAtMs
+		if stalledFor >= window && (sub.LastStallAtMs == 0 || now-sub.LastStallAtMs >= sub.StallTimeoutMs) {
+			nextCount := sub.StallAlertCount + 1
+			evID := fmt.Sprintf("ev-%x-t%d-stall-o%d-n%d", sum[:6], snap.TurnSeq, snap.Evidence.RawOffset, nextCount)
+			_, evSeq, _ := st.AppendLifecycleEvent(ctx, &store.LifecycleEvent{
+				EventID:       evID,
+				SessionURI:    sub.TargetURI,
+				TurnID:        turnID,
+				TurnSeq:       snap.TurnSeq,
+				Method:        "event.status",
+				Kind:          "stall_detected",
+				Status:        snap.TurnState,
+				EndReason:     "stall_detected",
+				WorkPending:   snap.WorkPending,
+				OutputSnippet: fmt.Sprintf("stalled for %dms at offset %d", stalledFor, snap.Evidence.RawOffset),
+				EvidenceJSON:  string(evBytes),
+				CreatedAt:     now,
+			})
+			sub.StallAlertCount = nextCount
+			sub.LastStallAtMs = now
+			_ = st.UpdateSubscriptionPatrolState(ctx, sub.ID, sub.LastProgressAtMs, sub.LastStallAtMs, sub.StallAlertCount, sub.LastMilestoneFP, sub.LastReplyMsgID)
+			evCopy := snap.Evidence
+			stallRes := &WatchResult{
+				Session:           summary,
+				ObservedTurnID:    turnID,
+				TurnSeq:           snap.TurnSeq,
+				TurnStatus:        snap.TurnState,
+				EventKind:         "stall_detected",
+				EndReason:         "stall_detected",
+				WorkPending:       snap.WorkPending,
+				StalledForMs:      stalledFor,
+				EvidenceFreshness: snap.Freshness,
+				ObservationMode:   snap.ObservationMode,
+				Evidence:          &evCopy,
+				LastEventSeq:      evSeq,
+			}
+			_, _ = DeliverWatchNotificationForSub(ctx, st, mgr, stallRes, sub.SubscriberURI, sub, evSeq)
+		}
+	}
+}
+
+func deliverDirectPeerReplies(
+	ctx context.Context,
+	st *store.Store,
+	mgr *runtime.Manager,
+	sub *store.WatchSubscription,
+	snap *TurnProbeSnapshot,
+) {
+	if st == nil || sub == nil || snap == nil || snap.Session == nil || strings.TrimSpace(sub.SubscriberURI) == "" {
+		return
+	}
+	replies, rErr := st.ListDirectRepliesSince(ctx, sub.TargetURI, sub.SubscriberURI, sub.CreatedAt, sub.LastReplyMsgID, 5)
+	if rErr != nil || len(replies) == 0 {
+		return
+	}
+	now := time.Now().UnixMilli()
+	summary := store.SummarizeSession(*snap.Session)
+	turnID := snap.ActiveTurnID
+	if turnID == "" {
+		turnID = snap.LastCompletedTurnID
+	}
+	evBytes, _ := json.Marshal(snap.Evidence)
+	sum := sha1.Sum([]byte(sub.TargetURI))
+
+	for _, msg := range replies {
+		evID := fmt.Sprintf("ev-%x-peer_reply-%s", sum[:6], msg.ID)
+		_, evSeq, _ := st.AppendLifecycleEvent(ctx, &store.LifecycleEvent{
+			EventID:       evID,
+			SessionURI:    sub.TargetURI,
+			TurnID:        turnID,
+			TurnSeq:       snap.TurnSeq,
+			Method:        "event.message",
+			Kind:          "peer_reply",
+			Status:        snap.TurnState,
+			EndReason:     "peer_reply",
+			OutputSnippet: truncateOutput(msg.Body, 500),
+			EvidenceJSON:  string(evBytes),
+			CreatedAt:     now,
+		})
+		sub.LastReplyMsgID = msg.ID
+		_ = st.UpdateSubscriptionPatrolState(ctx, sub.ID, sub.LastProgressAtMs, sub.LastStallAtMs, sub.StallAlertCount, sub.LastMilestoneFP, sub.LastReplyMsgID)
+		if msg.DeliveredAt == nil {
+			evCopy := snap.Evidence
+			replyRes := &WatchResult{
+				Session:           summary,
+				ObservedTurnID:    turnID,
+				TurnSeq:           snap.TurnSeq,
+				TurnStatus:        snap.TurnState,
+				EventKind:         "peer_reply",
+				EndReason:         "peer_reply",
+				ReplyMessageID:    msg.ID,
+				LatestOutput:      truncateOutput(msg.Body, 1600),
+				EvidenceFreshness: snap.Freshness,
+				ObservationMode:   snap.ObservationMode,
+				Evidence:          &evCopy,
+				LastEventSeq:      evSeq,
+			}
+			_, _ = DeliverWatchNotificationForSub(ctx, st, mgr, replyRes, sub.SubscriberURI, sub, evSeq)
+		}
 	}
 }
 

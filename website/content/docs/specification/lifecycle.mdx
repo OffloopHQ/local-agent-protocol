@@ -171,6 +171,17 @@ To support multi-turn continuous watching without a mandatory global resident da
 2. **Opportunistic Crash Recovery**: Whenever any client invokes `agent_wait`, `subscription.list`, `subscription.events`, or `sessions.list`, LAP checks for `status = 'active'` subscriptions whose `lease_until_ms < now` (or whose `watcher_pid` fails `kill(pid, 0)`). Any client `MAY` atomically take over an expired lease, reconcile missed transitions into `lifecycle_events`, deliver pending notifications, or respawn a detached watcher if the subscription is still within `expires_at_ms`.
 3. **At-Least-Once Event Cursors**: Durable events carry monotonic `seq` integers. Subscribers track `last_event_seq` and `acked_event_seq`, ensuring no turn transition is lost across watcher restarts or MCP client reconnects.
 
+### Proactive Progress, Blocker, Reply & Stall Patrol (`0003_progress_and_patrol.sql`)
+
+When a durable subscription has `include_progress = 1` (default on background subscriptions), the watcher patrols active turns and emits four additional proactive signals while preserving strict anti-spam and anti-loop invariants:
+
+- **`turn_progress` (Throttled & Deduplicated)**: Emitted at most once per `progress_interval_ms` (default `60,000 ms`) when the extracted `milestoneSummary` changes (`last_milestone_sig` deduplication prevents repeating identical states).
+- **`session_blocked` (Immediate)**: Surfaced immediately whenever the target transitions into `status = "blocked"` (`permission`, `question`, or `auth`).
+- **`peer_reply`**: Emitted when a new inbound peer message arrives from the watched target for the subscriber.
+- **`stall_detected`**: Emitted once per stalled turn when a running turn produces no new progress for `stall_timeout_ms` (default `180,000 ms`), populating `stalledForMs` so the coordinator can inspect `slice`/`files` or steer/interrupt.
+- **Honest `observationMode`**: Watchers `MUST` report `observationMode: "native_push"` for live `PeerHost` `.sock` streams and `observationMode: "polled_degraded"` for periodic external transcript/SQLite refreshes.
+- **Anti-Loop Invariant**: Automated `[LAP Lifecycle]` notifications (`channel = "watch"`) `MUST NOT` trigger automatic `agent_send` replies back to the notifier. Coordinators `MUST` verify deliverables on `session_quiescent` and cancel the subscription (`agent_wait(action="cancel")`) once the user's goal is closed.
+
 ---
 
 ## Watermarked Index Sync Contract

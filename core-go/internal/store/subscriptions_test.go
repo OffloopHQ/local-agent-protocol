@@ -299,3 +299,127 @@ func TestListActiveChildSessionsAndWakeupCapabilities(t *testing.T) {
 		}
 	}
 }
+
+func TestSubscriptionPatrolStateAndDirectReplies(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	// 1. Default progress & stall intervals when zero.
+	subDefault, reused, err := st.CreateOrReuseSubscription(ctx, &WatchSubscription{
+		ID:              "sub-patrol-default",
+		TargetURI:       "lap://codex/worker-1",
+		SubscriberURI:   "lap://antigravity/lead-1",
+		IncludeProgress: true,
+		Status:          "active",
+	})
+	if err != nil || reused {
+		t.Fatalf("CreateOrReuseSubscription default: sub=%+v reused=%v err=%v", subDefault, reused, err)
+	}
+	if !subDefault.IncludeProgress || subDefault.ProgressIntervalMs != 60000 || subDefault.StallTimeoutMs != 180000 {
+		t.Fatalf("unexpected default patrol fields: %+v", subDefault)
+	}
+
+	// 2. Negative intervals store 0 (disabled).
+	subDisabled, _, err := st.CreateOrReuseSubscription(ctx, &WatchSubscription{
+		ID:                 "sub-patrol-disabled",
+		TargetURI:          "lap://codex/worker-2",
+		SubscriberURI:      "lap://antigravity/lead-1",
+		IncludeProgress:    true,
+		ProgressIntervalMs: -1,
+		StallTimeoutMs:     -1,
+		Status:             "active",
+	})
+	if err != nil {
+		t.Fatalf("CreateOrReuseSubscription disabled: %v", err)
+	}
+	if subDisabled.IncludeProgress || subDisabled.ProgressIntervalMs != 0 || subDisabled.StallTimeoutMs != 0 {
+		t.Fatalf("expected disabled patrol fields (false, 0, 0), got %+v", subDisabled)
+	}
+
+	// 3. UpdateSubscriptionPatrolState persists all patrol cursors.
+	if err := st.UpdateSubscriptionPatrolState(ctx, subDefault.ID, 1111, 2222, 2, "fp-milestone-1", "msg-reply-1"); err != nil {
+		t.Fatalf("UpdateSubscriptionPatrolState: %v", err)
+	}
+	reloaded, err := st.GetSubscription(ctx, subDefault.ID)
+	if err != nil {
+		t.Fatalf("GetSubscription: %v", err)
+	}
+	if reloaded.LastProgressAtMs != 1111 || reloaded.LastStallAtMs != 2222 || reloaded.StallAlertCount != 2 ||
+		reloaded.LastMilestoneFP != "fp-milestone-1" || reloaded.LastReplyMsgID != "msg-reply-1" {
+		t.Fatalf("unexpected reloaded patrol state: %+v", reloaded)
+	}
+
+	// 4. ListDirectRepliesSince excludes channel='watch', enforces created_at >= cutoff, and skips <= afterMsgID.
+	baseTs := time.Now().UnixMilli()
+	msgs := []*Message{
+		{
+			ID:        "msg-old",
+			FromURI:   "lap://codex/worker-1",
+			ToURI:     "lap://antigravity/lead-1",
+			Channel:   "direct",
+			Body:      "too old",
+			CreatedAt: baseTs - 5000,
+		},
+		{
+			ID:        "msg-watch-notif",
+			FromURI:   "lap://codex/worker-1",
+			ToURI:     "lap://antigravity/lead-1",
+			Channel:   "watch",
+			Body:      "[LAP Lifecycle] watch notification must be ignored",
+			CreatedAt: baseTs + 10,
+		},
+		{
+			ID:        "msg-reply-1",
+			FromURI:   "lap://codex/worker-1",
+			ToURI:     "lap://antigravity/lead-1",
+			Channel:   "direct",
+			Body:      "first direct reply",
+			CreatedAt: baseTs + 20,
+		},
+		{
+			ID:        "msg-reply-2",
+			FromURI:   "lap://codex/worker-1",
+			ToURI:     "lap://antigravity/lead-1",
+			Channel:   "",
+			Body:      "second direct reply with empty channel",
+			CreatedAt: baseTs + 30,
+		},
+		{
+			ID:        "msg-other-sender",
+			FromURI:   "lap://codex/other",
+			ToURI:     "lap://antigravity/lead-1",
+			Channel:   "direct",
+			Body:      "unrelated sender",
+			CreatedAt: baseTs + 40,
+		},
+	}
+	for _, m := range msgs {
+		if _, err := st.SendMessageIdempotent(ctx, m); err != nil {
+			t.Fatalf("SendMessageIdempotent(%s): %v", m.ID, err)
+		}
+	}
+
+	gotAll, err := st.ListDirectRepliesSince(ctx, "lap://codex/worker-1", "lap://antigravity/lead-1", baseTs, "", 10)
+	if err != nil {
+		t.Fatalf("ListDirectRepliesSince all: %v", err)
+	}
+	if len(gotAll) != 2 || gotAll[0].ID != "msg-reply-1" || gotAll[1].ID != "msg-reply-2" {
+		t.Fatalf("expected [msg-reply-1, msg-reply-2], got %+v", gotAll)
+	}
+
+	gotAfter1, err := st.ListDirectRepliesSince(ctx, "lap://codex/worker-1", "lap://antigravity/lead-1", baseTs, "msg-reply-1", 10)
+	if err != nil {
+		t.Fatalf("ListDirectRepliesSince after msg-reply-1: %v", err)
+	}
+	if len(gotAfter1) != 1 || gotAfter1[0].ID != "msg-reply-2" {
+		t.Fatalf("expected [msg-reply-2], got %+v", gotAfter1)
+	}
+
+	gotAfter2, err := st.ListDirectRepliesSince(ctx, "lap://codex/worker-1", "lap://antigravity/lead-1", baseTs, "msg-reply-2", 10)
+	if err != nil {
+		t.Fatalf("ListDirectRepliesSince after msg-reply-2: %v", err)
+	}
+	if len(gotAfter2) != 0 {
+		t.Fatalf("expected 0 replies after msg-reply-2, got %+v", gotAfter2)
+	}
+}

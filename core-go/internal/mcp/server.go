@@ -37,8 +37,9 @@ const serverInstructions = `Local Agent Protocol (LAP) coordinates local coding 
 Workflow guidelines:
 1. Start with agents_list (active + recent sessions by default; filter with since, driver, cwd, activeOnly) or sessions_search. Pass noSync=true on rapid follow-up reads.
 2. Inspect sessions progressively with session_read: summary (default, supports batch sessionUris up to 10), outline, slice (turns="10:25"), files, media (includeImages=true for screenshots), handoff (cross-harness git-diff packet), or inbox (read-only peek of mailbox state).
-3. Delegate isolated work with agent_spawn (worktree=true, gateCommand, bounded waitSec) + agent_wait + agent_stop, and communicate/steer/ack with agent_send (mode: message|turn|steer|ack).
-4. All read tools default to compact token-efficient Markdown (format="markdown"); pass format="json" for flattened structured JSON.`
+3. Proactive closed-loop follow-up (when authorized for delegation or ongoing monitoring): immediately after agent_spawn or agent_send, subscribe with agent_wait({sessionUri, notifyOnComplete: true, continuous: true, includeProgress: true}). Treat turn_quiescent/session_quiescent as a verification checkpoint—never as task done—until you inspect actual output/files/tests via session_read; if incomplete, send targeted repair via agent_send while keeping the subscription active, then cancel with agent_wait({action: "cancel", subscriptionId}) and agent_stop once closed.
+4. Anti-loop & delivery honesty: never claim a queued mailbox message woke an idle peer; ack processed inbound mail (agent_send mode="ack") and events (agent_wait action="ack") once; never auto-reply via agent_send to automated [LAP Lifecycle] channel="watch" notifications.
+5. All read tools default to compact token-efficient Markdown (format="markdown"); pass format="json" for flattened structured JSON.`
 
 func boolPtr(v bool) *bool { return &v }
 
@@ -221,20 +222,23 @@ type interruptInput struct {
 }
 
 type waitInput struct {
-	SessionURI       string `json:"sessionUri,omitempty" jsonschema:"Target session URI, full ID, or unambiguous >=4-char prefix/suffix to wait on (required for action='wait'|'events')"`
-	Action           string `json:"action,omitempty" jsonschema:"Action: wait (default) | status | list | events | ack | cancel"`
-	TurnID           string `json:"turnId,omitempty" jsonschema:"Optional specific turn ID to wait on"`
-	TurnScope        string `json:"turnScope,omitempty" jsonschema:"Turn scope: auto (default) | current | next"`
-	WaitUntil        string `json:"waitUntil,omitempty" jsonschema:"Completion boundary: quiescent (default) | turn | stopped"`
-	TimeoutMs        int    `json:"timeoutMs,omitempty" jsonschema:"Inline wait timeout in ms (default 25000, max 50000)"`
-	NotifyOnComplete bool   `json:"notifyOnComplete,omitempty" jsonschema:"If still running after timeoutMs, keep watching in background via a durable subscription and push completion back to the calling session (auto-inferred, no URI needed)"`
-	NotifySessionURI string `json:"notifySessionUri,omitempty" jsonschema:"Optional override session URI to notify on completion (defaults to auto-inferred calling session)"`
-	SubscriptionID   string `json:"subscriptionId,omitempty" jsonschema:"Subscription ID for action='status'|'ack'|'cancel'"`
-	Continuous       *bool  `json:"continuous,omitempty" jsonschema:"Keep background watch active across subsequent turns (default true when notifyOnComplete=true unless once=true)"`
-	Once             bool   `json:"once,omitempty" jsonschema:"Deliver only a single matching turn notification and stop watching (sets continuous=false)"`
-	AfterEventSeq    int64  `json:"afterEventSeq,omitempty" jsonschema:"For action='events': replay lifecycle events with seq > afterEventSeq"`
-	AckEventSeq      int64  `json:"ackEventSeq,omitempty" jsonschema:"For action='ack': acknowledge lifecycle events up to ackEventSeq"`
-	Format           string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+	SessionURI         string `json:"sessionUri,omitempty" jsonschema:"Target session URI, full ID, or unambiguous >=4-char prefix/suffix to wait on (required for action='wait'|'events')"`
+	Action             string `json:"action,omitempty" jsonschema:"Action: wait (default) | status | list | events | ack | cancel"`
+	TurnID             string `json:"turnId,omitempty" jsonschema:"Optional specific turn ID to wait on"`
+	TurnScope          string `json:"turnScope,omitempty" jsonschema:"Turn scope: auto (default) | current | next"`
+	WaitUntil          string `json:"waitUntil,omitempty" jsonschema:"Completion boundary: quiescent (default) | turn | stopped"`
+	TimeoutMs          int    `json:"timeoutMs,omitempty" jsonschema:"Inline wait timeout in ms (default 25000, max 50000)"`
+	NotifyOnComplete   bool   `json:"notifyOnComplete,omitempty" jsonschema:"If still running after timeoutMs, keep watching in background via a durable subscription and push completion/progress/blocker/stall events back to the calling session (auto-inferred, no URI needed)"`
+	NotifySessionURI   string `json:"notifySessionUri,omitempty" jsonschema:"Optional override session URI to notify on completion (defaults to auto-inferred calling session)"`
+	SubscriptionID     string `json:"subscriptionId,omitempty" jsonschema:"Subscription ID for action='status'|'ack'|'cancel'"`
+	Continuous         *bool  `json:"continuous,omitempty" jsonschema:"Keep background watch active across subsequent turns (default true when notifyOnComplete=true unless once=true)"`
+	Once               bool   `json:"once,omitempty" jsonschema:"Deliver only a single matching turn notification and stop watching (sets continuous=false)"`
+	IncludeProgress    *bool  `json:"includeProgress,omitempty" jsonschema:"Emit throttled turn_progress, session_blocked, peer_reply, and stall_detected patrol notifications on background subscriptions (default true when notifyOnComplete=true)"`
+	ProgressIntervalMs int    `json:"progressIntervalMs,omitempty" jsonschema:"Minimum interval in ms between throttled turn_progress notifications (default 60000)"`
+	StallTimeoutMs     int    `json:"stallTimeoutMs,omitempty" jsonschema:"Inactivity threshold in ms before emitting stall_detected while a turn is running (default 180000)"`
+	AfterEventSeq      int64  `json:"afterEventSeq,omitempty" jsonschema:"For action='events': replay lifecycle events with seq > afterEventSeq"`
+	AckEventSeq        int64  `json:"ackEventSeq,omitempty" jsonschema:"For action='ack': acknowledge lifecycle events up to ackEventSeq"`
+	Format             string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
 }
 
 type stopInput struct {
@@ -1084,7 +1088,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 	// 6. agent_spawn
 	mcp.AddTool[spawnInput, any](srv, &mcp.Tool{
 		Name:        "agent_spawn",
-		Description: "Spawn a managed subagent session with optional Git worktree isolation, schema/gate controls, and bounded waitSec timeout immunity.",
+		Description: "Spawn a managed subagent session with optional Git worktree isolation, schema/gate controls, and bounded waitSec timeout immunity. When authorized for ongoing follow-up, pair with agent_wait({sessionUri, notifyOnComplete: true, continuous: true, includeProgress: true}) and verify deliverables before agent_stop.",
 		Annotations: writeAnnotations("Spawn Managed Subagent", false, false),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in spawnInput) (*mcp.CallToolResult, any, error) {
 		if r, o, e, ok := validateFormat(in.Format); !ok {
@@ -1306,7 +1310,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 	// 5. agent_send (unified: message | turn | steer | ack)
 	mcp.AddTool[sendInput, any](srv, &mcp.Tool{
 		Name:        "agent_send",
-		Description: "Send a peer message (default), run a follow-up turn (mode='turn'), steer a running turn (mode='steer'), or acknowledge unread inbox messages (mode='ack').",
+		Description: "Send a peer message (default), run a follow-up turn (mode='turn'), steer a running turn (mode='steer'), or acknowledge unread inbox messages (mode='ack'). Never auto-reply to automated [LAP Lifecycle] channel='watch' notifications; ack processed mail once and pair authorized delegation with agent_wait(notifyOnComplete=true, continuous=true, includeProgress=true).",
 		Annotations: writeAnnotations("Send Message, Turn, Steer, or Ack", false, false),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sendInput) (*mcp.CallToolResult, any, error) {
 		if r, o, e, ok := validateFormat(in.Format); !ok {
@@ -1394,6 +1398,10 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		}
 		if mode == "turn" {
 			sess, _ := st.GetSession(ctx, in.SessionURI)
+			targetURI := in.SessionURI
+			if sess != nil {
+				targetURI = sess.SessionURI
+			}
 			res, err := mgr.SendTurn(ctx, runtime.TurnRequest{
 				SessionURI: in.SessionURI,
 				Prompt:     in.Message,
@@ -1405,21 +1413,36 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 						return toolError(
 							fmt.Sprintf("send turn: %v", err),
 							false,
-							fmt.Sprintf("Session %s (%s/%s, %s) has canSendTurn=false. Use agent_send({sessionUri: %q, mode: \"message\", message: \"...\"}) to queue a durable mailbox message, or session_handoff + agent_spawn to run a managed headless session.", sum.SessionURI, sum.Driver, sum.Surface, sum.Ownership, sum.SessionURI),
+							fmt.Sprintf("Session %s (%s/%s, %s) has canSendTurn=false. Use agent_send({sessionUri: %q, mode: \"message\", message: \"...\"}) to queue a durable mailbox message, or session_read(view='handoff') + agent_spawn to run a managed headless session.", sum.SessionURI, sum.Driver, sum.Surface, sum.Ownership, sum.SessionURI),
 						)
 					}
 				}
 				return toolError(fmt.Sprintf("send turn: %v", err), true, "Verify the target session supports mode='turn' (canSendTurn=true in session_read) or use agent_send(mode='message').")
 			}
+			activeSubID, followUpHint := followUpSubscriptionHint(ctx, st, targetURI)
 			if wantsJSONFormat(in.Format) {
-				return jsonResult(map[string]any{
+				payload := map[string]any{
+					"sessionUri":       targetURI,
 					"turnId":           res.TurnID,
 					"status":           res.Status,
 					"output":           res.Output,
 					"structuredOutput": res.StructuredOutput,
-				})
+				}
+				if activeSubID != "" {
+					payload["activeSubscriptionId"] = activeSubID
+				} else {
+					payload["followUpHint"] = followUpHint
+				}
+				return jsonResult(payload)
 			}
-			return textResult(fmt.Sprintf("## Turn `%s` (%s)\n\n%s\n", res.TurnID, res.Status, res.Output))
+			var b strings.Builder
+			fmt.Fprintf(&b, "## Turn `%s` (%s)\n\n%s\n", res.TurnID, res.Status, res.Output)
+			if activeSubID != "" {
+				fmt.Fprintf(&b, "\n_Active watch subscription: `%s`._\n", activeSubID)
+			} else {
+				fmt.Fprintf(&b, "\n_%s_\n", followUpHint)
+			}
+			return textResult(b.String())
 		}
 		from := in.FromURI
 		if from == "" {
@@ -1449,17 +1472,27 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 				deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox). Antigravity App/IDE GUI sessions cannot be woken or injected externally; the message remains unread until the recipient calls agent_send({sessionUri, mode: \"ack\"}) or sees the unread badge in agents_list/session_read."
 			}
 		}
+		activeSubID, followUpHint := followUpSubscriptionHint(ctx, st, targetURI)
 		if wantsJSONFormat(in.Format) {
-			return jsonResult(map[string]any{
+			payload := map[string]any{
 				"messageId":         res.MessageID,
 				"sessionUri":        targetURI,
 				"deliveryActual":    res.DeliveryActual,
 				"livePushSupported": livePushed,
 				"recipientRead":     false,
 				"deliveryNote":      deliveryNote,
-			})
+			}
+			if activeSubID != "" {
+				payload["activeSubscriptionId"] = activeSubID
+			} else {
+				payload["followUpHint"] = followUpHint
+			}
+			return jsonResult(payload)
 		}
-		return textResult(fmt.Sprintf("Sent message `%s` to `%s` (**%s**, livePush=%t, recipientRead=false).\n\n_%s_", res.MessageID, targetURI, res.DeliveryActual, livePushed, deliveryNote))
+		if activeSubID != "" {
+			return textResult(fmt.Sprintf("Sent message `%s` to `%s` (**%s**, livePush=%t, recipientRead=false).\n\n_%s_\n\n_Active watch subscription: `%s`._", res.MessageID, targetURI, res.DeliveryActual, livePushed, deliveryNote, activeSubID))
+		}
+		return textResult(fmt.Sprintf("Sent message `%s` to `%s` (**%s**, livePush=%t, recipientRead=false).\n\n_%s_\n\n_%s_", res.MessageID, targetURI, res.DeliveryActual, livePushed, deliveryNote, followUpHint))
 	})
 
 	// Legacy standalone tools (agent_steer, agent_interrupt) — only registered with --all-tools / LAP_MCP_ALL_TOOLS=1.
@@ -1528,7 +1561,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 	// 10. agent_wait
 	mcp.AddTool[waitInput, any](srv, &mcp.Tool{
 		Name:        "agent_wait",
-		Description: "Wait (up to 50s) for a managed or external session turn/quiescence, or manage durable watch subscriptions (action: wait|status|list|events|ack|cancel). Set notifyOnComplete=true to keep watching in background (continuous by default unless once=true).",
+		Description: "Wait (up to 50s) for a managed or external session turn/quiescence, or manage durable patrol subscriptions (action: wait|status|list|events|ack|cancel). Set notifyOnComplete=true (continuous=true, includeProgress=true by default) for proactive closed-loop follow-up of turn_progress, session_blocked, peer_reply, stall_detected, and session_quiescent; always verify deliverables before closing and cancel once done.",
 		Annotations: readOnlyAnnotations("Wait or Watch Session Completion"),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in waitInput) (*mcp.CallToolResult, any, error) {
 		if r, o, e, ok := validateFormat(in.Format); !ok {
@@ -1547,6 +1580,12 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			return r, o, e
 		}
 		if r, o, e, ok := validateNonNegInt("timeoutMs", in.TimeoutMs); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("progressIntervalMs", in.ProgressIntervalMs); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("stallTimeoutMs", in.StallTimeoutMs); !ok {
 			return r, o, e
 		}
 
@@ -1730,6 +1769,18 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			if in.Once || (in.Continuous != nil && !*in.Continuous) {
 				continuous = false
 			}
+			includeProgress := true
+			if in.IncludeProgress != nil {
+				includeProgress = *in.IncludeProgress
+			}
+			progressIntervalMs := int64(in.ProgressIntervalMs)
+			if progressIntervalMs <= 0 {
+				progressIntervalMs = 60000
+			}
+			stallTimeoutMs := int64(in.StallTimeoutMs)
+			if stallTimeoutMs <= 0 {
+				stallTimeoutMs = 180000
+			}
 			scope := strings.ToLower(strings.TrimSpace(in.TurnScope))
 			if scope == "" {
 				scope = "auto"
@@ -1738,19 +1789,26 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			if waitUntil == "" {
 				waitUntil = "quiescent"
 			}
+			baselineTurnSeq := wRes.TurnSeq
+			if wRes.TurnStatus == "running" && baselineTurnSeq > 0 {
+				baselineTurnSeq--
+			}
 			channel, note := engine.DescribeNotifyChannel(ctx, st, recipientURI)
 			sub, _, sErr := st.CreateOrReuseSubscription(ctx, &store.WatchSubscription{
-				ID:               engine.NewSubscriptionID(),
-				DedupKey:         engine.SubscriptionDedupKey(wRes.Session.SessionURI, recipientURI, scope, waitUntil, in.TurnID, !continuous),
-				TargetURI:        wRes.Session.SessionURI,
-				SubscriberURI:    recipientURI,
-				TurnScope:        scope,
-				WaitUntil:        waitUntil,
-				TargetTurnID:     in.TurnID,
-				BaselineTurnSeq:  wRes.TurnSeq,
-				BaselineEventSeq: wRes.LastEventSeq,
-				Once:             !continuous,
-				ExpiresAtMs:      time.Now().Add(2 * time.Hour).UnixMilli(),
+				ID:                 engine.NewSubscriptionID(),
+				DedupKey:           engine.SubscriptionDedupKey(wRes.Session.SessionURI, recipientURI, scope, waitUntil, in.TurnID, !continuous),
+				TargetURI:          wRes.Session.SessionURI,
+				SubscriberURI:      recipientURI,
+				TurnScope:          scope,
+				WaitUntil:          waitUntil,
+				TargetTurnID:       in.TurnID,
+				BaselineTurnSeq:    baselineTurnSeq,
+				BaselineEventSeq:   wRes.LastEventSeq,
+				Once:               !continuous,
+				IncludeProgress:    includeProgress,
+				ProgressIntervalMs: progressIntervalMs,
+				StallTimeoutMs:     stallTimeoutMs,
+				ExpiresAtMs:        time.Now().Add(2 * time.Hour).UnixMilli(),
 			})
 			if sErr != nil {
 				return toolError(fmt.Sprintf("create watch subscription: %v", sErr), true, "Retry agent_wait with notifyOnComplete=true.")
@@ -1775,8 +1833,18 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		fmt.Fprintf(&b, "## Wait Result for `%s`\n- **Session Status:** %s (%s) | **Turn Status:** %s | **Timed Out:** %t\n",
 			wRes.Session.SessionURI, wRes.Session.Status, wRes.Session.Ownership, wRes.TurnStatus, wRes.TimedOut)
 		if wRes.ObservedTurnID != "" || wRes.EndReason != "" {
-			fmt.Fprintf(&b, "- **Turn:** `%s` (#%d) | **End Reason:** %s | **Work Pending:** %t | **Freshness:** %s\n",
+			fmt.Fprintf(&b, "- **Turn:** `%s` (#%d) | **End Reason:** %s | **Work Pending:** %t | **Freshness:** %s",
 				wRes.ObservedTurnID, wRes.TurnSeq, wRes.EndReason, wRes.WorkPending, wRes.EvidenceFreshness)
+			if wRes.ObservationMode != "" {
+				fmt.Fprintf(&b, " | **Observation:** %s", wRes.ObservationMode)
+			}
+			b.WriteString("\n")
+		}
+		if wRes.MilestoneSummary != "" {
+			fmt.Fprintf(&b, "- **Milestone:** %s\n", wRes.MilestoneSummary)
+		}
+		if wRes.StalledForMs > 0 {
+			fmt.Fprintf(&b, "- **Stalled For:** %dms\n", wRes.StalledForMs)
 		}
 		if wRes.WatchingBackground {
 			fmt.Fprintf(&b, "- **Background Watch:** active (`%s`, continuous=%t) -> will notify `%s` via `%s`\n- _%s_\n",
@@ -2558,6 +2626,17 @@ func waitWithHeartbeats[T any](ctx context.Context, req *mcp.CallToolRequest, wa
 			sendProgressHeartbeat(ctx, req, beat, message)
 		}
 	}
+}
+
+const defaultFollowUpHint = "If authorized for ongoing follow-up, subscribe via agent_wait({sessionUri, notifyOnComplete: true, continuous: true, includeProgress: true})."
+
+func followUpSubscriptionHint(ctx context.Context, st *store.Store, targetURI string) (activeSubID string, hint string) {
+	if st != nil && strings.TrimSpace(targetURI) != "" {
+		if subs, err := st.ListSubscriptions(ctx, targetURI, "", "active", 5); err == nil && len(subs) > 0 {
+			return subs[0].ID, ""
+		}
+	}
+	return "", defaultFollowUpHint
 }
 
 func latestSessionOutput(ctx context.Context, st *store.Store, mgr *runtime.Manager, sessionURI string) string {

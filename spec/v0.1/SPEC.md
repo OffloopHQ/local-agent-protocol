@@ -17,7 +17,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 1. Reference implementations MUST support Tier 1 operation with zero mandatory global resident daemon.
 2. Persistent state MUST reside inside a single isolated namespace `~/.agents/lap/` (overridable via `LAP_HOME`).
 3. Implementations MUST lazily create files/subdirectories on demand; `agents init` MUST create only `state.db` initially inside `~/.agents/lap/`.
-4. `state.db` MUST use SQLite WAL mode with `busy_timeout >= 5000` and apply `spec/v0.1/migrations/0001_init.sql` and `spec/v0.1/migrations/0002_lifecycle_subscriptions.sql`.
+4. `state.db` MUST use SQLite WAL mode with `busy_timeout >= 5000` and apply `spec/v0.1/migrations/0001_init.sql`, `spec/v0.1/migrations/0002_lifecycle_subscriptions.sql`, and `spec/v0.1/migrations/0003_progress_and_patrol.sql`.
 5. Peer liveness MUST be verified lazily by checking `(pid, proc_start_ms)` and attempting a non-blocking Unix socket connect when `socket_path` is present. Dead peers MUST be marked `crashed`, their stale socket unlinked, and their claimed incomplete tasks released back to `pending`.
 6. Durable watch subscriptions MUST operate without a global resident daemon: subscriptions and emitted lifecycle events MUST be persisted in `watch_subscriptions` and `lifecycle_events` in `state.db`, coordinated via time-bounded watcher leases (`watcher_pid`, `lease_until_ms`, `expires_at_ms`) with opportunistic lease takeover / crash recovery whenever any client queries, waits, or reconciles subscriptions.
 
@@ -53,6 +53,10 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 8. **Mailbox Persistence vs. Transport Wakeup vs. Recipient Ack**:
    - Persisting a notification to the SQLite mailbox (`deliveryState = "queued_unread"`) is strictly distinct from actively waking an idle recipient (`wakeupTriggered = true`, `deliveryState = "transport_delivered"`) and from explicit recipient processing (`recipientAcked = true`, `deliveryState = "read_acked"`).
    - Sessions MUST truthfully advertise `wakeupCapability` (`live_socket_push`, `codex_queue_resume`, `claude_hook_next_turn`, or `none`) and `canWakeFromIdle`. Watchers MUST NOT claim `wakeupTriggered = true` or `deliveryChannel = "codex_queue_resume"` when only queueing to a mailbox (`queued_mailbox`), queuing without resume (`codex_queued_only`), waiting for a future hook boundary (`claude_hook_pending`), or operating pull-only (`pull_only`).
+9. **Proactive Progress, Blocker, Reply & Stall Patrol (`0003_progress_and_patrol.sql`)**:
+   - Durable subscriptions with `includeProgress = true` (default on background subscriptions) MUST patrol running turns and emit canonical `LifecycleEventKind` events: `turn_progress` (throttled by `progressIntervalMs`, default `60000`, and deduplicated by milestone signature so identical states are never re-emitted), `session_blocked` (surfaced immediately on `blocked` entry), `peer_reply` (new inbound peer message for the subscriber), and `stall_detected` (emitted once per stalled turn when no transcript/tool progress occurs for `stallTimeoutMs`, default `180000`, populating `stalledForMs`).
+   - Watchers MUST truthfully report `observationMode`: `native_push` when backed by a live `PeerHost` `.sock`/RPC stream, or `polled_degraded` when observing external harnesses via periodic transcript/SQLite refresh.
+   - **Anti-Loop & Verification Boundary**: Automated lifecycle notifications (`[LAP Lifecycle]`, `channel = "watch"`) MUST NOT trigger automatic `agent_send` replies back to the notifier. Coordinators MUST treat `session_quiescent` / `turn_completed` as a verification checkpoint (inspecting actual output/files/tests before closing) and MUST cancel active subscriptions (`subscription.cancel` / `agent_wait(action="cancel")`) once the user's goal is closed.
 
 ## 5. Transcript Indexing & Harness Safety Boundaries
 

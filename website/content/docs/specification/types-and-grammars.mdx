@@ -568,15 +568,27 @@ Canonical durable lifecycle event discriminator stored in `lifecycle_events.kind
 | Wire Value | Semantics | Producer / Consumer Notes |
 | --- | --- | --- |
 | `turn_started` | A new turn began executing on the session. | Increments `turnSeq`. |
+| `turn_progress` | Throttled, deduplicated progress milestone observed during an active turn (`milestoneSummary` populated). | Governed by `includeProgress` and `progressIntervalMs` (default `60000`). |
 | `turn_completed` | A turn finished normally; may still have `workPending: true`. | Satisfies `waitUntil: "turn"`, not necessarily `"quiescent"`. |
 | `turn_failed` | A turn terminated due to a driver, tool, or gate error. | Satisfies `waitUntil: "turn"` and `"quiescent"` if no work pending. |
 | `turn_interrupted` | A turn was cancelled via `turn.interrupt` or timeout. | Satisfies `waitUntil: "turn"`. |
 | `turn_paused` | A turn yielded at a boundary while delegated work or plan-mode handoff remains pending. | Paired with `workPending: true`. |
 | `session_quiescent` | Session is `idle`, `workPending == false`, and `evidenceFreshness == "fresh"`. | Satisfies `waitUntil: "quiescent"`. |
-| `session_blocked` | Session paused awaiting external approval (`blockedKind` set). | Surfaced to watchers so coordinators can intervene. |
+| `session_blocked` | Session paused awaiting external approval (`blockedKind` set). | Surfaced immediately to patrol watchers so coordinators can intervene. |
+| `peer_reply` | A new inbound peer message arrived for the subscriber from the watched target. | Surfaced during active patrol subscriptions. |
+| `stall_detected` | Running turn produced no new progress for `stallTimeoutMs` (`stalledForMs` populated). | Emitted once per stalled turn so coordinators can inspect `slice`/`files`. |
 | `session_stopped` | Session terminated cleanly. | Satisfies `waitUntil: "stopped"`. |
 | `session_crashed` | Session failed liveness probe and was reconciled as `crashed`. | Satisfies `waitUntil: "stopped"`. |
 | `status_changed` | Normalized session status transitioned outside a specific turn boundary. | General status audit event. |
+
+#### `ObservationMode`
+
+Observation transport mode reported on `WatchResult.observationMode` and `ObservationEvidence.observationMode`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `native_push` | Backed by a live LAP `PeerHost` `.sock` / RPC event stream. | Lowest latency; used for `managed` sessions. |
+| `polled_degraded` | Observed via periodic targeted transcript/SQLite refresh (`RefreshSession`). | Honest degraded mode for external `attached`/`observed` harnesses. |
 
 #### `WatchDeliveryState`
 

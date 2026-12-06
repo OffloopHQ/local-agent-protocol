@@ -818,6 +818,9 @@ Blocks cleanly (within a bounded timeout) until `any` or `all` target sessions s
 | `turnScope` | `TurnScope` | No | `"auto"` | `auto \| current \| next \| turn_id` |
 | `waitUntil` | `WaitUntil` | No | `"quiescent"` | `quiescent \| turn \| stopped` |
 | `continuous` | `boolean` | No | `false` | When `true`, creates or maintains a durable multi-turn watch subscription |
+| `includeProgress` | `boolean` | No | `true` | Emit throttled `turn_progress`, `session_blocked`, `peer_reply`, and `stall_detected` patrol notifications |
+| `progressIntervalMs` | `integer` | No | `60000` | Minimum throttle interval in ms between `turn_progress` notifications (`>= 0`) |
+| `stallTimeoutMs` | `integer` | No | `180000` | Inactivity threshold in ms before emitting `stall_detected` while running (`>= 0`) |
 
 #### Result Fields
 
@@ -831,6 +834,9 @@ Blocks cleanly (within a bounded timeout) until `any` or `all` target sessions s
 | `workPending` | `boolean` | No | `true` when delegated subagents, plan-mode handoff, or queued turns remain pending despite a turn boundary. |
 | `activeChildren` | `integer` | No | Count of active child/subagent sessions running under the target. |
 | `evidenceFreshness` | `EvidenceFreshness` | No | Freshness verdict (`fresh \| stale_cached \| refresh_failed \| source_missing`). |
+| `observationMode` | `ObservationMode` | No | Observation transport mode (`native_push \| polled_degraded`). |
+| `milestoneSummary` | `string` | No | Concise summary of the latest observed progress milestone. |
+| `stalledForMs` | `integer` | No | Elapsed inactivity duration in ms when `stall_detected` is observed. |
 | `subscriptionId` | `string` | No | Durable subscription ID when `continuous: true` or a background watch subscription was armed. |
 
 #### Normative Rules & Error Codes
@@ -922,6 +928,9 @@ Creates a durable one-shot or continuous watch subscription in `watch_subscripti
 | `waitUntil` | `WaitUntil` | No | `"quiescent"` | `quiescent \| turn \| stopped` |
 | `continuous` | `boolean` | No | `false` | Stay active across multiple turns until cancelled or expired |
 | `once` | `boolean` | No | `true` | Complete after the first matching event when `continuous == false` |
+| `includeProgress` | `boolean` | No | `true` | Emit throttled `turn_progress`, `session_blocked`, `peer_reply`, and `stall_detected` patrol notifications |
+| `progressIntervalMs` | `integer` | No | `60000` | Minimum throttle interval in ms between `turn_progress` notifications (`>= 0`) |
+| `stallTimeoutMs` | `integer` | No | `180000` | Inactivity threshold in ms before emitting `stall_detected` while running (`>= 0`) |
 | `ttlMs` | `integer` | No | `7200000` | `1000..86400000` (default `2h`) |
 
 #### Result Fields
@@ -1232,6 +1241,9 @@ Streaming turn lifecycle notification emitted while a turn executes and aligned 
 | `status` | `SessionStatus` | No | `""` | Normalized session status at event time |
 | `endReason` | `string` | No | `""` | Reason the turn ended or paused (`completed`, `awaiting_subagents`, `plan_mode_handoff`, `queued_turn_pending`) |
 | `workPending` | `boolean` | No | `false` | `true` if delegated work or queued turns remain pending at this boundary |
+| `observationMode` | `ObservationMode` | No | `""` | `native_push \| polled_degraded` |
+| `milestoneSummary` | `string` | No | `""` | Concise milestone summary for `turn_progress` patrol events |
+| `stalledForMs` | `integer` | No | `0` | Elapsed inactivity duration in ms for `stall_detected` events |
 | `evidence` | `ObservationEvidence` | No | `null` | Freshness and provenance evidence backing this event |
 | `payload` | `any` | Yes | — | Kind-specific structured payload object |
 
@@ -1278,6 +1290,9 @@ Normalized session status notification mapped 1:1 with OSC 7501 terminal status 
 | `blockedKind` | `BlockedKind` | No | `""` | `permission \| question \| auth` (recommended when `state == "blocked"`) |
 | `endReason` | `string` | No | `""` | Reason for status transition or pending work |
 | `workPending` | `boolean` | No | `false` | `true` when delegated work, plan-mode handoff, or queued turns remain pending |
+| `observationMode` | `ObservationMode` | No | `""` | `native_push \| polled_degraded` |
+| `milestoneSummary` | `string` | No | `""` | Concise milestone summary when reporting throttled progress |
+| `stalledForMs` | `integer` | No | `0` | Elapsed inactivity duration in ms when `kind == "stall_detected"` |
 | `evidence` | `ObservationEvidence` | No | `null` | Freshness and provenance evidence backing this status update |
 | `progress` | `integer` | No | `null` | `0..100` percentage |
 | `title` | `string` | No | `""` | Short status title |

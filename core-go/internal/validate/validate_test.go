@@ -416,4 +416,17 @@ func TestValidateAliasesAndEnums(t *testing.T) {
 	if _, err := ValidateWaitAction("subscribe"); err == nil {
 		t.Errorf("ValidateWaitAction(subscribe) expected error")
 	}
+
+	// ObservationMode
+	if got, err := ValidateObservationMode(""); err != nil || got != "polled_degraded" {
+		t.Errorf("ValidateObservationMode('') = (%q, %v)", got, err)
+	}
+	for _, m := range ObservationModes {
+		if got, err := ValidateObservationMode(strings.ToUpper(m)); err != nil || got != m {
+			t.Errorf("ValidateObservationMode(%q) = (%q, %v)", m, got, err)
+		}
+	}
+	if _, err := ValidateObservationMode("websocket"); err == nil {
+		t.Errorf("ValidateObservationMode(websocket) expected error")
+	}
 }
