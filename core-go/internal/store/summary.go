@@ -18,12 +18,14 @@ type SessionSummary struct {
 	Surface         string `json:"surface,omitempty"`
 	Ownership       string `json:"ownership"`
 	Status          string `json:"status"`
-	LifecycleState  string `json:"lifecycleState,omitempty"`
-	StatusSource    string `json:"statusSource,omitempty"`
-	CanSteer        bool   `json:"canSteer"`
-	CanSendTurn     bool   `json:"canSendTurn"`
-	MessageDelivery string `json:"messageDelivery"`
-	UnreadInbox     int    `json:"unreadInbox,omitempty"`
+	LifecycleState   string `json:"lifecycleState,omitempty"`
+	StatusSource     string `json:"statusSource,omitempty"`
+	CanSteer         bool   `json:"canSteer"`
+	CanSendTurn      bool   `json:"canSendTurn"`
+	MessageDelivery  string `json:"messageDelivery"`
+	WakeupCapability string `json:"wakeupCapability"`
+	CanWakeFromIdle  bool   `json:"canWakeFromIdle"`
+	UnreadInbox      int    `json:"unreadInbox,omitempty"`
 	Title           string `json:"title,omitempty"`
 	Preview         string `json:"preview,omitempty"`
 	Cwd             string `json:"cwd,omitempty"`
@@ -87,6 +89,8 @@ func SummarizeSession(s Session) SessionSummary {
 				out.LifecycleState = "terminal"
 			}
 		}
+		out.WakeupCapability = "live_socket_push"
+		out.CanWakeFromIdle = true
 	} else {
 		out.MessageDelivery = "mailbox_queue"
 		switch drv {
@@ -96,6 +100,17 @@ func SummarizeSession(s Session) SessionSummary {
 			out.CanSendTurn = surf == "cli" || nativeConvID != ""
 		default:
 			out.CanSendTurn = false
+		}
+		switch drv {
+		case "codex":
+			out.WakeupCapability = "codex_queue_resume"
+			out.CanWakeFromIdle = true
+		case "claude-code", "claude":
+			out.WakeupCapability = "claude_hook_next_turn"
+			out.CanWakeFromIdle = false
+		default:
+			out.WakeupCapability = "none"
+			out.CanWakeFromIdle = false
 		}
 	}
 	return out

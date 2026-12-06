@@ -17,8 +17,9 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 1. Reference implementations MUST support Tier 1 operation with zero mandatory global resident daemon.
 2. Persistent state MUST reside inside a single isolated namespace `~/.agents/lap/` (overridable via `LAP_HOME`).
 3. Implementations MUST lazily create files/subdirectories on demand; `agents init` MUST create only `state.db` initially inside `~/.agents/lap/`.
-4. `state.db` MUST use SQLite WAL mode with `busy_timeout >= 5000` and apply `spec/v0.1/migrations/0001_init.sql`.
+4. `state.db` MUST use SQLite WAL mode with `busy_timeout >= 5000` and apply `spec/v0.1/migrations/0001_init.sql` and `spec/v0.1/migrations/0002_lifecycle_subscriptions.sql`.
 5. Peer liveness MUST be verified lazily by checking `(pid, proc_start_ms)` and attempting a non-blocking Unix socket connect when `socket_path` is present. Dead peers MUST be marked `crashed`, their stale socket unlinked, and their claimed incomplete tasks released back to `pending`.
+6. Durable watch subscriptions MUST operate without a global resident daemon: subscriptions and emitted lifecycle events MUST be persisted in `watch_subscriptions` and `lifecycle_events` in `state.db`, coordinated via time-bounded watcher leases (`watcher_pid`, `lease_until_ms`, `expires_at_ms`) with opportunistic lease takeover / crash recovery whenever any client queries, waits, or reconciles subscriptions.
 
 ## 3. Identity, Addressing & Ownership
 
@@ -46,6 +47,12 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
    - `read_acked`: explicitly acknowledged via `message.ack` or `agent_send(mode="ack")` (`acked_at` set).
 5. Only the owning process of a `managed` session MAY write directly to its underlying harness stream; other peers MUST forward via the session's Peer UDS. Exclusive writer conflicts MUST return `-32003` (`ACTIVE_WRITER_CONFLICT`).
 6. Worktree-isolated sessions MUST default to `cleanupWorktree: "auto"`: clean worktrees with zero file changes and zero new commits SHOULD be pruned automatically, while dirty worktrees MUST be preserved and reported via `WorktreeArtifact`.
+7. **Turn Boundary vs. Quiescent Work & Evidence Freshness Gate**:
+   - Turn completion (`status = "idle"` / `turn_completed`) MUST NOT be reported as session or work completion (`session_quiescent`, `waitUntil = "quiescent"`) while `workPending == true` (including `awaiting_subagents`, `plan_mode_handoff`, or `queued_turn_pending`).
+   - Implementations MUST NOT declare session or turn completion when `evidenceFreshness != "fresh"` (`stale_cached`, `refresh_failed`, or `source_missing`); when a refresh fails or the transcript source is missing, the watcher MUST surface `evidenceFreshness` and `refreshError` honestly rather than fabricating completion from stale cached state.
+8. **Mailbox Persistence vs. Transport Wakeup vs. Recipient Ack**:
+   - Persisting a notification to the SQLite mailbox (`deliveryState = "queued_unread"`) is strictly distinct from actively waking an idle recipient (`wakeupTriggered = true`, `deliveryState = "transport_delivered"`) and from explicit recipient processing (`recipientAcked = true`, `deliveryState = "read_acked"`).
+   - Sessions MUST truthfully advertise `wakeupCapability` (`live_socket_push`, `codex_queue_resume`, `claude_hook_next_turn`, or `none`) and `canWakeFromIdle`. Watchers MUST NOT claim `wakeupTriggered = true` or `deliveryChannel = "codex_queue_resume"` when only queueing to a mailbox (`queued_mailbox`), queuing without resume (`codex_queued_only`), waiting for a future hook boundary (`claude_hook_pending`), or operating pull-only (`pull_only`).
 
 ## 5. Transcript Indexing & Harness Safety Boundaries
 

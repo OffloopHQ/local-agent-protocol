@@ -108,14 +108,21 @@ func TestMCPAgentWait_ExternalObservedCompletionAndZeroURICallerPushback(t *test
 	var wOut struct {
 		TimedOut           bool   `json:"timedOut"`
 		WatchingBackground bool   `json:"watchingInBackground"`
+		SubscriptionID     string `json:"subscriptionId"`
+		Continuous         bool   `json:"continuous"`
 		NotifySessionURI   string `json:"notifySessionUri"`
 		NotifyDelivery     string `json:"notifyDelivery"`
 	}
 	if err := json.Unmarshal([]byte(firstText(t, waitRes)), &wOut); err != nil {
 		t.Fatalf("unmarshal wait result: %v", err)
 	}
-	if !wOut.TimedOut || !wOut.WatchingBackground {
-		t.Fatalf("expected timedOut=true & watchingInBackground=true, got %+v", wOut)
+	if wOut.SubscriptionID != "" {
+		t.Cleanup(func() {
+			_, _ = st.CancelSubscription(context.Background(), wOut.SubscriptionID)
+		})
+	}
+	if !wOut.TimedOut || !wOut.WatchingBackground || wOut.SubscriptionID == "" || !wOut.Continuous {
+		t.Fatalf("expected timedOut=true, watchingInBackground=true, subscriptionId, continuous=true, got %+v", wOut)
 	}
 	if wOut.NotifySessionURI != callerA {
 		t.Fatalf("expected zero-URI auto-inference to pick %q, got %q", callerA, wOut.NotifySessionURI)

@@ -100,6 +100,8 @@ Lists active and recent local agent sessions across all detected harnesses. By d
       "canSteer": true,
       "canSendTurn": true,
       "messageDelivery": "mailbox_queue",
+      "wakeupCapability": "codex_queue_resume",
+      "canWakeFromIdle": true,
       "unreadInbox": 1,
       "title": "Fix WAL checkpoint lock",
       "preview": "Investigate SQLite busy timeout...",
@@ -217,17 +219,35 @@ Progressively inspects one session across 7 views (`summary`, `outline`, `slice`
 
 ### 4. `agent_wait`
 
-Waits (up to `50s`) for a managed or external session to transition out of `running`/`starting` into `idle`, `stopped`, or `crashed`, emitting MCP progress heartbeats every `3s` when a `progressToken` is supplied. When `notifyOnComplete: true` and the inline wait times out, launches a detached background watcher (`agents __internal watch-session --timeout 2h`) that pushes completion back to the caller without requiring the caller to pass its own URI.
+Waits (up to `50s`) for a managed or external session to reach a requested completion boundary (`quiescent`, `turn`, or `stopped`) with fresh evidence (`evidenceFreshness == "fresh"`), emitting MCP progress heartbeats every `3s` when a `progressToken` is supplied. Also manages durable one-shot and continuous multi-turn watch subscriptions (`action`: `wait`, `status`, `list`, `events`, `ack`, `cancel`) persisted in `watch_subscriptions` and `lifecycle_events`.
 
-#### Parameters (5)
+#### Parameters (14)
 
 | Parameter | Type | Required | Default / Bounds | Normative Semantics |
 | --- | --- | --- | --- | --- |
-| `sessionUri` | `string` | **Yes** | — | Target session URI, full ID, or unambiguous `>= 4`-char prefix/suffix. |
+| `action` | `string` | No | `"wait"` | `WaitAction` enum: `wait` (block/subscribe), `status` (inspect subscription/session), `list` (list subscriptions), `events` (read durable `lifecycle_events`), `ack` (acknowledge events), `cancel` (cancel subscription). |
+| `sessionUri` | `string` | Conditional | — | Target session URI, full ID, or unambiguous `>= 4`-char prefix/suffix. Required for `action="wait"`, optional filter for `list`/`events`/`status`. |
 | `timeoutMs` | `integer` | No | `25000` (max `50000`) | Inline wait duration in milliseconds. Values `<= 0` default to `25000`; values `> 50000` clamp to `50000` to stay safely under 60s MCP client timeouts. |
-| `notifyOnComplete` | `boolean` | No | `false` | If still running after `timeoutMs`, spawn a background watcher and push completion back to the calling session (auto-inferred via `InferCallerSessionURI`). |
+| `turnId` | `string` | No | `""` | Specific turn identifier to bind when `turnScope="turn_id"`. |
+| `turnScope` | `string` | No | `"auto"` | `TurnScope` enum: `auto`, `current`, `next`, or `turn_id`. |
+| `waitUntil` | `string` | No | `"quiescent"` | `WaitUntil` enum: `quiescent` (idle with `workPending == false` and `evidenceFreshness == "fresh"`), `turn` (next turn boundary), or `stopped` (terminal session state). |
+| `subscriptionId` | `string` | Conditional | `""` | Durable subscription identifier (`sub-*`). Required for `action="ack"` and `action="cancel"`; optional selector for `status`/`events`. |
+| `continuous` | `boolean` | No | `false` | When `true`, keeps the durable watch subscription `active` across multiple subsequent turns until cancelled or expired. |
+| `once` | `boolean` | No | `true` | When `true` (and `continuous: false`), completes the subscription after the first matching boundary. |
+| `afterEventSeq` | `integer` | No | `0` | For `action="events"`: return durable `lifecycle_events` with `seq > afterEventSeq`. |
+| `ackEventSeq` | `integer` | No | *(latest delivered)* | For `action="ack"`: highest `lifecycle_events.seq` processed by the recipient. |
+| `notifyOnComplete` | `boolean` | No | `false` | If still running after `timeoutMs` (or when `continuous: true`), arm a durable background watcher (`watch_subscriptions`) and push completion back to the calling session (auto-inferred via `InferCallerSessionURI`). |
 | `notifySessionUri` | `string` | No | *(auto-inferred)* | Explicit override recipient URI (implies `notifyOnComplete: true`). |
 | `format` | `string` | No | `"markdown"` | `"markdown"` or `"json"`. |
+
+#### Continuous Multi-Turn Watch Semantics
+
+When `continuous: true` is passed with `notifyOnComplete: true` (or via `subscription.create`):
+
+1. The subscription remains `status: "active"` in `watch_subscriptions` after each matching turn or quiescent boundary rather than terminating after one event.
+2. Each transition appends a monotonic row to `lifecycle_events` (`seq`, `eventId`, `turnId`, `turnSeq`, `kind`, `workPending`, `evidence`) and advances `lastDeliveredEventSeq`.
+3. Callers can inspect missed events at any time via `agent_wait({ action: "events", subscriptionId, afterEventSeq })`, explicitly acknowledge them via `agent_wait({ action: "ack", subscriptionId, ackEventSeq })`, and stop watching via `agent_wait({ action: "cancel", subscriptionId })`.
+4. If the detached watcher process dies, any subsequent `agent_wait` or `subscription.list` call opportunistically reclaims the expired lease (`lease_until_ms < now`) with zero resident daemon required.
 
 #### Normative 4-Stage Zero-URI Caller Inference (`InferCallerSessionURI`)
 
@@ -238,21 +258,30 @@ When `notifyOnComplete: true` and `notifySessionUri` is omitted, the server `MUS
 3. **Stage 3 — Tail JSONL Tool-Call Fingerprint (Multiplexed Hosts)**: Reads the last `32 KiB` of each candidate's raw transcript (ignoring files untouched for `> 2m`, retrying once after `80ms` for flush latency) looking for `"agent_wait"` plus the target selector/ID/URI. Returns the unique match; if `> 1` match, fails explicitly with an ambiguity error.
 4. **Stage 4 — Single Active Session Fallback (1:1 MCP Processes)**: Among candidates in `running`/`starting`, returns the unique session matching `os.Getwd()`, or else the unique active session overall. If `0` or `> 1` remain, returns `isError: true` instructing the caller to pass `notifySessionUri` explicitly (never guesses).
 
-#### 3-Tier Completion Pushback (`DeliverWatchNotification`)
+#### Honest Wakeup, Delivery & Ack Contract (`DeliverWatchNotification`)
 
-When the background watcher observes completion, it delivers `[LAP Watch] Session <uri> finished (<status>)` via the highest-fidelity channel supported by the recipient:
+LAP strictly separates **mailbox persistence** (`queued_unread`), **transport wakeup** (`wakeupTriggered: true`, `deliveryState: "transport_delivered"`), and **recipient acknowledgement** (`recipientAcked: true`, `deliveryState: "read_acked"`). When a watcher emits a notification, it reports the truthful `WatchDeliveryChannel`, `wakeupCapability`, `wakeupTriggered`, and `deliveryState`:
 
-| Priority | Channel Value | Mechanism |
-| --- | --- | --- |
-| 1 | `pushed_live` | Live Peer UDS (`.sock`) `message.push` RPC to a LAP-managed `PeerHost`. |
-| 2 | `codex_queue_resume` | `codex queue --thread <id> --message <body> --resume` (wakes Codex CLI/Desktop automatically) + durable `messages` audit row with `delivered_at` set. |
-| 3 | `queued_mailbox` | Durable SQLite `messages` row (`acked_at = NULL`), auto-injected on Claude lifecycle hooks (`agents hook-check`, previewed as `hook_or_mailbox`) or readable via `session_read(view="inbox")`. |
+| Priority | `notifyDelivery` (`WatchDeliveryChannel`) | `wakeupCapability` | `wakeupTriggered` | `deliveryState` | Mechanism |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `pushed_live` | `live_socket_push` | `true` | `transport_delivered` | Live Peer UDS (`.sock`) `message.push` RPC to a LAP-managed `PeerHost`. |
+| 2 | `codex_queue_resume` | `codex_queue_resume` | `true` | `transport_delivered` | `codex queue --thread <id> --message <body> --resume` succeeded and actively resumed/woke the Codex thread. |
+| 3 | `codex_queued_only` | `codex_queue_resume` | `false` | `queued_unread` | `codex queue` accepted the message but emitted a resume warning or could not wake an idle thread. |
+| 4 | `claude_hook_pending` | `claude_hook_next_turn` | `false` | `queued_unread` | Persisted to SQLite `messages` for a hook-attached Claude session (`agents hook-check`); injects on the next turn/tool step only. |
+| 5 | `queued_mailbox` | `none` | `false` | `queued_unread` | Durable SQLite `messages` row (`acked_at = NULL`), readable via `session_read(view="inbox")`. |
+| 6 | `pull_only` | `none` | `false` | `queued_unread` | No push recipient configured; caller polls `agent_wait(action="events")`. |
 
 #### JSON Output (`WatchResult`)
 
 ```json
 {
-  "session": { "sessionUri": "lap://codex/sess-1", "status": "running", "ownership": "managed" },
+  "session": {
+    "sessionUri": "lap://codex/sess-1",
+    "status": "running",
+    "ownership": "managed",
+    "wakeupCapability": "live_socket_push",
+    "canWakeFromIdle": true
+  },
   "timedOut": true,
   "latestOutput": "...",
   "worktree": {
@@ -260,14 +289,27 @@ When the background watcher observes completion, it delivers `[LAP Watch] Sessio
     "branch": "lap/mcp-1765",
     "baseCommit": "a1b2c3d4...",
     "dirty": true,
-    "commitsAhead": 1,
+    "commitCount": 1,
     "changedFiles": ["core-go/internal/store/store.go"],
     "diffStat": " 1 file changed, 12 insertions(+)"
   },
   "watchingInBackground": true,
+  "subscriptionId": "sub-019c8e12",
+  "continuous": false,
+  "observedTurnId": "turn-2d27a4",
+  "turnSeq": 2,
+  "turnStatus": "running",
+  "workPending": true,
+  "activeChildren": 1,
+  "evidenceFreshness": "fresh",
+  "wakeupCapability": "codex_queue_resume",
+  "wakeupTriggered": false,
+  "deliveryState": "pending",
+  "recipientAcked": false,
+  "lastEventSeq": 41,
   "notifySessionUri": "lap://codex/019caller",
   "notifyDelivery": "codex_queue_resume",
-  "notifyNote": "Will deliver via `codex queue --thread <id> --resume` (waking the Codex thread automatically) with SQLite mailbox fallback."
+  "notifyNote": "Subscription sub-019c8e12 armed; will deliver via `codex queue --thread <id> --resume` (or downgrade to `codex_queued_only` if resume does not wake the thread)."
 }
 ```
 

@@ -805,7 +805,7 @@ Cancels the active turn on a `managed` session without tearing down the session 
 
 ### `turn.wait`
 
-Blocks cleanly (within a bounded timeout) until `any` or `all` target sessions leave `running`/`starting` and reach `idle`, `blocked`, `stopped`, or `crashed`.
+Blocks cleanly (within a bounded timeout) until `any` or `all` target sessions satisfy the requested `waitUntil` boundary (`quiescent`, `turn`, or `stopped`) backed by fresh observation evidence (`evidenceFreshness == "fresh"`).
 
 #### Request Parameters
 
@@ -813,18 +813,30 @@ Blocks cleanly (within a bounded timeout) until `any` or `all` target sessions l
 | --- | --- | --- | --- | --- |
 | `targets` | `SessionSelector[]` | Yes | — | Non-empty array of session selectors |
 | `mode` | `WaitAggregateMode` | No | `"all"` | `any \| all` |
-| `timeoutMs` | `integer` | No | `30000` | `>= 0`; clamped `<= 50000` on MCP stdio (negative rejected with `-32602`) |
+| `timeoutMs` | `integer` | No | `25000` | `>= 1`; clamped `<= 50000` on MCP stdio (negative rejected with `-32602`) |
+| `turnId` | `string` | No | `""` | Specific turn ID to observe when `turnScope == "turn_id"` |
+| `turnScope` | `TurnScope` | No | `"auto"` | `auto \| current \| next \| turn_id` |
+| `waitUntil` | `WaitUntil` | No | `"quiescent"` | `quiescent \| turn \| stopped` |
+| `continuous` | `boolean` | No | `false` | When `true`, creates or maintains a durable multi-turn watch subscription |
 
 #### Result Fields
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `completed` | `WatchResult[]` | Yes | Array of [WatchResult](/docs/specification/types-and-grammars#310-watchresult) snapshots for target sessions. |
-| `timedOut` | `boolean` | Yes | `true` if `timeoutMs` elapsed before the `mode` condition was satisfied. |
+| `timedOut` | `boolean` | Yes | `true` if `timeoutMs` elapsed before the `mode` and `waitUntil` condition was satisfied with fresh evidence. |
+| `observedTurnId` | `string` | No | Primary observed `turnId` when waiting on a single target. |
+| `turnStatus` | `TurnStatus` | No | Normalized turn outcome (`completed \| failed \| interrupted \| running`). |
+| `endReason` | `string` | No | Reason the turn or wait reached its boundary (`completed`, `awaiting_subagents`, `plan_mode_handoff`, `queued_turn_pending`, `stopped`, `crashed`). |
+| `workPending` | `boolean` | No | `true` when delegated subagents, plan-mode handoff, or queued turns remain pending despite a turn boundary. |
+| `activeChildren` | `integer` | No | Count of active child/subagent sessions running under the target. |
+| `evidenceFreshness` | `EvidenceFreshness` | No | Freshness verdict (`fresh \| stale_cached \| refresh_failed \| source_missing`). |
+| `subscriptionId` | `string` | No | Durable subscription ID when `continuous: true` or a background watch subscription was armed. |
 
 #### Normative Rules & Error Codes
 
 - Polls `state.db` every `200ms` for managed sessions and invokes targeted single-driver `RefreshSession` every `1000ms` for external `observed`/`attached` sessions.
+- When `waitUntil == "quiescent"`, the server `MUST NOT` declare completion while `workPending == true` (`awaiting_subagents`, `plan_mode_handoff`, `queued_turn_pending`) or while `evidenceFreshness != "fresh"`.
 - On timeout, `MUST` return `{ "timedOut": true, ... }` cleanly rather than returning an RPC error.
 - Error codes: `-32602`, `-32001` (`SESSION_NOT_FOUND`).
 
@@ -838,6 +850,8 @@ Blocks cleanly (within a bounded timeout) until `any` or `all` target sessions l
   "params": {
     "targets": ["lap://codex/sess-841c2f"],
     "mode": "all",
+    "turnScope": "current",
+    "waitUntil": "quiescent",
     "timeoutMs": 30000
   }
 }
@@ -860,17 +874,165 @@ Blocks cleanly (within a bounded timeout) until `any` or `all` target sessions l
           "canSteer": true,
           "canSendTurn": true,
           "messageDelivery": "live_push",
+          "wakeupCapability": "live_socket_push",
+          "canWakeFromIdle": true,
           "updatedAt": 1765008050000,
           "updatedAtIso": "2026-12-06T08:00:50Z"
         },
         "timedOut": false,
+        "observedTurnId": "turn-2d27a4",
+        "turnStatus": "completed",
+        "eventKind": "session_quiescent",
+        "endReason": "completed",
+        "workPending": false,
+        "activeChildren": 0,
+        "evidenceFreshness": "fresh",
         "latestOutput": "All 14 OAuth refresh tests pass."
       }
     ],
-    "timedOut": false
+    "timedOut": false,
+    "observedTurnId": "turn-2d27a4",
+    "turnStatus": "completed",
+    "endReason": "completed",
+    "workPending": false,
+    "activeChildren": 0,
+    "evidenceFreshness": "fresh"
   }
 }
 ```
+
+---
+
+## Durable Watch Subscriptions Namespace (`subscription.*`)
+
+Provides zero-daemon durable watch subscriptions backed by `watch_subscriptions` and `lifecycle_events` with time-bounded leases and opportunistic crash recovery.
+
+### `subscription.create`
+
+Creates a durable one-shot or continuous watch subscription in `watch_subscriptions`.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `sessionUri` | `SessionSelector` | Yes | — | Target session URI or selector to watch |
+| `subscriberUri` | `SessionSelector` | No | *(auto-inferred)* | Recipient session URI for asynchronous push/mailbox delivery |
+| `turnId` | `string` | No | `""` | Specific turn ID when `turnScope == "turn_id"` |
+| `turnScope` | `TurnScope` | No | `"auto"` | `auto \| current \| next \| turn_id` |
+| `waitUntil` | `WaitUntil` | No | `"quiescent"` | `quiescent \| turn \| stopped` |
+| `continuous` | `boolean` | No | `false` | Stay active across multiple turns until cancelled or expired |
+| `once` | `boolean` | No | `true` | Complete after the first matching event when `continuous == false` |
+| `ttlMs` | `integer` | No | `7200000` | `1000..86400000` (default `2h`) |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `subscription` | `WatchSubscription` | Yes | Created [WatchSubscription](/docs/specification/types-and-grammars#313-watchsubscription) record with truthful `wakeupCapability` and `deliveryState`. |
+
+#### Normative Rules & Error Codes
+
+- Error codes: `-32602` (`INVALID_PARAMS`), `-32001` (`SESSION_NOT_FOUND`).
+
+---
+
+### `subscription.list`
+
+Lists durable watch subscriptions filtered by target session, subscriber, or status, opportunistically reconciling expired leases.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `sessionUri` | `SessionSelector` | No | `""` (all) | Filter by watched target session |
+| `subscriberUri` | `SessionSelector` | No | `""` (all) | Filter by subscriber session |
+| `status` | `SubscriptionStatus` | No | `""` (all) | `active \| delivered \| acked \| cancelled \| timed_out \| failed` |
+| `limit` | `integer` | No | `50` | `1..200` |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `subscriptions` | `WatchSubscription[]` | Yes | Matching durable subscription records. |
+
+#### Normative Rules & Error Codes
+
+- Error codes: `-32602` (`INVALID_PARAMS`).
+
+---
+
+### `subscription.events`
+
+Reads append-only durable `lifecycle_events` strictly after `afterEventSeq` for a subscription or session.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `subscriptionId` | `string` | Conditional | `""` | Required unless `sessionUri` is supplied |
+| `sessionUri` | `SessionSelector` | Conditional | `""` | Target session URI when `subscriptionId` is omitted |
+| `afterEventSeq` | `integer` | No | `0` | `>= 0`; returns rows where `seq > afterEventSeq` |
+| `limit` | `integer` | No | `50` | `1..200` |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `events` | `LifecycleEvent[]` | Yes | Ordered array of [LifecycleEvent](/docs/specification/types-and-grammars#312-lifecycleevent) records (`seq ASC`). |
+| `lastEventSeq` | `integer` | Yes | Highest `seq` returned (or `afterEventSeq` when empty). |
+
+#### Normative Rules & Error Codes
+
+- Error codes: `-32602` (`INVALID_PARAMS`), `-32001` (`SESSION_NOT_FOUND`).
+
+---
+
+### `subscription.ack`
+
+Acknowledges delivered lifecycle events on a subscription, advancing `lastAckedEventSeq` and transitioning `deliveryState` to `read_acked`.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `subscriptionId` | `string` | Yes | — | Subscription identifier to acknowledge |
+| `ackEventSeq` | `integer` | No | `lastDeliveredEventSeq` | `>= 0`; highest processed `lifecycle_events.seq` |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `subscription` | `WatchSubscription` | Yes | Updated subscription record. |
+| `ackedEventSeq` | `integer` | Yes | Effective acknowledged sequence number. |
+
+#### Normative Rules & Error Codes
+
+- Idempotent: re-acknowledging an earlier or equal `ackEventSeq` succeeds without regressing `lastAckedEventSeq`.
+- Error codes: `-32602` (`INVALID_PARAMS`), `-32001` (`SESSION_NOT_FOUND`).
+
+---
+
+### `subscription.cancel`
+
+Cancels an active durable watch subscription and releases its watcher lease.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `subscriptionId` | `string` | Yes | — | Subscription identifier to cancel |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `subscriptionId` | `string` | Yes | Cancelled subscription identifier. |
+| `cancelled` | `boolean` | Yes | `true` once cancelled (idempotent if already cancelled). |
+| `status` | `SubscriptionStatus` | Yes | Resulting subscription status (`"cancelled"`). |
+
+#### Normative Rules & Error Codes
+
+- Error codes: `-32602` (`INVALID_PARAMS`), `-32001` (`SESSION_NOT_FOUND`).
 
 ---
 
@@ -1055,15 +1217,22 @@ Notifications omit the JSON-RPC `id` field and `MUST NOT` receive a response fra
 
 ### `event.turn`
 
-Streaming turn lifecycle notification emitted while a turn executes.
+Streaming turn lifecycle notification emitted while a turn executes and aligned with durable `lifecycle_events`.
 
 #### Notification Parameters
 
 | Field | Type | Required | Default | Constraints / Enum |
 | --- | --- | --- | --- | --- |
 | `sessionUri` | `SessionUri` | Yes | — | Owning session URI |
-| `turnId` | `string` | Yes | — | Active turn identifier |
+| `seq` | `integer` | No | — | Monotonic `lifecycle_events.seq` when persisted |
+| `eventId` | `string` | No | `""` | Globally unique `evt-*` identifier |
+| `turnId` | `string` | Yes | — | Active or completed turn identifier |
+| `turnSeq` | `integer` | No | `0` | 1-based monotonic turn sequence number within the session |
 | `kind` | `TurnNotificationKind` | Yes | — | `thinking \| text_delta \| tool_start \| tool_end \| file_diff \| completed \| failed` |
+| `status` | `SessionStatus` | No | `""` | Normalized session status at event time |
+| `endReason` | `string` | No | `""` | Reason the turn ended or paused (`completed`, `awaiting_subagents`, `plan_mode_handoff`, `queued_turn_pending`) |
+| `workPending` | `boolean` | No | `false` | `true` if delegated work or queued turns remain pending at this boundary |
+| `evidence` | `ObservationEvidence` | No | `null` | Freshness and provenance evidence backing this event |
 | `payload` | `any` | Yes | — | Kind-specific structured payload object |
 
 **Wire Example — Notification**
@@ -1074,8 +1243,15 @@ Streaming turn lifecycle notification emitted while a turn executes.
   "method": "event.turn",
   "params": {
     "sessionUri": "lap://codex/sess-841c2f",
+    "seq": 42,
+    "eventId": "evt-019c8e12",
     "turnId": "turn-2d27a4",
-    "kind": "tool_start",
+    "turnSeq": 3,
+    "kind": "completed",
+    "status": "idle",
+    "endReason": "awaiting_subagents",
+    "workPending": true,
+    "evidence": { "freshness": "fresh", "observedAt": 1765008050000, "pendingSubagents": 1 },
     "payload": { "toolName": "apply_patch", "input": { "path": "auth/token.go" } }
   }
 }
@@ -1085,15 +1261,24 @@ Streaming turn lifecycle notification emitted while a turn executes.
 
 ### `event.status`
 
-Normalized session status notification mapped 1:1 with OSC 7501 terminal status events.
+Normalized session status notification mapped 1:1 with OSC 7501 terminal status events and aligned with durable `lifecycle_events`.
 
 #### Notification Parameters
 
 | Field | Type | Required | Default | Constraints / Enum |
 | --- | --- | --- | --- | --- |
 | `sessionUri` | `SessionUri` | Yes | — | Owning session URI |
-| `state` | `OSC7501State` | Yes | — | `working \| idle \| blocked \| done \| error` |
+| `seq` | `integer` | No | — | Monotonic `lifecycle_events.seq` when persisted |
+| `eventId` | `string` | No | `""` | Globally unique `evt-*` identifier |
+| `turnId` | `string` | No | `""` | Associated turn identifier |
+| `turnSeq` | `integer` | No | `0` | 1-based monotonic turn sequence number |
+| `kind` | `LifecycleEventKind` | No | `""` | Canonical durable `LifecycleEventKind` corresponding to this transition |
+| `status` | `SessionStatus` | No | `""` | Normalized LAP `SessionStatus` |
+| `state` | `OSC7501State` | Yes | — | `off \| idle \| working \| blocked \| error \| done` |
 | `blockedKind` | `BlockedKind` | No | `""` | `permission \| question \| auth` (recommended when `state == "blocked"`) |
+| `endReason` | `string` | No | `""` | Reason for status transition or pending work |
+| `workPending` | `boolean` | No | `false` | `true` when delegated work, plan-mode handoff, or queued turns remain pending |
+| `evidence` | `ObservationEvidence` | No | `null` | Freshness and provenance evidence backing this status update |
 | `progress` | `integer` | No | `null` | `0..100` percentage |
 | `title` | `string` | No | `""` | Short status title |
 | `message` | `string` | No | `""` | Short status message |
@@ -1106,8 +1291,14 @@ Normalized session status notification mapped 1:1 with OSC 7501 terminal status 
   "method": "event.status",
   "params": {
     "sessionUri": "lap://codex/sess-841c2f",
+    "seq": 43,
+    "eventId": "evt-019c8e13",
+    "kind": "session_blocked",
+    "status": "blocked",
     "state": "blocked",
     "blockedKind": "permission",
+    "workPending": true,
+    "evidence": { "freshness": "fresh", "observedAt": 1765008051000 },
     "title": "Awaiting shell approval",
     "message": "Run `go test ./...`?"
   }

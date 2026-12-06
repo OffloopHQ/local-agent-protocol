@@ -26,17 +26,20 @@ type PeerHost struct {
 	emitOSC7501 bool
 	stderr      io.Writer
 
-	mu            sync.Mutex
-	session       store.Session
-	listener      net.Listener
-	socketPath    string
-	activeTurnID  string
-	steerCh       chan string
-	cancelTurn    context.CancelFunc
-	queuedTurns   []string
-	replacePrompt string
-	lastOutput    string
-	stopped       bool
+	mu             sync.Mutex
+	session        store.Session
+	listener       net.Listener
+	socketPath     string
+	activeTurnID   string
+	lastTurnID     string
+	lastTurnStatus string
+	turnSeq        int64
+	steerCh        chan string
+	cancelTurn     context.CancelFunc
+	queuedTurns    []string
+	replacePrompt  string
+	lastOutput     string
+	stopped        bool
 }
 
 // NewPeerHost creates and starts a PeerHost listening on paths.SocketPath(sessionID).
@@ -180,6 +183,8 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 		turnCtx, cancel = context.WithCancel(ctx)
 	}
 
+	h.turnSeq++
+	turnSeq := h.turnSeq
 	h.activeTurnID = turnID
 	h.steerCh = steerCh
 	h.cancelTurn = cancel
@@ -189,6 +194,16 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 	h.mu.Unlock()
 
 	_ = h.st.UpsertSession(context.Background(), &sessCopy)
+	_, _, _ = h.st.AppendLifecycleEvent(context.Background(), &store.LifecycleEvent{
+		EventID:    fmt.Sprintf("ev-%s-start", turnID),
+		SessionURI: sessCopy.SessionURI,
+		TurnID:     turnID,
+		TurnSeq:    turnSeq,
+		Method:     "event.turn",
+		Kind:       "turn_started",
+		Status:     "running",
+		CreatedAt:  time.Now().UnixMilli(),
+	})
 	h.emitStatus("working", "turn "+turnID)
 
 	res, err := h.backend.RunTurn(turnCtx, &sessCopy, req.Prompt, req.OutputSchema, steerCh)
@@ -227,6 +242,18 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 		}
 	}
 
+	endKind := "turn_completed"
+	switch res.Status {
+	case "failed":
+		endKind = "turn_failed"
+	case "interrupted":
+		endKind = "turn_interrupted"
+	}
+	snippet := strings.TrimSpace(res.Output)
+	if len(snippet) > 512 {
+		snippet = snippet[:512]
+	}
+
 	h.mu.Lock()
 	if sessCopy.CapabilitiesJSON != "" && sessCopy.CapabilitiesJSON != h.session.CapabilitiesJSON {
 		h.session.CapabilitiesJSON = sessCopy.CapabilitiesJSON
@@ -234,6 +261,8 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 	if strings.TrimSpace(res.Output) != "" {
 		h.lastOutput = res.Output
 	}
+	h.lastTurnID = res.TurnID
+	h.lastTurnStatus = res.Status
 
 	// Check if a replacement (interrupt_and_replace) or queued (queue_next) turn is waiting.
 	var nextPrompt string
@@ -252,6 +281,20 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 		h.activeTurnID = nextTurnID
 		h.steerCh = nil
 		h.cancelTurn = nil
+		h.mu.Unlock()
+		_, _, _ = h.st.AppendLifecycleEvent(context.Background(), &store.LifecycleEvent{
+			EventID:       fmt.Sprintf("ev-%s-end", res.TurnID),
+			SessionURI:    sessCopy.SessionURI,
+			TurnID:        res.TurnID,
+			TurnSeq:       turnSeq,
+			Method:        "event.turn",
+			Kind:          endKind,
+			Status:        res.Status,
+			EndReason:     res.Status,
+			WorkPending:   true,
+			OutputSnippet: snippet,
+			CreatedAt:     time.Now().UnixMilli(),
+		})
 		// Keep session status "running" seamlessly across the transition to the follow-up turn.
 		go func(tid, prompt string) {
 			h.mu.Lock()
@@ -265,7 +308,6 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 				Prompt:     prompt,
 			})
 		}(nextTurnID, nextPrompt)
-		h.mu.Unlock()
 		return res, err
 	}
 
@@ -282,6 +324,20 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 	} else {
 		h.mu.Unlock()
 	}
+
+	_, _, _ = h.st.AppendLifecycleEvent(context.Background(), &store.LifecycleEvent{
+		EventID:       fmt.Sprintf("ev-%s-end", res.TurnID),
+		SessionURI:    sessCopy.SessionURI,
+		TurnID:        res.TurnID,
+		TurnSeq:       turnSeq,
+		Method:        "event.turn",
+		Kind:          endKind,
+		Status:        res.Status,
+		EndReason:     res.Status,
+		WorkPending:   false,
+		OutputSnippet: snippet,
+		CreatedAt:     time.Now().UnixMilli(),
+	})
 
 	return res, err
 }
@@ -430,18 +486,47 @@ func (h *PeerHost) PushMessage(ctx context.Context, req RouteMessageRequest) (*R
 	}, nil
 }
 
+// StatusInfo returns a structured live status snapshot for the hosted session.
+func (h *PeerHost) StatusInfo() PeerStatusInfo {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	queued := len(h.queuedTurns)
+	if h.replacePrompt != "" {
+		queued++
+	}
+	return PeerStatusInfo{
+		SessionURI:      h.session.SessionURI,
+		Status:          h.session.Status,
+		ActiveTurnID:    h.activeTurnID,
+		LastTurnID:      h.lastTurnID,
+		LastTurnStatus:  h.lastTurnStatus,
+		TurnSeq:         h.turnSeq,
+		QueuedTurnCount: queued,
+		LastOutput:      h.lastOutput,
+	}
+}
+
 // Status returns a live status snapshot for the hosted session.
 func (h *PeerHost) Status() map[string]any {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	queued := len(h.queuedTurns)
+	if h.replacePrompt != "" {
+		queued++
+	}
 	return map[string]any{
-		"sessionUri":   h.session.SessionURI,
-		"driver":       h.session.Driver,
-		"ownership":    h.session.Ownership,
-		"status":       h.session.Status,
-		"activeTurnId": h.activeTurnID,
-		"pid":          h.session.PID,
-		"socketPath":   h.socketPath,
+		"sessionUri":      h.session.SessionURI,
+		"driver":          h.session.Driver,
+		"ownership":       h.session.Ownership,
+		"status":          h.session.Status,
+		"activeTurnId":    h.activeTurnID,
+		"lastTurnId":      h.lastTurnID,
+		"lastTurnStatus":  h.lastTurnStatus,
+		"turnSeq":         h.turnSeq,
+		"queuedTurnCount": queued,
+		"lastOutput":      h.lastOutput,
+		"pid":             h.session.PID,
+		"socketPath":      h.socketPath,
 	}
 }
 
@@ -546,7 +631,7 @@ func (h *PeerHost) handleRPC(ctx context.Context, req rpc.Request) (any, *rpc.Er
 		return res, nil
 
 	case "status.get":
-		return h.Status(), nil
+		return h.StatusInfo(), nil
 
 	default:
 		return nil, &rpc.Error{Code: -32601, Message: "method not found: " + req.Method}

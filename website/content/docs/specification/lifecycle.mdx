@@ -143,6 +143,36 @@ This guarantees that a crashed subagent never permanently deadlocks a shared tea
 
 ---
 
+## Turn Boundaries, Quiescent Work & Evidence Freshness Gate
+
+A single assistant turn ending (`status = "idle"` / `turn_completed`) does **not** automatically mean the session's overall delegated work is finished. LAP normatively separates four distinct lifecycle milestones:
+
+| Milestone | Canonical Event (`LifecycleEventKind`) | `workPending` | Satisfies `waitUntil` | Normative Semantics |
+| --- | --- | --- | --- | --- |
+| **Turn Boundary** | `turn_completed`, `turn_failed`, `turn_interrupted`, `turn_paused` | `true` or `false` | `"turn"` | The model finished or yielded a single turn. If `workPending == true`, the session is **not** quiescent. |
+| **Delegated Work Pending** | `turn_paused` / `turn_completed` with `endReason` in `awaiting_subagents`, `plan_mode_handoff`, `queued_turn_pending` | `true` | `"turn"` only | Active child subagents (`activeChildren > 0`), an unexecuted plan-mode handoff, or a queued follow-up turn remain in flight. Watchers with `waitUntil: "quiescent"` `MUST` keep waiting. |
+| **Quiescent Work** | `session_quiescent` | `false` | `"quiescent"` and `"turn"` | Session is `idle`, `workPending == false`, `activeChildren == 0`, and `evidenceFreshness == "fresh"`. |
+| **Session Terminal** | `session_stopped`, `session_crashed` | `false` | `"stopped"`, `"quiescent"`, and `"turn"` | Session process or harness thread has permanently exited or crashed. |
+
+### Normative Freshness Gate (`evidenceFreshness`)
+
+Watchers and `turn.wait` / `agent_wait` `MUST` verify observation freshness (`ObservationEvidence.freshness`) before declaring completion:
+
+- **`fresh`**: A live Peer UDS query or targeted on-disk refresh succeeded and reflects current state. Only `fresh` observations `MAY` trigger `session_quiescent` or satisfy `waitUntil: "quiescent"` / `"turn"`.
+- **`stale_cached`**: Observation came from cached `state.db` rows without a fresh probe. Watchers `MUST NOT` declare completion from `stale_cached` state.
+- **`refresh_failed`**: The targeted refresh encountered an I/O error, SQLite busy/lock timeout, or driver error. Watchers `MUST` populate `evidenceFreshness: "refresh_failed"` and `refreshError`, and `MUST NOT` fabricate an `idle` completion.
+- **`source_missing`**: The underlying transcript file or harness state source does not exist on disk. Watchers `MUST` populate `evidenceFreshness: "source_missing"` and `refreshError` rather than assuming completion.
+
+### Zero-Daemon Durable Subscriptions & Lease-Based Crash Recovery
+
+To support multi-turn continuous watching without a mandatory global resident daemon, LAP persists subscriptions in `watch_subscriptions` and append-only events in `lifecycle_events` (`0002_lifecycle_subscriptions.sql`):
+
+1. **Time-Bounded Leases**: Each active background watcher (`agents __internal watch-session`) acquires and renews a short lease (`watcher_pid`, `lease_until_ms`) on its `watch_subscriptions` row using compare-and-swap updates in SQLite WAL mode.
+2. **Opportunistic Crash Recovery**: Whenever any client invokes `agent_wait`, `subscription.list`, `subscription.events`, or `sessions.list`, LAP checks for `status = 'active'` subscriptions whose `lease_until_ms < now` (or whose `watcher_pid` fails `kill(pid, 0)`). Any client `MAY` atomically take over an expired lease, reconcile missed transitions into `lifecycle_events`, deliver pending notifications, or respawn a detached watcher if the subscription is still within `expires_at_ms`.
+3. **At-Least-Once Event Cursors**: Durable events carry monotonic `seq` integers. Subscribers track `last_event_seq` and `acked_event_seq`, ensuring no turn transition is lost across watcher restarts or MCP client reconnects.
+
+---
+
 ## Watermarked Index Sync Contract
 
 To keep warm sync latencies well under the `2s` MCP foreground timeout even on workstations with thousands of historical sessions, LAP persists multi-layer watermarks in `transcript_sources`.

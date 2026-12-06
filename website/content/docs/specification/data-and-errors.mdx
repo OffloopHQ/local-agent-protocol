@@ -1,9 +1,9 @@
 ---
 title: "Transcript Index, Mailbox, Task DAG & Error Codes"
-description: "Column-by-column SQLite WAL schema (0001_init.sql), FTS5 auto-sanitization and deduplication, 3-state mailbox lifecycle, atomic task claiming, and JSON-RPC/MCP error mappings."
+description: "Column-by-column SQLite WAL schema (0001_init.sql and 0002_lifecycle_subscriptions.sql), FTS5 auto-sanitization and deduplication, 3-state mailbox lifecycle, atomic task claiming, and JSON-RPC/MCP error mappings."
 ---
 
-This document specifies the canonical SQLite storage schema (`spec/v0.1/migrations/0001_init.sql`), FTS5 BM25 search sanitization, 3-state peer mailbox lifecycle, atomic task-board concurrency, and error code mappings between JSON-RPC 2.0 and MCP.
+This document specifies the canonical SQLite storage schema (`spec/v0.1/migrations/0001_init.sql` and `spec/v0.1/migrations/0002_lifecycle_subscriptions.sql`), FTS5 BM25 search sanitization, 3-state peer mailbox lifecycle, atomic task-board concurrency, and error code mappings between JSON-RPC 2.0 and MCP.
 
 ## Canonical SQLite WAL Schema (`state.db`)
 
@@ -124,6 +124,63 @@ Shared team DAG task board with atomic SQLite claiming.
 | `updated_at` | `INTEGER` | `NOT NULL` | Last update timestamp in Unix epoch milliseconds. |
 
 **Index:** `idx_tasks_team_status ON tasks(team_id, status)`.
+
+### 7. `lifecycle_events` (`0002_lifecycle_subscriptions.sql`)
+
+Append-only durable log of normalized turn and session lifecycle transitions, backing `subscription.events`, `agent_wait(action="events")`, and crash-resilient multi-turn watching.
+
+| Column | SQLite Type | Constraints | Semantics |
+| --- | --- | --- | --- |
+| `seq` | `INTEGER` | `PRIMARY KEY AUTOINCREMENT` | Globally monotonic event sequence number used by `afterEventSeq` and `ackEventSeq` cursors. |
+| `event_id` | `TEXT` | `NOT NULL UNIQUE` | Globally unique event identifier (e.g., `evt-...`). |
+| `session_uri` | `TEXT` | `NOT NULL` | Canonical URI of the emitting session. |
+| `turn_id` | `TEXT` | nullable | Associated turn identifier, if applicable. |
+| `turn_seq` | `INTEGER` | `NOT NULL DEFAULT 0` | 1-based monotonic turn sequence number within the session. |
+| `method` | `TEXT` | `NOT NULL` | Notification method name (`event.turn` or `event.status`). |
+| `kind` | `TEXT` | `NOT NULL` | `LifecycleEventKind` enum (`turn_started`, `turn_completed`, `turn_failed`, `turn_interrupted`, `turn_paused`, `session_quiescent`, `session_blocked`, `session_stopped`, `session_crashed`, `status_changed`). |
+| `status` | `TEXT` | `NOT NULL` | Normalized `SessionStatus` at emission time. |
+| `end_reason` | `TEXT` | nullable | Machine-readable reason (e.g., `completed`, `awaiting_subagents`, `plan_mode_handoff`, `queued_turn_pending`). |
+| `work_pending` | `INTEGER` | `NOT NULL DEFAULT 0` | Boolean (`0` or `1`) indicating whether delegated work or queued turns remain pending. |
+| `output_snippet` | `TEXT` | nullable | Optional truncated assistant output snippet captured at the boundary. |
+| `evidence_json` | `TEXT` | `NOT NULL DEFAULT '{}'` | Serialized `ObservationEvidence` JSON object. |
+| `created_at` | `INTEGER` | `NOT NULL` | Event persistence timestamp in Unix epoch milliseconds. |
+
+**Indexes:** `idx_lifecycle_events_session_seq ON lifecycle_events(session_uri, seq)`, `idx_lifecycle_events_turn ON lifecycle_events(session_uri, turn_id)`.
+
+### 8. `watch_subscriptions` (`0002_lifecycle_subscriptions.sql`)
+
+Durable one-shot and continuous watch subscriptions with time-bounded leases for zero-daemon crash recovery.
+
+| Column | SQLite Type | Constraints | Semantics |
+| --- | --- | --- | --- |
+| `id` | `TEXT` | `PRIMARY KEY` | Globally unique subscription ID (e.g., `sub-...`). |
+| `dedup_key` | `TEXT` | nullable | Optional deduplication key for reusing an equivalent active subscription. |
+| `target_uri` | `TEXT` | `NOT NULL` | Canonical URI of the watched target session. |
+| `subscriber_uri` | `TEXT` | nullable | Canonical URI of the recipient session to notify (nullable for `pull_only`). |
+| `turn_scope` | `TEXT` | `NOT NULL` | `TurnScope` enum (`auto`, `current`, `next`, `turn_id`). |
+| `wait_until` | `TEXT` | `NOT NULL DEFAULT 'quiescent'` | `WaitUntil` enum (`quiescent`, `turn`, `stopped`). |
+| `target_turn_id` | `TEXT` | nullable | Specific turn ID when `turn_scope = 'turn_id'`. |
+| `baseline_turn_seq` | `INTEGER` | `NOT NULL DEFAULT 0` | Turn sequence baseline captured when the subscription was created. |
+| `baseline_event_seq` | `INTEGER` | `NOT NULL DEFAULT 0` | Lifecycle event sequence baseline captured when the subscription was created. |
+| `once` | `INTEGER` | `NOT NULL DEFAULT 0` | Boolean (`0` or `1`); when `1`, completes after first matching event; when `0`, continuous multi-turn watch. |
+| `status` | `TEXT` | `NOT NULL` | `SubscriptionStatus` enum (`active`, `delivered`, `acked`, `cancelled`, `timed_out`, `failed`). |
+| `watcher_pid` | `INTEGER` | `NOT NULL DEFAULT 0` | OS PID of the background watcher holding the active lease (`0` when unleased). |
+| `lease_until_ms` | `INTEGER` | `NOT NULL DEFAULT 0` | Unix ms lease expiration timestamp for opportunistic crash recovery. |
+| `expires_at_ms` | `INTEGER` | `NOT NULL DEFAULT 0` | Absolute subscription expiration timestamp in Unix epoch milliseconds. |
+| `last_event_seq` | `INTEGER` | `NOT NULL DEFAULT 0` | Highest `lifecycle_events.seq` observed or delivered for this subscription. |
+| `acked_event_seq` | `INTEGER` | `NOT NULL DEFAULT 0` | Highest `lifecycle_events.seq` explicitly acknowledged by the recipient. |
+| `result_turn_id` | `TEXT` | nullable | Observed turn ID from the latest matching lifecycle event. |
+| `result_status` | `TEXT` | nullable | Observed session/turn status from the latest matching event. |
+| `result_end_reason` | `TEXT` | nullable | Observed `end_reason` from the latest matching event. |
+| `delivery_channel` | `TEXT` | nullable | `WatchDeliveryChannel` enum used on last delivery attempt. |
+| `delivery_state` | `TEXT` | nullable | `WatchDeliveryState` enum (`pending`, `transport_delivered`, `queued_unread`, `read_acked`, `failed`). |
+| `wakeup_triggered` | `INTEGER` | `NOT NULL DEFAULT 0` | Boolean (`0` or `1`); `1` only when an active transport wakeup succeeded. |
+| `notification_msg_id` | `TEXT` | nullable | Associated `messages.id` row created for mailbox/push notification. |
+| `last_error` | `TEXT` | nullable | Diagnostic error message from the last failed refresh or delivery attempt. |
+| `created_at` | `INTEGER` | `NOT NULL` | Creation timestamp in Unix epoch milliseconds. |
+| `updated_at` | `INTEGER` | `NOT NULL` | Last update timestamp in Unix epoch milliseconds. |
+
+**Indexes:** `idx_watch_subs_status_lease ON watch_subscriptions(status, lease_until_ms, expires_at_ms)`, `idx_watch_subs_target ON watch_subscriptions(target_uri, status)`, `idx_watch_subs_dedup ON watch_subscriptions(dedup_key, status)`.
 
 ### Byte-Offset Raw Pointers
 

@@ -247,8 +247,77 @@
     },
     "WatchDeliveryChannel": {
       "type": "string",
-      "enum": ["pushed_live", "codex_queue_resume", "queued_mailbox"],
-      "description": "Delivery channel used for asynchronous completion notifications from agent_wait."
+      "enum": [
+        "pushed_live",
+        "codex_queue_resume",
+        "codex_queued_only",
+        "claude_hook_pending",
+        "queued_mailbox",
+        "pull_only"
+      ],
+      "description": "Delivery channel used for asynchronous completion notifications from agent_wait and watch subscriptions."
+    },
+    "TurnScope": {
+      "type": "string",
+      "enum": ["auto", "current", "next", "turn_id"],
+      "description": "Target turn selection scope for turn.wait and agent_wait."
+    },
+    "WaitUntil": {
+      "type": "string",
+      "enum": ["quiescent", "turn", "stopped"],
+      "description": "Target completion boundary for turn.wait and agent_wait: 'quiescent' waits until no delegated work is pending, 'turn' returns on the next turn boundary, and 'stopped' waits until session termination."
+    },
+    "WaitAction": {
+      "type": "string",
+      "enum": ["wait", "status", "list", "events", "ack", "cancel"],
+      "description": "Operation action for the agent_wait MCP tool and durable subscription lifecycle management."
+    },
+    "EvidenceFreshness": {
+      "type": "string",
+      "enum": ["fresh", "stale_cached", "refresh_failed", "source_missing"],
+      "description": "Freshness state of the observation evidence backing a session status or watch completion decision."
+    },
+    "WakeupCapability": {
+      "type": "string",
+      "enum": [
+        "live_socket_push",
+        "codex_queue_resume",
+        "claude_hook_next_turn",
+        "none"
+      ],
+      "description": "Highest-fidelity asynchronous wakeup mechanism available to wake a recipient session from idle."
+    },
+    "SubscriptionStatus": {
+      "type": "string",
+      "enum": ["active", "delivered", "acked", "cancelled", "timed_out", "failed"],
+      "description": "Lifecycle state of a durable watch subscription in watch_subscriptions."
+    },
+    "LifecycleEventKind": {
+      "type": "string",
+      "enum": [
+        "turn_started",
+        "turn_completed",
+        "turn_failed",
+        "turn_interrupted",
+        "turn_paused",
+        "session_quiescent",
+        "session_blocked",
+        "session_stopped",
+        "session_crashed",
+        "status_changed"
+      ],
+      "description": "Canonical durable lifecycle event discriminator persisted in lifecycle_events."
+    },
+    "WatchDeliveryState": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "transport_delivered",
+        "queued_unread",
+        "read_acked",
+        "failed"
+      ],
+      "description": "Truthful delivery and acknowledgement state of a watch notification, distinguishing mailbox persistence from transport wakeup and recipient ack."
     },
     "ReadView": {
       "type": "string",
@@ -421,6 +490,8 @@
         "canSteer": { "type": "boolean" },
         "canSendTurn": { "type": "boolean" },
         "messageDelivery": { "$ref": "#/$defs/MessageDeliveryCapability" },
+        "wakeupCapability": { "$ref": "#/$defs/WakeupCapability" },
+        "canWakeFromIdle": { "type": "boolean" },
         "unreadInbox": { "type": "integer", "minimum": 0 },
         "title": { "type": "string" },
         "preview": { "type": "string" },
@@ -639,10 +710,91 @@
         "updatedAt": { "type": "integer", "minimum": 0 }
       }
     },
+    "ObservationEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Structured freshness and provenance metadata backing a session status or watch completion decision.",
+      "required": ["freshness", "observedAt"],
+      "properties": {
+        "sourceKind": { "$ref": "#/$defs/SourceKind" },
+        "sourcePath": { "type": "string" },
+        "sourceMtimeMs": { "type": "integer", "minimum": 0 },
+        "sourceSizeBytes": { "type": "integer", "minimum": 0 },
+        "lastEventSeq": { "type": "integer", "minimum": 0 },
+        "observedAt": { "type": "integer", "minimum": 0 },
+        "freshness": { "$ref": "#/$defs/EvidenceFreshness" },
+        "refreshError": { "type": "string" },
+        "pendingSubagents": { "type": "integer", "minimum": 0 },
+        "pendingReasons": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "tailSummary": { "type": "string" }
+      }
+    },
+    "LifecycleEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Durable session or turn lifecycle event persisted in lifecycle_events and emitted via event.turn / event.status.",
+      "required": ["seq", "eventId", "sessionUri", "kind", "status", "createdAt"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "eventId": { "type": "string", "minLength": 1 },
+        "sessionUri": { "$ref": "#/$defs/SessionUri" },
+        "turnId": { "type": "string" },
+        "turnSeq": { "type": "integer", "minimum": 0 },
+        "kind": { "$ref": "#/$defs/LifecycleEventKind" },
+        "status": { "$ref": "#/$defs/SessionStatus" },
+        "turnStatus": { "$ref": "#/$defs/TurnStatus" },
+        "endReason": { "type": "string" },
+        "workPending": { "type": "boolean" },
+        "activeChildren": { "type": "integer", "minimum": 0 },
+        "evidenceFreshness": { "$ref": "#/$defs/EvidenceFreshness" },
+        "evidence": { "$ref": "#/$defs/ObservationEvidence" },
+        "payload": {},
+        "createdAt": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "WatchSubscription": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Durable watch subscription persisted in watch_subscriptions with lease-based crash recovery.",
+      "required": [
+        "subscriptionId",
+        "targetUri",
+        "status",
+        "turnScope",
+        "waitUntil",
+        "continuous",
+        "createdAt",
+        "updatedAt"
+      ],
+      "properties": {
+        "subscriptionId": { "type": "string", "minLength": 1 },
+        "targetUri": { "$ref": "#/$defs/SessionUri" },
+        "subscriberUri": { "$ref": "#/$defs/SessionUri" },
+        "status": { "$ref": "#/$defs/SubscriptionStatus" },
+        "turnId": { "type": "string" },
+        "turnScope": { "$ref": "#/$defs/TurnScope" },
+        "waitUntil": { "$ref": "#/$defs/WaitUntil" },
+        "continuous": { "type": "boolean" },
+        "once": { "type": "boolean" },
+        "lastDeliveredEventSeq": { "type": "integer", "minimum": 0 },
+        "lastAckedEventSeq": { "type": "integer", "minimum": 0 },
+        "wakeupCapability": { "$ref": "#/$defs/WakeupCapability" },
+        "deliveryChannel": { "$ref": "#/$defs/WatchDeliveryChannel" },
+        "deliveryState": { "$ref": "#/$defs/WatchDeliveryState" },
+        "leaseOwnerPid": { "type": "integer", "minimum": 0 },
+        "leaseExpiresAt": { "type": "integer", "minimum": 0 },
+        "expiresAt": { "type": "integer", "minimum": 0 },
+        "createdAt": { "type": "integer", "minimum": 0 },
+        "updatedAt": { "type": "integer", "minimum": 0 }
+      }
+    },
     "WatchResult": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Completion or timeout summary returned by agent_wait.",
+      "description": "Completion, timeout, or subscription observation summary returned by agent_wait and turn.wait.",
       "required": ["session", "timedOut"],
       "properties": {
         "session": { "$ref": "#/$defs/SessionSummary" },
@@ -650,6 +802,24 @@
         "latestOutput": { "type": "string" },
         "worktree": { "$ref": "#/$defs/WorktreeArtifact" },
         "watchingInBackground": { "type": "boolean" },
+        "subscriptionId": { "type": "string" },
+        "continuous": { "type": "boolean" },
+        "observedTurnId": { "type": "string" },
+        "turnSeq": { "type": "integer", "minimum": 0 },
+        "turnStatus": { "$ref": "#/$defs/TurnStatus" },
+        "eventKind": { "$ref": "#/$defs/LifecycleEventKind" },
+        "endReason": { "type": "string" },
+        "workPending": { "type": "boolean" },
+        "activeChildren": { "type": "integer", "minimum": 0 },
+        "alreadyTerminal": { "type": "boolean" },
+        "evidenceFreshness": { "$ref": "#/$defs/EvidenceFreshness" },
+        "refreshError": { "type": "string" },
+        "evidence": { "$ref": "#/$defs/ObservationEvidence" },
+        "wakeupCapability": { "$ref": "#/$defs/WakeupCapability" },
+        "wakeupTriggered": { "type": "boolean" },
+        "deliveryState": { "$ref": "#/$defs/WatchDeliveryState" },
+        "recipientAcked": { "type": "boolean" },
+        "lastEventSeq": { "type": "integer", "minimum": 0 },
         "notifySessionUri": { "$ref": "#/$defs/SessionUri" },
         "notifyDelivery": { "$ref": "#/$defs/WatchDeliveryChannel" },
         "notifyNote": { "type": "string" }
@@ -736,11 +906,19 @@
     "AgentWaitInput": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Input schema for the core MCP tool agent_wait.",
-      "required": ["sessionUri"],
+      "description": "Input schema for the core MCP tool agent_wait (supports blocking wait, durable multi-turn subscriptions, status/list/events inspection, ack, and cancel).",
       "properties": {
+        "action": { "$ref": "#/$defs/WaitAction", "default": "wait" },
         "sessionUri": { "$ref": "#/$defs/SessionSelector" },
         "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 50000, "default": 25000 },
+        "turnId": { "type": "string" },
+        "turnScope": { "$ref": "#/$defs/TurnScope", "default": "auto" },
+        "waitUntil": { "$ref": "#/$defs/WaitUntil", "default": "quiescent" },
+        "subscriptionId": { "type": "string", "minLength": 1 },
+        "continuous": { "type": "boolean", "default": false },
+        "once": { "type": "boolean", "default": true },
+        "afterEventSeq": { "type": "integer", "minimum": 0, "default": 0 },
+        "ackEventSeq": { "type": "integer", "minimum": 0 },
         "notifyOnComplete": { "type": "boolean", "default": false },
         "notifySessionUri": { "$ref": "#/$defs/SessionSelector" },
         "format": { "$ref": "#/$defs/OutputFormat", "default": "markdown" }

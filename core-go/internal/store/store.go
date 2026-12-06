@@ -443,6 +443,14 @@ func isActiveStatus(st string) bool {
 	return st == "starting" || st == "idle" || st == "running" || st == "blocked"
 }
 
+// IsPIDAlive reports whether a local OS process with the given PID is alive.
+func IsPIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	return isProcessAlive(pid)
+}
+
 func isPeerAlive(sess *Session) bool {
 	if sess.SocketPath != "" {
 		conn, err := net.DialTimeout("unix", sess.SocketPath, 150*time.Millisecond)
@@ -464,6 +472,20 @@ func (s *Store) SendMessage(ctx context.Context, msg *Message) error {
 	}
 	_, err := s.db.NewInsert().Model(msg).Exec(ctx)
 	return err
+}
+
+// SendMessageIdempotent inserts a mailbox message idempotently on primary key id.
+// Returns inserted=true if a new row was created, or inserted=false if a row with the same id already exists.
+func (s *Store) SendMessageIdempotent(ctx context.Context, m *Message) (inserted bool, err error) {
+	if m.CreatedAt == 0 {
+		m.CreatedAt = time.Now().UnixMilli()
+	}
+	res, err := s.db.NewInsert().Model(m).On("CONFLICT (id) DO NOTHING").Exec(ctx)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func (s *Store) InboxMessages(ctx context.Context, recipient string, limit int) ([]Message, error) {

@@ -127,6 +127,24 @@ type RouteMessageResult struct {
 	DeliveryActual string `json:"deliveryActual"`
 }
 
+type PeerStatusInfo struct {
+	SessionURI      string `json:"sessionUri"`
+	Status          string `json:"status"`
+	ActiveTurnID    string `json:"activeTurnId,omitempty"`
+	LastTurnID      string `json:"lastTurnId,omitempty"`
+	LastTurnStatus  string `json:"lastTurnStatus,omitempty"`
+	TurnSeq         int64  `json:"turnSeq"`
+	QueuedTurnCount int    `json:"queuedTurnCount"`
+	LastOutput      string `json:"lastOutput,omitempty"`
+}
+
+type CodexQueueReceipt struct {
+	Queued    bool   `json:"queued"`
+	Resumed   bool   `json:"resumed"`
+	Warning   string `json:"warning,omitempty"`
+	RawOutput string `json:"rawOutput,omitempty"`
+}
+
 // DriverBackend is implemented by pluggable local agent runtime drivers.
 type DriverBackend interface {
 	Name() string

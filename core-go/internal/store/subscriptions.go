@@ -1,0 +1,499 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/uptrace/bun"
+)
+
+type LifecycleEvent struct {
+	bun.BaseModel `bun:"table:lifecycle_events,alias:le"`
+	Seq           int64  `bun:"seq,pk,autoincrement" json:"seq"`
+	EventID       string `bun:"event_id,notnull" json:"eventId"`
+	SessionURI    string `bun:"session_uri,notnull" json:"sessionUri"`
+	TurnID        string `bun:"turn_id" json:"turnId,omitempty"`
+	TurnSeq       int64  `bun:"turn_seq,notnull" json:"turnSeq"`
+	Method        string `bun:"method,notnull" json:"method"`
+	Kind          string `bun:"kind,notnull" json:"kind"`
+	Status        string `bun:"status,notnull" json:"status"`
+	EndReason     string `bun:"end_reason" json:"endReason,omitempty"`
+	WorkPending   bool   `bun:"work_pending,notnull" json:"workPending,omitempty"`
+	OutputSnippet string `bun:"output_snippet" json:"outputSnippet,omitempty"`
+	EvidenceJSON  string `bun:"evidence_json,notnull" json:"evidenceJson,omitempty"`
+	CreatedAt     int64  `bun:"created_at,notnull" json:"createdAt"`
+}
+
+type WatchSubscription struct {
+	bun.BaseModel     `bun:"table:watch_subscriptions,alias:ws"`
+	ID                string `bun:"id,pk" json:"id"`
+	DedupKey          string `bun:"dedup_key" json:"dedupKey,omitempty"`
+	TargetURI         string `bun:"target_uri,notnull" json:"targetUri"`
+	SubscriberURI     string `bun:"subscriber_uri" json:"subscriberUri,omitempty"`
+	TurnScope         string `bun:"turn_scope,notnull" json:"turnScope"`
+	WaitUntil         string `bun:"wait_until,notnull" json:"waitUntil"`
+	TargetTurnID      string `bun:"target_turn_id" json:"targetTurnId,omitempty"`
+	BaselineTurnSeq   int64  `bun:"baseline_turn_seq,notnull" json:"baselineTurnSeq"`
+	BaselineEventSeq  int64  `bun:"baseline_event_seq,notnull" json:"baselineEventSeq"`
+	Once              bool   `bun:"once,notnull" json:"once"`
+	Status            string `bun:"status,notnull" json:"status"`
+	WatcherPID        int    `bun:"watcher_pid,notnull" json:"watcherPid,omitempty"`
+	LeaseUntilMs      int64  `bun:"lease_until_ms,notnull" json:"leaseUntilMs,omitempty"`
+	ExpiresAtMs       int64  `bun:"expires_at_ms,notnull" json:"expiresAtMs,omitempty"`
+	LastEventSeq      int64  `bun:"last_event_seq,notnull" json:"lastEventSeq"`
+	AckedEventSeq     int64  `bun:"acked_event_seq,notnull" json:"ackedEventSeq"`
+	ResultTurnID      string `bun:"result_turn_id" json:"resultTurnId,omitempty"`
+	ResultStatus      string `bun:"result_status" json:"resultStatus,omitempty"`
+	ResultEndReason   string `bun:"result_end_reason" json:"resultEndReason,omitempty"`
+	DeliveryChannel   string `bun:"delivery_channel" json:"deliveryChannel,omitempty"`
+	DeliveryState     string `bun:"delivery_state" json:"deliveryState,omitempty"`
+	WakeupTriggered   bool   `bun:"wakeup_triggered,notnull" json:"wakeupTriggered"`
+	NotificationMsgID string `bun:"notification_msg_id" json:"notificationMsgId,omitempty"`
+	LastError         string `bun:"last_error" json:"lastError,omitempty"`
+	CreatedAt         int64  `bun:"created_at,notnull" json:"createdAt"`
+	UpdatedAt         int64  `bun:"updated_at,notnull" json:"updatedAt"`
+}
+
+// AppendLifecycleEvent appends a lifecycle event idempotently on event_id.
+// If an event with the same event_id already exists, returns inserted=false and the existing seq.
+func (s *Store) AppendLifecycleEvent(ctx context.Context, ev *LifecycleEvent) (inserted bool, seq int64, err error) {
+	if ev.EvidenceJSON == "" {
+		ev.EvidenceJSON = "{}"
+	}
+	if ev.CreatedAt == 0 {
+		ev.CreatedAt = time.Now().UnixMilli()
+	}
+	if len(ev.OutputSnippet) > 4096 {
+		ev.OutputSnippet = ev.OutputSnippet[:4096]
+	}
+
+	workPending := 0
+	if ev.WorkPending {
+		workPending = 1
+	}
+
+	res, err := s.sqldb.ExecContext(ctx, `
+		INSERT INTO lifecycle_events (
+			event_id, session_uri, turn_id, turn_seq, method, kind, status,
+			end_reason, work_pending, output_snippet, evidence_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(event_id) DO NOTHING`,
+		ev.EventID,
+		ev.SessionURI,
+		ev.TurnID,
+		ev.TurnSeq,
+		ev.Method,
+		ev.Kind,
+		ev.Status,
+		ev.EndReason,
+		workPending,
+		ev.OutputSnippet,
+		ev.EvidenceJSON,
+		ev.CreatedAt,
+	)
+	if err != nil {
+		return false, 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		lastID, idErr := res.LastInsertId()
+		if idErr == nil && lastID > 0 {
+			ev.Seq = lastID
+			return true, lastID, nil
+		}
+	}
+
+	if err := s.sqldb.QueryRowContext(ctx, `SELECT seq FROM lifecycle_events WHERE event_id = ?`, ev.EventID).Scan(&seq); err != nil {
+		return n > 0, 0, err
+	}
+	ev.Seq = seq
+	return n > 0, seq, nil
+}
+
+// ListLifecycleEvents returns lifecycle events for a session with seq > afterSeq, ordered by seq ASC.
+// Defaults to limit 50 and caps at 200.
+func (s *Store) ListLifecycleEvents(ctx context.Context, sessionURI string, afterSeq int64, limit int) ([]LifecycleEvent, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	var events []LifecycleEvent
+	q := s.db.NewSelect().Model(&events).Where("seq > ?", afterSeq)
+	if u := strings.TrimSpace(sessionURI); u != "" {
+		q = q.Where("session_uri = ?", u)
+	}
+	err := q.Order("seq ASC").Limit(int64(limit)).Scan(ctx)
+	if events == nil {
+		events = []LifecycleEvent{}
+	}
+	return events, err
+}
+
+// LatestLifecycleEventSeq returns the highest lifecycle_events.seq for sessionURI, or 0 if none exist.
+func (s *Store) LatestLifecycleEventSeq(ctx context.Context, sessionURI string) (int64, error) {
+	var maxSeq sql.NullInt64
+	err := s.sqldb.QueryRowContext(ctx, `SELECT MAX(seq) FROM lifecycle_events WHERE session_uri = ?`, sessionURI).Scan(&maxSeq)
+	if err != nil {
+		return 0, err
+	}
+	if !maxSeq.Valid {
+		return 0, nil
+	}
+	return maxSeq.Int64, nil
+}
+
+// CreateOrReuseSubscription inserts a new WatchSubscription, or reuses an existing active row
+// matching sub.DedupKey when DedupKey is non-empty.
+func (s *Store) CreateOrReuseSubscription(ctx context.Context, sub *WatchSubscription) (*WatchSubscription, bool, error) {
+	var out *WatchSubscription
+	var reused bool
+	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		now := time.Now().UnixMilli()
+		if sub.TurnScope == "" {
+			sub.TurnScope = "auto"
+		}
+		if sub.WaitUntil == "" {
+			sub.WaitUntil = "quiescent"
+		}
+		if sub.Status == "" {
+			sub.Status = "active"
+		}
+		if sub.DeliveryState == "" {
+			sub.DeliveryState = "pending"
+		}
+		if sub.CreatedAt == 0 {
+			sub.CreatedAt = now
+		}
+		if sub.UpdatedAt == 0 {
+			sub.UpdatedAt = now
+		}
+
+		if dk := strings.TrimSpace(sub.DedupKey); dk != "" {
+			var existing WatchSubscription
+			err := tx.NewSelect().
+				Model(&existing).
+				Where("dedup_key = ? AND status = 'active'", dk).
+				Order("created_at ASC").
+				Limit(1).
+				Scan(ctx)
+			if err == nil {
+				out = &existing
+				reused = true
+				return nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+
+		if _, err := tx.NewInsert().Model(sub).Exec(ctx); err != nil {
+			return err
+		}
+		cp := *sub
+		out = &cp
+		reused = false
+		return nil
+	})
+	return out, reused, err
+}
+
+// GetSubscription fetches a watch subscription by ID.
+func (s *Store) GetSubscription(ctx context.Context, id string) (*WatchSubscription, error) {
+	var sub WatchSubscription
+	err := s.db.NewSelect().Model(&sub).Where("id = ?", id).Scan(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &sub, nil
+}
+
+// ListSubscriptions lists watch subscriptions filtered by optional targetURI, subscriberURI, and status.
+func (s *Store) ListSubscriptions(ctx context.Context, targetURI, subscriberURI, status string, limit int) ([]WatchSubscription, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	var subs []WatchSubscription
+	q := s.db.NewSelect().Model(&subs)
+	if u := strings.TrimSpace(targetURI); u != "" {
+		q = q.Where("target_uri = ?", u)
+	}
+	if u := strings.TrimSpace(subscriberURI); u != "" {
+		q = q.Where("subscriber_uri = ?", u)
+	}
+	if st := strings.TrimSpace(status); st != "" {
+		q = q.Where("status = ?", st)
+	}
+	err := q.Order("updated_at DESC", "created_at DESC").Limit(int64(limit)).Scan(ctx)
+	if subs == nil {
+		subs = []WatchSubscription{}
+	}
+	return subs, err
+}
+
+// ListActiveChildSessions finds active child sessions (status starting|running) whose capabilities_json
+// declares parentUri or parentSessionUri equal to parentURI, verifying liveness for managed sessions.
+func (s *Store) ListActiveChildSessions(ctx context.Context, parentURI string) ([]Session, error) {
+	parentURI = strings.TrimSpace(parentURI)
+	if parentURI == "" {
+		return []Session{}, nil
+	}
+	var candidates []Session
+	err := s.db.NewSelect().
+		Model(&candidates).
+		Where("status IN ('starting', 'running')").
+		Where("capabilities_json LIKE ?", "%"+escapeSQLiteLike(parentURI)+"%").
+		Order("updated_at DESC").
+		Scan(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]Session, 0, len(candidates))
+	for i := range candidates {
+		sess := &candidates[i]
+		if sess.CapabilitiesJSON == "" || sess.CapabilitiesJSON == "{}" {
+			continue
+		}
+		var caps map[string]any
+		if json.Unmarshal([]byte(sess.CapabilitiesJSON), &caps) != nil {
+			continue
+		}
+		if capString(caps, "parentUri", "parentSessionUri") != parentURI {
+			continue
+		}
+		if sess.Ownership == "managed" || sess.Ownership == "hosted" || sess.SocketPath != "" || sess.PID > 0 {
+			if !isPeerAlive(sess) {
+				now := time.Now().UnixMilli()
+				if sess.SocketPath != "" {
+					_ = os.Remove(sess.SocketPath)
+				}
+				_ = s.markSessionCrashed(ctx, sess.SessionURI, now)
+				continue
+			}
+		}
+		out = append(out, *sess)
+	}
+	return out, nil
+}
+
+// TryAcquireSubscriptionLease atomically acquires or steals a watcher lease on an active subscription
+// if the lease is expired, already owned by pid, unowned, or owned by a dead PID.
+func (s *Store) TryAcquireSubscriptionLease(ctx context.Context, id string, pid int, leaseDuration time.Duration) (bool, error) {
+	var acquired bool
+	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		var sub WatchSubscription
+		err := tx.NewSelect().Model(&sub).Where("id = ?", id).Scan(ctx)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if sub.Status != "active" {
+			return nil
+		}
+		now := time.Now().UnixMilli()
+		canAcquire := sub.LeaseUntilMs < now ||
+			sub.WatcherPID == pid ||
+			sub.WatcherPID <= 0 ||
+			!IsPIDAlive(sub.WatcherPID)
+		if !canAcquire {
+			return nil
+		}
+		leaseUntil := now + leaseDuration.Milliseconds()
+		res, err := tx.NewUpdate().
+			Model((*WatchSubscription)(nil)).
+			Set("watcher_pid = ?", pid).
+			Set("lease_until_ms = ?", leaseUntil).
+			Set("updated_at = ?", now).
+			Where("id = ? AND status = 'active'", id).
+			Exec(ctx)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		acquired = n == 1
+		return nil
+	})
+	return acquired, err
+}
+
+// RenewSubscriptionLease extends the lease_until_ms if the subscription is still active and owned by pid.
+func (s *Store) RenewSubscriptionLease(ctx context.Context, id string, pid int, leaseDuration time.Duration) (bool, error) {
+	now := time.Now().UnixMilli()
+	leaseUntil := now + leaseDuration.Milliseconds()
+	res, err := s.db.NewUpdate().
+		Model((*WatchSubscription)(nil)).
+		Set("lease_until_ms = ?", leaseUntil).
+		Set("updated_at = ?", now).
+		Where("id = ? AND status = 'active' AND watcher_pid = ?", id, pid).
+		Exec(ctx)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// ListOrphanedOrExpiredSubscriptions returns active subscriptions whose expires_at_ms has passed,
+// whose lease_until_ms has expired, or whose watcher_pid is dead/unset.
+func (s *Store) ListOrphanedOrExpiredSubscriptions(ctx context.Context, nowMs int64, limit int) ([]WatchSubscription, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	var active []WatchSubscription
+	err := s.db.NewSelect().
+		Model(&active).
+		Where("status = 'active'").
+		Order("updated_at ASC").
+		Scan(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]WatchSubscription, 0, len(active))
+	for _, sub := range active {
+		expired := sub.ExpiresAtMs > 0 && sub.ExpiresAtMs <= nowMs
+		leaseExpired := sub.LeaseUntilMs < nowMs
+		deadWatcher := sub.WatcherPID <= 0 || !IsPIDAlive(sub.WatcherPID)
+		if expired || leaseExpired || deadWatcher {
+			out = append(out, sub)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+// RecordSubscriptionNotification records a delivered lifecycle event notification on a subscription.
+// If markDelivered is true (one-shot subscription), transitions status to 'delivered' and clears the watcher lease.
+func (s *Store) RecordSubscriptionNotification(
+	ctx context.Context,
+	id string,
+	eventSeq int64,
+	turnSeq int64,
+	turnID, turnStatus, endReason, deliveryChannel, deliveryState string,
+	wakeupTriggered bool,
+	msgID string,
+	markDelivered bool,
+) error {
+	now := time.Now().UnixMilli()
+	q := s.db.NewUpdate().
+		Model((*WatchSubscription)(nil)).
+		Set("last_event_seq = MAX(last_event_seq, ?)", eventSeq).
+		Set("baseline_turn_seq = MAX(baseline_turn_seq, ?)", turnSeq).
+		Set("result_turn_id = ?", turnID).
+		Set("result_status = ?", turnStatus).
+		Set("result_end_reason = ?", endReason).
+		Set("delivery_channel = ?", deliveryChannel).
+		Set("delivery_state = ?", deliveryState).
+		Set("wakeup_triggered = ?", wakeupTriggered).
+		Set("notification_msg_id = ?", msgID).
+		Set("updated_at = ?", now).
+		Where("id = ?", id)
+	if markDelivered {
+		q = q.Set("status = ?", "delivered").
+			Set("lease_until_ms = 0").
+			Set("watcher_pid = 0")
+	}
+	_, err := q.Exec(ctx)
+	return err
+}
+
+// CancelSubscription marks a subscription cancelled and clears its watcher lease.
+func (s *Store) CancelSubscription(ctx context.Context, id string) (*WatchSubscription, error) {
+	now := time.Now().UnixMilli()
+	res, err := s.db.NewUpdate().
+		Model((*WatchSubscription)(nil)).
+		Set("status = ?", "cancelled").
+		Set("lease_until_ms = 0").
+		Set("watcher_pid = 0").
+		Set("updated_at = ?", now).
+		Where("id = ?", id).
+		Exec(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, sql.ErrNoRows
+	}
+	return s.GetSubscription(ctx, id)
+}
+
+// MarkSubscriptionTimedOut transitions an active subscription to timed_out.
+func (s *Store) MarkSubscriptionTimedOut(ctx context.Context, id, lastErr string) error {
+	now := time.Now().UnixMilli()
+	_, err := s.db.NewUpdate().
+		Model((*WatchSubscription)(nil)).
+		Set("status = ?", "timed_out").
+		Set("last_error = ?", lastErr).
+		Set("lease_until_ms = 0").
+		Set("watcher_pid = 0").
+		Set("updated_at = ?", now).
+		Where("id = ? AND status = 'active'", id).
+		Exec(ctx)
+	return err
+}
+
+// AckSubscription advances acked_event_seq (defaulting to last_event_seq if ackSeq <= 0),
+// marks delivery_state = 'read_acked', transitions status 'delivered' -> 'acked', and
+// acknowledges any linked notification mailbox message.
+func (s *Store) AckSubscription(ctx context.Context, id string, ackSeq int64) (*WatchSubscription, error) {
+	var out *WatchSubscription
+	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		var sub WatchSubscription
+		if err := tx.NewSelect().Model(&sub).Where("id = ?", id).Scan(ctx); err != nil {
+			return err
+		}
+		now := time.Now().UnixMilli()
+		if ackSeq <= 0 {
+			ackSeq = sub.LastEventSeq
+		}
+		if ackSeq > sub.AckedEventSeq {
+			sub.AckedEventSeq = ackSeq
+		}
+		sub.DeliveryState = "read_acked"
+		if sub.Status == "delivered" {
+			sub.Status = "acked"
+		}
+		sub.UpdatedAt = now
+
+		if _, err := tx.NewUpdate().
+			Model((*WatchSubscription)(nil)).
+			Set("acked_event_seq = ?", sub.AckedEventSeq).
+			Set("delivery_state = ?", sub.DeliveryState).
+			Set("status = ?", sub.Status).
+			Set("updated_at = ?", sub.UpdatedAt).
+			Where("id = ?", id).
+			Exec(ctx); err != nil {
+			return err
+		}
+
+		if sub.NotificationMsgID != "" {
+			if _, err := tx.NewUpdate().
+				Model((*Message)(nil)).
+				Set("acked_at = ?", now).
+				Where("id = ? AND acked_at IS NULL", sub.NotificationMsgID).
+				Exec(ctx); err != nil {
+				return err
+			}
+		}
+
+		out = &sub
+		return nil
+	})
+	return out, err
+}

@@ -559,7 +559,7 @@
       "namespace": "turn",
       "kind": "request",
       "stability": "draft",
-      "summary": "Wait for any or all target sessions/turns to reach completion or a blocked state.",
+      "summary": "Wait for any or all target sessions/turns to reach a quiescent, turn, or stopped boundary with freshness verification and optional continuous subscription.",
       "params": {
         "targets": {
           "type": "array",
@@ -581,6 +581,29 @@
           "minimum": 1,
           "maximum": 50000,
           "description": "Maximum wait time in milliseconds."
+        },
+        "turnId": {
+          "type": "string",
+          "required": false,
+          "description": "Optional specific turnId to observe (used with turnScope='turn_id')."
+        },
+        "turnScope": {
+          "$ref": "schema.json#/$defs/TurnScope",
+          "required": false,
+          "default": "auto",
+          "description": "Target turn selection scope: 'auto', 'current', 'next', or 'turn_id'."
+        },
+        "waitUntil": {
+          "$ref": "schema.json#/$defs/WaitUntil",
+          "required": false,
+          "default": "quiescent",
+          "description": "Completion boundary: 'quiescent' (no delegated work pending), 'turn' (next turn boundary), or 'stopped' (session terminal)."
+        },
+        "continuous": {
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "When true, create or maintain a durable multi-turn watch subscription across subsequent turns."
         }
       },
       "result": {
@@ -594,6 +617,265 @@
           "type": "boolean",
           "required": true,
           "description": "True if timeoutMs elapsed before the wait condition was met."
+        },
+        "observedTurnId": {
+          "type": "string",
+          "required": false,
+          "description": "Primary observed turnId when waiting on a single target."
+        },
+        "turnStatus": {
+          "$ref": "schema.json#/$defs/TurnStatus",
+          "required": false,
+          "description": "Normalized turn outcome for the observed turn."
+        },
+        "endReason": {
+          "type": "string",
+          "required": false,
+          "description": "Reason the wait or turn reached its boundary (e.g. 'completed', 'awaiting_subagents', 'plan_mode_handoff', 'queued_turn_pending', 'stopped', 'crashed')."
+        },
+        "workPending": {
+          "type": "boolean",
+          "required": false,
+          "description": "True when delegated work, plan-mode handoff, or queued turns remain pending despite a turn boundary."
+        },
+        "activeChildren": {
+          "type": "integer",
+          "required": false,
+          "minimum": 0,
+          "description": "Number of active child/subagent sessions still running under the target."
+        },
+        "evidenceFreshness": {
+          "$ref": "schema.json#/$defs/EvidenceFreshness",
+          "required": false,
+          "description": "Freshness of the observation evidence backing the completion decision."
+        },
+        "subscriptionId": {
+          "type": "string",
+          "required": false,
+          "description": "Durable subscription identifier when a background or continuous watch subscription is active."
+        }
+      },
+      "errors": [-32602, -32001]
+    },
+    {
+      "method": "subscription.create",
+      "namespace": "subscription",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Create a durable watch subscription in watch_subscriptions with lease-based crash recovery and honest wakeup reporting.",
+      "params": {
+        "sessionUri": {
+          "$ref": "schema.json#/$defs/SessionSelector",
+          "required": true,
+          "description": "Target session URI or unambiguous selector to watch."
+        },
+        "subscriberUri": {
+          "$ref": "schema.json#/$defs/SessionSelector",
+          "required": false,
+          "description": "Optional recipient session URI to notify (auto-inferred when omitted)."
+        },
+        "turnId": {
+          "type": "string",
+          "required": false,
+          "description": "Optional specific turnId to bind when turnScope='turn_id'."
+        },
+        "turnScope": {
+          "$ref": "schema.json#/$defs/TurnScope",
+          "required": false,
+          "default": "auto",
+          "description": "Target turn selection scope ('auto', 'current', 'next', 'turn_id')."
+        },
+        "waitUntil": {
+          "$ref": "schema.json#/$defs/WaitUntil",
+          "required": false,
+          "default": "quiescent",
+          "description": "Completion boundary ('quiescent', 'turn', 'stopped')."
+        },
+        "continuous": {
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "When true, keep delivering events across multiple turns until explicitly cancelled or expired."
+        },
+        "once": {
+          "type": "boolean",
+          "required": false,
+          "default": true,
+          "description": "When true (and continuous=false), complete the subscription after the first matching event."
+        },
+        "ttlMs": {
+          "type": "integer",
+          "required": false,
+          "default": 7200000,
+          "minimum": 1000,
+          "maximum": 86400000,
+          "description": "Subscription expiration TTL in milliseconds (default 2h)."
+        }
+      },
+      "result": {
+        "subscription": {
+          "$ref": "schema.json#/$defs/WatchSubscription",
+          "required": true,
+          "description": "Created durable watch subscription record."
+        }
+      },
+      "errors": [-32602, -32001]
+    },
+    {
+      "method": "subscription.list",
+      "namespace": "subscription",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "List durable watch subscriptions filtered by target session, subscriber, or status.",
+      "params": {
+        "sessionUri": {
+          "$ref": "schema.json#/$defs/SessionSelector",
+          "required": false,
+          "description": "Optional target session URI or selector filter."
+        },
+        "subscriberUri": {
+          "$ref": "schema.json#/$defs/SessionSelector",
+          "required": false,
+          "description": "Optional subscriber session URI or selector filter."
+        },
+        "status": {
+          "$ref": "schema.json#/$defs/SubscriptionStatus",
+          "required": false,
+          "description": "Optional subscription status filter."
+        },
+        "limit": {
+          "type": "integer",
+          "required": false,
+          "default": 50,
+          "minimum": 1,
+          "maximum": 200,
+          "description": "Maximum number of subscriptions to return."
+        }
+      },
+      "result": {
+        "subscriptions": {
+          "type": "array",
+          "items": { "$ref": "schema.json#/$defs/WatchSubscription" },
+          "required": true,
+          "description": "Matching durable watch subscriptions."
+        }
+      },
+      "errors": [-32602]
+    },
+    {
+      "method": "subscription.events",
+      "namespace": "subscription",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Read durable lifecycle_events for a subscription or session strictly after a given sequence number.",
+      "params": {
+        "subscriptionId": {
+          "type": "string",
+          "required": false,
+          "minLength": 1,
+          "description": "Durable subscription identifier (required unless sessionUri is provided)."
+        },
+        "sessionUri": {
+          "$ref": "schema.json#/$defs/SessionSelector",
+          "required": false,
+          "description": "Target session URI or selector (used when subscriptionId is omitted)."
+        },
+        "afterEventSeq": {
+          "type": "integer",
+          "required": false,
+          "default": 0,
+          "minimum": 0,
+          "description": "Return lifecycle events with seq strictly greater than afterEventSeq."
+        },
+        "limit": {
+          "type": "integer",
+          "required": false,
+          "default": 50,
+          "minimum": 1,
+          "maximum": 200,
+          "description": "Maximum number of lifecycle events to return."
+        }
+      },
+      "result": {
+        "events": {
+          "type": "array",
+          "items": { "$ref": "schema.json#/$defs/LifecycleEvent" },
+          "required": true,
+          "description": "Ordered durable lifecycle events."
+        },
+        "lastEventSeq": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Highest event sequence number returned (or afterEventSeq if empty)."
+        }
+      },
+      "errors": [-32602, -32001]
+    },
+    {
+      "method": "subscription.ack",
+      "namespace": "subscription",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Acknowledge delivered lifecycle events for a watch subscription, advancing lastAckedEventSeq and transitioning deliveryState to read_acked.",
+      "params": {
+        "subscriptionId": {
+          "type": "string",
+          "required": true,
+          "minLength": 1,
+          "description": "Durable subscription identifier to acknowledge."
+        },
+        "ackEventSeq": {
+          "type": "integer",
+          "required": false,
+          "minimum": 0,
+          "description": "Highest lifecycle event sequence number processed by the recipient (defaults to lastDeliveredEventSeq)."
+        }
+      },
+      "result": {
+        "subscription": {
+          "$ref": "schema.json#/$defs/WatchSubscription",
+          "required": true,
+          "description": "Updated subscription record with recipient acknowledgement state."
+        },
+        "ackedEventSeq": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Effective acknowledged sequence number."
+        }
+      },
+      "errors": [-32602, -32001]
+    },
+    {
+      "method": "subscription.cancel",
+      "namespace": "subscription",
+      "kind": "request",
+      "stability": "draft",
+      "summary": "Cancel an active durable watch subscription and release its lease.",
+      "params": {
+        "subscriptionId": {
+          "type": "string",
+          "required": true,
+          "minLength": 1,
+          "description": "Durable subscription identifier to cancel."
+        }
+      },
+      "result": {
+        "subscriptionId": {
+          "type": "string",
+          "required": true,
+          "description": "Cancelled subscription identifier."
+        },
+        "cancelled": {
+          "type": "boolean",
+          "required": true,
+          "description": "True when the subscription is cancelled (idempotent if already cancelled)."
+        },
+        "status": {
+          "$ref": "schema.json#/$defs/SubscriptionStatus",
+          "required": true,
+          "description": "Resulting subscription status."
         }
       },
       "errors": [-32602, -32001]
@@ -1110,22 +1392,60 @@
       "namespace": "event",
       "kind": "notification",
       "stability": "draft",
-      "summary": "Streaming turn lifecycle notification (thinking, text_delta, tool_start, tool_end, file_diff, completed, failed).",
+      "summary": "Streaming turn lifecycle notification aligned with durable lifecycle_events (seq, eventId, turnId, turnSeq, kind, status, endReason, workPending, evidence).",
       "params": {
         "sessionUri": {
           "$ref": "schema.json#/$defs/SessionUri",
           "required": true,
           "description": "Canonical URI of the emitting session."
         },
+        "seq": {
+          "type": "integer",
+          "required": false,
+          "minimum": 1,
+          "description": "Monotonic durable lifecycle_events sequence number."
+        },
+        "eventId": {
+          "type": "string",
+          "required": false,
+          "minLength": 1,
+          "description": "Globally unique durable lifecycle event identifier."
+        },
         "turnId": {
           "type": "string",
           "required": true,
-          "description": "Active turn identifier."
+          "description": "Active or completed turn identifier."
+        },
+        "turnSeq": {
+          "type": "integer",
+          "required": false,
+          "minimum": 0,
+          "description": "1-based monotonic turn sequence number within the session."
         },
         "kind": {
           "$ref": "schema.json#/$defs/TurnNotificationKind",
           "required": true,
           "description": "Streaming notification event kind."
+        },
+        "status": {
+          "$ref": "schema.json#/$defs/SessionStatus",
+          "required": false,
+          "description": "Normalized session status at the time of the event."
+        },
+        "endReason": {
+          "type": "string",
+          "required": false,
+          "description": "Reason the turn ended or paused (e.g. 'completed', 'awaiting_subagents', 'plan_mode_handoff', 'queued_turn_pending')."
+        },
+        "workPending": {
+          "type": "boolean",
+          "required": false,
+          "description": "True if delegated work or queued turns remain pending at this turn boundary."
+        },
+        "evidence": {
+          "$ref": "schema.json#/$defs/ObservationEvidence",
+          "required": false,
+          "description": "Freshness and provenance evidence supporting this lifecycle transition."
         },
         "payload": {
           "required": true,
@@ -1140,12 +1460,45 @@
       "namespace": "event",
       "kind": "notification",
       "stability": "draft",
-      "summary": "Normalized session status notification mapped 1:1 with OSC 7501.",
+      "summary": "Normalized session status notification mapped 1:1 with OSC 7501 and aligned with durable lifecycle_events.",
       "params": {
         "sessionUri": {
           "$ref": "schema.json#/$defs/SessionUri",
           "required": true,
           "description": "Canonical URI of the emitting session."
+        },
+        "seq": {
+          "type": "integer",
+          "required": false,
+          "minimum": 1,
+          "description": "Monotonic durable lifecycle_events sequence number."
+        },
+        "eventId": {
+          "type": "string",
+          "required": false,
+          "minLength": 1,
+          "description": "Globally unique durable lifecycle event identifier."
+        },
+        "turnId": {
+          "type": "string",
+          "required": false,
+          "description": "Associated turn identifier when applicable."
+        },
+        "turnSeq": {
+          "type": "integer",
+          "required": false,
+          "minimum": 0,
+          "description": "1-based monotonic turn sequence number within the session."
+        },
+        "kind": {
+          "$ref": "schema.json#/$defs/LifecycleEventKind",
+          "required": false,
+          "description": "Durable lifecycle event kind corresponding to this status transition."
+        },
+        "status": {
+          "$ref": "schema.json#/$defs/SessionStatus",
+          "required": false,
+          "description": "Normalized LAP session status."
         },
         "state": {
           "$ref": "schema.json#/$defs/OSC7501State",
@@ -1156,6 +1509,21 @@
           "$ref": "schema.json#/$defs/BlockedKind",
           "required": false,
           "description": "Reason when state='blocked'."
+        },
+        "endReason": {
+          "type": "string",
+          "required": false,
+          "description": "Reason for status transition or pending work."
+        },
+        "workPending": {
+          "type": "boolean",
+          "required": false,
+          "description": "True when delegated work, plan-mode handoff, or queued turns remain pending."
+        },
+        "evidence": {
+          "$ref": "schema.json#/$defs/ObservationEvidence",
+          "required": false,
+          "description": "Freshness and provenance evidence supporting this status transition."
         },
         "progress": {
           "type": "integer",

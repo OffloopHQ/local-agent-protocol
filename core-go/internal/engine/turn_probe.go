@@ -1,0 +1,1375 @@
+package engine
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha1"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/indexer"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/rpc"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+)
+
+// TurnRecord captures a single observed turn's lifecycle state and output.
+type TurnRecord struct {
+	TurnSeq     int64  `json:"turnSeq"`
+	TurnID      string `json:"turnId"`
+	Status      string `json:"status"` // running | completed | failed | interrupted | crashed | blocked
+	EndReason   string `json:"endReason,omitempty"`
+	Output      string `json:"output,omitempty"`
+	WorkPending bool   `json:"workPending,omitempty"`
+	StartedAt   int64  `json:"startedAt,omitempty"`
+	EndedAt     int64  `json:"endedAt,omitempty"`
+}
+
+// ObservationEvidence records the authoritative source and freshness of a turn probe.
+type ObservationEvidence struct {
+	Freshness      string   `json:"freshness"` // fresh | refresh_failed | source_missing | stale_cached
+	SourceKind     string   `json:"sourceKind,omitempty"`
+	SourcePath     string   `json:"sourcePath,omitempty"`
+	RawOffset      int64    `json:"rawOffset,omitempty"`
+	TurnID         string   `json:"turnId,omitempty"`
+	TurnSeq        int64    `json:"turnSeq,omitempty"`
+	EndReason      string   `json:"endReason,omitempty"`
+	WorkPending    bool     `json:"workPending,omitempty"`
+	ActiveChildren []string `json:"activeChildren,omitempty"`
+	ObservedAtMs   int64    `json:"observedAtMs"`
+	RefreshError   string   `json:"refreshError,omitempty"`
+}
+
+// TurnProbeSnapshot is the authoritative, freshness-verified snapshot of a session's turn state.
+type TurnProbeSnapshot struct {
+	Session             *store.Session      `json:"session"`
+	Freshness           string              `json:"freshness"`
+	RefreshError        string              `json:"refreshError,omitempty"`
+	TurnState           string              `json:"turnState"`
+	ActiveTurnID        string              `json:"activeTurnId,omitempty"`
+	LastCompletedTurnID string              `json:"lastCompletedTurnId,omitempty"`
+	LastTurnStatus      string              `json:"lastTurnStatus,omitempty"`
+	EndReason           string              `json:"endReason,omitempty"`
+	WorkPending         bool                `json:"workPending,omitempty"`
+	ActiveChildren      []string            `json:"activeChildren,omitempty"`
+	TurnSeq             int64               `json:"turnSeq,omitempty"`
+	Turns               []TurnRecord        `json:"turns,omitempty"`
+	LastTurnOutput      string              `json:"lastTurnOutput,omitempty"`
+	Evidence            ObservationEvidence `json:"evidence"`
+}
+
+// ProbeSessionTurnState inspects the authoritative live source for uriOrID (PeerHost UDS for
+// managed sessions, or raw transcript/rollout JSONL + child session state for external sessions)
+// and returns a freshness-stamped TurnProbeSnapshot.
+func ProbeSessionTurnState(ctx context.Context, st *store.Store, mgr *runtime.Manager, uriOrID string) (*TurnProbeSnapshot, error) {
+	now := time.Now().UnixMilli()
+	sess, err := st.GetSession(ctx, uriOrID)
+	if err != nil {
+		sess, err = indexer.RefreshSession(ctx, st, uriOrID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	snap := &TurnProbeSnapshot{
+		Session:   sess,
+		Freshness: "stale_cached",
+		TurnState: "unknown",
+		Evidence: ObservationEvidence{
+			Freshness:    "stale_cached",
+			ObservedAtMs: now,
+		},
+	}
+
+	isManaged := sess.Ownership == "managed" || strings.TrimSpace(sess.SocketPath) != ""
+	if isManaged {
+		probeManagedSession(ctx, st, mgr, sess, snap, now)
+	} else {
+		probeExternalSession(ctx, st, sess, snap, now)
+	}
+
+	// Child subagent check applies across ALL drivers when probe is fresh.
+	if snap.Freshness == "fresh" {
+		if children, cErr := st.ListActiveChildSessions(ctx, snap.Session.SessionURI); cErr == nil && len(children) > 0 {
+			childURIs := make([]string, 0, len(children))
+			for _, c := range children {
+				childURIs = append(childURIs, c.SessionURI)
+			}
+			snap.WorkPending = true
+			snap.ActiveChildren = childURIs
+			if snap.EndReason == "" || snap.EndReason == "planner_turn_done" || snap.EndReason == "session_idle" || snap.EndReason == "claude_end_turn" || snap.EndReason == "codex_task_complete" {
+				snap.EndReason = "awaiting_subagents"
+			}
+			if len(snap.Turns) > 0 {
+				last := &snap.Turns[len(snap.Turns)-1]
+				last.WorkPending = true
+				if last.EndReason == "" || last.EndReason == "planner_turn_done" {
+					last.EndReason = "awaiting_subagents"
+				}
+			}
+		}
+	}
+
+	// Synchronize ObservationEvidence with snapshot fields.
+	snap.Evidence.Freshness = snap.Freshness
+	snap.Evidence.RefreshError = snap.RefreshError
+	snap.Evidence.TurnSeq = snap.TurnSeq
+	snap.Evidence.EndReason = snap.EndReason
+	snap.Evidence.WorkPending = snap.WorkPending
+	snap.Evidence.ActiveChildren = snap.ActiveChildren
+	snap.Evidence.ObservedAtMs = now
+	if snap.ActiveTurnID != "" {
+		snap.Evidence.TurnID = snap.ActiveTurnID
+	} else {
+		snap.Evidence.TurnID = snap.LastCompletedTurnID
+	}
+
+	// Record idempotent lifecycle event on fresh probes.
+	if snap.Freshness == "fresh" {
+		recordProbeLifecycleEvent(ctx, st, snap, now)
+	}
+
+	return snap, nil
+}
+
+func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Manager, sess *store.Session, snap *TurnProbeSnapshot, now int64) {
+	sock := strings.TrimSpace(sess.SocketPath)
+	if sock != "" {
+		udsCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+		raw, uErr := rpc.CallUnix(udsCtx, sock, "status.get", nil)
+		cancel()
+		if uErr == nil {
+			var info runtime.PeerStatusInfo
+			if jErr := json.Unmarshal(raw, &info); jErr == nil {
+				snap.Freshness = "fresh"
+				snap.Evidence.SourceKind = "peer_uds"
+				snap.Evidence.SourcePath = sock
+				snap.WorkPending = info.QueuedTurnCount > 0
+				snap.TurnSeq = info.TurnSeq
+				snap.ActiveTurnID = info.ActiveTurnID
+				snap.LastCompletedTurnID = info.LastTurnID
+				snap.LastTurnStatus = info.LastTurnStatus
+				snap.LastTurnOutput = truncateOutput(info.LastOutput, 2000)
+
+				// Re-fetch session row to keep metadata current.
+				if freshSess, gErr := st.GetSession(ctx, sess.SessionURI); gErr == nil && freshSess != nil {
+					sess = freshSess
+					snap.Session = sess
+				}
+				if info.Status != "" {
+					sess.Status = info.Status
+				}
+
+				// Build Turns from transcript_events + live PeerStatusInfo.
+				events, _ := st.ListTranscriptEvents(ctx, sess.SessionURI)
+				turns := turnsFromTranscriptEvents(events, sess.Status)
+				turns = reconcilePeerTurns(turns, info)
+				snap.Turns = turns
+				if snap.TurnSeq == 0 && len(turns) > 0 {
+					snap.TurnSeq = turns[len(turns)-1].TurnSeq
+				}
+				if snap.LastTurnOutput == "" && len(turns) > 0 {
+					for i := len(turns) - 1; i >= 0; i-- {
+						if strings.TrimSpace(turns[i].Output) != "" {
+							snap.LastTurnOutput = truncateOutput(turns[i].Output, 2000)
+							break
+						}
+					}
+				}
+
+				switch {
+				case info.Status == "stopped":
+					snap.TurnState = "stopped"
+					snap.EndReason = "session_stopped"
+				case info.Status == "crashed":
+					snap.TurnState = "crashed"
+					snap.LastTurnStatus = "crashed"
+					snap.EndReason = "process_crashed"
+				case info.Status == "blocked":
+					snap.TurnState = "blocked"
+					if sess.BlockedKind != "" {
+						snap.EndReason = sess.BlockedKind
+					} else {
+						snap.EndReason = "session_blocked"
+					}
+				case info.ActiveTurnID != "" || info.Status == "running" || info.Status == "starting":
+					snap.TurnState = "running"
+					snap.EndReason = "turn_running"
+				case info.LastTurnStatus != "":
+					snap.TurnState = info.LastTurnStatus
+					snap.EndReason = endReasonForTurnStatus(info.LastTurnStatus, "peer_turn_done")
+				default:
+					snap.TurnState = "idle"
+					snap.EndReason = "session_idle"
+				}
+				return
+			}
+			uErr = fmt.Errorf("decode peer status.get: %w", uErr)
+		}
+
+		// UDS failed: re-check store in case session cleanly stopped.
+		if freshSess, gErr := st.GetSession(ctx, sess.SessionURI); gErr == nil && freshSess != nil {
+			sess = freshSess
+			snap.Session = sess
+		}
+		if sess.Status == "stopped" {
+			snap.Freshness = "fresh"
+			snap.Evidence.SourceKind = "store_managed"
+			snap.Evidence.SourcePath = sock
+			snap.TurnState = "stopped"
+			snap.EndReason = "session_stopped"
+			populateTurnsFromStore(ctx, st, mgr, sess, snap)
+			return
+		}
+		if sess.Status == "crashed" || (sess.PID > 0 && !store.IsPIDAlive(sess.PID)) {
+			sess.Status = "crashed"
+			sess.UpdatedAt = now
+			_ = st.UpsertSession(ctx, sess)
+			snap.Session = sess
+			snap.Freshness = "fresh"
+			snap.Evidence.SourceKind = "peer_uds"
+			snap.Evidence.SourcePath = sock
+			snap.TurnState = "crashed"
+			snap.LastTurnStatus = "crashed"
+			snap.EndReason = "process_crashed"
+			populateTurnsFromStore(ctx, st, mgr, sess, snap)
+			if len(snap.Turns) > 0 {
+				last := &snap.Turns[len(snap.Turns)-1]
+				if last.Status == "running" {
+					last.Status = "crashed"
+					last.EndReason = "process_crashed"
+				}
+			}
+			return
+		}
+
+		// Temporary UDS error while PID is alive: NEVER declare completion!
+		snap.Freshness = "refresh_failed"
+		snap.RefreshError = uErr.Error()
+		snap.Evidence.SourceKind = "peer_uds"
+		snap.Evidence.SourcePath = sock
+		snap.TurnState = "unknown"
+		return
+	}
+
+	// Managed session without a socket path (e.g. stopped or seeded in unit tests).
+	if freshSess, gErr := st.GetSession(ctx, sess.SessionURI); gErr == nil && freshSess != nil {
+		sess = freshSess
+		snap.Session = sess
+	}
+	if (sess.Status == "running" || sess.Status == "starting") && sess.PID > 0 && !store.IsPIDAlive(sess.PID) {
+		sess.Status = "crashed"
+		sess.UpdatedAt = now
+		_ = st.UpsertSession(ctx, sess)
+		snap.Session = sess
+		snap.Freshness = "fresh"
+		snap.Evidence.SourceKind = "store_managed"
+		snap.TurnState = "crashed"
+		snap.LastTurnStatus = "crashed"
+		snap.EndReason = "process_crashed"
+		return
+	}
+	snap.Freshness = "fresh"
+	snap.Evidence.SourceKind = "store_managed"
+	populateTurnsFromStore(ctx, st, mgr, sess, snap)
+	applyStatusToManagedSnap(sess, snap)
+}
+
+func reconcilePeerTurns(turns []TurnRecord, info runtime.PeerStatusInfo) []TurnRecord {
+	if info.LastTurnID != "" && info.LastTurnStatus != "" {
+		found := false
+		for i := range turns {
+			if turns[i].TurnID == info.LastTurnID {
+				turns[i].Status = info.LastTurnStatus
+				turns[i].EndReason = endReasonForTurnStatus(info.LastTurnStatus, "peer_turn_done")
+				if strings.TrimSpace(info.LastOutput) != "" {
+					turns[i].Output = truncateOutput(info.LastOutput, 2000)
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			seq := info.TurnSeq
+			if info.ActiveTurnID != "" && info.ActiveTurnID != info.LastTurnID && seq > 1 {
+				seq--
+			}
+			if seq <= 0 {
+				seq = int64(len(turns) + 1)
+			}
+			turns = append(turns, TurnRecord{
+				TurnSeq:   seq,
+				TurnID:    info.LastTurnID,
+				Status:    info.LastTurnStatus,
+				EndReason: endReasonForTurnStatus(info.LastTurnStatus, "peer_turn_done"),
+				Output:    truncateOutput(info.LastOutput, 2000),
+			})
+		}
+	}
+	if info.ActiveTurnID != "" {
+		found := false
+		for i := range turns {
+			if turns[i].TurnID == info.ActiveTurnID {
+				turns[i].Status = "running"
+				found = true
+				break
+			}
+		}
+		if !found {
+			seq := info.TurnSeq
+			if seq <= 0 {
+				seq = int64(len(turns) + 1)
+			}
+			turns = append(turns, TurnRecord{
+				TurnSeq: seq,
+				TurnID:  info.ActiveTurnID,
+				Status:  "running",
+			})
+		}
+	}
+	return turns
+}
+
+func populateTurnsFromStore(ctx context.Context, st *store.Store, mgr *runtime.Manager, sess *store.Session, snap *TurnProbeSnapshot) {
+	events, _ := st.ListTranscriptEvents(ctx, sess.SessionURI)
+	if len(events) > 0 {
+		snap.Turns = turnsFromTranscriptEvents(events, sess.Status)
+		if len(snap.Turns) > 0 {
+			last := snap.Turns[len(snap.Turns)-1]
+			snap.TurnSeq = last.TurnSeq
+			if last.Status == "running" {
+				snap.ActiveTurnID = last.TurnID
+			} else {
+				snap.LastCompletedTurnID = last.TurnID
+				snap.LastTurnStatus = last.Status
+			}
+			for i := len(snap.Turns) - 1; i >= 0; i-- {
+				if strings.TrimSpace(snap.Turns[i].Output) != "" {
+					snap.LastTurnOutput = truncateOutput(snap.Turns[i].Output, 2000)
+					break
+				}
+			}
+		}
+	}
+	if snap.LastTurnOutput == "" {
+		snap.LastTurnOutput = LatestSessionOutput(ctx, st, mgr, sess.SessionURI)
+	}
+}
+
+func applyStatusToManagedSnap(sess *store.Session, snap *TurnProbeSnapshot) {
+	switch sess.Status {
+	case "running", "starting":
+		snap.TurnState = "running"
+		snap.EndReason = "turn_running"
+	case "stopped":
+		snap.TurnState = "stopped"
+		snap.EndReason = "session_stopped"
+	case "crashed":
+		snap.TurnState = "crashed"
+		snap.LastTurnStatus = "crashed"
+		snap.EndReason = "process_crashed"
+	case "blocked":
+		snap.TurnState = "blocked"
+		if sess.BlockedKind != "" {
+			snap.EndReason = sess.BlockedKind
+		} else {
+			snap.EndReason = "session_blocked"
+		}
+	case "idle":
+		if snap.LastTurnStatus != "" {
+			snap.TurnState = snap.LastTurnStatus
+			snap.EndReason = endReasonForTurnStatus(snap.LastTurnStatus, "peer_turn_done")
+		} else {
+			snap.TurnState = "idle"
+			snap.EndReason = "session_idle"
+		}
+	default:
+		snap.TurnState = "unknown"
+	}
+}
+
+func probeExternalSession(ctx context.Context, st *store.Store, sess *store.Session, snap *TurnProbeSnapshot, now int64) {
+	// Keep state.db fresh via indexer.
+	if refreshed, rErr := indexer.RefreshSession(ctx, st, sess.SessionURI); rErr == nil && refreshed != nil {
+		sess = refreshed
+		snap.Session = sess
+	}
+
+	rawPath := extractRawSourcePath(sess.CapabilitiesJSON)
+	if rawPath == "" {
+		// Check transcript_events for a recorded raw_file locator.
+		if events, err := st.ListTranscriptEvents(ctx, sess.SessionURI); err == nil {
+			for i := len(events) - 1; i >= 0; i-- {
+				if p := strings.TrimSpace(events[i].RawFile); p != "" {
+					rawPath = p
+					break
+				}
+			}
+		}
+	}
+
+	if rawPath != "" {
+		snap.Evidence.SourcePath = rawPath
+		f, err := os.Open(rawPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				snap.Freshness = "source_missing"
+			} else {
+				snap.Freshness = "refresh_failed"
+			}
+			snap.RefreshError = err.Error()
+			snap.Evidence.SourceKind = driverSourceKind(sess.Driver)
+			snap.TurnState = "unknown"
+			return
+		}
+		defer f.Close()
+
+		fi, statErr := f.Stat()
+		if statErr != nil {
+			snap.Freshness = "refresh_failed"
+			snap.RefreshError = statErr.Error()
+			snap.Evidence.SourceKind = driverSourceKind(sess.Driver)
+			snap.TurnState = "unknown"
+			return
+		}
+		if fi.IsDir() {
+			snap.Freshness = "refresh_failed"
+			snap.RefreshError = "transcript source path is a directory"
+			snap.Evidence.SourceKind = driverSourceKind(sess.Driver)
+			snap.TurnState = "unknown"
+			return
+		}
+
+		turns, rawOffset, parseErr := parseDriverRawFile(sess.Driver, f)
+		if parseErr != nil {
+			snap.Freshness = "refresh_failed"
+			snap.RefreshError = parseErr.Error()
+			snap.Evidence.SourceKind = driverSourceKind(sess.Driver)
+			snap.TurnState = "unknown"
+			return
+		}
+
+		snap.Freshness = "fresh"
+		snap.Evidence.SourceKind = driverSourceKind(sess.Driver)
+		snap.Evidence.RawOffset = rawOffset
+		snap.Turns = turns
+
+		applyParsedTurnsToSnapshot(sess, snap, now)
+		// Synchronize session status in DB if raw file authoritatively shows running vs idle.
+		if snap.TurnState == "running" && sess.Status != "running" && sess.Status != "stopped" && sess.Status != "crashed" {
+			sess.Status = "running"
+			sess.UpdatedAt = now
+			_ = st.UpsertSession(ctx, sess)
+		} else if isTerminalTurnState(snap.TurnState) && !snap.WorkPending && (sess.Status == "running" || sess.Status == "starting") {
+			sess.Status = "idle"
+			sess.UpdatedAt = now
+			_ = st.UpsertSession(ctx, sess)
+		}
+		return
+	}
+
+	// No raw source path declared in CapabilitiesJSON or transcript_events.
+	events, _ := st.ListTranscriptEvents(ctx, sess.SessionURI)
+	if len(events) > 0 {
+		snap.Freshness = "fresh"
+		snap.Evidence.SourceKind = "transcript_events"
+		snap.Turns = turnsFromTranscriptEvents(events, sess.Status)
+		applyParsedTurnsToSnapshot(sess, snap, now)
+		return
+	}
+
+	if strings.EqualFold(sess.Driver, "mock") {
+		snap.Freshness = "fresh"
+		snap.Evidence.SourceKind = "store_state"
+		applyStatusToManagedSnap(sess, snap)
+		return
+	}
+
+	// External non-mock session with NO readable raw source file and NO transcript_events.
+	if sess.Status == "unknown" || sess.Status == "" {
+		snap.Freshness = "source_missing"
+		snap.RefreshError = "no readable raw transcript source file"
+		snap.TurnState = "unknown"
+		return
+	}
+
+	// External non-mock session with no raw source and no transcript_events cannot prove fresh completion.
+	snap.Freshness = "source_missing"
+	snap.RefreshError = "no readable raw transcript source file for external session"
+	snap.TurnState = "unknown"
+}
+
+func applyParsedTurnsToSnapshot(sess *store.Session, snap *TurnProbeSnapshot, _ int64) {
+	if len(snap.Turns) == 0 {
+		switch sess.Status {
+		case "running", "starting":
+			snap.TurnState = "running"
+			snap.EndReason = "turn_running"
+		case "stopped":
+			snap.TurnState = "stopped"
+			snap.EndReason = "session_stopped"
+		case "crashed":
+			snap.TurnState = "crashed"
+			snap.LastTurnStatus = "crashed"
+			snap.EndReason = "process_crashed"
+		case "blocked":
+			snap.TurnState = "blocked"
+			snap.EndReason = "session_blocked"
+		case "idle":
+			snap.TurnState = "idle"
+			snap.EndReason = "session_idle"
+		default:
+			snap.TurnState = "unknown"
+		}
+		return
+	}
+
+	last := snap.Turns[len(snap.Turns)-1]
+	snap.TurnSeq = last.TurnSeq
+	snap.WorkPending = last.WorkPending
+	snap.EndReason = last.EndReason
+
+	for i := len(snap.Turns) - 1; i >= 0; i-- {
+		if snap.Turns[i].Status != "running" {
+			snap.LastCompletedTurnID = snap.Turns[i].TurnID
+			snap.LastTurnStatus = snap.Turns[i].Status
+			if strings.TrimSpace(snap.Turns[i].Output) != "" {
+				snap.LastTurnOutput = truncateOutput(snap.Turns[i].Output, 2000)
+			}
+			break
+		}
+	}
+	if snap.LastTurnOutput == "" {
+		for i := len(snap.Turns) - 1; i >= 0; i-- {
+			if strings.TrimSpace(snap.Turns[i].Output) != "" {
+				snap.LastTurnOutput = truncateOutput(snap.Turns[i].Output, 2000)
+				break
+			}
+		}
+	}
+
+	switch sess.Status {
+	case "stopped":
+		snap.TurnState = "stopped"
+		snap.EndReason = "session_stopped"
+		return
+	case "crashed":
+		snap.TurnState = "crashed"
+		snap.LastTurnStatus = "crashed"
+		snap.EndReason = "process_crashed"
+		return
+	case "blocked":
+		snap.TurnState = "blocked"
+		if sess.BlockedKind != "" {
+			snap.EndReason = sess.BlockedKind
+		} else {
+			snap.EndReason = "session_blocked"
+		}
+		return
+	}
+
+	if last.Status == "running" {
+		snap.ActiveTurnID = last.TurnID
+		snap.TurnState = "running"
+		if snap.EndReason == "" {
+			snap.EndReason = "turn_running"
+		}
+	} else {
+		snap.TurnState = last.Status
+		snap.LastCompletedTurnID = last.TurnID
+		snap.LastTurnStatus = last.Status
+	}
+}
+
+func driverSourceKind(driver string) string {
+	switch strings.ToLower(strings.TrimSpace(driver)) {
+	case "codex":
+		return "codex_rollout"
+	case "claude-code", "claude", "claude-cowork":
+		return "claude_jsonl"
+	case "antigravity", "agy":
+		return "antigravity_transcript"
+	default:
+		return "raw_jsonl"
+	}
+}
+
+func extractRawSourcePath(capsJSON string) string {
+	if capsJSON == "" || capsJSON == "{}" {
+		return ""
+	}
+	var caps struct {
+		RolloutPath    string `json:"rolloutPath"`
+		TranscriptPath string `json:"transcriptPath"`
+		RawFile        string `json:"rawFile"`
+	}
+	if json.Unmarshal([]byte(capsJSON), &caps) != nil {
+		return ""
+	}
+	for _, p := range []string{caps.RolloutPath, caps.TranscriptPath, caps.RawFile} {
+		if t := strings.TrimSpace(p); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func parseDriverRawFile(driver string, r io.Reader) ([]TurnRecord, int64, error) {
+	switch strings.ToLower(strings.TrimSpace(driver)) {
+	case "codex":
+		return parseCodexRollout(r)
+	case "claude-code", "claude", "claude-cowork":
+		return parseClaudeJSONL(r)
+	case "antigravity", "agy":
+		return parseAntigravityTranscript(r)
+	default:
+		return parseGenericJSONL(r)
+	}
+}
+
+func readJSONLLines(r io.Reader, fn func(lineNum int, line []byte)) (int64, error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var offset int64
+	lineNum := 0
+	for {
+		chunk, err := br.ReadBytes('\n')
+		offset += int64(len(chunk))
+		if len(chunk) > 0 {
+			trimmed := strings.TrimSpace(string(chunk))
+			if trimmed != "" {
+				lineNum++
+				fn(lineNum, []byte(trimmed))
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return offset, err
+		}
+	}
+	return offset, nil
+}
+
+// parseCodexRollout parses Codex rollout-*.jsonl turn boundaries.
+func parseCodexRollout(r io.Reader) ([]TurnRecord, int64, error) {
+	var turns []TurnRecord
+	var fallbackTurns []TurnRecord
+	sawExplicitTaskEvents := false
+
+	offset, err := readJSONLLines(r, func(lineNum int, line []byte) {
+		var env struct {
+			Timestamp string          `json:"timestamp"`
+			Type      string          `json:"type"`
+			Payload   json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(line, &env) != nil {
+			return
+		}
+		ts := parseTimestampMs(env.Timestamp)
+
+		switch env.Type {
+		case "event_msg":
+			var p struct {
+				Type             string `json:"type"`
+				TurnID           string `json:"turn_id"`
+				RootTurnID       string `json:"root_turn_id"`
+				LastAgentMessage string `json:"last_agent_message"`
+				Message          string `json:"message"`
+				Text             string `json:"text"`
+			}
+			if json.Unmarshal(env.Payload, &p) != nil {
+				return
+			}
+			tid := strings.TrimSpace(p.TurnID)
+			if tid == "" {
+				tid = strings.TrimSpace(p.RootTurnID)
+			}
+			switch p.Type {
+			case "task_started":
+				sawExplicitTaskEvents = true
+				seq := int64(len(turns) + 1)
+				if tid == "" {
+					tid = fmt.Sprintf("turn-%d", seq)
+				}
+				turns = append(turns, TurnRecord{
+					TurnSeq:   seq,
+					TurnID:    tid,
+					Status:    "running",
+					StartedAt: ts,
+				})
+			case "task_complete":
+				sawExplicitTaskEvents = true
+				idx := findTurnIndex(turns, tid)
+				if idx < 0 {
+					seq := int64(len(turns) + 1)
+					if tid == "" {
+						tid = fmt.Sprintf("turn-%d", seq)
+					}
+					turns = append(turns, TurnRecord{TurnSeq: seq, TurnID: tid})
+					idx = len(turns) - 1
+				}
+				turns[idx].Status = "completed"
+				turns[idx].EndReason = "codex_task_complete"
+				turns[idx].EndedAt = ts
+				if msg := strings.TrimSpace(p.LastAgentMessage); msg != "" {
+					turns[idx].Output = truncateOutput(msg, 2000)
+				} else if msg := strings.TrimSpace(p.Message); msg != "" {
+					turns[idx].Output = truncateOutput(msg, 2000)
+				}
+			case "task_aborted", "turn_aborted":
+				sawExplicitTaskEvents = true
+				idx := findTurnIndex(turns, tid)
+				if idx < 0 {
+					seq := int64(len(turns) + 1)
+					if tid == "" {
+						tid = fmt.Sprintf("turn-%d", seq)
+					}
+					turns = append(turns, TurnRecord{TurnSeq: seq, TurnID: tid})
+					idx = len(turns) - 1
+				}
+				turns[idx].Status = "interrupted"
+				turns[idx].EndReason = "turn_interrupted"
+				turns[idx].EndedAt = ts
+			case "error":
+				sawExplicitTaskEvents = true
+				idx := findTurnIndex(turns, tid)
+				if idx < 0 {
+					seq := int64(len(turns) + 1)
+					if tid == "" {
+						tid = fmt.Sprintf("turn-%d", seq)
+					}
+					turns = append(turns, TurnRecord{TurnSeq: seq, TurnID: tid})
+					idx = len(turns) - 1
+				}
+				turns[idx].Status = "failed"
+				turns[idx].EndReason = "turn_error"
+				turns[idx].EndedAt = ts
+				if msg := strings.TrimSpace(p.Message); msg != "" {
+					turns[idx].Output = truncateOutput(msg, 2000)
+				}
+			case "user_message":
+				seq := int64(len(fallbackTurns) + 1)
+				fallbackTurns = append(fallbackTurns, TurnRecord{
+					TurnSeq:   seq,
+					TurnID:    fmt.Sprintf("turn-%d", seq),
+					Status:    "running",
+					StartedAt: ts,
+				})
+			case "agent_message":
+				msg := strings.TrimSpace(p.Message)
+				if msg == "" {
+					msg = strings.TrimSpace(p.Text)
+				}
+				if len(turns) > 0 && msg != "" {
+					turns[len(turns)-1].Output = truncateOutput(msg, 2000)
+				}
+				if len(fallbackTurns) == 0 {
+					fallbackTurns = append(fallbackTurns, TurnRecord{
+						TurnSeq: 1,
+						TurnID:  "turn-1",
+					})
+				}
+				last := &fallbackTurns[len(fallbackTurns)-1]
+				last.Status = "completed"
+				last.EndReason = "codex_agent_message"
+				last.Output = truncateOutput(msg, 2000)
+				last.EndedAt = ts
+			}
+
+		case "response_item":
+			var p struct {
+				Type    string          `json:"type"`
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			}
+			if json.Unmarshal(env.Payload, &p) != nil {
+				return
+			}
+			role := strings.ToLower(strings.TrimSpace(p.Role))
+			text := extractTextFromContent(p.Content)
+			if role == "user" {
+				seq := int64(len(fallbackTurns) + 1)
+				fallbackTurns = append(fallbackTurns, TurnRecord{
+					TurnSeq:   seq,
+					TurnID:    fmt.Sprintf("turn-%d", seq),
+					Status:    "running",
+					StartedAt: ts,
+				})
+			} else if role == "assistant" {
+				if len(turns) > 0 && text != "" {
+					turns[len(turns)-1].Output = truncateOutput(text, 2000)
+				}
+				if len(fallbackTurns) == 0 {
+					fallbackTurns = append(fallbackTurns, TurnRecord{
+						TurnSeq: 1,
+						TurnID:  "turn-1",
+					})
+				}
+				last := &fallbackTurns[len(fallbackTurns)-1]
+				last.Status = "completed"
+				last.EndReason = "codex_assistant_message"
+				if text != "" {
+					last.Output = truncateOutput(text, 2000)
+				}
+				last.EndedAt = ts
+			}
+		}
+	})
+	if err != nil {
+		return nil, offset, err
+	}
+	if sawExplicitTaskEvents {
+		return turns, offset, nil
+	}
+	return fallbackTurns, offset, nil
+}
+
+// parseClaudeJSONL parses Claude Code/Desktop JSONL transcripts.
+func parseClaudeJSONL(r io.Reader) ([]TurnRecord, int64, error) {
+	var turns []TurnRecord
+
+	offset, err := readJSONLLines(r, func(lineNum int, line []byte) {
+		var row struct {
+			Type       string          `json:"type"`
+			Subtype    string          `json:"subtype"`
+			UUID       string          `json:"uuid"`
+			Timestamp  string          `json:"timestamp"`
+			StopReason string          `json:"stop_reason"`
+			Content    json.RawMessage `json:"content"`
+			Error      any             `json:"error"`
+			Message    struct {
+				Role       string          `json:"role"`
+				StopReason string          `json:"stop_reason"`
+				Content    json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &row) != nil {
+			return
+		}
+		ts := parseTimestampMs(row.Timestamp)
+		rawContent := row.Message.Content
+		if len(rawContent) == 0 {
+			rawContent = row.Content
+		}
+
+		switch row.Type {
+		case "user":
+			if isPureToolResultContent(rawContent) {
+				// Tool result belongs to the active turn; keep it running.
+				return
+			}
+			seq := int64(len(turns) + 1)
+			tid := strings.TrimSpace(row.UUID)
+			if tid == "" {
+				tid = fmt.Sprintf("turn-%d", seq)
+			}
+			turns = append(turns, TurnRecord{
+				TurnSeq:   seq,
+				TurnID:    tid,
+				Status:    "running",
+				StartedAt: ts,
+			})
+
+		case "assistant":
+			if len(turns) == 0 {
+				tid := strings.TrimSpace(row.UUID)
+				if tid == "" {
+					tid = "turn-1"
+				}
+				turns = append(turns, TurnRecord{
+					TurnSeq:   1,
+					TurnID:    tid,
+					Status:    "running",
+					StartedAt: ts,
+				})
+			}
+			last := &turns[len(turns)-1]
+			text := extractTextFromContent(rawContent)
+			if text != "" {
+				last.Output = truncateOutput(text, 2000)
+			}
+			stopReason := strings.TrimSpace(row.Message.StopReason)
+			if stopReason == "" {
+				stopReason = strings.TrimSpace(row.StopReason)
+			}
+			switch stopReason {
+			case "end_turn", "stop_sequence", "max_tokens", "refusal":
+				last.Status = "completed"
+				last.EndReason = "claude_end_turn"
+				last.EndedAt = ts
+			case "tool_use", "":
+				last.Status = "running"
+			}
+
+		case "system":
+			if row.Subtype == "stop_hook_summary" && len(turns) > 0 {
+				last := &turns[len(turns)-1]
+				if last.Status == "running" {
+					last.Status = "completed"
+					last.EndReason = "claude_end_turn"
+					last.EndedAt = ts
+				}
+			}
+
+		case "error":
+			if len(turns) == 0 {
+				tid := strings.TrimSpace(row.UUID)
+				if tid == "" {
+					tid = "turn-1"
+				}
+				turns = append(turns, TurnRecord{
+					TurnSeq: 1,
+					TurnID:  tid,
+				})
+			}
+			last := &turns[len(turns)-1]
+			last.Status = "failed"
+			last.EndReason = "turn_error"
+			last.EndedAt = ts
+			if row.Error != nil {
+				last.Output = truncateOutput(fmt.Sprintf("%v", row.Error), 2000)
+			}
+		}
+	})
+	return turns, offset, err
+}
+
+// parseAntigravityTranscript parses Antigravity transcript.jsonl turn boundaries,
+// plan-mode handoffs, and subagent waits.
+func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
+	var turns []TurnRecord
+
+	offset, err := readJSONLLines(r, func(lineNum int, line []byte) {
+		var row struct {
+			Type      string            `json:"type"`
+			StepIndex int               `json:"step_index"`
+			Status    string            `json:"status"`
+			Content   string            `json:"content"`
+			Timestamp string            `json:"timestamp"`
+			ToolCalls []json.RawMessage `json:"tool_calls"`
+		}
+		if json.Unmarshal(line, &row) != nil {
+			return
+		}
+		ts := parseTimestampMs(row.Timestamp)
+		statusUpper := strings.ToUpper(strings.TrimSpace(row.Status))
+
+		switch strings.ToUpper(strings.TrimSpace(row.Type)) {
+		case "USER_INPUT":
+			seq := int64(len(turns) + 1)
+			stepID := row.StepIndex
+			if stepID <= 0 {
+				stepID = lineNum
+			}
+			turns = append(turns, TurnRecord{
+				TurnSeq:   seq,
+				TurnID:    fmt.Sprintf("step:%d", stepID),
+				Status:    "running",
+				StartedAt: ts,
+			})
+
+		case "PLANNER_RESPONSE":
+			if len(turns) == 0 {
+				stepID := row.StepIndex
+				if stepID <= 0 {
+					stepID = lineNum
+				}
+				turns = append(turns, TurnRecord{
+					TurnSeq:   1,
+					TurnID:    fmt.Sprintf("step:%d", stepID),
+					Status:    "running",
+					StartedAt: ts,
+				})
+			}
+			last := &turns[len(turns)-1]
+			if strings.TrimSpace(row.Content) != "" {
+				last.Output = truncateOutput(row.Content, 2000)
+			}
+
+			if statusUpper == "ERROR" {
+				last.Status = "failed"
+				last.EndReason = "turn_error"
+				last.WorkPending = false
+				last.EndedAt = ts
+				return
+			}
+			if statusUpper == "CANCELED" || statusUpper == "CANCELLED" {
+				last.Status = "interrupted"
+				last.EndReason = "turn_interrupted"
+				last.WorkPending = false
+				last.EndedAt = ts
+				return
+			}
+
+			if len(row.ToolCalls) > 0 {
+				toolNames := extractToolCallNames(row.ToolCalls)
+				hasPlanHandoff := false
+				hasSubagent := false
+				for _, name := range toolNames {
+					switch strings.ToLower(name) {
+					case "exit_plan_mode", "enter_plan_mode":
+						hasPlanHandoff = true
+					case "invoke_subagent":
+						hasSubagent = true
+					}
+				}
+				if hasPlanHandoff {
+					last.Status = "running"
+					last.WorkPending = true
+					last.EndReason = "plan_mode_handoff"
+				} else if hasSubagent {
+					last.Status = "running"
+					last.WorkPending = true
+					last.EndReason = "awaiting_subagents"
+				} else {
+					last.Status = "running"
+					last.WorkPending = false
+					last.EndReason = "tool_running"
+				}
+				return
+			}
+
+			if statusUpper == "DONE" || (statusUpper == "" && strings.TrimSpace(row.Content) != "") {
+				last.Status = "completed"
+				last.EndReason = "planner_turn_done"
+				last.WorkPending = false
+				last.EndedAt = ts
+			} else {
+				last.Status = "running"
+			}
+
+		case "GENERIC":
+			if len(turns) == 0 {
+				return
+			}
+			last := &turns[len(turns)-1]
+			switch statusUpper {
+			case "RUNNING":
+				last.Status = "running"
+			case "ERROR":
+				if last.Status == "running" {
+					last.Status = "failed"
+					last.EndReason = "turn_error"
+					last.WorkPending = false
+					last.EndedAt = ts
+				}
+			}
+
+		case "SYSTEM_MESSAGE":
+			// A system message arriving after invoke_subagent (e.g., subagent reply) keeps the turn active
+			// until the follow-up PLANNER_RESPONSE completes.
+			if len(turns) > 0 {
+				last := &turns[len(turns)-1]
+				if last.WorkPending || last.EndReason == "awaiting_subagents" || last.EndReason == "plan_mode_handoff" {
+					last.Status = "running"
+				}
+			}
+		}
+	})
+	return turns, offset, err
+}
+
+func parseGenericJSONL(r io.Reader) ([]TurnRecord, int64, error) {
+	var turns []TurnRecord
+	offset, err := readJSONLLines(r, func(lineNum int, line []byte) {
+		var row struct {
+			Role    string          `json:"role"`
+			Type    string          `json:"type"`
+			Content json.RawMessage `json:"content"`
+			Text    string          `json:"text"`
+		}
+		if json.Unmarshal(line, &row) != nil {
+			return
+		}
+		role := strings.ToLower(strings.TrimSpace(row.Role))
+		if role == "" {
+			role = strings.ToLower(strings.TrimSpace(row.Type))
+		}
+		switch role {
+		case "user", "user_input", "user_message":
+			seq := int64(len(turns) + 1)
+			turns = append(turns, TurnRecord{
+				TurnSeq: seq,
+				TurnID:  fmt.Sprintf("turn-%d", seq),
+				Status:  "running",
+			})
+		case "assistant", "agent_message", "planner_response":
+			if len(turns) == 0 {
+				turns = append(turns, TurnRecord{TurnSeq: 1, TurnID: "turn-1"})
+			}
+			last := &turns[len(turns)-1]
+			last.Status = "completed"
+			last.EndReason = "turn_completed"
+			text := strings.TrimSpace(row.Text)
+			if text == "" {
+				text = extractTextFromContent(row.Content)
+			}
+			if text != "" {
+				last.Output = truncateOutput(text, 2000)
+			}
+		case "error":
+			if len(turns) == 0 {
+				turns = append(turns, TurnRecord{TurnSeq: 1, TurnID: "turn-1"})
+			}
+			last := &turns[len(turns)-1]
+			last.Status = "failed"
+			last.EndReason = "turn_error"
+		}
+	})
+	return turns, offset, err
+}
+
+func turnsFromTranscriptEvents(events []store.TranscriptEvent, sessionStatus string) []TurnRecord {
+	var turns []TurnRecord
+	for _, ev := range events {
+		role := strings.ToLower(strings.TrimSpace(ev.Role))
+		switch role {
+		case "user":
+			seq := int64(len(turns) + 1)
+			tid := strings.TrimSpace(ev.TurnID)
+			if tid == "" {
+				tid = fmt.Sprintf("turn-%d", seq)
+			}
+			turns = append(turns, TurnRecord{
+				TurnSeq:   seq,
+				TurnID:    tid,
+				Status:    "running",
+				StartedAt: ev.CreatedAt,
+			})
+		case "assistant":
+			if len(turns) == 0 {
+				tid := strings.TrimSpace(ev.TurnID)
+				if tid == "" {
+					tid = "turn-1"
+				}
+				turns = append(turns, TurnRecord{
+					TurnSeq: 1,
+					TurnID:  tid,
+				})
+			}
+			last := &turns[len(turns)-1]
+			if ev.TurnID != "" && last.TurnID != ev.TurnID && last.Status != "running" {
+				seq := int64(len(turns) + 1)
+				turns = append(turns, TurnRecord{
+					TurnSeq: seq,
+					TurnID:  ev.TurnID,
+				})
+				last = &turns[len(turns)-1]
+			}
+			if strings.TrimSpace(ev.TextSnippet) != "" {
+				last.Output = truncateOutput(ev.TextSnippet, 2000)
+			}
+			if sessionStatus != "running" && sessionStatus != "starting" {
+				last.Status = "completed"
+				last.EndReason = "turn_completed"
+				last.EndedAt = ev.CreatedAt
+			}
+		}
+	}
+	return turns
+}
+
+func extractToolCallNames(calls []json.RawMessage) []string {
+	names := make([]string, 0, len(calls))
+	for _, raw := range calls {
+		var s string
+		if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != "" {
+			names = append(names, strings.TrimSpace(s))
+			continue
+		}
+		var obj struct {
+			Name     string `json:"name"`
+			ToolName string `json:"tool_name"`
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		}
+		if json.Unmarshal(raw, &obj) == nil {
+			for _, candidate := range []string{obj.Name, obj.ToolName, obj.Function.Name} {
+				if t := strings.TrimSpace(candidate); t != "" {
+					names = append(names, t)
+					break
+				}
+			}
+		}
+	}
+	return names
+}
+
+func isPureToolResultContent(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil || len(blocks) == 0 {
+		return false
+	}
+	for _, b := range blocks {
+		if b.Type != "tool_result" {
+			return false
+		}
+	}
+	return true
+}
+
+func extractTextFromContent(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) == nil {
+		var parts []string
+		for _, b := range blocks {
+			if (b.Type == "text" || b.Type == "output_text" || b.Type == "") && strings.TrimSpace(b.Text) != "" {
+				parts = append(parts, strings.TrimSpace(b.Text))
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	return ""
+}
+
+func findTurnIndex(turns []TurnRecord, turnID string) int {
+	if turnID != "" {
+		for i := len(turns) - 1; i >= 0; i-- {
+			if turns[i].TurnID == turnID {
+				return i
+			}
+		}
+	}
+	for i := len(turns) - 1; i >= 0; i-- {
+		if turns[i].Status == "running" {
+			return i
+		}
+	}
+	if len(turns) > 0 {
+		return len(turns) - 1
+	}
+	return -1
+}
+
+func parseTimestampMs(raw string) int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UnixMilli()
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UnixMilli()
+	}
+	return 0
+}
+
+func truncateOutput(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if maxLen > 3 && len(s) > maxLen {
+		return s[:maxLen-3] + "..."
+	}
+	return s
+}
+
+func isTerminalTurnState(state string) bool {
+	switch state {
+	case "completed", "failed", "interrupted", "crashed", "stopped":
+		return true
+	default:
+		return false
+	}
+}
+
+func endReasonForTurnStatus(status, defaultCompleted string) string {
+	switch status {
+	case "completed":
+		return defaultCompleted
+	case "failed":
+		return "turn_error"
+	case "interrupted":
+		return "turn_interrupted"
+	case "crashed":
+		return "process_crashed"
+	case "stopped":
+		return "session_stopped"
+	case "blocked":
+		return "session_blocked"
+	default:
+		return status
+	}
+}
+
+func eventKindForSnapshot(snap *TurnProbeSnapshot) string {
+	if snap == nil {
+		return ""
+	}
+	switch snap.TurnState {
+	case "stopped":
+		return "session_stopped"
+	case "crashed":
+		return "session_crashed"
+	case "blocked":
+		return "session_blocked"
+	case "failed":
+		return "turn_failed"
+	case "interrupted":
+		return "turn_interrupted"
+	case "completed":
+		if snap.WorkPending || len(snap.ActiveChildren) > 0 {
+			return "turn_paused"
+		}
+		return "turn_quiescent"
+	case "running":
+		if snap.WorkPending {
+			return "turn_paused"
+		}
+		return "turn_started"
+	default:
+		return ""
+	}
+}
+
+func recordProbeLifecycleEvent(ctx context.Context, st *store.Store, snap *TurnProbeSnapshot, now int64) {
+	if st == nil || snap == nil || snap.Session == nil {
+		return
+	}
+	kind := eventKindForSnapshot(snap)
+	if kind == "" {
+		return
+	}
+	turnID := snap.ActiveTurnID
+	if turnID == "" {
+		turnID = snap.LastCompletedTurnID
+	}
+	evBytes, _ := json.Marshal(snap.Evidence)
+	sum := sha1.Sum([]byte(snap.Session.SessionURI))
+	evID := fmt.Sprintf("ev-%x-%d-%s", sum[:6], snap.TurnSeq, kind)
+	_, _, _ = st.AppendLifecycleEvent(ctx, &store.LifecycleEvent{
+		EventID:       evID,
+		SessionURI:    snap.Session.SessionURI,
+		TurnID:        turnID,
+		TurnSeq:       snap.TurnSeq,
+		Method:        "lifecycle.probe",
+		Kind:          kind,
+		Status:        snap.TurnState,
+		EndReason:     snap.EndReason,
+		WorkPending:   snap.WorkPending,
+		OutputSnippet: truncateOutput(snap.LastTurnOutput, 500),
+		EvidenceJSON:  string(evBytes),
+		CreatedAt:     now,
+	})
+}

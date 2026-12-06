@@ -377,4 +377,43 @@ func TestValidateAliasesAndEnums(t *testing.T) {
 	if _, err := ValidateFailurePolicy("ignore"); err == nil {
 		t.Errorf("ValidateFailurePolicy(ignore) expected error")
 	}
+
+	// TurnScope
+	if got, err := ValidateTurnScope(""); err != nil || got != "auto" {
+		t.Errorf("ValidateTurnScope('') = (%q, %v)", got, err)
+	}
+	for _, s := range TurnScopes {
+		if got, err := ValidateTurnScope(strings.ToUpper(s)); err != nil || got != s {
+			t.Errorf("ValidateTurnScope(%q) = (%q, %v)", s, got, err)
+		}
+	}
+	if _, err := ValidateTurnScope("previous"); err == nil {
+		t.Errorf("ValidateTurnScope(previous) expected error")
+	}
+
+	// WaitUntil
+	if got, err := ValidateWaitUntil(""); err != nil || got != "quiescent" {
+		t.Errorf("ValidateWaitUntil('') = (%q, %v)", got, err)
+	}
+	for _, u := range WaitUntils {
+		if got, err := ValidateWaitUntil(strings.ToUpper(u)); err != nil || got != u {
+			t.Errorf("ValidateWaitUntil(%q) = (%q, %v)", u, got, err)
+		}
+	}
+	if _, err := ValidateWaitUntil("idle"); err == nil {
+		t.Errorf("ValidateWaitUntil(idle) expected error")
+	}
+
+	// WaitAction
+	if got, err := ValidateWaitAction(""); err != nil || got != "wait" {
+		t.Errorf("ValidateWaitAction('') = (%q, %v)", got, err)
+	}
+	for _, a := range WaitActions {
+		if got, err := ValidateWaitAction(strings.ToUpper(a)); err != nil || got != a {
+			t.Errorf("ValidateWaitAction(%q) = (%q, %v)", a, got, err)
+		}
+	}
+	if _, err := ValidateWaitAction("subscribe"); err == nil {
+		t.Errorf("ValidateWaitAction(subscribe) expected error")
+	}
 }

@@ -244,16 +244,15 @@ func minInt(a, b int) int {
 	return b
 }
 
-// startBackgroundWatcher launches a detached `agents __internal watch-session` subprocess when
-// running from the compiled `agents` binary (so the watcher survives MCP server restarts),
+// startBackgroundSubscriptionWorker launches a detached `agents __internal watch-session --sub <id>`
+// subprocess when running from the compiled `agents` binary (so the watcher survives MCP server restarts),
 // falling back to an in-process goroutine in `go test` binaries or if subprocess launch fails.
-func startBackgroundWatcher(st *store.Store, mgr *runtime.Manager, targetURI, recipientURI string) {
+func startBackgroundSubscriptionWorker(st *store.Store, mgr *runtime.Manager, subID string) {
+	if strings.TrimSpace(subID) == "" {
+		return
+	}
 	if exe, err := os.Executable(); err == nil && exe != "" && !strings.HasSuffix(exe, ".test") {
-		cmd := exec.Command(exe, "__internal", "watch-session",
-			"--target", targetURI,
-			"--notify", recipientURI,
-			"--timeout", "2h",
-		)
+		cmd := exec.Command(exe, "__internal", "watch-session", "--sub", subID)
 		cmd.Env = os.Environ()
 		if cmd.Start() == nil {
 			go func() { _ = cmd.Wait() }()
@@ -264,15 +263,6 @@ func startBackgroundWatcher(st *store.Store, mgr *runtime.Manager, targetURI, re
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 		defer cancel()
-		res, err := engine.WaitForCompletion(bgCtx, st, mgr, engine.WatchOptions{
-			SessionURI:      targetURI,
-			Timeout:         2 * time.Hour,
-			PollInterval:    100 * time.Millisecond,
-			RefreshInterval: 250 * time.Millisecond,
-		})
-		if err != nil || res == nil || res.TimedOut {
-			return
-		}
-		_, _, _ = engine.DeliverWatchNotification(bgCtx, st, mgr, res, recipientURI)
+		_ = engine.RunSubscriptionWorker(bgCtx, st, mgr, subID)
 	}()
 }

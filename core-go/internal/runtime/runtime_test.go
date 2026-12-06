@@ -330,3 +330,77 @@ func TestMockWriteAndStructuredOutput(t *testing.T) {
 		t.Fatalf("expected parsed [json:...] object, got %+v", tr.StructuredOutput)
 	}
 }
+
+func TestPeerHostStatusInfoAndLifecycleEvents(t *testing.T) {
+	st, tmpDir := setupTestEnv(t)
+	ctx := context.Background()
+
+	sess := &store.Session{
+		SessionURI: "lap://mock/lifecycle-1",
+		Driver:     "mock",
+		Cwd:        tmpDir,
+		Status:     "starting",
+	}
+	host, err := NewPeerHost(ctx, st, sess, MockBackend{}, false)
+	if err != nil {
+		t.Fatalf("NewPeerHost: %v", err)
+	}
+	t.Cleanup(func() { _ = host.Stop(ctx) })
+
+	res, err := host.SendTurn(ctx, TurnRequest{
+		SessionURI: sess.SessionURI,
+		Prompt:     "hello lifecycle",
+	})
+	if err != nil {
+		t.Fatalf("SendTurn: %v", err)
+	}
+
+	raw, err := rpc.CallUnix(ctx, host.SocketPath(), "status.get", nil)
+	if err != nil {
+		t.Fatalf("status.get over UDS: %v", err)
+	}
+	var info PeerStatusInfo
+	if err := json.Unmarshal(raw, &info); err != nil {
+		t.Fatalf("unmarshal PeerStatusInfo: %v", err)
+	}
+	if info.SessionURI != sess.SessionURI || info.Status != "idle" || info.ActiveTurnID != "" {
+		t.Fatalf("unexpected status info: %+v", info)
+	}
+	if info.TurnSeq != 1 || info.LastTurnID != res.TurnID || info.LastTurnStatus != "completed" {
+		t.Fatalf("expected turnSeq=1 lastTurnId=%q lastTurnStatus=completed, got %+v", res.TurnID, info)
+	}
+	if info.QueuedTurnCount != 0 || !strings.Contains(info.LastOutput, "hello lifecycle") {
+		t.Fatalf("unexpected queued/lastOutput: %+v", info)
+	}
+
+	events, err := st.ListLifecycleEvents(ctx, sess.SessionURI, 0, 20)
+	if err != nil {
+		t.Fatalf("ListLifecycleEvents: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("expected 2 lifecycle events (turn_started, turn_completed), got %d: %+v", len(events), events)
+	}
+	if events[0].Kind != "turn_started" || events[0].TurnSeq != 1 || events[0].TurnID != res.TurnID {
+		t.Fatalf("unexpected first lifecycle event: %+v", events[0])
+	}
+	if events[1].Kind != "turn_completed" || events[1].TurnSeq != 1 || events[1].TurnID != res.TurnID || events[1].EndReason != "completed" {
+		t.Fatalf("unexpected second lifecycle event: %+v", events[1])
+	}
+}
+
+func TestParseCodexQueueOutput(t *testing.T) {
+	r1 := parseCodexQueueOutput("Queued message for thread thr_123 and resumed.", true)
+	if !r1.Queued || !r1.Resumed || r1.Warning != "" {
+		t.Fatalf("expected queued+resumed without warning, got %+v", r1)
+	}
+
+	r2 := parseCodexQueueOutput("Queued message.\nWarning: daemon not running; could not resume thread.", true)
+	if !r2.Queued || r2.Resumed || r2.Warning == "" {
+		t.Fatalf("expected queued+not resumed with warning, got %+v", r2)
+	}
+
+	r3 := parseCodexQueueOutput("Queued message for thread thr_123.", false)
+	if !r3.Queued || r3.Resumed || r3.Warning != "" {
+		t.Fatalf("expected queued+not resumed when resume=false, got %+v", r3)
+	}
+}

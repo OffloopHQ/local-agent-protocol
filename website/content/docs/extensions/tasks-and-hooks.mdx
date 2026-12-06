@@ -23,7 +23,7 @@ When spawning a subagent whose task may take several minutes, pass `background: 
 
 1. `agent_spawn` provisions the Git worktree and `PeerHost` `.sock`, persists the session in `state.db`, dispatches the initial turn in a background goroutine, and returns immediately with `{ "status": "running", "sessionUri": "lap://codex/sess-...", "background": true, "socketPath": "..." }`.
 2. The coordinator monitors progress using bounded waits (`agent_wait` with `timeoutMs`, defaulting to `25,000 ms` and capped at `50,000 ms` to stay safely below `60s` MCP client timeouts).
-3. `agent_wait` polls `state.db` every `200ms` (refreshing external sessions every `1s`) until `status` leaves `running` / `starting` (reaching `idle`, `stopped`, or `crashed`), or returns `{ "timedOut": true, "session": ... }` cleanly so the caller can inspect intermediate state, steer the running turn (`agent_send(mode="steer")`), or wait again. Passing `notifyOnComplete: true` spawns a detached background watcher (`agents __internal watch-session --timeout 2h`) that pushes completion via `pushed_live`, `codex_queue_resume`, or `queued_mailbox`.
+3. `agent_wait` polls `state.db` every `200ms` (refreshing external sessions every `1s`) until the requested `waitUntil` boundary (`quiescent`, `turn`, or `stopped`) is satisfied with `evidenceFreshness == "fresh"` and `workPending == false` (for `quiescent`), or returns `{ "timedOut": true, "session": ... }` cleanly so the caller can inspect intermediate state, steer the running turn (`agent_send(mode="steer")`), or wait again. Passing `notifyOnComplete: true` (and optionally `continuous: true`) persists a durable subscription in `watch_subscriptions` with a time-bounded watcher lease (`agents __internal watch-session --timeout 2h`) that delivers completion honestly via `pushed_live`, `codex_queue_resume`, `codex_queued_only`, `claude_hook_pending`, `queued_mailbox`, or `pull_only`.
 
 ## Live `.sock` Push vs. SQLite Mailbox Fallback
 
@@ -47,6 +47,24 @@ When spawning a subagent whose task may take several minutes, pass `background: 
 ```
 
 Recipients without a live Peer UDS (`messageDelivery: "mailbox_queue"`, as opposed to `live_push` for `.sock`-hosted sessions) track every message through the canonical 3-state mailbox lifecycle (`queued_unread` -> `delivered_unacked` -> `read_acked`). They inspect unread messages via `session_read({ sessionUri, view: "inbox" })` (read-only peek) and acknowledge them via `agent_send({ sessionUri, mode: "ack" })` — or automatically at hook boundaries via `agents hook-check`.
+
+## Mailbox Persistence vs. Transport Wakeup vs. Recipient Ack
+
+LAP never conflates writing a message to SQLite with waking an idle recipient or proving the recipient read it:
+
+| Stage | `WatchDeliveryState` | `wakeupTriggered` | `recipientAcked` | What Actually Happened |
+| --- | --- | --- | --- | --- |
+| **Mailbox / Queue Persisted** | `queued_unread` | `false` | `false` | Row inserted in SQLite `messages` (`queued_mailbox`), deferred for a Claude hook (`claude_hook_pending`), queued without waking Codex (`codex_queued_only`), or left for pull (`pull_only`). |
+| **Transport Wakeup** | `transport_delivered` | `true` | `false` | Actively delivered over a live Peer UDS (`pushed_live`) or confirmed `codex queue --thread <id> --resume` wakeup (`codex_queue_resume`). |
+| **Recipient Acknowledged** | `read_acked` | *(unchanged)* | `true` | Recipient explicitly called `agent_wait(action="ack")`, `subscription.ack`, `agent_send(mode="ack")`, or consumed the message via `agents hook-check`. |
+
+### Honest `codex queue --resume` Downgrade (`codex_queue_resume` vs. `codex_queued_only`)
+
+When a watcher invokes `codex queue --thread <id> --message <body> --resume` to notify an idle Codex CLI or Desktop session:
+
+- If `codex queue --resume` exits cleanly and confirms thread resumption without a fallback warning, the watcher reports `notifyDelivery: "codex_queue_resume"`, `wakeupTriggered: true`, `deliveryState: "transport_delivered"`.
+- If `codex queue --resume` emits a warning indicating the message was only queued and the thread could not be resumed/woken (for example, no active worker or resume rejected), the watcher `MUST` downgrade honestly to `notifyDelivery: "codex_queued_only"`, `wakeupTriggered: false`, `deliveryState: "queued_unread"`, and keep the durable SQLite `messages` row unacked until the recipient processes it.
+- Similarly, for hook-attached Claude Code sessions (`wakeupCapability: "claude_hook_next_turn"`, `canWakeFromIdle: false`), notifications report `notifyDelivery: "claude_hook_pending"`, `wakeupTriggered: false`, `deliveryState: "queued_unread"` because `agents hook-check` only runs when the user or model triggers the next `UserPromptSubmit` or `PreToolUse` event.
 
 ## Zero-Polling Lifecycle Hooks (`agents hook-check`)
 

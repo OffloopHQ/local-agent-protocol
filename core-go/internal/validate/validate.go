@@ -67,7 +67,45 @@ var (
 	MessageDeliveryPolicies     = []string{"auto", "push", "queue"}
 	MessageDeliveryActuals      = []string{"pushed_live", "codex_queue_resume", "queued_mailbox"}
 	MessageLifecycleStates      = []string{"queued_unread", "delivered_unacked", "read_acked"}
-	WatchDeliveryChannels       = []string{"pushed_live", "codex_queue_resume", "queued_mailbox"}
+	WatchDeliveryChannels = []string{
+		"pushed_live",
+		"codex_queue_resume",
+		"codex_queued_only",
+		"claude_hook_pending",
+		"queued_mailbox",
+		"pull_only",
+	}
+
+	TurnScopes          = []string{"auto", "current", "next", "turn_id"}
+	WaitUntils          = []string{"quiescent", "turn", "stopped"}
+	WaitActions         = []string{"wait", "status", "list", "events", "ack", "cancel"}
+	EvidenceFreshnesses = []string{"fresh", "stale_cached", "refresh_failed", "source_missing"}
+	WakeupCapabilities  = []string{
+		"live_socket_push",
+		"codex_queue_resume",
+		"claude_hook_next_turn",
+		"none",
+	}
+	SubscriptionStatuses = []string{"active", "delivered", "acked", "cancelled", "timed_out", "failed"}
+	LifecycleEventKinds  = []string{
+		"turn_started",
+		"turn_completed",
+		"turn_failed",
+		"turn_interrupted",
+		"turn_paused",
+		"session_quiescent",
+		"session_blocked",
+		"session_stopped",
+		"session_crashed",
+		"status_changed",
+	}
+	WatchDeliveryStates = []string{
+		"pending",
+		"transport_delivered",
+		"queued_unread",
+		"read_acked",
+		"failed",
+	}
 
 	ReadViews          = []string{"summary", "outline", "slice", "files", "media", "handoff", "inbox"}
 	SendModes          = []string{"message", "turn", "steer", "ack"}
@@ -340,4 +378,19 @@ func ValidateWaitMode(raw string) (string, error) {
 // ValidateFailurePolicy validates workflow.fanout failure policy ("partial_ok" default).
 func ValidateFailurePolicy(raw string) (string, error) {
 	return validateEnum("failurePolicy", raw, "partial_ok", FailurePolicies, nil)
+}
+
+// ValidateTurnScope validates turn selection scope ("auto" default).
+func ValidateTurnScope(raw string) (string, error) {
+	return validateEnum("turnScope", raw, "auto", TurnScopes, nil)
+}
+
+// ValidateWaitUntil validates wait completion boundary ("quiescent" default).
+func ValidateWaitUntil(raw string) (string, error) {
+	return validateEnum("waitUntil", raw, "quiescent", WaitUntils, nil)
+}
+
+// ValidateWaitAction validates agent_wait operation action ("wait" default).
+func ValidateWaitAction(raw string) (string, error) {
+	return validateEnum("action", raw, "wait", WaitActions, nil)
 }

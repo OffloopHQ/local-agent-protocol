@@ -216,6 +216,13 @@ func extractTextField(m map[string]any) string {
 
 // CodexQueue enqueues a follow-up message into a Codex thread via `codex queue`.
 func CodexQueue(ctx context.Context, threadID, message string, resume bool) error {
+	_, err := CodexQueueDetailed(ctx, threadID, message, resume)
+	return err
+}
+
+// CodexQueueDetailed enqueues a follow-up message via `codex queue` and inspects the CLI output
+// to truthfully report whether `--resume` actually woke the thread or emitted a resume warning.
+func CodexQueueDetailed(ctx context.Context, threadID, message string, resume bool) (*CodexQueueReceipt, error) {
 	args := []string{"queue", "--thread", threadID, "--message", message}
 	if resume {
 		args = append(args, "--resume")
@@ -223,9 +230,38 @@ func CodexQueue(ctx context.Context, threadID, message string, resume bool) erro
 	cmd := exec.CommandContext(ctx, "codex", args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("codex queue failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return nil, fmt.Errorf("codex queue failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	return nil
+	return parseCodexQueueOutput(string(out), resume), nil
+}
+
+func parseCodexQueueOutput(out string, resume bool) *CodexQueueReceipt {
+	receipt := &CodexQueueReceipt{
+		Queued:    true,
+		Resumed:   false,
+		RawOutput: out,
+	}
+	if !resume {
+		return receipt
+	}
+	lower := strings.ToLower(out)
+	warningPhrases := []string{
+		"warning",
+		"failed to resume",
+		"could not resume",
+		"daemon not running",
+		"no local daemon",
+		"unable to resume",
+		"not running",
+	}
+	for _, phrase := range warningPhrases {
+		if strings.Contains(lower, phrase) {
+			receipt.Warning = strings.TrimSpace(out)
+			return receipt
+		}
+	}
+	receipt.Resumed = true
+	return receipt
 }
 
 // CodexAdopt adopts an existing Codex thread via resume, queue, or fork.

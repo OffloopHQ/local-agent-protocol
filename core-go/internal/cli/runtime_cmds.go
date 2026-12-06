@@ -403,48 +403,27 @@ func newInterruptCmd() *cobra.Command {
 }
 
 func newWaitCmd() *cobra.Command {
-	var timeoutStr, notifyURI string
-	var bg, asJSON bool
+	var timeoutStr, notifyURI, turnID, scope, waitUntil, subID, cancelSubID string
+	var bg, once, listSubs, showEvents, asJSON bool
+	var afterSeq, ackSeq int64
 	cmd := &cobra.Command{
-		Use:   "wait <session-uri>",
-		Short: "Wait for a managed or external session to complete (works as a background wakeup task or detached --bg --notify watcher)",
-		Args:  cobra.ExactArgs(1),
+		Use:   "wait [session-uri]",
+		Short: "Wait for a managed or external session turn/quiescence, or manage durable watch subscriptions",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			timeout, err := time.ParseDuration(timeoutStr)
 			if err != nil {
 				return fmt.Errorf("invalid --timeout %q: %w", timeoutStr, err)
 			}
-
-			if bg {
-				if notifyURI == "" {
-					return fmt.Errorf("--notify <session-uri> is required with --bg")
-				}
-				exe, err := os.Executable()
-				if err != nil {
-					return err
-				}
-				child := exec.Command(exe, "__internal", "watch-session",
-					"--target", args[0],
-					"--notify", notifyURI,
-					"--timeout", timeout.String(),
-				)
-				child.Env = os.Environ()
-				configureDetached(child)
-				if err := child.Start(); err != nil {
-					return fmt.Errorf("start background watcher: %w", err)
-				}
-				out := map[string]any{
-					"watchingInBackground": true,
-					"targetUri":            args[0],
-					"notifySessionUri":     notifyURI,
-					"pid":                  child.Process.Pid,
-					"timeout":              timeout.String(),
-				}
-				if wantsJSON(cmd, asJSON) {
-					return printJSON(out)
-				}
-				fmt.Printf("Watching %s in background (pid=%d); will notify %s on completion.\n", args[0], child.Process.Pid, notifyURI)
-				return nil
+			switch strings.ToLower(strings.TrimSpace(scope)) {
+			case "", "auto", "current", "next":
+			default:
+				return fmt.Errorf("invalid --scope %q (expected auto|current|next)", scope)
+			}
+			switch strings.ToLower(strings.TrimSpace(waitUntil)) {
+			case "", "quiescent", "turn", "stopped":
+			default:
+				return fmt.Errorf("invalid --until %q (expected quiescent|turn|stopped)", waitUntil)
 			}
 
 			st, err := openStore(cmd.Context())
@@ -455,8 +434,178 @@ func newWaitCmd() *cobra.Command {
 			mgr := runtime.NewManager(st)
 			defer mgr.CloseAll(context.Background())
 
+			// Opportunistically reconcile any orphaned/expired subscriptions.
+			engine.ReconcileSubscriptions(cmd.Context(), st, mgr, func(reconciledSubID string) {
+				if exe, eErr := os.Executable(); eErr == nil && exe != "" {
+					child := exec.Command(exe, "__internal", "watch-session", "--sub", reconciledSubID)
+					child.Env = os.Environ()
+					configureDetached(child)
+					_ = child.Start()
+				}
+			})
+
+			// 1. Cancel subscription.
+			if strings.TrimSpace(cancelSubID) != "" {
+				sub, cErr := st.CancelSubscription(cmd.Context(), strings.TrimSpace(cancelSubID))
+				if cErr != nil {
+					return cErr
+				}
+				if wantsJSON(cmd, asJSON) {
+					return printJSON(map[string]any{"subscription": sub, "cancelled": true})
+				}
+				fmt.Printf("Cancelled subscription %s (status=%s)\n", sub.ID, sub.Status)
+				return nil
+			}
+
+			// 2. Inspect or ack a specific subscription.
+			if strings.TrimSpace(subID) != "" {
+				if ackSeq > 0 || cmd.Flags().Changed("ack-seq") {
+					sub, aErr := st.AckSubscription(cmd.Context(), strings.TrimSpace(subID), ackSeq)
+					if aErr != nil {
+						return aErr
+					}
+					if wantsJSON(cmd, asJSON) {
+						return printJSON(map[string]any{"subscription": sub, "acked": true})
+					}
+					fmt.Printf("Acknowledged subscription %s through seq %d (status=%s)\n", sub.ID, sub.AckedEventSeq, sub.Status)
+					return nil
+				}
+				sub, gErr := st.GetSubscription(cmd.Context(), strings.TrimSpace(subID))
+				if gErr != nil {
+					return gErr
+				}
+				if wantsJSON(cmd, asJSON) {
+					return printJSON(map[string]any{"subscription": sub})
+				}
+				fmt.Printf("Subscription %s [%s | continuous=%t] %s -> %s (scope=%s, until=%s, lastEventSeq=%d, delivery=%s)\n",
+					sub.ID, sub.Status, !sub.Once, sub.TargetURI, sub.SubscriberURI, sub.TurnScope, sub.WaitUntil, sub.LastEventSeq, sub.DeliveryState)
+				return nil
+			}
+
+			// 3. List subscriptions.
+			if listSubs {
+				targetFilter := ""
+				if len(args) > 0 {
+					targetFilter = args[0]
+					if s, sErr := st.GetSession(cmd.Context(), targetFilter); sErr == nil && s != nil {
+						targetFilter = s.SessionURI
+					}
+				}
+				subs, lErr := st.ListSubscriptions(cmd.Context(), targetFilter, notifyURI, "", 50)
+				if lErr != nil {
+					return lErr
+				}
+				if wantsJSON(cmd, asJSON) {
+					return printJSON(map[string]any{"count": len(subs), "subscriptions": subs})
+				}
+				if len(subs) == 0 {
+					fmt.Println("No watch subscriptions found.")
+					return nil
+				}
+				for _, sub := range subs {
+					fmt.Printf("%s [%s | continuous=%t] %s -> %s (lastEventSeq=%d, delivery=%s)\n",
+						sub.ID, sub.Status, !sub.Once, sub.TargetURI, sub.SubscriberURI, sub.LastEventSeq, sub.DeliveryState)
+				}
+				return nil
+			}
+
+			if len(args) == 0 {
+				return fmt.Errorf("<session-uri> is required (or pass --list / --sub <id> / --cancel <id>)")
+			}
+
+			// 4. Replay lifecycle events.
+			if showEvents {
+				targetURI := args[0]
+				if s, sErr := st.GetSession(cmd.Context(), targetURI); sErr == nil && s != nil {
+					targetURI = s.SessionURI
+				}
+				events, eErr := st.ListLifecycleEvents(cmd.Context(), targetURI, afterSeq, 100)
+				if eErr != nil {
+					return eErr
+				}
+				if wantsJSON(cmd, asJSON) {
+					return printJSON(map[string]any{"sessionUri": targetURI, "afterEventSeq": afterSeq, "count": len(events), "events": events})
+				}
+				for _, ev := range events {
+					fmt.Printf("#%d %s turn=%s (#%d) status=%s reason=%s workPending=%t\n",
+						ev.Seq, ev.Kind, ev.TurnID, ev.TurnSeq, ev.Status, ev.EndReason, ev.WorkPending)
+				}
+				return nil
+			}
+
+			// 5. Detached background subscription watch (--bg --notify).
+			if bg {
+				if notifyURI == "" {
+					return fmt.Errorf("--notify <session-uri> is required with --bg")
+				}
+				snap, pErr := engine.ProbeSessionTurnState(cmd.Context(), st, mgr, args[0])
+				if pErr != nil {
+					return pErr
+				}
+				normScope := strings.ToLower(strings.TrimSpace(scope))
+				if normScope == "" {
+					normScope = "auto"
+				}
+				normUntil := strings.ToLower(strings.TrimSpace(waitUntil))
+				if normUntil == "" {
+					normUntil = "quiescent"
+				}
+				lastEvSeq, _ := st.LatestLifecycleEventSeq(cmd.Context(), snap.Session.SessionURI)
+				var expiresAt int64
+				if timeout > 0 {
+					expiresAt = time.Now().Add(timeout).UnixMilli()
+				} else {
+					expiresAt = time.Now().Add(2 * time.Hour).UnixMilli()
+				}
+				sub, _, sErr := st.CreateOrReuseSubscription(cmd.Context(), &store.WatchSubscription{
+					ID:               engine.NewSubscriptionID(),
+					DedupKey:         engine.SubscriptionDedupKey(snap.Session.SessionURI, notifyURI, normScope, normUntil, turnID, once),
+					TargetURI:        snap.Session.SessionURI,
+					SubscriberURI:    notifyURI,
+					TurnScope:        normScope,
+					WaitUntil:        normUntil,
+					TargetTurnID:     turnID,
+					BaselineTurnSeq:  snap.TurnSeq,
+					BaselineEventSeq: lastEvSeq,
+					Once:             once,
+					ExpiresAtMs:      expiresAt,
+				})
+				if sErr != nil {
+					return sErr
+				}
+				exe, err := os.Executable()
+				if err != nil {
+					return err
+				}
+				child := exec.Command(exe, "__internal", "watch-session", "--sub", sub.ID)
+				child.Env = os.Environ()
+				configureDetached(child)
+				if err := child.Start(); err != nil {
+					return fmt.Errorf("start background watcher: %w", err)
+				}
+				out := map[string]any{
+					"watchingInBackground": true,
+					"subscriptionId":       sub.ID,
+					"continuous":           !sub.Once,
+					"targetUri":            sub.TargetURI,
+					"notifySessionUri":     sub.SubscriberURI,
+					"pid":                  child.Process.Pid,
+					"timeout":              timeout.String(),
+				}
+				if wantsJSON(cmd, asJSON) {
+					return printJSON(out)
+				}
+				fmt.Printf("Watching %s in background (sub=%s, continuous=%t, pid=%d); will notify %s.\n",
+					sub.TargetURI, sub.ID, !sub.Once, child.Process.Pid, sub.SubscriberURI)
+				return nil
+			}
+
+			// 6. Foreground wait.
 			res, err := engine.WaitForCompletion(cmd.Context(), st, mgr, engine.WatchOptions{
 				SessionURI: args[0],
+				TurnID:     turnID,
+				TurnScope:  scope,
+				WaitUntil:  waitUntil,
 				Timeout:    timeout,
 			})
 			if err != nil {
@@ -464,17 +613,20 @@ func newWaitCmd() *cobra.Command {
 			}
 
 			if !res.TimedOut && notifyURI != "" {
-				delivery, _, dErr := engine.DeliverWatchNotification(cmd.Context(), st, mgr, res, notifyURI)
-				if dErr == nil {
+				rep, dErr := engine.DeliverWatchNotificationForSub(cmd.Context(), st, mgr, res, notifyURI, nil, res.LastEventSeq)
+				if dErr == nil && rep != nil {
 					res.NotifySessionURI = notifyURI
-					res.NotifyDelivery = delivery
+					res.NotifyDelivery = rep.DeliveryChannel
+					res.DeliveryState = rep.DeliveryState
+					res.WakeupTriggered = rep.WakeupTriggered
 				}
 			}
 
 			if wantsJSON(cmd, asJSON) {
 				return printJSON(res)
 			}
-			fmt.Printf("Session %s finished (%s, timedOut=%t)\n", res.Session.SessionURI, res.Session.Status, res.TimedOut)
+			fmt.Printf("Turn %s (#%d) on %s: status=%s reason=%s workPending=%t freshness=%s timedOut=%t\n",
+				res.ObservedTurnID, res.TurnSeq, res.Session.SessionURI, res.TurnStatus, res.EndReason, res.WorkPending, res.EvidenceFreshness, res.TimedOut)
 			if res.Worktree != nil {
 				fmt.Printf("Worktree: %s (dirty=%t, commitsAhead=%d, changedFiles=%d)\n",
 					res.Worktree.Branch, res.Worktree.Dirty, res.Worktree.CommitsAhead, len(res.Worktree.ChangedFiles))
@@ -485,9 +637,19 @@ func newWaitCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&turnID, "turn", "", "Optional specific turn ID to wait on")
+	cmd.Flags().StringVar(&scope, "scope", "auto", "Turn scope: auto | current | next")
+	cmd.Flags().StringVar(&waitUntil, "until", "quiescent", "Completion boundary: quiescent | turn | stopped")
 	cmd.Flags().StringVar(&timeoutStr, "timeout", "30m", "Maximum time to wait (e.g. '5m', '1h', '0s' for no timeout)")
 	cmd.Flags().StringVar(&notifyURI, "notify", "", "Optional recipient session URI to notify upon completion")
-	cmd.Flags().BoolVar(&bg, "bg", false, "Run watcher in a detached background process (requires --notify)")
+	cmd.Flags().BoolVar(&bg, "bg", false, "Run watcher in a detached background process (requires --notify; continuous by default unless --once)")
+	cmd.Flags().BoolVar(&once, "once", false, "Deliver only a single notification and stop watching (disables continuous mode)")
+	cmd.Flags().StringVar(&subID, "sub", "", "Inspect (or with --ack-seq, acknowledge) a specific watch subscription ID")
+	cmd.Flags().BoolVar(&listSubs, "list", false, "List watch subscriptions")
+	cmd.Flags().StringVar(&cancelSubID, "cancel", "", "Cancel a watch subscription by ID")
+	cmd.Flags().BoolVar(&showEvents, "events", false, "Replay lifecycle events for the target session")
+	cmd.Flags().Int64Var(&afterSeq, "after-seq", 0, "Replay lifecycle events with seq > after-seq")
+	cmd.Flags().Int64Var(&ackSeq, "ack-seq", 0, "Acknowledge subscription events up to ack-seq (use with --sub)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
 	return cmd
 }
@@ -887,10 +1049,10 @@ func newInternalCmd() *cobra.Command {
 	serveSessionCmd.Flags().StringVar(&readyFile, "ready-file", "", "Readiness JSON output path")
 	serveSessionCmd.Flags().StringVar(&wtMetaJSON, "worktree-meta", "", "Serialized WorktreeMeta JSON")
 
-	var watchTarget, watchNotify, watchTimeoutStr string
+	var watchSubID, watchTarget, watchNotify, watchTimeoutStr string
 	watchSessionCmd := &cobra.Command{
 		Use:   "watch-session",
-		Short: "Wait for a target session to complete and deliver a completion notification to the notify session",
+		Short: "Run a durable watch subscription (--sub) or legacy single-shot watcher (--target/--notify)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			timeout, err := time.ParseDuration(watchTimeoutStr)
 			if err != nil || timeout <= 0 {
@@ -907,6 +1069,10 @@ func newInternalCmd() *cobra.Command {
 			mgr := runtime.NewManager(st)
 			defer mgr.CloseAll(context.Background())
 
+			if strings.TrimSpace(watchSubID) != "" {
+				return engine.RunSubscriptionWorker(ctx, st, mgr, strings.TrimSpace(watchSubID))
+			}
+
 			res, err := engine.WaitForCompletion(ctx, st, mgr, engine.WatchOptions{
 				SessionURI: watchTarget,
 				Timeout:    timeout,
@@ -918,9 +1084,10 @@ func newInternalCmd() *cobra.Command {
 			return err
 		},
 	}
-	watchSessionCmd.Flags().StringVar(&watchTarget, "target", "", "Target session URI to watch")
-	watchSessionCmd.Flags().StringVar(&watchNotify, "notify", "", "Recipient session URI to notify on completion")
-	watchSessionCmd.Flags().StringVar(&watchTimeoutStr, "timeout", "2h", "Maximum watch duration")
+	watchSessionCmd.Flags().StringVar(&watchSubID, "sub", "", "Durable watch subscription ID to run")
+	watchSessionCmd.Flags().StringVar(&watchTarget, "target", "", "Target session URI to watch (legacy)")
+	watchSessionCmd.Flags().StringVar(&watchNotify, "notify", "", "Recipient session URI to notify on completion (legacy)")
+	watchSessionCmd.Flags().StringVar(&watchTimeoutStr, "timeout", "2h", "Maximum watch duration (legacy)")
 
 	internalCmd.AddCommand(skillCmd, serveSessionCmd, watchSessionCmd)
 	return internalCmd

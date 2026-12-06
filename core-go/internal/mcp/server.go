@@ -221,10 +221,19 @@ type interruptInput struct {
 }
 
 type waitInput struct {
-	SessionURI       string `json:"sessionUri" jsonschema:"Target session URI, full ID, or unambiguous >=4-char prefix/suffix to wait on"`
+	SessionURI       string `json:"sessionUri,omitempty" jsonschema:"Target session URI, full ID, or unambiguous >=4-char prefix/suffix to wait on (required for action='wait'|'events')"`
+	Action           string `json:"action,omitempty" jsonschema:"Action: wait (default) | status | list | events | ack | cancel"`
+	TurnID           string `json:"turnId,omitempty" jsonschema:"Optional specific turn ID to wait on"`
+	TurnScope        string `json:"turnScope,omitempty" jsonschema:"Turn scope: auto (default) | current | next"`
+	WaitUntil        string `json:"waitUntil,omitempty" jsonschema:"Completion boundary: quiescent (default) | turn | stopped"`
 	TimeoutMs        int    `json:"timeoutMs,omitempty" jsonschema:"Inline wait timeout in ms (default 25000, max 50000)"`
-	NotifyOnComplete bool   `json:"notifyOnComplete,omitempty" jsonschema:"If still running after timeoutMs, keep watching in background and push completion back to the calling session (auto-inferred, no URI needed)"`
+	NotifyOnComplete bool   `json:"notifyOnComplete,omitempty" jsonschema:"If still running after timeoutMs, keep watching in background via a durable subscription and push completion back to the calling session (auto-inferred, no URI needed)"`
 	NotifySessionURI string `json:"notifySessionUri,omitempty" jsonschema:"Optional override session URI to notify on completion (defaults to auto-inferred calling session)"`
+	SubscriptionID   string `json:"subscriptionId,omitempty" jsonschema:"Subscription ID for action='status'|'ack'|'cancel'"`
+	Continuous       *bool  `json:"continuous,omitempty" jsonschema:"Keep background watch active across subsequent turns (default true when notifyOnComplete=true unless once=true)"`
+	Once             bool   `json:"once,omitempty" jsonschema:"Deliver only a single matching turn notification and stop watching (sets continuous=false)"`
+	AfterEventSeq    int64  `json:"afterEventSeq,omitempty" jsonschema:"For action='events': replay lifecycle events with seq > afterEventSeq"`
+	AckEventSeq      int64  `json:"ackEventSeq,omitempty" jsonschema:"For action='ack': acknowledge lifecycle events up to ackEventSeq"`
 	Format           string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
 }
 
@@ -1519,19 +1528,147 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 	// 10. agent_wait
 	mcp.AddTool[waitInput, any](srv, &mcp.Tool{
 		Name:        "agent_wait",
-		Description: "Wait (up to 50s) for a managed or external session to complete, returning latest output and worktree diff. Set notifyOnComplete=true to watch in background and auto-push completion back to the calling session.",
+		Description: "Wait (up to 50s) for a managed or external session turn/quiescence, or manage durable watch subscriptions (action: wait|status|list|events|ack|cancel). Set notifyOnComplete=true to keep watching in background (continuous by default unless once=true).",
 		Annotations: readOnlyAnnotations("Wait or Watch Session Completion"),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in waitInput) (*mcp.CallToolResult, any, error) {
 		if r, o, e, ok := validateFormat(in.Format); !ok {
 			return r, o, e
 		}
-		if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, true); !ok {
+		if r, o, e, ok := validateEnum("action", in.Action, []string{"wait", "status", "list", "events", "ack", "cancel"}, "Pass action='wait'|'status'|'list'|'events'|'ack'|'cancel'."); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateEnum("turnScope", in.TurnScope, []string{"auto", "current", "next"}, "Pass turnScope='auto'|'current'|'next'."); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateEnum("waitUntil", in.WaitUntil, []string{"quiescent", "turn", "stopped"}, "Pass waitUntil='quiescent'|'turn'|'stopped'."); !ok {
 			return r, o, e
 		}
 		if r, o, e, ok := validateSessionSelector("notifySessionUri", in.NotifySessionURI, false); !ok {
 			return r, o, e
 		}
 		if r, o, e, ok := validateNonNegInt("timeoutMs", in.TimeoutMs); !ok {
+			return r, o, e
+		}
+
+		// Opportunistically reconcile any orphaned/expired subscriptions (<1ms indexed lookup).
+		engine.ReconcileSubscriptions(ctx, st, mgr, func(subID string) {
+			startBackgroundSubscriptionWorker(st, mgr, subID)
+		})
+
+		action := strings.ToLower(strings.TrimSpace(in.Action))
+		if action == "" {
+			action = "wait"
+		}
+
+		switch action {
+		case "status":
+			subID := strings.TrimSpace(in.SubscriptionID)
+			if subID == "" {
+				return toolError("subscriptionId is required for action='status'", false, "Pass subscriptionId from agent_wait(action='list') or a previous notifyOnComplete response.")
+			}
+			sub, err := st.GetSubscription(ctx, subID)
+			if err != nil {
+				return toolError(fmt.Sprintf("get subscription %q: %v", subID, err), false, "Call agent_wait({action: \"list\"}) to inspect active subscriptions.")
+			}
+			if wantsJSONFormat(in.Format) {
+				return jsonResult(map[string]any{"subscription": sub})
+			}
+			return textResult(fmt.Sprintf("## Watch Subscription `%s`\n- **Target:** `%s` -> **Subscriber:** `%s`\n- **Status:** %s | **Continuous:** %t | **Scope:** %s | **Until:** %s\n- **Last Event Seq:** %d | **Acked Seq:** %d | **Delivery:** %s (%s, wakeupTriggered=%t)\n",
+				sub.ID, sub.TargetURI, sub.SubscriberURI, sub.Status, !sub.Once, sub.TurnScope, sub.WaitUntil, sub.LastEventSeq, sub.AckedEventSeq, sub.DeliveryChannel, sub.DeliveryState, sub.WakeupTriggered))
+
+		case "list":
+			targetURI := strings.TrimSpace(in.SessionURI)
+			if targetURI != "" {
+				if r, o, e, ok := validateSessionSelector("sessionUri", targetURI, false); !ok {
+					return r, o, e
+				}
+				if s, sErr := st.GetSession(ctx, targetURI); sErr == nil && s != nil {
+					targetURI = s.SessionURI
+				}
+			}
+			subscriberURI := strings.TrimSpace(in.NotifySessionURI)
+			if subscriberURI != "" {
+				if s, sErr := st.GetSession(ctx, subscriberURI); sErr == nil && s != nil {
+					subscriberURI = s.SessionURI
+				}
+			}
+			subs, err := st.ListSubscriptions(ctx, targetURI, subscriberURI, "", 50)
+			if err != nil {
+				return toolError(fmt.Sprintf("list subscriptions: %v", err), true, "Retry agent_wait(action='list').")
+			}
+			if wantsJSONFormat(in.Format) {
+				return jsonResult(map[string]any{"count": len(subs), "subscriptions": subs})
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "## Watch Subscriptions (%d)\n", len(subs))
+			if len(subs) == 0 {
+				b.WriteString("No watch subscriptions found.\n")
+				return textResult(b.String())
+			}
+			for _, sub := range subs {
+				fmt.Fprintf(&b, "- `%s` [%s | continuous=%t] `%s` -> `%s` (scope=%s, until=%s, lastEventSeq=%d, delivery=%s)\n",
+					sub.ID, sub.Status, !sub.Once, sub.TargetURI, sub.SubscriberURI, sub.TurnScope, sub.WaitUntil, sub.LastEventSeq, sub.DeliveryState)
+			}
+			return textResult(b.String())
+
+		case "events":
+			if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, true); !ok {
+				return r, o, e
+			}
+			targetURI := strings.TrimSpace(in.SessionURI)
+			if s, sErr := st.GetSession(ctx, targetURI); sErr == nil && s != nil {
+				targetURI = s.SessionURI
+			}
+			events, err := st.ListLifecycleEvents(ctx, targetURI, in.AfterEventSeq, 100)
+			if err != nil {
+				return toolError(fmt.Sprintf("list lifecycle events: %v", err), true, "Retry agent_wait(action='events').")
+			}
+			if wantsJSONFormat(in.Format) {
+				return jsonResult(map[string]any{
+					"sessionUri":    targetURI,
+					"afterEventSeq": in.AfterEventSeq,
+					"count":         len(events),
+					"events":        events,
+				})
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "## Lifecycle Events for `%s` (afterSeq=%d, count=%d)\n", targetURI, in.AfterEventSeq, len(events))
+			for _, ev := range events {
+				fmt.Fprintf(&b, "- #%d `%s` turn=`%s` (#%d) status=%s reason=%s workPending=%t\n",
+					ev.Seq, ev.Kind, ev.TurnID, ev.TurnSeq, ev.Status, ev.EndReason, ev.WorkPending)
+			}
+			return textResult(b.String())
+
+		case "ack":
+			subID := strings.TrimSpace(in.SubscriptionID)
+			if subID == "" {
+				return toolError("subscriptionId is required for action='ack'", false, "Pass subscriptionId and optional ackEventSeq.")
+			}
+			sub, err := st.AckSubscription(ctx, subID, in.AckEventSeq)
+			if err != nil {
+				return toolError(fmt.Sprintf("ack subscription %q: %v", subID, err), false, "Verify subscriptionId via agent_wait(action='list').")
+			}
+			if wantsJSONFormat(in.Format) {
+				return jsonResult(map[string]any{"subscription": sub, "acked": true})
+			}
+			return textResult(fmt.Sprintf("Acknowledged subscription `%s` through event seq %d (status=%s).", sub.ID, sub.AckedEventSeq, sub.Status))
+
+		case "cancel":
+			subID := strings.TrimSpace(in.SubscriptionID)
+			if subID == "" {
+				return toolError("subscriptionId is required for action='cancel'", false, "Pass subscriptionId from agent_wait(action='list').")
+			}
+			sub, err := st.CancelSubscription(ctx, subID)
+			if err != nil {
+				return toolError(fmt.Sprintf("cancel subscription %q: %v", subID, err), false, "Verify subscriptionId via agent_wait(action='list').")
+			}
+			if wantsJSONFormat(in.Format) {
+				return jsonResult(map[string]any{"subscription": sub, "cancelled": true})
+			}
+			return textResult(fmt.Sprintf("Cancelled watch subscription `%s` (status=%s).", sub.ID, sub.Status))
+		}
+
+		if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, true); !ok {
 			return r, o, e
 		}
 		timeoutMs := in.TimeoutMs
@@ -1573,6 +1710,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 
 		wRes, err := engine.WaitForCompletion(ctx, st, mgr, engine.WatchOptions{
 			SessionURI: targetSess.SessionURI,
+			TurnID:     in.TurnID,
+			TurnScope:  in.TurnScope,
+			WaitUntil:  in.WaitUntil,
 			Timeout:    time.Duration(timeoutMs) * time.Millisecond,
 			OnHeartbeat: func(beat int, uri string) {
 				sendProgressHeartbeat(ctx, req, beat, "Waiting for "+uri)
@@ -1586,21 +1726,61 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		}
 
 		if wRes.TimedOut && wantNotify && recipientURI != "" {
+			continuous := true
+			if in.Once || (in.Continuous != nil && !*in.Continuous) {
+				continuous = false
+			}
+			scope := strings.ToLower(strings.TrimSpace(in.TurnScope))
+			if scope == "" {
+				scope = "auto"
+			}
+			waitUntil := strings.ToLower(strings.TrimSpace(in.WaitUntil))
+			if waitUntil == "" {
+				waitUntil = "quiescent"
+			}
 			channel, note := engine.DescribeNotifyChannel(ctx, st, recipientURI)
-			startBackgroundWatcher(st, mgr, wRes.Session.SessionURI, recipientURI)
+			sub, _, sErr := st.CreateOrReuseSubscription(ctx, &store.WatchSubscription{
+				ID:               engine.NewSubscriptionID(),
+				DedupKey:         engine.SubscriptionDedupKey(wRes.Session.SessionURI, recipientURI, scope, waitUntil, in.TurnID, !continuous),
+				TargetURI:        wRes.Session.SessionURI,
+				SubscriberURI:    recipientURI,
+				TurnScope:        scope,
+				WaitUntil:        waitUntil,
+				TargetTurnID:     in.TurnID,
+				BaselineTurnSeq:  wRes.TurnSeq,
+				BaselineEventSeq: wRes.LastEventSeq,
+				Once:             !continuous,
+				ExpiresAtMs:      time.Now().Add(2 * time.Hour).UnixMilli(),
+			})
+			if sErr != nil {
+				return toolError(fmt.Sprintf("create watch subscription: %v", sErr), true, "Retry agent_wait with notifyOnComplete=true.")
+			}
+			startBackgroundSubscriptionWorker(st, mgr, sub.ID)
 			wRes.WatchingBackground = true
+			wRes.SubscriptionID = sub.ID
+			wRes.Continuous = !sub.Once
 			wRes.NotifySessionURI = recipientURI
 			wRes.NotifyDelivery = channel
 			wRes.NotifyNote = note
+			if rs, rErr := st.GetSession(ctx, recipientURI); rErr == nil && rs != nil {
+				rSum := store.SummarizeSession(*rs)
+				wRes.WakeupCapability = rSum.WakeupCapability
+			}
 		}
 
 		if wantsJSONFormat(in.Format) {
 			return jsonResult(wRes)
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "## Wait Result for `%s`\n- **Status:** %s (%s) | **Timed Out:** %t\n", wRes.Session.SessionURI, wRes.Session.Status, wRes.Session.Ownership, wRes.TimedOut)
+		fmt.Fprintf(&b, "## Wait Result for `%s`\n- **Session Status:** %s (%s) | **Turn Status:** %s | **Timed Out:** %t\n",
+			wRes.Session.SessionURI, wRes.Session.Status, wRes.Session.Ownership, wRes.TurnStatus, wRes.TimedOut)
+		if wRes.ObservedTurnID != "" || wRes.EndReason != "" {
+			fmt.Fprintf(&b, "- **Turn:** `%s` (#%d) | **End Reason:** %s | **Work Pending:** %t | **Freshness:** %s\n",
+				wRes.ObservedTurnID, wRes.TurnSeq, wRes.EndReason, wRes.WorkPending, wRes.EvidenceFreshness)
+		}
 		if wRes.WatchingBackground {
-			fmt.Fprintf(&b, "- **Background Watch:** active -> will notify `%s` via `%s`\n- _%s_\n", wRes.NotifySessionURI, wRes.NotifyDelivery, wRes.NotifyNote)
+			fmt.Fprintf(&b, "- **Background Watch:** active (`%s`, continuous=%t) -> will notify `%s` via `%s`\n- _%s_\n",
+				wRes.SubscriptionID, wRes.Continuous, wRes.NotifySessionURI, wRes.NotifyDelivery, wRes.NotifyNote)
 		}
 		if wRes.Worktree != nil {
 			fmt.Fprintf(&b, "- **Worktree:** `%s` (dirty=%t, commitsAhead=%d, changedFiles=%d)\n", wRes.Worktree.Branch, wRes.Worktree.Dirty, wRes.Worktree.CommitsAhead, len(wRes.Worktree.ChangedFiles))

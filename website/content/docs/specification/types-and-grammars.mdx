@@ -479,6 +479,117 @@ Honest delivery receipt returned by `message.send` and `DeliverWatchNotification
 | `delivered_unacked` | Delivered to a live peer or hook (`delivered_at IS NOT NULL AND acked_at IS NULL`). | Recipient has received but not acknowledged processing. |
 | `read_acked` | Explicitly acknowledged via `message.ack` or `agent_send(mode="ack")` (`acked_at IS NOT NULL`). | Terminal mailbox state. |
 
+#### `WatchDeliveryChannel`
+
+Delivery channel used for asynchronous completion notifications from `agent_wait` and durable watch subscriptions.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `pushed_live` | Delivered directly over a live Peer UDS (`.sock`) `message.push` RPC. | Actively wakes a live LAP-managed `PeerHost`. |
+| `codex_queue_resume` | Delivered via `codex queue --thread <id> --message ... --resume` and confirmed to resume/wake the Codex thread. | Only emitted when `--resume` succeeded without degrading to queue-only. |
+| `codex_queued_only` | Enqueued via `codex queue` without waking an idle Codex thread (e.g., `--resume` warning or inactive worker). | `wakeupTriggered` `MUST` be `false`. |
+| `claude_hook_pending` | Persisted to SQLite mailbox for a hook-attached Claude session (`agents hook-check`); will surface on the recipient's next turn or tool boundary. | Does not wake an idle Claude session (`wakeupTriggered: false`). |
+| `queued_mailbox` | Stored durably in SQLite `messages` (`delivered_at = NULL`, `acked_at = NULL`). | Recipient must inspect via `session_read(view="inbox")`. |
+| `pull_only` | No push or mailbox wakeup target configured; caller polls via `agent_wait(action="events")` or `subscription.events`. | Used for headless or self-polling coordinators. |
+
+#### `TurnScope`
+
+Target turn selection scope for `turn.wait`, `agent_wait`, and `subscription.create`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `auto` | Observe the currently running turn if active, otherwise evaluate current session quiescence or await the next turn when `continuous: true`. | Default when `turnScope` is omitted. |
+| `current` | Bind strictly to the currently active turn (`activeTurnId` or latest in-flight turn). | Returns immediately if the current turn is already terminal (`alreadyTerminal: true`). |
+| `next` | Wait strictly for a *new* turn started after the call's baseline sequence number. | Prevents falsely returning on a previously completed turn. |
+| `turn_id` | Bind strictly to the explicit `turnId` parameter. | Requires `turnId` to be non-empty. |
+
+#### `WaitUntil`
+
+Target completion boundary for `turn.wait`, `agent_wait`, and `subscription.create`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `quiescent` | Wait until the session is idle **and** `workPending == false` (no active subagents, plan-mode handoff, or queued turns) with `evidenceFreshness == "fresh"`. | Default when `waitUntil` is omitted. |
+| `turn` | Return on the next turn boundary (`turn_completed`, `turn_failed`, `turn_interrupted`, or `turn_paused`) even if `workPending == true`. | Useful for turn-by-turn inspection or steering. |
+| `stopped` | Wait until the session reaches a terminal session state (`session_stopped` or `session_crashed`). | Ignores intermediate `idle` pauses between turns. |
+
+#### `WaitAction`
+
+Operation discriminator for the unified `agent_wait` MCP tool.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `wait` | Block up to `timeoutMs` for the target boundary (and optionally arm a durable background or continuous subscription). | Default when `action` is omitted. |
+| `status` | Inspect current state, lease, and delivery status of a specific `subscriptionId` or target session without blocking. | Non-blocking read. |
+| `list` | List durable `watch_subscriptions` matching optional `sessionUri` or status filters. | Maps to `subscription.list`. |
+| `events` | Read durable `lifecycle_events` strictly after `afterEventSeq` for a `subscriptionId` or `sessionUri`. | Maps to `subscription.events`. |
+| `ack` | Acknowledge delivered lifecycle events up to `ackEventSeq` on `subscriptionId`. | Maps to `subscription.ack`; transitions `deliveryState` to `read_acked`. |
+| `cancel` | Cancel an active durable subscription and release its lease. | Maps to `subscription.cancel`. |
+
+#### `EvidenceFreshness`
+
+Freshness state of the observation evidence backing a session status or watch completion decision.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `fresh` | Live PeerHost query or targeted source refresh succeeded and reflects current disk/runtime state. | Required before declaring completion (`quiescent` / `turn`). |
+| `stale_cached` | Returned from `state.db` cache without a fresh probe (e.g., `noSync: true` or throttled). | `MUST NOT` be used to declare watch completion. |
+| `refresh_failed` | Targeted refresh encountered an I/O, SQLite lock, or driver error (`refreshError` populated). | `MUST NOT` be fabricated as `idle` completion. |
+| `source_missing` | Underlying transcript file or harness state source was not found on disk. | `MUST NOT` be fabricated as `idle` completion. |
+
+#### `WakeupCapability`
+
+Highest-fidelity asynchronous wakeup mechanism advertised on `SessionSummary.wakeupCapability`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `live_socket_push` | Session hosts a live Peer UDS (`.sock`) accepting instant `message.push`. | `canWakeFromIdle: true`. |
+| `codex_queue_resume` | Session supports waking from idle via `codex queue --thread <id> --resume`. | `canWakeFromIdle: true` when Codex resume is available. |
+| `claude_hook_next_turn` | Session uses Claude lifecycle hooks (`agents hook-check`); messages inject only when the user or model starts the next turn/tool step. | `canWakeFromIdle: false`. |
+| `none` | No active wakeup transport exists; recipient must poll mailbox or `subscription.events`. | `canWakeFromIdle: false`. |
+
+#### `SubscriptionStatus`
+
+Lifecycle status of a durable subscription row in `watch_subscriptions`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `active` | Subscription is armed and eligible for watcher lease acquisition and event delivery. | Continuous subscriptions remain `active` across turns. |
+| `delivered` | One-shot subscription matched its boundary and delivered notification (`lastDeliveredEventSeq` advanced). | Awaits optional recipient `ack`. |
+| `acked` | Recipient explicitly acknowledged the terminal delivered event (`lastAckedEventSeq >= lastDeliveredEventSeq`). | Terminal acknowledged state for one-shot watches. |
+| `cancelled` | Explicitly cancelled via `subscription.cancel` / `agent_wait(action="cancel")`. | Terminal state; lease cleared. |
+| `timed_out` | Subscription reached `expires_at` before its target boundary occurred. | Terminal state. |
+| `failed` | Subscription terminated due to an unrecoverable error (e.g., invalid target or persistent refresh failure). | Terminal state. |
+
+#### `LifecycleEventKind`
+
+Canonical durable lifecycle event discriminator stored in `lifecycle_events.kind`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `turn_started` | A new turn began executing on the session. | Increments `turnSeq`. |
+| `turn_completed` | A turn finished normally; may still have `workPending: true`. | Satisfies `waitUntil: "turn"`, not necessarily `"quiescent"`. |
+| `turn_failed` | A turn terminated due to a driver, tool, or gate error. | Satisfies `waitUntil: "turn"` and `"quiescent"` if no work pending. |
+| `turn_interrupted` | A turn was cancelled via `turn.interrupt` or timeout. | Satisfies `waitUntil: "turn"`. |
+| `turn_paused` | A turn yielded at a boundary while delegated work or plan-mode handoff remains pending. | Paired with `workPending: true`. |
+| `session_quiescent` | Session is `idle`, `workPending == false`, and `evidenceFreshness == "fresh"`. | Satisfies `waitUntil: "quiescent"`. |
+| `session_blocked` | Session paused awaiting external approval (`blockedKind` set). | Surfaced to watchers so coordinators can intervene. |
+| `session_stopped` | Session terminated cleanly. | Satisfies `waitUntil: "stopped"`. |
+| `session_crashed` | Session failed liveness probe and was reconciled as `crashed`. | Satisfies `waitUntil: "stopped"`. |
+| `status_changed` | Normalized session status transitioned outside a specific turn boundary. | General status audit event. |
+
+#### `WatchDeliveryState`
+
+Truthful delivery and acknowledgement state of a watch notification.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `pending` | Target boundary not yet reached or notification not yet dispatched. | Initial state for active subscriptions. |
+| `transport_delivered` | Notification was actively pushed over a live transport (`pushed_live` or `codex_queue_resume`). | `wakeupTriggered: true`, `recipientAcked: false`. |
+| `queued_unread` | Notification was persisted to SQLite mailbox or non-waking queue (`queued_mailbox`, `codex_queued_only`, `claude_hook_pending`, `pull_only`). | `wakeupTriggered: false`, `recipientAcked: false`. |
+| `read_acked` | Recipient explicitly acknowledged receipt via `subscription.ack`, `agent_wait(action="ack")`, or `message.ack`. | `recipientAcked: true`. |
+| `failed` | Notification delivery attempt failed. | Inspect `refreshError` or `notifyNote`. |
+
 #### `ReadView`
 
 Granularity selector for `session_read` and `transcript.inspect`.
@@ -635,6 +746,8 @@ LAP distinguishes between two session representations:
 | `canSteer` | `boolean` | Yes | — | `socket_path != ""` or (`driver == "codex"` and `ownership == "attached"`) | Whether `turn.steer` / `agent_send(mode="steer")` is supported. |
 | `canSendTurn` | `boolean` | Yes | — | `true` for live `.sock` or supported headless CLI drivers | Whether `turn.send` / `agent_send(mode="turn")` is supported. |
 | `messageDelivery` | `MessageDeliveryCapability` | Yes | — | `live_push \| mailbox_queue` | Truthful transport capability for `message.send`. |
+| `wakeupCapability` | `WakeupCapability` | No | `"none"` | `live_socket_push \| codex_queue_resume \| claude_hook_next_turn \| none` | Highest-fidelity asynchronous wakeup mechanism available for this session. |
+| `canWakeFromIdle` | `boolean` | No | `false` | Boolean | `true` only if an asynchronous notification can actively wake this session while idle. |
 | `unreadInbox` | `integer` | No | `0` (omitted if `0`) | `>= 0` | Count of unacknowledged mailbox messages (`acked_at IS NULL`). |
 | `title` | `string` | No | `""` (omitted) | Single-line, `<= 120` runes | Human-readable session title promoted from `capabilities_json.title`. |
 | `preview` | `string` | No | `""` (omitted) | Single-line, `<= 160` runes | Short preview of latest prompt/reply from `capabilities_json.preview`. |
@@ -762,15 +875,99 @@ Normalized mailbox message view returned by `session_read(view="inbox")`, `inbox
 
 ### 3.10 `WatchResult`
 
-Returned by `agent_wait` / `WaitForCompletion` (`engine.WatchResult`).
+Returned by `agent_wait` / `turn.wait` / `WaitForCompletion` (`engine.WatchResult`).
 
 | Field | Type | Required | Default | Constraints / Pattern | Description |
 | --- | --- | --- | --- | --- | --- |
-| `session` | `SessionSummary` | Yes | — | `SessionSummary` DTO | Latest flattened session summary including `status` and `unreadInbox`. |
-| `timedOut` | `boolean` | Yes | `false` | `true` only if deadline elapsed while `status` is still `running` or `starting` | Indicates whether the bounded wait window expired before completion. |
+| `session` | `SessionSummary` | Yes | — | `SessionSummary` DTO | Latest flattened session summary including `status`, `wakeupCapability`, and `unreadInbox`. |
+| `timedOut` | `boolean` | Yes | `false` | Boolean | `true` if the bounded wait window elapsed before the requested `waitUntil` boundary was met with fresh evidence. |
 | `latestOutput` | `string` | No | `""` (omitted) | `<= 2000` chars when sourced from transcript index | Most recent assistant response from in-process `PeerHost` or `transcript_events`. |
 | `worktree` | `WorktreeArtifact` | No | `null` (omitted) | `WorktreeArtifact` / `InspectSummary` | Live Git worktree inspection summary if the session owns an isolated worktree. |
-| `watchingInBackground` | `boolean` | No | `false` (omitted if `false`) | Boolean | `true` if a detached background watcher (`agents __internal watch-session`) was launched on timeout. |
+| `watchingInBackground` | `boolean` | No | `false` (omitted if `false`) | Boolean | `true` if a detached background watcher (`agents __internal watch-session`) or durable subscription lease is active. |
+| `subscriptionId` | `string` | No | `""` (omitted) | `sub-*` ID | Durable subscription identifier in `watch_subscriptions` when armed or inspected. |
+| `continuous` | `boolean` | No | `false` (omitted if `false`) | Boolean | `true` if the subscription stays active across multiple turns until cancelled or expired. |
+| `observedTurnId` | `string` | No | `""` (omitted) | Turn identifier | Identifier of the specific turn observed by this wait call. |
+| `turnSeq` | `integer` | No | `0` (omitted if `0`) | `>= 0` | 1-based monotonic turn sequence number observed on the session. |
+| `turnStatus` | `TurnStatus` | No | `""` (omitted) | `completed \| failed \| interrupted \| running` | Normalized outcome of the observed turn. |
+| `eventKind` | `LifecycleEventKind` | No | `""` (omitted) | `LifecycleEventKind` enum | Specific durable lifecycle event kind that satisfied or last updated the wait. |
+| `endReason` | `string` | No | `""` (omitted) | String | Reason the turn or wait reached its state (e.g., `completed`, `awaiting_subagents`, `plan_mode_handoff`, `queued_turn_pending`, `stopped`, `crashed`). |
+| `workPending` | `boolean` | No | `false` | Boolean | `true` when delegated subagents, plan-mode handoffs, or queued turns remain pending despite a turn boundary. |
+| `activeChildren` | `integer` | No | `0` | `>= 0` | Count of active child/subagent sessions currently running under the target session. |
+| `alreadyTerminal` | `boolean` | No | `false` (omitted if `false`) | Boolean | `true` if the target turn or session was already at the requested boundary before waiting began. |
+| `evidenceFreshness` | `EvidenceFreshness` | No | `""` (omitted) | `fresh \| stale_cached \| refresh_failed \| source_missing` | Freshness of the observation backing this result. |
+| `refreshError` | `string` | No | `""` (omitted) | String | Diagnostic error message when `evidenceFreshness` is `refresh_failed` or `source_missing`. |
+| `evidence` | `ObservationEvidence` | No | `null` (omitted) | `ObservationEvidence` DTO | Full structured provenance and freshness metadata for the observation. |
+| `wakeupCapability` | `WakeupCapability` | No | `""` (omitted) | `WakeupCapability` enum | Truthful wakeup capability of the notification recipient. |
+| `wakeupTriggered` | `boolean` | No | `false` | Boolean | `true` only if an active transport wakeup (`pushed_live` or `codex_queue_resume`) succeeded. |
+| `deliveryState` | `WatchDeliveryState` | No | `""` (omitted) | `pending \| transport_delivered \| queued_unread \| read_acked \| failed` | Truthful delivery and acknowledgement state of the watch notification. |
+| `recipientAcked` | `boolean` | No | `false` | Boolean | `true` only after explicit recipient acknowledgement (`subscription.ack` or `message.ack`). |
+| `lastEventSeq` | `integer` | No | `0` | `>= 0` | Highest durable `lifecycle_events.seq` observed or delivered. |
 | `notifySessionUri` | `SessionUri` | No | `""` (omitted) | `SessionUri` | Recipient session URI that will be notified when the background watcher completes. |
-| `notifyDelivery` | `MessageDeliveryActual` | No | `""` (omitted) | `pushed_live \| codex_queue_resume \| queued_mailbox` | Actual delivery channel used for the completion notification. |
+| `notifyDelivery` | `WatchDeliveryChannel` | No | `""` (omitted) | `pushed_live \| codex_queue_resume \| codex_queued_only \| claude_hook_pending \| queued_mailbox \| pull_only` | Actual delivery channel used for the completion notification. |
 | `notifyNote` | `string` | No | `""` (omitted) | Human-readable string | Additional explanation of background watch delivery behavior. |
+
+### 3.11 `ObservationEvidence`
+
+Structured freshness and provenance metadata backing a session status or watch completion decision (`spec/v0.1/schema.json#/$defs/ObservationEvidence`).
+
+| Field | Type | Required | Default | Constraints / Pattern | Description |
+| --- | --- | --- | --- | --- | --- |
+| `sourceKind` | `SourceKind` | No | `""` (omitted) | `jsonl \| sqlite \| api \| dom \| watermark \| sqlite_sig` | Underlying source mechanism probed for this observation. |
+| `sourcePath` | `string` | No | `""` (omitted) | Filesystem path or locator | Path to the probed transcript file, SQLite DB, or Peer UDS socket. |
+| `sourceMtimeMs` | `integer` | No | `0` | `>= 0` | Modification time of the probed source in Unix epoch milliseconds. |
+| `sourceSizeBytes` | `integer` | No | `0` | `>= 0` | Byte size of the probed source file at observation time. |
+| `lastEventSeq` | `integer` | No | `0` | `>= 0` | Highest transcript or lifecycle sequence number observed in the source. |
+| `observedAt` | `integer` | Yes | — | Unix epoch milliseconds (`>= 0`) | Timestamp when this observation probe completed. |
+| `freshness` | `EvidenceFreshness` | Yes | — | `fresh \| stale_cached \| refresh_failed \| source_missing` | Freshness verdict for this probe. |
+| `refreshError` | `string` | No | `""` (omitted) | String | Error detail if the probe failed or the source was missing. |
+| `pendingSubagents` | `integer` | No | `0` | `>= 0` | Number of active child subagents detected during the probe. |
+| `pendingReasons` | `string[]` | No | `[]` | Array of strings | Machine-readable reasons work is still pending (e.g., `awaiting_subagents`, `plan_mode_handoff`, `queued_turn_pending`). |
+| `tailSummary` | `string` | No | `""` (omitted) | Single-line summary | Compact summary of the probed transcript tail state. |
+
+### 3.12 `LifecycleEvent`
+
+Durable session or turn lifecycle event persisted in `lifecycle_events` and returned by `subscription.events` / `agent_wait(action="events")` (`spec/v0.1/schema.json#/$defs/LifecycleEvent`).
+
+| Field | Type | Required | Default | Constraints / Pattern | Description |
+| --- | --- | --- | --- | --- | --- |
+| `seq` | `integer` | Yes | — | `>= 1` (monotonic autoincrement) | Globally ordered sequence number in `lifecycle_events`. |
+| `eventId` | `string` | Yes | — | Non-empty string (`evt-*`) | Globally unique event identifier. |
+| `sessionUri` | `SessionUri` | Yes | — | `SessionUri` | Canonical URI of the session that emitted the event. |
+| `turnId` | `string` | No | `""` (omitted) | Turn identifier | Associated turn identifier, if applicable. |
+| `turnSeq` | `integer` | No | `0` | `>= 0` | 1-based monotonic turn sequence number within the session. |
+| `kind` | `LifecycleEventKind` | Yes | — | `LifecycleEventKind` enum | Canonical lifecycle event discriminator. |
+| `status` | `SessionStatus` | Yes | — | `SessionStatus` enum | Normalized session status at event emission time. |
+| `turnStatus` | `TurnStatus` | No | `""` (omitted) | `TurnStatus` enum | Normalized turn outcome when `kind` is a turn event. |
+| `endReason` | `string` | No | `""` (omitted) | String | Reason for turn boundary or pending work. |
+| `workPending` | `boolean` | No | `false` | Boolean | `true` if delegated work or queued turns remain pending. |
+| `activeChildren` | `integer` | No | `0` | `>= 0` | Number of active child sessions at event time. |
+| `evidenceFreshness` | `EvidenceFreshness` | No | `""` (omitted) | `EvidenceFreshness` enum | Freshness state of the observation that produced this event. |
+| `evidence` | `ObservationEvidence` | No | `null` (omitted) | `ObservationEvidence` DTO | Full provenance and freshness payload. |
+| `payload` | `any` | No | `null` (omitted) | Arbitrary JSON object | Optional kind-specific supplementary metadata. |
+| `createdAt` | `integer` | Yes | — | Unix epoch milliseconds (`>= 0`) | Event persistence timestamp. |
+
+### 3.13 `WatchSubscription`
+
+Durable watch subscription persisted in `watch_subscriptions` and returned by `subscription.*` / `agent_wait` (`spec/v0.1/schema.json#/$defs/WatchSubscription`).
+
+| Field | Type | Required | Default | Constraints / Pattern | Description |
+| --- | --- | --- | --- | --- | --- |
+| `subscriptionId` | `string` | Yes | — | Non-empty string (`sub-*`) | Globally unique subscription identifier. |
+| `targetUri` | `SessionUri` | Yes | — | `SessionUri` | Canonical URI of the watched target session. |
+| `subscriberUri` | `SessionUri` | No | `""` (omitted) | `SessionUri` | Canonical URI of the recipient session to notify (empty for `pull_only`). |
+| `status` | `SubscriptionStatus` | Yes | — | `active \| delivered \| acked \| cancelled \| timed_out \| failed` | Current subscription lifecycle status. |
+| `turnId` | `string` | No | `""` (omitted) | Turn identifier | Specific bound turn ID when `turnScope == "turn_id"`. |
+| `turnScope` | `TurnScope` | Yes | `"auto"` | `auto \| current \| next \| turn_id` | Target turn selection scope. |
+| `waitUntil` | `WaitUntil` | Yes | `"quiescent"` | `quiescent \| turn \| stopped` | Target completion boundary. |
+| `continuous` | `boolean` | Yes | `false` | Boolean | When `true`, remains `active` across multiple turns until cancelled or expired. |
+| `once` | `boolean` | No | `true` | Boolean | When `true` (and `continuous == false`), transitions to `delivered` after the first match. |
+| `lastDeliveredEventSeq` | `integer` | No | `0` | `>= 0` | Highest `lifecycle_events.seq` delivered for this subscription. |
+| `lastAckedEventSeq` | `integer` | No | `0` | `>= 0` | Highest `lifecycle_events.seq` explicitly acknowledged by the recipient. |
+| `wakeupCapability` | `WakeupCapability` | No | `"none"` | `WakeupCapability` enum | Recipient's detected wakeup capability. |
+| `deliveryChannel` | `WatchDeliveryChannel` | No | `""` (omitted) | `WatchDeliveryChannel` enum | Last or configured delivery channel. |
+| `deliveryState` | `WatchDeliveryState` | No | `"pending"` | `WatchDeliveryState` enum | Truthful delivery and acknowledgement state. |
+| `leaseOwnerPid` | `integer` | No | `0` | `>= 0` | OS PID of the background watcher process currently holding the subscription lease. |
+| `leaseExpiresAt` | `integer` | No | `0` | Unix epoch milliseconds (`>= 0`) | Lease expiration timestamp; expired leases are eligible for opportunistic takeover. |
+| `expiresAt` | `integer` | No | `0` | Unix epoch milliseconds (`>= 0`) | Absolute expiration timestamp for the subscription. |
+| `createdAt` | `integer` | Yes | — | Unix epoch milliseconds (`>= 0`) | Subscription creation timestamp. |
+| `updatedAt` | `integer` | Yes | — | Unix epoch milliseconds (`>= 0`) | Last subscription mutation timestamp. |
