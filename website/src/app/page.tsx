@@ -42,7 +42,7 @@ const harnesses = [
 
 const stats = [
   { value: '22,019', unit: '', label: 'Sessions discovered on one real workstation' },
-  { value: '9.4', unit: 's', label: 'Cold index, incremental afterwards' },
+  { value: '110', unit: 'ms', label: 'Cold first query, full index in background' },
   { value: '17.8', unit: 'ms', label: 'Full-text search' },
   { value: '127', unit: 'ms', label: 'On-demand inspect' },
 ];

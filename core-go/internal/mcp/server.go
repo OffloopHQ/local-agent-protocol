@@ -80,7 +80,13 @@ func (sc *syncCoordinator) maybeSync(ctx context.Context, _ *mcp.CallToolRequest
 	opts := indexer.SyncOptions{
 		IncludeCloud: includeCloud,
 	}
-	return sc.bg.TriggerOrJoin(ctx, st, opts, fastSyncGrace)
+	grace := fastSyncGrace
+	// On a brand-new empty state.db, kick off background indexing with 0ms wait
+	// so the caller gets an instant direct-source fallback immediately.
+	if !st.HasSessions(ctx) {
+		grace = 0
+	}
+	return sc.bg.TriggerOrJoin(ctx, st, opts, grace)
 }
 
 // --- Tool Input Schemas ---
