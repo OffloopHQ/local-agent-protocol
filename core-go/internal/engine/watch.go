@@ -207,8 +207,8 @@ func evaluateWatchMatch(
 
 	// 1. WaitUntil == "stopped": only matches when session itself terminates.
 	if opts.WaitUntil == "stopped" {
-		if snap.TurnState == "stopped" || snap.TurnState == "crashed" {
-			return true, initialPoll, lastTurnPtr(snap.Turns)
+		if snap.TurnState == "stopped" || snap.TurnState == "crashed" || (snap.Session != nil && (snap.Session.Status == "stopped" || snap.Session.Status == "crashed")) {
+			return true, initialPoll, nil
 		}
 		return false, false, nil
 	}
@@ -226,7 +226,7 @@ func evaluateWatchMatch(
 			}
 		}
 		if snap.TurnState == "stopped" || snap.TurnState == "crashed" {
-			return true, initialPoll, lastTurnPtr(snap.Turns)
+			return true, initialPoll, nil
 		}
 		return false, false, nil
 	}
@@ -249,8 +249,11 @@ func evaluateWatchMatch(
 			}
 			return true, false, t
 		}
-		if snap.TurnState == "stopped" || snap.TurnState == "crashed" {
-			return true, false, lastTurnPtr(snap.Turns)
+		// Never fire a duplicate completion notification when an already-notified turn's session
+		// merely ages from idle -> stopped with no new turn (TurnSeq <= baselineTurnSeq).
+		// Only unexpected crash or mid-turn stop on a new turn (> baselineTurnSeq) matches here.
+		if snap.TurnState == "crashed" || (snap.TurnState == "stopped" && snap.TurnSeq > baselineTurnSeq) {
+			return true, false, nil
 		}
 		return false, false, nil
 	}
@@ -261,17 +264,16 @@ func evaluateWatchMatch(
 		if snap.TurnState == "running" || snap.WorkPending || len(snap.ActiveChildren) > 0 {
 			return false, false, nil
 		}
-		// Already quiescent / idle / completed / stopped / crashed / failed / interrupted / blocked.
+		if snap.TurnState == "stopped" || snap.TurnState == "crashed" {
+			return true, initialPoll, nil
+		}
+		// Already quiescent / idle / completed / failed / interrupted / blocked.
 		return true, initialPoll, lastCompletedOrLastTurn(snap.Turns)
 	}
 
 	// Bound to an active turn or pending work:
-	// First, if the session itself terminated, match immediately.
-	if snap.TurnState == "stopped" || snap.TurnState == "crashed" {
-		return true, false, lastTurnPtr(snap.Turns)
-	}
-
-	// Look up the bound turn by ID or Seq.
+	// Check the bound turn FIRST so a cleanly completed turn is reported as turn_quiescent
+	// rather than being masked if the observed session also transitioned to stopped.
 	var bt *TurnRecord
 	if boundTurnID != "" {
 		bt = findTurnByID(snap.Turns, boundTurnID)
@@ -296,12 +298,23 @@ func evaluateWatchMatch(
 			// even if a consecutive Turn N+1 has already started!
 			return true, false, bt
 		}
-		// Bound turn had WorkPending (e.g. invoke_subagent or exit_plan_mode handoff):
+		// Bound turn had WorkPending (e.g. invoke_subagent, exit_plan_mode handoff, or background task):
 		// Wait until a subsequent turn (or this turn) resolves with !WorkPending && no active children.
 		if snap.TurnSeq > bt.TurnSeq && snap.TurnState != "running" && !snap.WorkPending && len(snap.ActiveChildren) == 0 {
+			if snap.TurnState == "stopped" || snap.TurnState == "crashed" {
+				return true, false, nil
+			}
 			return true, false, lastCompletedOrLastTurn(snap.Turns)
 		}
+		if snap.TurnState == "stopped" || snap.TurnState == "crashed" {
+			return true, false, nil
+		}
 		return false, false, nil
+	}
+
+	// Session terminated mid-turn without completing a TurnRecord.
+	if snap.TurnState == "stopped" || snap.TurnState == "crashed" {
+		return true, false, nil
 	}
 
 	// Fallback when no Turns slice was recorded (e.g. managed/mock session without transcript turns).
@@ -390,6 +403,24 @@ func buildWatchResultFromProbe(
 		if strings.TrimSpace(matchedTurn.Output) != "" {
 			latestOut = truncateOutput(matchedTurn.Output, 2000)
 		}
+	} else if sess.Status == "stopped" && turnStatus != "crashed" {
+		// Session-level termination match (WaitUntil=="stopped" or mid-turn stop):
+		// keep status/endReason strictly consistent with session_stopped lifecycle event.
+		turnStatus = "stopped"
+		endReason = "session_stopped"
+		workPending = false
+		if lt := lastTurnPtr(snap.Turns); lt != nil {
+			if observedTurnID == "" {
+				observedTurnID = lt.TurnID
+			}
+			if turnSeq == 0 {
+				turnSeq = lt.TurnSeq
+			}
+		}
+	} else if sess.Status == "crashed" {
+		turnStatus = "crashed"
+		endReason = "process_crashed"
+		workPending = false
 	}
 	if latestOut == "" {
 		latestOut = snap.LastTurnOutput
@@ -410,7 +441,15 @@ func buildWatchResultFromProbe(
 	evCopy.WorkPending = workPending
 
 	eventKind := deriveWatchEventKind(turnStatus, workPending, snap.ActiveChildren)
-	lastEventSeq, _ := st.LatestLifecycleEventSeq(ctx, sess.SessionURI)
+	var lastEventSeq int64
+	if eventKind == "session_stopped" || eventKind == "session_crashed" || eventKind == "session_blocked" {
+		lastEventSeq = snap.LastRecordedSessionEventSeq
+	} else {
+		lastEventSeq = snap.LastRecordedTurnEventSeq
+	}
+	if lastEventSeq <= 0 {
+		lastEventSeq, _ = st.LatestLifecycleEventSeq(ctx, sess.SessionURI)
+	}
 
 	return &WatchResult{
 		Session:           summary,
@@ -700,13 +739,17 @@ func formatWatchNotificationBody(res *WatchResult, sub *store.WatchSubscription)
 
 	switch {
 	case res.EventKind == "session_stopped" || res.EventKind == "session_crashed" || turnStatus == "stopped" || turnStatus == "crashed":
-		fmt.Fprintf(&b, "[LAP Lifecycle] Session %s terminated (%s, reason=%s)", res.Session.SessionURI, turnStatus, endReason)
+		fmt.Fprintf(&b, "[LAP Lifecycle] Session %s terminated (event=%s, status=%s, reason=%s, lastTurn=%s#%d)",
+			res.Session.SessionURI, res.EventKind, turnStatus, endReason, turnID, res.TurnSeq)
 	case res.WorkPending:
-		fmt.Fprintf(&b, "[LAP Lifecycle] Turn %s (#%d) paused on %s (workPending=true, reason=%s, activeChildren=%d; NOT final completion)",
-			turnID, res.TurnSeq, res.Session.SessionURI, endReason, len(res.ActiveChildren))
+		fmt.Fprintf(&b, "[LAP Lifecycle] Turn %s (#%d) paused on %s (event=%s, workPending=true, reason=%s, activeChildren=%d; NOT final completion)",
+			turnID, res.TurnSeq, res.Session.SessionURI, res.EventKind, endReason, len(res.ActiveChildren))
+	case res.EventKind == "turn_quiescent":
+		fmt.Fprintf(&b, "[LAP Lifecycle] Turn %s (#%d) observed quiescent on %s (event=turn_quiescent, turnStatus=%s, reason=%s, sessionStatus=%s, workPending=false — observed turn quiescence, not guaranteed overall task completion)",
+			turnID, res.TurnSeq, res.Session.SessionURI, turnStatus, endReason, res.Session.Status)
 	default:
-		fmt.Fprintf(&b, "[LAP Lifecycle] Turn %s (#%d) reached %s on %s (reason=%s, sessionStatus=%s, workPending=false)",
-			turnID, res.TurnSeq, turnStatus, res.Session.SessionURI, endReason, res.Session.Status)
+		fmt.Fprintf(&b, "[LAP Lifecycle] Turn %s (#%d) reached %s on %s (event=%s, reason=%s, sessionStatus=%s, workPending=false)",
+			turnID, res.TurnSeq, turnStatus, res.Session.SessionURI, res.EventKind, endReason, res.Session.Status)
 	}
 
 	if res.Session.Title != "" {
@@ -907,12 +950,15 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 		}
 		sub = latestSub
 
-		evSeq, _ := st.LatestLifecycleEventSeq(ctx, sub.TargetURI)
+		evSeq := res.LastEventSeq
+		if evSeq <= 0 {
+			evSeq, _ = st.LatestLifecycleEventSeq(ctx, sub.TargetURI)
+		}
 		if evSeq <= 0 {
 			evSeq = res.TurnSeq
 		}
 		// Avoid duplicate delivery for the exact same already-recorded event.
-		if evSeq > 0 && evSeq <= sub.LastEventSeq && res.TurnSeq <= currentBaseline && res.TurnStatus != "stopped" && res.TurnStatus != "crashed" {
+		if evSeq > 0 && evSeq <= sub.LastEventSeq && res.TurnSeq <= currentBaseline && res.TurnStatus != "crashed" && waitUntil != "stopped" {
 			if sub.Once {
 				return nil
 			}
@@ -937,7 +983,8 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 			continue
 		}
 
-		markDelivered := sub.Once || res.TurnStatus == "stopped" || res.TurnStatus == "crashed"
+		isManagedStop := res.Session.Ownership == "managed" && res.TurnStatus == "stopped"
+		markDelivered := sub.Once || res.TurnStatus == "crashed" || waitUntil == "stopped" || isManagedStop
 		_ = st.RecordSubscriptionNotification(
 			ctx,
 			sub.ID,

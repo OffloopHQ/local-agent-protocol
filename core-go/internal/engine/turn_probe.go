@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -58,9 +59,11 @@ type TurnProbeSnapshot struct {
 	WorkPending         bool                `json:"workPending,omitempty"`
 	ActiveChildren      []string            `json:"activeChildren,omitempty"`
 	TurnSeq             int64               `json:"turnSeq,omitempty"`
-	Turns               []TurnRecord        `json:"turns,omitempty"`
-	LastTurnOutput      string              `json:"lastTurnOutput,omitempty"`
-	Evidence            ObservationEvidence `json:"evidence"`
+	Turns                       []TurnRecord        `json:"turns,omitempty"`
+	LastTurnOutput              string              `json:"lastTurnOutput,omitempty"`
+	Evidence                    ObservationEvidence `json:"evidence"`
+	LastRecordedTurnEventSeq    int64               `json:"-"`
+	LastRecordedSessionEventSeq int64               `json:"-"`
 }
 
 // ProbeSessionTurnState inspects the authoritative live source for uriOrID (PeerHost UDS for
@@ -555,8 +558,21 @@ func applyParsedTurnsToSnapshot(sess *store.Session, snap *TurnProbeSnapshot, _ 
 
 	switch sess.Status {
 	case "stopped":
-		snap.TurnState = "stopped"
-		snap.EndReason = "session_stopped"
+		if last.Status == "running" {
+			// Session stopped/exited mid-turn before the turn completed.
+			snap.Turns[len(snap.Turns)-1].Status = "stopped"
+			snap.Turns[len(snap.Turns)-1].EndReason = "session_stopped"
+			snap.Turns[len(snap.Turns)-1].WorkPending = false
+			snap.TurnState = "stopped"
+			snap.EndReason = "session_stopped"
+			snap.WorkPending = false
+			return
+		}
+		// Last turn already closed cleanly (completed/failed/interrupted) before session became stopped:
+		// preserve the turn's authoritative state & endReason so turn_quiescent is never conflated with session_stopped.
+		snap.TurnState = last.Status
+		snap.LastCompletedTurnID = last.TurnID
+		snap.LastTurnStatus = last.Status
 		return
 	case "crashed":
 		snap.TurnState = "crashed"
@@ -877,13 +893,14 @@ func parseClaudeJSONL(r io.Reader) ([]TurnRecord, int64, error) {
 			})
 
 		case "assistant":
-			if len(turns) == 0 {
+			if len(turns) == 0 || turns[len(turns)-1].Status != "running" {
+				seq := int64(len(turns) + 1)
 				tid := strings.TrimSpace(row.UUID)
 				if tid == "" {
-					tid = "turn-1"
+					tid = fmt.Sprintf("turn-%d", seq)
 				}
 				turns = append(turns, TurnRecord{
-					TurnSeq:   1,
+					TurnSeq:   seq,
 					TurnID:    tid,
 					Status:    "running",
 					StartedAt: ts,
@@ -940,10 +957,32 @@ func parseClaudeJSONL(r io.Reader) ([]TurnRecord, int64, error) {
 	return turns, offset, err
 }
 
+var (
+	agBgTaskStartRe = regexp.MustCompile(`(?i)Tool is running as a background task with task id:\s*([^\s]+)`)
+	agBgTaskDoneRe  = regexp.MustCompile(`Task id "([^"]+)" (?:finished|was canceled)`)
+)
+
 // parseAntigravityTranscript parses Antigravity transcript.jsonl turn boundaries,
-// plan-mode handoffs, and subagent waits.
+// plan-mode handoffs, subagent waits, and background shell tasks while enforcing
+// strict immutability of closed turns (a completed/failed/interrupted turn never reopens as running).
 func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 	var turns []TurnRecord
+	activeBgTasks := map[string]bool{}
+
+	openNewTurn := func(stepID, lineNum int, ts int64) *TurnRecord {
+		if stepID <= 0 {
+			stepID = lineNum
+		}
+		seq := int64(len(turns) + 1)
+		turns = append(turns, TurnRecord{
+			TurnSeq:     seq,
+			TurnID:      fmt.Sprintf("step:%d", stepID),
+			Status:      "running",
+			WorkPending: len(activeBgTasks) > 0,
+			StartedAt:   ts,
+		})
+		return &turns[len(turns)-1]
+	}
 
 	offset, err := readJSONLLines(r, func(lineNum int, line []byte) {
 		var row struct {
@@ -962,32 +1001,16 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 
 		switch strings.ToUpper(strings.TrimSpace(row.Type)) {
 		case "USER_INPUT":
-			seq := int64(len(turns) + 1)
-			stepID := row.StepIndex
-			if stepID <= 0 {
-				stepID = lineNum
-			}
-			turns = append(turns, TurnRecord{
-				TurnSeq:   seq,
-				TurnID:    fmt.Sprintf("step:%d", stepID),
-				Status:    "running",
-				StartedAt: ts,
-			})
+			openNewTurn(row.StepIndex, lineNum, ts)
 
 		case "PLANNER_RESPONSE":
-			if len(turns) == 0 {
-				stepID := row.StepIndex
-				if stepID <= 0 {
-					stepID = lineNum
-				}
-				turns = append(turns, TurnRecord{
-					TurnSeq:   1,
-					TurnID:    fmt.Sprintf("step:%d", stepID),
-					Status:    "running",
-					StartedAt: ts,
-				})
+			var last *TurnRecord
+			if len(turns) == 0 || turns[len(turns)-1].Status != "running" {
+				// Terminal turns are immutable: subsequent planner activity opens a new turn.
+				last = openNewTurn(row.StepIndex, lineNum, ts)
+			} else {
+				last = &turns[len(turns)-1]
 			}
-			last := &turns[len(turns)-1]
 			if strings.TrimSpace(row.Content) != "" {
 				last.Output = truncateOutput(row.Content, 2000)
 			}
@@ -1029,29 +1052,48 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 					last.EndReason = "awaiting_subagents"
 				} else {
 					last.Status = "running"
-					last.WorkPending = false
-					last.EndReason = "tool_running"
+					last.WorkPending = len(activeBgTasks) > 0
+					if last.WorkPending {
+						last.EndReason = "awaiting_background_tasks"
+					} else {
+						last.EndReason = "tool_running"
+					}
 				}
 				return
 			}
 
 			if statusUpper == "DONE" || (statusUpper == "" && strings.TrimSpace(row.Content) != "") {
 				last.Status = "completed"
-				last.EndReason = "planner_turn_done"
-				last.WorkPending = false
 				last.EndedAt = ts
+				if len(activeBgTasks) > 0 {
+					last.WorkPending = true
+					last.EndReason = "awaiting_background_tasks"
+				} else {
+					last.WorkPending = false
+					last.EndReason = "planner_turn_done"
+				}
 			} else {
 				last.Status = "running"
 			}
 
 		case "GENERIC":
+			for _, m := range agBgTaskStartRe.FindAllStringSubmatch(row.Content, -1) {
+				if len(m) > 1 && strings.TrimSpace(m[1]) != "" {
+					activeBgTasks[strings.TrimSpace(m[1])] = true
+				}
+			}
 			if len(turns) == 0 {
 				return
 			}
 			last := &turns[len(turns)-1]
 			switch statusUpper {
 			case "RUNNING":
-				last.Status = "running"
+				if last.Status == "running" {
+					if len(activeBgTasks) > 0 {
+						last.WorkPending = true
+						last.EndReason = "awaiting_background_tasks"
+					}
+				}
 			case "ERROR":
 				if last.Status == "running" {
 					last.Status = "failed"
@@ -1062,12 +1104,20 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 			}
 
 		case "SYSTEM_MESSAGE":
-			// A system message arriving after invoke_subagent (e.g., subagent reply) keeps the turn active
-			// until the follow-up PLANNER_RESPONSE completes.
+			for _, m := range agBgTaskDoneRe.FindAllStringSubmatch(row.Content, -1) {
+				if len(m) > 1 && strings.TrimSpace(m[1]) != "" {
+					delete(activeBgTasks, strings.TrimSpace(m[1]))
+				}
+			}
+			// A reactive wakeup arriving after a closed turn MUST open a new TurnRecord
+			// rather than mutating the already-terminal turn back into running.
 			if len(turns) > 0 {
 				last := &turns[len(turns)-1]
-				if last.WorkPending || last.EndReason == "awaiting_subagents" || last.EndReason == "plan_mode_handoff" {
+				if last.Status != "running" {
+					openNewTurn(row.StepIndex, lineNum, ts)
+				} else if last.WorkPending || last.EndReason == "awaiting_subagents" || last.EndReason == "plan_mode_handoff" || last.EndReason == "awaiting_background_tasks" {
 					last.Status = "running"
+					last.WorkPending = len(activeBgTasks) > 0
 				}
 			}
 		}
@@ -1100,8 +1150,9 @@ func parseGenericJSONL(r io.Reader) ([]TurnRecord, int64, error) {
 				Status:  "running",
 			})
 		case "assistant", "agent_message", "planner_response":
-			if len(turns) == 0 {
-				turns = append(turns, TurnRecord{TurnSeq: 1, TurnID: "turn-1"})
+			if len(turns) == 0 || turns[len(turns)-1].Status != "running" {
+				seq := int64(len(turns) + 1)
+				turns = append(turns, TurnRecord{TurnSeq: seq, TurnID: fmt.Sprintf("turn-%d", seq)})
 			}
 			last := &turns[len(turns)-1]
 			last.Status = "completed"
@@ -1357,13 +1408,20 @@ func recordProbeLifecycleEvent(ctx context.Context, st *store.Store, snap *TurnP
 	}
 	evBytes, _ := json.Marshal(snap.Evidence)
 	sum := sha1.Sum([]byte(snap.Session.SessionURI))
-	evID := fmt.Sprintf("ev-%x-%d-%s", sum[:6], snap.TurnSeq, kind)
-	_, _, _ = st.AppendLifecycleEvent(ctx, &store.LifecycleEvent{
+	evID := fmt.Sprintf("ev-%x-t%d-%s", sum[:6], snap.TurnSeq, kind)
+	if kind == "turn_paused" && snap.Evidence.RawOffset > 0 {
+		evID = fmt.Sprintf("ev-%x-t%d-%s-o%d", sum[:6], snap.TurnSeq, kind, snap.Evidence.RawOffset)
+	}
+	method := "event.turn"
+	if kind == "session_stopped" || kind == "session_crashed" || kind == "session_blocked" || kind == "status_changed" {
+		method = "event.status"
+	}
+	_, seq, _ := st.AppendLifecycleEvent(ctx, &store.LifecycleEvent{
 		EventID:       evID,
 		SessionURI:    snap.Session.SessionURI,
 		TurnID:        turnID,
 		TurnSeq:       snap.TurnSeq,
-		Method:        "lifecycle.probe",
+		Method:        method,
 		Kind:          kind,
 		Status:        snap.TurnState,
 		EndReason:     snap.EndReason,
@@ -1372,4 +1430,33 @@ func recordProbeLifecycleEvent(ctx context.Context, st *store.Store, snap *TurnP
 		EvidenceJSON:  string(evBytes),
 		CreatedAt:     now,
 	})
+	if method == "event.status" {
+		snap.LastRecordedSessionEventSeq = seq
+	} else {
+		snap.LastRecordedTurnEventSeq = seq
+	}
+
+	// If the session itself also transitioned to stopped while the latest turn completed cleanly,
+	// record session_stopped separately without overwriting the turn_quiescent event seq.
+	if snap.Session.Status == "stopped" && kind != "session_stopped" && kind != "session_crashed" {
+		stopEv := snap.Evidence
+		stopEv.EndReason = "session_stopped"
+		stopBytes, _ := json.Marshal(stopEv)
+		stopID := fmt.Sprintf("ev-%x-t%d-session_stopped", sum[:6], snap.TurnSeq)
+		_, stopSeq, _ := st.AppendLifecycleEvent(ctx, &store.LifecycleEvent{
+			EventID:       stopID,
+			SessionURI:    snap.Session.SessionURI,
+			TurnID:        turnID,
+			TurnSeq:       snap.TurnSeq,
+			Method:        "event.status",
+			Kind:          "session_stopped",
+			Status:        "stopped",
+			EndReason:     "session_stopped",
+			WorkPending:   false,
+			OutputSnippet: truncateOutput(snap.LastTurnOutput, 500),
+			EvidenceJSON:  string(stopBytes),
+			CreatedAt:     now,
+		})
+		snap.LastRecordedSessionEventSeq = stopSeq
+	}
 }

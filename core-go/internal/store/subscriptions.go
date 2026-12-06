@@ -72,6 +72,14 @@ func (s *Store) AppendLifecycleEvent(ctx context.Context, ev *LifecycleEvent) (i
 		ev.OutputSnippet = ev.OutputSnippet[:4096]
 	}
 
+	// Pre-check existing event_id before INSERT so repeated idempotent polls do not burn
+	// SQLite AUTOINCREMENT sequence numbers (keeping lifecycle_events.seq dense).
+	var existingSeq int64
+	if err := s.sqldb.QueryRowContext(ctx, `SELECT seq FROM lifecycle_events WHERE event_id = ?`, ev.EventID).Scan(&existingSeq); err == nil && existingSeq > 0 {
+		ev.Seq = existingSeq
+		return false, existingSeq, nil
+	}
+
 	workPending := 0
 	if ev.WorkPending {
 		workPending = 1

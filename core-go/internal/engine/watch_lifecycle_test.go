@@ -740,3 +740,205 @@ func TestWatchLifecycle_HonestWakeupVsMailboxAndClaudeHookCheck(t *testing.T) {
 		t.Fatalf("expected codex_queued_only with wakeupTriggered=false and warning, got %+v", codexRep)
 	}
 }
+
+// 8. Real Antigravity 74626602 Trace Regression (msg-45f7521d84ac65eb):
+// Verifies:
+// - Background task pause (step 2009->2010 "正在等待 GitHub Actions") marks WorkPending=true (awaiting_background_tasks) and does NOT trigger premature turn_quiescent.
+// - Reactive SYSTEM_MESSAGE wakeup (step 2011->2012) opens a NEW immutable TurnSeq (never reopening a terminal turn back to running).
+// - Final quiescent response (step 2016->2019) delivers EXACTLY ONE turn_quiescent notification whose body/event/subscription fields match 1:1.
+// - Subsequent idle -> stopped inactivity aging emits ZERO duplicate completion notifications.
+// - Mid-turn session_stopped emits consistent event=session_stopped / status=stopped / reason=session_stopped across lifecycle_events, subscription, and notification body.
+// - Repeated idempotent polls keep lifecycle_events.seq dense (no AUTOINCREMENT gaps).
+func TestWatchLifecycle_RealAntigravityTraceStep1917To2019Regression(t *testing.T) {
+	st, mgr, tmp := setupEngineTestEnv(t)
+	isolateExternalHomes(t, tmp)
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+
+	targetURI := "lap://antigravity/74626602-trace-reg"
+	subURI := "lap://claude-code/codex-verifier"
+	transcriptPath := filepath.Join(tmp, "74626602-transcript.jsonl")
+
+	// Phase 1: Turn 1 (step:1917) runs a background CI command (task-2009) and outputs interim status (step:2010).
+	appendLine(t, transcriptPath, `{"step_index":1917,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Follow up LAP indexing fix"}`)
+	appendLine(t, transcriptPath, `{"step_index":2008,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command"}]}`)
+	appendLine(t, transcriptPath, `{"step_index":2009,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Created At: 2026-12-06T08:52:20Z\nTool is running as a background task with task id: 74626602/task-2009\nTask Description: gh run watch"}`)
+	appendLine(t, transcriptPath, `{"step_index":2010,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"foundation 复验全绿，正在等待 GitHub Actions 4-job CI 矩阵完成。"}`)
+
+	if err := st.UpsertSession(ctx, &store.Session{
+		SessionURI:       targetURI,
+		Driver:           "antigravity",
+		Ownership:        "observed",
+		Status:           "idle",
+		CapabilitiesJSON: `{"surface":"app","transcriptPath":` + mustJSONString(transcriptPath) + `}`,
+		UpdatedAt:        now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Probe multiple times at Phase 1: must stay WorkPending=true (awaiting_background_tasks) & dense seq.
+	for i := 0; i < 10; i++ {
+		snap1, err := ProbeSessionTurnState(ctx, st, mgr, targetURI)
+		if err != nil {
+			t.Fatalf("probe phase 1: %v", err)
+		}
+		if !snap1.WorkPending || snap1.EndReason != "awaiting_background_tasks" {
+			t.Fatalf("expected WorkPending=true awaiting_background_tasks at step 2010, got %+v", snap1)
+		}
+	}
+
+	// Register continuous quiescent subscription during Phase 1.
+	sub, _, err := st.CreateOrReuseSubscription(ctx, &store.WatchSubscription{
+		ID:            NewSubscriptionID(),
+		TargetURI:     targetURI,
+		SubscriberURI: subURI,
+		TurnScope:     "auto",
+		WaitUntil:     "quiescent",
+		Once:          false,
+		ExpiresAtMs:   now + 30_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		_ = RunSubscriptionWorker(workerCtx, st, mgr, sub.ID)
+	}()
+	t.Cleanup(func() {
+		cancelWorker()
+		<-workerDone
+	})
+
+	// Wait briefly: NO premature notification should be sent while task-2009 is running!
+	time.Sleep(220 * time.Millisecond)
+	if msgs, _ := st.InboxMessages(ctx, subURI, 10); len(msgs) != 0 {
+		t.Fatalf("expected 0 notifications while background task-2009 is still running, got %d: %+v", len(msgs), msgs)
+	}
+
+	// Phase 2: Reactive SYSTEM_MESSAGE wakeup ("still running") + follow-up tool call (step 2011..2012).
+	// MUST open Turn #2 (step:2011), NEVER mutate closed Turn #1 (step:1917) back to running!
+	appendLine(t, transcriptPath, `{"step_index":2011,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=74626602/task-2009 content=Background command is still running after 360s"}`)
+	appendLine(t, transcriptPath, `{"step_index":2012,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command"}]}`)
+	appendLine(t, transcriptPath, `{"step_index":2013,"source":"MODEL","type":"GENERIC","status":"DONE","content":"gh run view success"}`)
+
+	snap2, err := ProbeSessionTurnState(ctx, st, mgr, targetURI)
+	if err != nil {
+		t.Fatalf("probe phase 2: %v", err)
+	}
+	if len(snap2.Turns) != 2 {
+		t.Fatalf("expected 2 distinct turns (step:1917 closed + step:2011 running), got %d: %+v", len(snap2.Turns), snap2.Turns)
+	}
+	if snap2.Turns[0].TurnID != "step:1917" || snap2.Turns[0].Status != "completed" {
+		t.Fatalf("turn #1 must remain immutable completed, got %+v", snap2.Turns[0])
+	}
+	if snap2.Turns[1].TurnID != "step:2011" || snap2.Turns[1].Status != "running" {
+		t.Fatalf("turn #2 must be new running turn step:2011, got %+v", snap2.Turns[1])
+	}
+
+	// Phase 3: task-2009 finishes (step 2016) and final PLANNER_RESPONSE completes (step 2019),
+	// while observed session status also transitions idle -> stopped!
+	appendLine(t, transcriptPath, `{"step_index":2016,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=74626602/task-2009 content=Task id \"74626602/task-2009\" finished with result: success"}`)
+	appendLine(t, transcriptPath, `{"step_index":2019,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"已完成 LAP indexer 修复并推送。"}`)
+	_ = st.UpsertSession(ctx, &store.Session{
+		SessionURI:       targetURI,
+		Driver:           "antigravity",
+		Ownership:        "observed",
+		Status:           "stopped",
+		CapabilitiesJSON: `{"surface":"app","transcriptPath":` + mustJSONString(transcriptPath) + `}`,
+		UpdatedAt:        time.Now().UnixMilli(),
+	})
+
+	// Wait for the single turn_quiescent notification.
+	var msgs []store.Message
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		msgs, _ = st.InboxMessages(ctx, subURI, 10)
+		if len(msgs) >= 1 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 quiescent notification after step 2019, got %d: %+v", len(msgs), msgs)
+	}
+
+	// Wait another 350ms to verify ZERO duplicate completion/stop notifications fire on idle->stopped!
+	time.Sleep(350 * time.Millisecond)
+	msgsAfterWait, _ := st.InboxMessages(ctx, subURI, 10)
+	if len(msgsAfterWait) != 1 {
+		t.Fatalf("expected ZERO duplicate notifications after idle->stopped aging, got %d: %+v", len(msgsAfterWait), msgsAfterWait)
+	}
+
+	// Verify 1:1 consistency between notification body, watch_subscriptions, and lifecycle_events!
+	gotSub, err := st.GetSubscription(ctx, sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotSub.Status != "active" {
+		t.Fatalf("expected continuous external subscription to remain active after idle->stopped, got %s", gotSub.Status)
+	}
+	if gotSub.ResultTurnID != "step:2011" || gotSub.ResultStatus != "completed" || gotSub.ResultEndReason != "planner_turn_done" {
+		t.Fatalf("unexpected subscription result fields: %+v", gotSub)
+	}
+	if !strings.Contains(msgs[0].Body, "event=turn_quiescent") || !strings.Contains(msgs[0].Body, "observed turn quiescence, not guaranteed overall task completion") {
+		t.Fatalf("notification body must explicitly label turn_quiescent vs task completion, got:\n%s", msgs[0].Body)
+	}
+
+	events, err := st.ListLifecycleEvents(ctx, targetURI, 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify dense seqs (no 1 -> 85 -> 523 AUTOINCREMENT burnout!) and exact event match at gotSub.LastEventSeq.
+	var matchedEv *store.LifecycleEvent
+	for i := range events {
+		if events[i].Seq > 20 {
+			t.Fatalf("expected dense lifecycle_events.seq (no AUTOINCREMENT burnout), got seq=%d in %+v", events[i].Seq, events)
+		}
+		if events[i].Seq == gotSub.LastEventSeq {
+			matchedEv = &events[i]
+		}
+	}
+	if matchedEv == nil {
+		t.Fatalf("subscription LastEventSeq=%d not found in lifecycle_events: %+v", gotSub.LastEventSeq, events)
+	}
+	if matchedEv.Kind != "turn_quiescent" || matchedEv.Status != "completed" || matchedEv.EndReason != "planner_turn_done" || matchedEv.TurnID != "step:2011" {
+		t.Fatalf("persisted lifecycle_event at seq=%d mismatches notification/subscription: %+v", gotSub.LastEventSeq, matchedEv)
+	}
+
+	cancelWorker()
+	<-workerDone
+
+	// Phase 4: Mid-turn session_stopped consistency (session stops while turn is still running).
+	midStopURI := "lap://antigravity/mid-turn-stop"
+	midPath := filepath.Join(tmp, "mid-stop.jsonl")
+	appendLine(t, midPath, `{"step_index":10,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Start work"}`)
+	appendLine(t, midPath, `{"step_index":11,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command"}]}`)
+	_ = st.UpsertSession(ctx, &store.Session{
+		SessionURI:       midStopURI,
+		Driver:           "antigravity",
+		Ownership:        "observed",
+		Status:           "stopped",
+		CapabilitiesJSON: `{"surface":"app","transcriptPath":` + mustJSONString(midPath) + `}`,
+		UpdatedAt:        time.Now().UnixMilli(),
+	})
+	midRes, err := WaitForCompletion(ctx, st, mgr, WatchOptions{
+		SessionURI:   midStopURI,
+		TurnScope:    "auto",
+		WaitUntil:    "quiescent",
+		Timeout:      500 * time.Millisecond,
+		PollInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("mid-turn stop WaitForCompletion: %v", err)
+	}
+	if midRes.EventKind != "session_stopped" || midRes.TurnStatus != "stopped" || midRes.EndReason != "session_stopped" {
+		t.Fatalf("expected consistent session_stopped WatchResult, got %+v", midRes)
+	}
+	midBody := formatWatchNotificationBody(midRes, nil)
+	if !strings.Contains(midBody, "event=session_stopped, status=stopped, reason=session_stopped") {
+		t.Fatalf("expected notification body to match session_stopped event 1:1, got:\n%s", midBody)
+	}
+}
