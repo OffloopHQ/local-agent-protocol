@@ -247,6 +247,44 @@ func fastDiscoverCodex(ctx context.Context, limit int) []store.Session {
 	return out
 }
 
+func peekCodexJSONLHeader(fp string) (id, cwd string) {
+	f, err := os.Open(fp)
+	if err != nil {
+		return "", ""
+	}
+	defer f.Close()
+	buf := make([]byte, 4096)
+	n, _ := f.Read(buf)
+	if n == 0 {
+		return "", ""
+	}
+	for _, line := range strings.Split(string(buf[:n]), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) != nil {
+			continue
+		}
+		if payload, ok := obj["payload"].(map[string]any); ok {
+			if id == "" {
+				id = stringFromMap(payload, "id", "thread_id", "session_id")
+			}
+			if cwd == "" {
+				cwd = stringFromMap(payload, "cwd")
+			}
+		}
+		if id == "" {
+			id = stringFromMap(obj, "thread_id", "session_id", "id")
+		}
+		if id != "" {
+			return id, cwd
+		}
+	}
+	return id, cwd
+}
+
 func fastDiscoverCodexJSONL(codexHome string, limit int) []store.Session {
 	files := collectFiles(filepath.Join(codexHome, "sessions"), ".jsonl", limit)
 	if len(files) == 0 {
@@ -255,42 +293,11 @@ func fastDiscoverCodexJSONL(codexHome string, limit int) []store.Session {
 	var out []store.Session
 	seen := map[string]struct{}{}
 	for _, fp := range files {
-		f, err := os.Open(fp)
-		if err != nil {
+		fi, statErr := os.Stat(fp)
+		if statErr != nil || fi.IsDir() {
 			continue
 		}
-		buf := make([]byte, 4096)
-		n, _ := f.Read(buf)
-		fi, statErr := f.Stat()
-		_ = f.Close()
-		if n == 0 || statErr != nil {
-			continue
-		}
-		var id, cwd string
-		for _, line := range strings.Split(string(buf[:n]), "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || !strings.HasPrefix(line, "{") {
-				continue
-			}
-			var obj map[string]any
-			if json.Unmarshal([]byte(line), &obj) != nil {
-				continue
-			}
-			if payload, ok := obj["payload"].(map[string]any); ok {
-				if id == "" {
-					id = stringFromMap(payload, "id", "thread_id", "session_id")
-				}
-				if cwd == "" {
-					cwd = stringFromMap(payload, "cwd")
-				}
-			}
-			if id == "" {
-				id = stringFromMap(obj, "thread_id", "session_id", "id")
-			}
-			if id != "" {
-				break
-			}
-		}
+		id, cwd := peekCodexJSONLHeader(fp)
 		if id == "" {
 			id = strings.TrimSuffix(filepath.Base(fp), ".jsonl")
 		}
@@ -885,6 +892,9 @@ func deriveSessionFromFallbackPath(filePath string, roots []fallbackRoot) (drive
 			if strings.Count(cand, "-") == 4 {
 				return "codex", "lap://codex/" + cand
 			}
+		}
+		if hdrID, _ := peekCodexJSONLHeader(filePath); hdrID != "" {
+			return "codex", "lap://codex/" + hdrID
 		}
 		if base != "" {
 			return "codex", "lap://codex/" + base

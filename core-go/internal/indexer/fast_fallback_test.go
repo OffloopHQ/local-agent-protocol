@@ -119,3 +119,33 @@ func TestZeroWaitColdStartFallbacks(t *testing.T) {
 		t.Fatalf("expected background sync to populate state.db")
 	}
 }
+
+func TestFallbackSearchCodexNonUUIDFilenameReadsHeaderID(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	codexHome := filepath.Join(tmp, "codex")
+	sessDir := filepath.Join(codexHome, "sessions", "2026", "12", "05")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", codexHome)
+	t.Setenv("LAP_CLAUDE_HOME", filepath.Join(tmp, "claude"))
+	t.Setenv("LAP_CLAUDE_APPSUPPORT", filepath.Join(tmp, "claude-app"))
+	t.Setenv("LAP_ANTIGRAVITY_HOME", filepath.Join(tmp, "agy"))
+	t.Setenv("LAP_OPENCODE_DATA_DIR", filepath.Join(tmp, "opencode"))
+
+	rollout := filepath.Join(sessDir, "rollout-demo.jsonl")
+	content := `{"type":"session_meta","payload":{"id":"thr_demo_codex","cwd":"/tmp/demo"}}` + "\n" +
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":"Fixed mutex race condition"}}` + "\n"
+	if err := os.WriteFile(rollout, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, _, err := FallbackSearchTranscripts(ctx, store.SearchOpts{Query: "mutex", Driver: "codex", Limit: 5})
+	if err != nil {
+		t.Fatalf("FallbackSearchTranscripts: %v", err)
+	}
+	if len(hits) == 0 || hits[0].SessionURI != "lap://codex/thr_demo_codex" {
+		t.Fatalf("expected lap://codex/thr_demo_codex, got %+v", hits)
+	}
+}
