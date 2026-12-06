@@ -921,6 +921,7 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 	patrolState := subscriptionPatrolState{
 		lastActivityAtMs:        time.Now().UnixMilli(),
 		lastObservedOffset:      -1,
+		lastObservedBgLogBytes:  -1,
 		lastObservedTurnSeq:     currentBaseline,
 		lastObservedMilestoneFP: sub.LastMilestoneFP,
 		lastChildCount:          -1,
@@ -1005,7 +1006,7 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 				return nil
 			}
 			if snap, pErr := ProbeSessionTurnState(ctx, st, mgr, sub.TargetURI); pErr == nil && snap != nil && snap.Freshness == "fresh" {
-				patrolSubscriptionMidFlight(ctx, st, mgr, sub, snap, &patrolState)
+				patrolSubscriptionMidFlight(ctx, st, mgr, sub, snap, &patrolState, currentBaseline)
 			}
 			continue
 		}
@@ -1108,10 +1109,50 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 type subscriptionPatrolState struct {
 	lastActivityAtMs        int64
 	lastObservedOffset      int64
+	lastObservedBgLogBytes  int64
 	lastObservedTurnSeq     int64
 	lastObservedMilestoneFP string
 	lastChildCount          int
 	lastBlockedKey          string
+}
+
+func isSessionTerminalForPatrol(snap *TurnProbeSnapshot) bool {
+	if snap == nil || snap.Session == nil {
+		return true
+	}
+	return snap.Session.Status == "stopped" ||
+		snap.Session.Status == "crashed" ||
+		snap.TurnState == "stopped" ||
+		snap.TurnState == "crashed"
+}
+
+func shouldEmitTurnProgress(snap *TurnProbeSnapshot, currentBaseline int64) bool {
+	if snap == nil || snap.Freshness != "fresh" || isSessionTerminalForPatrol(snap) {
+		return false
+	}
+	return snap.TurnState == "running" || (snap.WorkPending && snap.TurnSeq > currentBaseline)
+}
+
+// shouldPatrolForStall returns true ONLY when the target session is in genuine active turn
+// execution (not stopped/crashed/completed/idle/blocked, not an already-baseline turn, and not
+// intentionally waiting on a known external CI watcher, timer, or active child subagent).
+func shouldPatrolForStall(snap *TurnProbeSnapshot, currentBaseline int64) bool {
+	if snap == nil || snap.Freshness != "fresh" || isSessionTerminalForPatrol(snap) {
+		return false
+	}
+	if snap.TurnState != "running" {
+		return false
+	}
+	if snap.Session.Status != "running" && snap.Session.Status != "starting" {
+		return false
+	}
+	if currentBaseline > 0 && snap.TurnSeq <= currentBaseline {
+		return false
+	}
+	if snap.KnownIdleWait || len(snap.ActiveChildren) > 0 {
+		return false
+	}
+	return true
 }
 
 func patrolSubscriptionMidFlight(
@@ -1121,6 +1162,7 @@ func patrolSubscriptionMidFlight(
 	sub *store.WatchSubscription,
 	snap *TurnProbeSnapshot,
 	state *subscriptionPatrolState,
+	currentBaseline int64,
 ) {
 	if st == nil || sub == nil || snap == nil || snap.Session == nil || state == nil {
 		return
@@ -1130,21 +1172,35 @@ func patrolSubscriptionMidFlight(
 	// 1. Activity tracking: reset stall timer & alert counter whenever forward progress is observed.
 	if state.lastObservedOffset < 0 {
 		state.lastObservedOffset = snap.Evidence.RawOffset
+		state.lastObservedBgLogBytes = snap.Evidence.BgLogBytes
 		state.lastObservedTurnSeq = snap.TurnSeq
 		state.lastChildCount = len(snap.ActiveChildren)
 		if snap.MilestoneFP != "" && state.lastObservedMilestoneFP == "" {
 			state.lastObservedMilestoneFP = snap.MilestoneFP
 		}
 	} else if snap.Evidence.RawOffset != state.lastObservedOffset ||
+		snap.Evidence.BgLogBytes != state.lastObservedBgLogBytes ||
 		snap.TurnSeq != state.lastObservedTurnSeq ||
 		snap.MilestoneFP != state.lastObservedMilestoneFP ||
 		len(snap.ActiveChildren) != state.lastChildCount {
 		state.lastActivityAtMs = now
 		state.lastObservedOffset = snap.Evidence.RawOffset
+		state.lastObservedBgLogBytes = snap.Evidence.BgLogBytes
 		state.lastObservedTurnSeq = snap.TurnSeq
 		state.lastObservedMilestoneFP = snap.MilestoneFP
 		state.lastChildCount = len(snap.ActiveChildren)
 		if sub.StallAlertCount != 0 {
+			sub.StallAlertCount = 0
+			_ = st.UpdateSubscriptionPatrolState(ctx, sub.ID, sub.LastProgressAtMs, sub.LastStallAtMs, 0, sub.LastMilestoneFP, sub.LastReplyMsgID)
+		}
+	}
+
+	// If not currently in patrollable active work (terminal/idle/completed/blocked/known CI wait),
+	// keep lastActivityAtMs fresh so idle/waiting time never accumulates toward future stall checks.
+	patrollableForStall := shouldPatrolForStall(snap, currentBaseline)
+	if !patrollableForStall {
+		state.lastActivityAtMs = now
+		if (isSessionTerminalForPatrol(snap) || !snap.WorkPending) && sub.StallAlertCount != 0 {
 			sub.StallAlertCount = 0
 			_ = st.UpdateSubscriptionPatrolState(ctx, sub.ID, sub.LastProgressAtMs, sub.LastStallAtMs, 0, sub.LastMilestoneFP, sub.LastReplyMsgID)
 		}
@@ -1197,7 +1253,7 @@ func patrolSubscriptionMidFlight(
 		lastProgressRef = sub.CreatedAt
 	}
 	if sub.IncludeProgress && sub.ProgressIntervalMs > 0 &&
-		(snap.TurnState == "running" || snap.WorkPending) &&
+		shouldEmitTurnProgress(snap, currentBaseline) &&
 		snap.MilestoneFP != "" && snap.MilestoneFP != sub.LastMilestoneFP &&
 		now-lastProgressRef >= sub.ProgressIntervalMs {
 		evID := fmt.Sprintf("ev-%x-t%d-turn_progress-%s", sum[:6], snap.TurnSeq, snap.MilestoneFP)
@@ -1238,7 +1294,8 @@ func patrolSubscriptionMidFlight(
 	}
 
 	// 5. No-progress stall patrol with exponential backoff (1x, 2x, 4x; max 3 alerts per stall).
-	if sub.StallTimeoutMs > 0 && (snap.TurnState == "running" || snap.WorkPending) && sub.StallAlertCount < 3 {
+	// Strictly gated on genuine active turn execution (never on stopped/completed/idle sessions or known CI/timer waits).
+	if sub.StallTimeoutMs > 0 && patrollableForStall && sub.StallAlertCount < 3 {
 		window := sub.StallTimeoutMs << uint(sub.StallAlertCount)
 		stalledFor := now - state.lastActivityAtMs
 		if stalledFor >= window && (sub.LastStallAtMs == 0 || now-sub.LastStallAtMs >= sub.StallTimeoutMs) {
@@ -1381,7 +1438,8 @@ func ReconcileSubscriptions(ctx context.Context, st *store.Store, mgr *runtime.M
 			if !alreadyNotified {
 				rep, dErr := DeliverWatchNotificationForSub(ctx, st, mgr, res, sub.SubscriberURI, &sub, evSeq)
 				if dErr == nil && rep != nil {
-					markDelivered := sub.Once || res.TurnStatus == "stopped" || res.TurnStatus == "crashed"
+					isManagedStop := res.Session.Ownership == "managed" && res.TurnStatus == "stopped"
+					markDelivered := (sub.Once && res.EventKind != "session_blocked") || res.TurnStatus == "crashed" || normalizeWaitUntil(sub.WaitUntil) == "stopped" || isManagedStop
 					_ = st.RecordSubscriptionNotification(
 						ctx,
 						sub.ID,

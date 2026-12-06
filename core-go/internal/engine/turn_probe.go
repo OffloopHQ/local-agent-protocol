@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ type TurnRecord struct {
 	EndReason        string `json:"endReason,omitempty"`
 	Output           string `json:"output,omitempty"`
 	WorkPending      bool   `json:"workPending,omitempty"`
+	KnownIdleWait    bool   `json:"knownIdleWait,omitempty"`
 	StepCount        int    `json:"stepCount,omitempty"`
 	MilestoneSummary string `json:"milestoneSummary,omitempty"`
 	MilestoneFP      string `json:"milestoneFp,omitempty"`
@@ -42,6 +44,7 @@ type ObservationEvidence struct {
 	SourceKind       string   `json:"sourceKind,omitempty"`
 	SourcePath       string   `json:"sourcePath,omitempty"`
 	RawOffset        int64    `json:"rawOffset,omitempty"`
+	BgLogBytes       int64    `json:"bgLogBytes,omitempty"`
 	TurnID           string   `json:"turnId,omitempty"`
 	TurnSeq          int64    `json:"turnSeq,omitempty"`
 	EndReason        string   `json:"endReason,omitempty"`
@@ -65,6 +68,7 @@ type TurnProbeSnapshot struct {
 	LastTurnStatus              string              `json:"lastTurnStatus,omitempty"`
 	EndReason                   string              `json:"endReason,omitempty"`
 	WorkPending                 bool                `json:"workPending,omitempty"`
+	KnownIdleWait               bool                `json:"knownIdleWait,omitempty"`
 	MilestoneSummary            string              `json:"milestoneSummary,omitempty"`
 	MilestoneFP                 string              `json:"milestoneFp,omitempty"`
 	BlockerDetail               string              `json:"blockerDetail,omitempty"`
@@ -115,6 +119,7 @@ func ProbeSessionTurnState(ctx context.Context, st *store.Store, mgr *runtime.Ma
 				childURIs = append(childURIs, c.SessionURI)
 			}
 			snap.WorkPending = true
+			snap.KnownIdleWait = true
 			snap.ActiveChildren = childURIs
 			if snap.EndReason == "" || snap.EndReason == "planner_turn_done" || snap.EndReason == "session_idle" || snap.EndReason == "claude_end_turn" || snap.EndReason == "codex_task_complete" {
 				snap.EndReason = "awaiting_subagents"
@@ -122,6 +127,7 @@ func ProbeSessionTurnState(ctx context.Context, st *store.Store, mgr *runtime.Ma
 			if len(snap.Turns) > 0 {
 				last := &snap.Turns[len(snap.Turns)-1]
 				last.WorkPending = true
+				last.KnownIdleWait = true
 				if last.EndReason == "" || last.EndReason == "planner_turn_done" {
 					last.EndReason = "awaiting_subagents"
 				}
@@ -498,6 +504,9 @@ func probeExternalSession(ctx context.Context, st *store.Store, sess *store.Sess
 		snap.Turns = turns
 
 		applyParsedTurnsToSnapshot(sess, snap, now)
+		if (strings.EqualFold(sess.Driver, "antigravity") || strings.EqualFold(sess.Driver, "agy")) && (snap.TurnState == "running" || snap.WorkPending) {
+			snap.Evidence.BgLogBytes = measureAntigravityBgTaskLogs(rawPath)
+		}
 		// Synchronize session status in DB if raw file authoritatively shows running vs idle.
 		if snap.TurnState == "running" && sess.Status != "running" && sess.Status != "stopped" && sess.Status != "crashed" {
 			sess.Status = "running"
@@ -570,6 +579,7 @@ func applyParsedTurnsToSnapshot(sess *store.Session, snap *TurnProbeSnapshot, _ 
 	last := snap.Turns[len(snap.Turns)-1]
 	snap.TurnSeq = last.TurnSeq
 	snap.WorkPending = last.WorkPending
+	snap.KnownIdleWait = last.KnownIdleWait
 	snap.EndReason = last.EndReason
 	snap.MilestoneSummary = last.MilestoneSummary
 	snap.MilestoneFP = last.MilestoneFP
@@ -603,18 +613,34 @@ func applyParsedTurnsToSnapshot(sess *store.Session, snap *TurnProbeSnapshot, _ 
 			snap.Turns[len(snap.Turns)-1].Status = "stopped"
 			snap.Turns[len(snap.Turns)-1].EndReason = "session_stopped"
 			snap.Turns[len(snap.Turns)-1].WorkPending = false
+			snap.Turns[len(snap.Turns)-1].KnownIdleWait = false
 			snap.TurnState = "stopped"
 			snap.EndReason = "session_stopped"
 			snap.WorkPending = false
+			snap.KnownIdleWait = false
 			return
 		}
 		// Last turn already closed cleanly (completed/failed/interrupted) before session became stopped:
-		// preserve the turn's authoritative state & endReason so turn_quiescent is never conflated with session_stopped.
+		// because the session itself is authoritatively stopped, any in-session background task or
+		// plan-mode handoff from that turn is no longer running. Clear WorkPending so TurnQuiescent
+		// resolves cleanly and mid-flight stall patrol never treats a stopped session as active work.
+		snap.Turns[len(snap.Turns)-1].WorkPending = false
+		snap.Turns[len(snap.Turns)-1].KnownIdleWait = false
+		snap.WorkPending = false
+		snap.KnownIdleWait = false
+		if last.Status == "completed" && (last.EndReason == "awaiting_background_tasks" || last.EndReason == "plan_mode_handoff" || last.EndReason == "awaiting_subagents") {
+			snap.Turns[len(snap.Turns)-1].EndReason = "planner_turn_done"
+			snap.EndReason = "planner_turn_done"
+		}
 		snap.TurnState = last.Status
 		snap.LastCompletedTurnID = last.TurnID
 		snap.LastTurnStatus = last.Status
 		return
 	case "crashed":
+		snap.Turns[len(snap.Turns)-1].WorkPending = false
+		snap.Turns[len(snap.Turns)-1].KnownIdleWait = false
+		snap.WorkPending = false
+		snap.KnownIdleWait = false
 		snap.TurnState = "crashed"
 		snap.LastTurnStatus = "crashed"
 		snap.EndReason = "process_crashed"
@@ -777,6 +803,14 @@ func parseCodexRollout(r io.Reader) ([]TurnRecord, int64, error) {
 				}
 				recordCodexStepMilestone(turns, toolLabel)
 				recordCodexStepMilestone(fallbackTurns, toolLabel)
+				if p.Type == "exec_command_end" {
+					setCodexKnownIdleWait(turns, false)
+					setCodexKnownIdleWait(fallbackTurns, false)
+				} else if p.Type == "exec_command_begin" || p.Type == "tool_call" {
+					isWait := isKnownExternalWaitCommand(string(env.Payload))
+					setCodexKnownIdleWait(turns, isWait)
+					setCodexKnownIdleWait(fallbackTurns, isWait)
+				}
 			case "task_complete":
 				sawExplicitTaskEvents = true
 				idx := findTurnIndex(turns, tid)
@@ -790,6 +824,7 @@ func parseCodexRollout(r io.Reader) ([]TurnRecord, int64, error) {
 				}
 				turns[idx].Status = "completed"
 				turns[idx].EndReason = "codex_task_complete"
+				turns[idx].KnownIdleWait = false
 				turns[idx].EndedAt = ts
 				if msg := strings.TrimSpace(p.LastAgentMessage); msg != "" {
 					turns[idx].Output = truncateOutput(msg, 2000)
@@ -809,6 +844,7 @@ func parseCodexRollout(r io.Reader) ([]TurnRecord, int64, error) {
 				}
 				turns[idx].Status = "interrupted"
 				turns[idx].EndReason = "turn_interrupted"
+				turns[idx].KnownIdleWait = false
 				turns[idx].EndedAt = ts
 			case "error":
 				sawExplicitTaskEvents = true
@@ -823,6 +859,7 @@ func parseCodexRollout(r io.Reader) ([]TurnRecord, int64, error) {
 				}
 				turns[idx].Status = "failed"
 				turns[idx].EndReason = "turn_error"
+				turns[idx].KnownIdleWait = false
 				turns[idx].EndedAt = ts
 				if msg := strings.TrimSpace(p.Message); msg != "" {
 					turns[idx].Output = truncateOutput(msg, 2000)
@@ -874,6 +911,9 @@ func parseCodexRollout(r io.Reader) ([]TurnRecord, int64, error) {
 				}
 				recordCodexStepMilestone(turns, toolLabel)
 				recordCodexStepMilestone(fallbackTurns, toolLabel)
+				isWait := strings.EqualFold(toolLabel, "agent_wait") || isKnownExternalWaitCommand(string(env.Payload))
+				setCodexKnownIdleWait(turns, isWait)
+				setCodexKnownIdleWait(fallbackTurns, isWait)
 				return
 			}
 			role := strings.ToLower(strings.TrimSpace(p.Role))
@@ -1012,11 +1052,13 @@ func parseClaudeJSONL(r io.Reader) ([]TurnRecord, int64, error) {
 					last.MilestoneSummary = fmt.Sprintf("step %d: %s", last.StepCount, summaryNames)
 					last.MilestoneFP = fmt.Sprintf("s%d-%s", last.StepCount/5, firstTool)
 				}
+				last.KnownIdleWait = isKnownExternalWaitCommand(string(rawContent))
 			}
 			switch stopReason {
 			case "end_turn", "stop_sequence", "max_tokens", "refusal":
 				last.Status = "completed"
 				last.EndReason = "claude_end_turn"
+				last.KnownIdleWait = false
 				last.EndedAt = ts
 			case "tool_use", "":
 				last.Status = "running"
@@ -1056,15 +1098,160 @@ func parseClaudeJSONL(r io.Reader) ([]TurnRecord, int64, error) {
 }
 
 var (
-	agBgTaskStartRe = regexp.MustCompile(`(?i)Tool is running as a background task with task id:\s*([^\s]+)`)
-	agBgTaskDoneRe  = regexp.MustCompile(`Task id "([^"]+)" (?:finished|was canceled)`)
+	agBgTaskStartRe  = regexp.MustCompile(`(?im)^Tool is running as a background task with task id:\s*([^\s]+)`)
+	agBgTaskDoneRe   = regexp.MustCompile(`Task id "([^"]+)" (?:finished|was canceled|was killed)`)
+	agSysMsgSenderRe = regexp.MustCompile(`\[Message\][^\n]*\bsender=([^\s]+)`)
 )
+
+// isKnownExternalWaitCommand returns true when a tool invocation or background task description
+// represents an intentional blocking external wait (CI watcher, scheduled timer, or LAP wait)
+// where transcript silence is expected normal waiting rather than a stalled turn.
+func isKnownExternalWaitCommand(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return false
+	}
+	if strings.Contains(s, "gh run watch") ||
+		(strings.Contains(s, "gh pr checks") && strings.Contains(s, "--watch")) ||
+		strings.Contains(s, "glab ci trace") ||
+		(strings.Contains(s, "glab ci status") && strings.Contains(s, "--live")) ||
+		strings.Contains(s, "agents wait") ||
+		strings.Contains(s, "agent_wait") ||
+		strings.Contains(s, "task description: timer:") ||
+		strings.HasPrefix(s, "timer:") {
+		return true
+	}
+	return false
+}
+
+func allActiveBgTasksKnownWait(tasks map[string]bool) bool {
+	if len(tasks) == 0 {
+		return false
+	}
+	for _, isWait := range tasks {
+		if !isWait {
+			return false
+		}
+	}
+	return true
+}
+
+func setCodexKnownIdleWait(turns []TurnRecord, isWait bool) {
+	if len(turns) == 0 {
+		return
+	}
+	last := &turns[len(turns)-1]
+	if last.Status == "running" {
+		last.KnownIdleWait = isWait
+	}
+}
+
+func extractAntigravityManagedKillTaskID(calls []json.RawMessage) string {
+	for _, raw := range calls {
+		var obj struct {
+			Name      string          `json:"name"`
+			ToolName  string          `json:"tool_name"`
+			Args      json.RawMessage `json:"args"`
+			Arguments json.RawMessage `json:"arguments"`
+			Input     json.RawMessage `json:"input"`
+		}
+		if json.Unmarshal(raw, &obj) != nil {
+			continue
+		}
+		name := obj.Name
+		if name == "" {
+			name = obj.ToolName
+		}
+		if !strings.EqualFold(strings.TrimSpace(name), "manage_task") {
+			continue
+		}
+		rawArgs := obj.Args
+		if len(rawArgs) == 0 {
+			rawArgs = obj.Arguments
+		}
+		if len(rawArgs) == 0 {
+			rawArgs = obj.Input
+		}
+		var m map[string]any
+		if json.Unmarshal(rawArgs, &m) == nil && m != nil {
+			action, _ := m["Action"].(string)
+			taskID, _ := m["TaskId"].(string)
+			if strings.EqualFold(strings.TrimSpace(action), "kill") && strings.TrimSpace(taskID) != "" {
+				return strings.TrimSpace(taskID)
+			}
+		}
+	}
+	return ""
+}
+
+func hasAntigravityKnownWaitToolCall(calls []json.RawMessage) bool {
+	for _, raw := range calls {
+		var obj struct {
+			Name      string          `json:"name"`
+			ToolName  string          `json:"tool_name"`
+			Args      json.RawMessage `json:"args"`
+			Arguments json.RawMessage `json:"arguments"`
+			Input     json.RawMessage `json:"input"`
+			Function  struct {
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
+			} `json:"function"`
+		}
+		if json.Unmarshal(raw, &obj) != nil {
+			continue
+		}
+		name := obj.Name
+		if name == "" {
+			name = obj.ToolName
+		}
+		if name == "" {
+			name = obj.Function.Name
+		}
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "schedule", "agent_wait":
+			return true
+		case "run_command":
+			if isKnownExternalWaitCommand(string(obj.Args)) ||
+				isKnownExternalWaitCommand(string(obj.Arguments)) ||
+				isKnownExternalWaitCommand(string(obj.Input)) ||
+				isKnownExternalWaitCommand(string(obj.Function.Arguments)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func measureAntigravityBgTaskLogs(rawTranscriptPath string) int64 {
+	if strings.TrimSpace(rawTranscriptPath) == "" {
+		return 0
+	}
+	// Expected layout: <brain>/<conv-id>/.system_generated/logs/transcript.jsonl
+	// Sibling task logs live at: <brain>/<conv-id>/.system_generated/tasks/*.log
+	sysGenDir := filepath.Dir(filepath.Dir(rawTranscriptPath))
+	tasksDir := filepath.Join(sysGenDir, "tasks")
+	entries, err := os.ReadDir(tasksDir)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
+			continue
+		}
+		if fi, sErr := e.Info(); sErr == nil {
+			total += fi.Size()
+		}
+	}
+	return total
+}
 
 // parseAntigravityTranscript parses Antigravity transcript.jsonl turn boundaries,
 // plan-mode handoffs, subagent waits, and background shell tasks while enforcing
 // strict immutability of closed turns (a completed/failed/interrupted turn never reopens as running).
 func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 	var turns []TurnRecord
+	// activeBgTasks maps taskID -> true if task is a known external wait (Timer / CI watch / agents wait).
 	activeBgTasks := map[string]bool{}
 
 	openNewTurn := func(stepID, lineNum int, ts int64) *TurnRecord {
@@ -1117,6 +1304,7 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 				last.Status = "failed"
 				last.EndReason = "turn_error"
 				last.WorkPending = false
+				last.KnownIdleWait = false
 				last.EndedAt = ts
 				return
 			}
@@ -1124,11 +1312,15 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 				last.Status = "interrupted"
 				last.EndReason = "turn_interrupted"
 				last.WorkPending = false
+				last.KnownIdleWait = false
 				last.EndedAt = ts
 				return
 			}
 
 			if len(row.ToolCalls) > 0 {
+				if killedID := extractAntigravityManagedKillTaskID(row.ToolCalls); killedID != "" {
+					delete(activeBgTasks, killedID)
+				}
 				last.StepCount++
 				toolNames := extractToolCallNames(row.ToolCalls)
 				hasPlanHandoff := false
@@ -1151,6 +1343,7 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 					last.Status = "blocked"
 					last.EndReason = "question"
 					last.WorkPending = false
+					last.KnownIdleWait = false
 					last.BlockerDetail = extractToolArgPreview(row.ToolCalls, "ask_question")
 					return
 				}
@@ -1163,17 +1356,21 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 					last.MilestoneSummary = fmt.Sprintf("step %d: %s", last.StepCount, strings.Join(toolNames, ","))
 					last.MilestoneFP = fmt.Sprintf("s%d-%s", last.StepCount/5, toolNames[0])
 				}
+				hasKnownWaitTool := hasAntigravityKnownWaitToolCall(row.ToolCalls)
 				if hasPlanHandoff {
 					last.Status = "running"
 					last.WorkPending = true
+					last.KnownIdleWait = false
 					last.EndReason = "plan_mode_handoff"
 				} else if hasSubagent {
 					last.Status = "running"
 					last.WorkPending = true
+					last.KnownIdleWait = true
 					last.EndReason = "awaiting_subagents"
 				} else {
 					last.Status = "running"
 					last.WorkPending = len(activeBgTasks) > 0
+					last.KnownIdleWait = hasKnownWaitTool
 					if last.WorkPending {
 						last.EndReason = "awaiting_background_tasks"
 					} else {
@@ -1188,9 +1385,11 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 				last.EndedAt = ts
 				if len(activeBgTasks) > 0 {
 					last.WorkPending = true
+					last.KnownIdleWait = true
 					last.EndReason = "awaiting_background_tasks"
 				} else {
 					last.WorkPending = false
+					last.KnownIdleWait = false
 					last.EndReason = "planner_turn_done"
 				}
 			} else {
@@ -1198,9 +1397,20 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 			}
 
 		case "GENERIC":
-			for _, m := range agBgTaskStartRe.FindAllStringSubmatch(row.Content, -1) {
-				if len(m) > 1 && strings.TrimSpace(m[1]) != "" {
-					activeBgTasks[strings.TrimSpace(m[1])] = true
+			// Only register background tasks from actual RUNNING harness steps (never from
+			// synchronous DONE command outputs that may quote another session's transcript).
+			if statusUpper == "RUNNING" {
+				header := row.Content
+				if idx := strings.Index(header, "\nCommand output:"); idx >= 0 {
+					header = header[:idx]
+				}
+				if !strings.Contains(header, "\nCompleted At:") {
+					isWaitTask := isKnownExternalWaitCommand(header)
+					for _, m := range agBgTaskStartRe.FindAllStringSubmatch(header, -1) {
+						if len(m) > 1 && strings.TrimSpace(m[1]) != "" {
+							activeBgTasks[strings.TrimSpace(m[1])] = isWaitTask
+						}
+					}
 				}
 			}
 			if len(turns) == 0 {
@@ -1213,6 +1423,9 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 					if len(activeBgTasks) > 0 {
 						last.WorkPending = true
 						last.EndReason = "awaiting_background_tasks"
+						if allActiveBgTasksKnownWait(activeBgTasks) {
+							last.KnownIdleWait = true
+						}
 					}
 				}
 			case "ERROR":
@@ -1220,6 +1433,7 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 					last.Status = "failed"
 					last.EndReason = "turn_error"
 					last.WorkPending = false
+					last.KnownIdleWait = false
 					last.EndedAt = ts
 				}
 			}
@@ -1228,6 +1442,21 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 			for _, m := range agBgTaskDoneRe.FindAllStringSubmatch(row.Content, -1) {
 				if len(m) > 1 && strings.TrimSpace(m[1]) != "" {
 					delete(activeBgTasks, strings.TrimSpace(m[1]))
+				}
+			}
+			// Scheduled timers (and non-"still running" task messages) deliver wakeup as
+			// `[Message] ... sender=<task-id> ...` without a `Task id "..." finished` line.
+			lowerContent := strings.ToLower(row.Content)
+			isStillRunningNotice := strings.Contains(lowerContent, "background command is still running") ||
+				strings.Contains(lowerContent, "still running after")
+			if !isStillRunningNotice {
+				for _, m := range agSysMsgSenderRe.FindAllStringSubmatch(row.Content, -1) {
+					if len(m) > 1 {
+						senderID := strings.TrimSpace(m[1])
+						if _, ok := activeBgTasks[senderID]; ok {
+							delete(activeBgTasks, senderID)
+						}
+					}
 				}
 			}
 			// A reactive wakeup arriving after a closed turn MUST open a new TurnRecord
@@ -1239,6 +1468,9 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 				} else if last.WorkPending || last.EndReason == "awaiting_subagents" || last.EndReason == "plan_mode_handoff" || last.EndReason == "awaiting_background_tasks" {
 					last.Status = "running"
 					last.WorkPending = len(activeBgTasks) > 0
+					if !last.WorkPending {
+						last.KnownIdleWait = false
+					}
 				}
 			}
 		}
