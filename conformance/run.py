@@ -229,6 +229,12 @@ def main() -> int:
         p = run_cmd(binary, ["stop", bg_uri, "--json"], env)
         assert_ok(p, "check 13d: stop bg .sock peer")
 
+        # 13e. CLI `agents wait` on completed session returns output cleanly
+        p = run_cmd(binary, ["wait", bg_uri, "--timeout", "5s", "--json"], env)
+        assert_ok(p, "check 13e: agents wait")
+        wait_out = json.loads(p.stdout)
+        assert wait_out["timedOut"] is False and wait_out["session"]["sessionUri"] == bg_uri
+
         # 14. Milestone 2: Mailbox + Claude hook-check bridge
         p = run_cmd(binary, ["send", "lap://claude-code/ses_hook_demo", "Please review PR #42", "--delivery", "mailbox", "--json"], env)
         assert_ok(p, "check 14a: send to mailbox")

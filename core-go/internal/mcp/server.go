@@ -12,7 +12,6 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -30,7 +29,7 @@ import (
 const (
 	maxMarkdownChars = 24000
 	syncTTL          = 15 * time.Second
-	syncTimeout      = 2 * time.Second
+	fastSyncGrace    = 150 * time.Millisecond
 )
 
 const serverInstructions = `Local Agent Protocol (LAP) coordinates local coding agent sessions across Codex, Claude Code/Desktop/Cowork, OpenCode, Google Antigravity, and Gemini CLI via 7 focused MCP tools (use the 'agents' CLI for adopt, task board, YAML workflows, or low-level RPC introspection).
@@ -61,62 +60,27 @@ func writeAnnotations(title string, destructive, idempotent bool) *mcp.ToolAnnot
 	}
 }
 
-// syncCoordinator deduplicates and bounds foreground SyncAll calls inside the MCP server.
+// syncCoordinator runs SyncAll in a non-blocking background goroutine (never cancelled
+// on foreground timeout) and waits at most fastSyncGrace (150ms) so warm ~37ms syncs
+// return fresh synchronously while cold/heavy syncs degrade immediately to direct fallbacks.
 type syncCoordinator struct {
-	mu         sync.Mutex
-	lastSynced time.Time
-	ttl        time.Duration
-	timeout    time.Duration
+	bg *indexer.BackgroundSyncManager
 }
 
 func newSyncCoordinator() *syncCoordinator {
 	return &syncCoordinator{
-		ttl:     syncTTL,
-		timeout: syncTimeout,
+		bg: indexer.NewBackgroundSyncManager(syncTTL),
 	}
 }
 
-func (sc *syncCoordinator) maybeSync(ctx context.Context, req *mcp.CallToolRequest, st *store.Store, noSync, includeCloud bool) (timedOut bool) {
+func (sc *syncCoordinator) maybeSync(ctx context.Context, _ *mcp.CallToolRequest, st *store.Store, noSync, includeCloud bool) (inBackground bool) {
 	if noSync {
-		return false
+		return sc.bg.IsSyncing()
 	}
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-
-	if !includeCloud && !sc.lastSynced.IsZero() && time.Since(sc.lastSynced) < sc.ttl {
-		return false
-	}
-
-	var progToken any
-	if req != nil && req.Params != nil {
-		progToken = req.Params.GetProgressToken()
-	}
-
-	syncCtx, cancel := context.WithTimeout(ctx, sc.timeout)
-	defer cancel()
-
 	opts := indexer.SyncOptions{
 		IncludeCloud: includeCloud,
 	}
-	if progToken != nil && req != nil && req.Session != nil {
-		opts.OnProgress = func(driver, message string, current, total int) {
-			_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
-				ProgressToken: progToken,
-				Progress:      float64(current),
-				Total:         float64(total),
-				Message:       message,
-			})
-		}
-	}
-
-	_, err := indexer.SyncAll(syncCtx, st, opts)
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	if err == nil {
-		sc.lastSynced = time.Now()
-	}
-	return false
+	return sc.bg.TriggerOrJoin(ctx, st, opts, fastSyncGrace)
 }
 
 // --- Tool Input Schemas ---
@@ -227,9 +191,11 @@ type interruptInput struct {
 }
 
 type waitInput struct {
-	SessionURI string `json:"sessionUri" jsonschema:"Target session URI to wait on"`
-	TimeoutMs  int    `json:"timeoutMs,omitempty" jsonschema:"Timeout in milliseconds (default 25000, max 50000)"`
-	Format     string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+	SessionURI       string `json:"sessionUri" jsonschema:"Target session URI, full ID, or unambiguous >=4-char prefix/suffix to wait on"`
+	TimeoutMs        int    `json:"timeoutMs,omitempty" jsonschema:"Inline wait timeout in ms (default 25000, max 50000)"`
+	NotifyOnComplete bool   `json:"notifyOnComplete,omitempty" jsonschema:"If still running after timeoutMs, keep watching in background and push completion back to the calling session (auto-inferred, no URI needed)"`
+	NotifySessionURI string `json:"notifySessionUri,omitempty" jsonschema:"Optional override session URI to notify on completion (defaults to auto-inferred calling session)"`
+	Format           string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
 }
 
 type stopInput struct {
@@ -419,7 +385,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		if err != nil {
 			return toolError(err.Error(), false, "Pass since like '7d', '24h', '2026-11-30', or an RFC3339 timestamp.")
 		}
-		timedOut := sc.maybeSync(ctx, req, st, in.NoSync, in.IncludeCloud)
+		bgSyncing := sc.maybeSync(ctx, req, st, in.NoSync, in.IncludeCloud)
 
 		limit := in.Limit
 		if limit <= 0 {
@@ -437,7 +403,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			pinActiveFirst = false
 		}
 
-		sessions, totalMatched, byDriver, err := st.ListSessionsFiltered(ctx, store.SessionFilter{
+		filter := store.SessionFilter{
 			IncludeAll:       includeAll,
 			IncludeSubagents: in.IncludeSubagents,
 			PinActiveFirst:   pinActiveFirst,
@@ -446,9 +412,19 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			UpdatedAfterMs:   updatedAfterMs,
 			Offset:           offset,
 			Limit:            limit,
-		})
+		}
+		sessions, totalMatched, byDriver, err := st.ListSessionsFiltered(ctx, filter)
 		if err != nil {
 			return toolError(fmt.Sprintf("list sessions: %v", err), true, "Retry with noSync=true or run `agents doctor`.")
+		}
+		degradedMode := ""
+		if len(sessions) == 0 && (bgSyncing || !st.HasSessions(ctx)) {
+			if fbSessions, fbTotal, fbByDriver, fbErr := indexer.FastDiscoverRecentSessions(ctx, filter); fbErr == nil && len(fbSessions) > 0 {
+				sessions = fbSessions
+				totalMatched = fbTotal
+				byDriver = fbByDriver
+				degradedMode = "direct_source_fallback"
+			}
 		}
 		summaries := store.SummarizeSessions(sessions)
 		unreadCounts, _ := st.UnreadInboxCounts(ctx)
@@ -477,8 +453,12 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			if nextCursor != "" {
 				payload["nextCursor"] = nextCursor
 			}
-			if timedOut {
-				payload["syncNote"] = "foreground sync exceeded 2s budget; showing cached index"
+			if degradedMode != "" {
+				payload["indexMode"] = degradedMode
+				payload["syncNote"] = "full SQLite index is building in background; served instantly via native direct-source fallback"
+			} else if bgSyncing {
+				payload["indexMode"] = "cached_while_syncing"
+				payload["syncNote"] = "incremental refresh running in background; showing current index"
 			}
 			return jsonResult(payload)
 		}
@@ -496,8 +476,10 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			}
 			fmt.Fprintf(&b, "Drivers: %s\n", strings.Join(parts, ", "))
 		}
-		if timedOut {
-			b.WriteString("_Note: foreground sync hit 2s timeout; showing cached index._\n")
+		if degradedMode != "" {
+			b.WriteString("_Index note: full SQLite index is building in background; served instantly from native stores._\n")
+		} else if bgSyncing {
+			b.WriteString("_Index note: incremental refresh running in background; showing current index._\n")
 		}
 		if totalUnreadShown > 0 {
 			fmt.Fprintf(&b, "_Inbox notice: %d unread mailbox message(s) waiting across listed sessions — inspect via `session_read({sessionUri, view: \"inbox\"})` and acknowledge via `agent_send({sessionUri, mode: \"ack\"})`._\n", totalUnreadShown)
@@ -556,7 +538,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		if err != nil {
 			return toolError(err.Error(), false, "Pass since like '7d', '24h', or '2026-11-30'.")
 		}
-		sc.maybeSync(ctx, req, st, in.NoSync, false)
+		bgSyncing := sc.maybeSync(ctx, req, st, in.NoSync, false)
 
 		limit := in.Limit
 		if limit <= 0 {
@@ -570,7 +552,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			maxPerSession = 3
 		}
 
-		hits, err := st.SearchTranscriptsRich(ctx, store.SearchOpts{
+		searchOpts := store.SearchOpts{
 			Query:             q,
 			Driver:            in.Driver,
 			CwdSubstring:      in.Cwd,
@@ -578,9 +560,37 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			UpdatedAfterMs:    updatedAfterMs,
 			Limit:             limit,
 			MaxHitsPerSession: maxPerSession,
-		})
+		}
+		hits, err := st.SearchTranscriptsRich(ctx, searchOpts)
 		if err != nil {
 			return toolError(fmt.Sprintf("search transcripts: %v", err), false, "Try simpler keywords or check the query.")
+		}
+		searchMode := "fts5"
+		if (bgSyncing || !st.HasTranscriptEvents(ctx)) && len(hits) < limit {
+			fbHits, fbMode, fbErr := indexer.FallbackSearchTranscripts(ctx, searchOpts)
+			if fbErr == nil && len(fbHits) > 0 {
+				seen := make(map[string]struct{}, len(hits))
+				for _, h := range hits {
+					seen[fmt.Sprintf("%s#%d", h.SessionURI, h.Seq)] = struct{}{}
+				}
+				hadFTS := len(hits) > 0
+				for _, fh := range fbHits {
+					key := fmt.Sprintf("%s#%d", fh.SessionURI, fh.Seq)
+					if _, dup := seen[key]; dup {
+						continue
+					}
+					seen[key] = struct{}{}
+					hits = append(hits, fh)
+					if len(hits) >= limit {
+						break
+					}
+				}
+				if hadFTS {
+					searchMode = "hybrid_fts_and_" + fbMode
+				} else {
+					searchMode = fbMode
+				}
+			}
 		}
 
 		if wantsJSONFormat(in.Format) {
@@ -613,11 +623,19 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 					Snippet:    snip,
 				}
 			}
-			return jsonResult(map[string]any{"query": q, "count": len(out), "hits": out})
+			payload := map[string]any{"query": q, "count": len(out), "searchMode": searchMode, "hits": out}
+			if bgSyncing {
+				payload["syncNote"] = "full FTS5 index is building in background; results include instant live fallback"
+			}
+			return jsonResult(payload)
 		}
 
 		var b strings.Builder
-		fmt.Fprintf(&b, "## Search Results for %q (%d hits)\n\n", q, len(hits))
+		fmt.Fprintf(&b, "## Search Results for %q (%d hits)\n", q, len(hits))
+		if searchMode != "fts5" {
+			fmt.Fprintf(&b, "_Search mode: `%s` (full FTS5 index building in background)._\n", searchMode)
+		}
+		b.WriteString("\n")
 		if len(hits) == 0 {
 			b.WriteString("No matching transcript events found. Try broader keywords or run `agents sync --full` to backfill older transcripts.\n")
 			return textResult(b.String())
@@ -685,6 +703,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 				if u == "" {
 					continue
 				}
+				if _, gErr := st.GetSession(ctx, u); errors.Is(gErr, sql.ErrNoRows) {
+					_, _ = indexer.ResolveSingleSessionDirect(ctx, st, u)
+				}
 				_ = indexer.EnsureSessionIndexed(ctx, st, u)
 				out, err := st.InspectTranscriptWithOpts(ctx, store.InspectTranscriptOpts{
 					SessionURI: u,
@@ -712,6 +733,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 
 		if strings.TrimSpace(in.SessionURI) == "" {
 			return toolError("sessionUri (or sessionUris) is required", false, "Call agents_list first to obtain a valid sessionUri.")
+		}
+		if _, gErr := st.GetSession(ctx, in.SessionURI); errors.Is(gErr, sql.ErrNoRows) {
+			_, _ = indexer.ResolveSingleSessionDirect(ctx, st, in.SessionURI)
 		}
 		_ = indexer.EnsureSessionIndexed(ctx, st, in.SessionURI)
 
@@ -1320,11 +1344,11 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 	// 10. agent_wait
 	mcp.AddTool[waitInput, any](srv, &mcp.Tool{
 		Name:        "agent_wait",
-		Description: "Wait (up to 50s cap) for a session to reach idle/stopped/crashed, returning latest output and worktree inspection summary.",
-		Annotations: readOnlyAnnotations("Wait for Session State"),
+		Description: "Wait (up to 50s) for a managed or external session to complete, returning latest output and worktree diff. Set notifyOnComplete=true to watch in background and auto-push completion back to the calling session.",
+		Annotations: readOnlyAnnotations("Wait or Watch Session Completion"),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in waitInput) (*mcp.CallToolResult, any, error) {
 		if strings.TrimSpace(in.SessionURI) == "" {
-			return toolError("sessionUri is required", false, "Provide the sessionUri returned by agent_spawn.")
+			return toolError("sessionUri is required", false, "Provide the target sessionUri (or >=4-char ID prefix/suffix) from agents_list or agent_spawn.")
 		}
 		timeoutMs := in.TimeoutMs
 		if timeoutMs <= 0 {
@@ -1333,62 +1357,77 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		if timeoutMs > 50000 {
 			timeoutMs = 50000
 		}
-		deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
-		lastBeat := time.Now()
-		beatCount := 0
-		for {
-			sess, err := st.GetSession(ctx, in.SessionURI)
-			if err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return toolError(fmt.Sprintf("session %q not found", in.SessionURI), false, "Verify sessionUri with agents_list.")
+
+		// Resolve target session first (also refreshes external sessions if newly created).
+		targetSess, err := indexer.RefreshSession(ctx, st, in.SessionURI)
+		if err != nil {
+			return sessionLookupError(in.SessionURI, err)
+		}
+
+		// If background completion pushback is requested, resolve recipient upfront so errors fail fast.
+		wantNotify := in.NotifyOnComplete || strings.TrimSpace(in.NotifySessionURI) != ""
+		var recipientURI string
+		if wantNotify {
+			if explicit := strings.TrimSpace(in.NotifySessionURI); explicit != "" {
+				if rs, rErr := st.GetSession(ctx, explicit); rErr == nil && rs != nil {
+					recipientURI = rs.SessionURI
+				} else {
+					recipientURI = explicit
 				}
-				return toolError(err.Error(), true, "Retry agent_wait.")
-			}
-			timedOut := time.Now().After(deadline)
-			if (sess.Status != "running" && sess.Status != "starting") || timedOut {
-				summary := store.SummarizeSession(*sess)
-				latestOut := latestSessionOutput(ctx, st, mgr, sess.SessionURI)
-				var wtSummary *worktree.InspectSummary
-				if wt := engine.ExtractWorktreeMeta(sess); wt != nil {
-					wtSummary, _ = worktree.Inspect(ctx, wt)
+			} else {
+				inferred, iErr := InferCallerSessionURI(ctx, req, st, in.SessionURI, targetSess.SessionURI)
+				if iErr != nil {
+					return toolError(
+						fmt.Sprintf("notifyOnComplete auto-detection failed: %v", iErr),
+						false,
+						"Pass notifySessionUri explicitly (e.g. your session URI from agents_list), or omit notifyOnComplete to wait synchronously.",
+					)
 				}
-				payload := map[string]any{
-					"session":  summary,
-					"timedOut": timedOut && (sess.Status == "running" || sess.Status == "starting"),
-				}
-				if latestOut != "" {
-					payload["latestOutput"] = latestOut
-				}
-				if wtSummary != nil {
-					payload["worktree"] = wtSummary
-				}
-				if wantsJSONFormat(in.Format) {
-					return jsonResult(payload)
-				}
-				var b strings.Builder
-				fmt.Fprintf(&b, "## Wait Result for `%s`\n- **Status:** %s | **Timed Out:** %t\n", sess.SessionURI, sess.Status, payload["timedOut"])
-				if wtSummary != nil {
-					fmt.Fprintf(&b, "- **Worktree:** `%s` (dirty=%t, commitsAhead=%d, changedFiles=%d)\n", wtSummary.Branch, wtSummary.Dirty, wtSummary.CommitsAhead, len(wtSummary.ChangedFiles))
-					if len(wtSummary.ChangedFiles) > 0 {
-						fmt.Fprintf(&b, "  - Files: `%s`\n", strings.Join(wtSummary.ChangedFiles, "`, `"))
-					}
-				}
-				if latestOut != "" {
-					fmt.Fprintf(&b, "\n### Latest Output\n%s\n", latestOut)
-				}
-				return textResult(b.String())
-			}
-			if time.Since(lastBeat) >= 3*time.Second {
-				beatCount++
-				lastBeat = time.Now()
-				sendProgressHeartbeat(ctx, req, beatCount, "Waiting for "+sess.SessionURI)
-			}
-			select {
-			case <-ctx.Done():
-				return toolError("wait cancelled", true, "Retry agent_wait if you still want to monitor this session.")
-			case <-time.After(100 * time.Millisecond):
+				recipientURI = inferred
 			}
 		}
+
+		wRes, err := engine.WaitForCompletion(ctx, st, mgr, engine.WatchOptions{
+			SessionURI: targetSess.SessionURI,
+			Timeout:    time.Duration(timeoutMs) * time.Millisecond,
+			OnHeartbeat: func(beat int, uri string) {
+				sendProgressHeartbeat(ctx, req, beat, "Waiting for "+uri)
+			},
+		})
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return toolError("wait cancelled", true, "Retry agent_wait if you still want to monitor this session.")
+			}
+			return sessionLookupError(in.SessionURI, err)
+		}
+
+		if wRes.TimedOut && wantNotify && recipientURI != "" {
+			channel, note := engine.DescribeNotifyChannel(ctx, st, recipientURI)
+			startBackgroundWatcher(st, mgr, wRes.Session.SessionURI, recipientURI)
+			wRes.WatchingBackground = true
+			wRes.NotifySessionURI = recipientURI
+			wRes.NotifyDelivery = channel
+			wRes.NotifyNote = note
+		}
+
+		if wantsJSONFormat(in.Format) {
+			return jsonResult(wRes)
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "## Wait Result for `%s`\n- **Status:** %s (%s) | **Timed Out:** %t\n", wRes.Session.SessionURI, wRes.Session.Status, wRes.Session.Ownership, wRes.TimedOut)
+		if wRes.WatchingBackground {
+			fmt.Fprintf(&b, "- **Background Watch:** active -> will notify `%s` via `%s`\n- _%s_\n", wRes.NotifySessionURI, wRes.NotifyDelivery, wRes.NotifyNote)
+		}
+		if wRes.Worktree != nil {
+			fmt.Fprintf(&b, "- **Worktree:** `%s` (dirty=%t, commitsAhead=%d, changedFiles=%d)\n", wRes.Worktree.Branch, wRes.Worktree.Dirty, wRes.Worktree.CommitsAhead, len(wRes.Worktree.ChangedFiles))
+			if len(wRes.Worktree.ChangedFiles) > 0 {
+				fmt.Fprintf(&b, "  - Files: `%s`\n", strings.Join(wRes.Worktree.ChangedFiles, "`, `"))
+			}
+		}
+		if wRes.LatestOutput != "" {
+			fmt.Fprintf(&b, "\n### Latest Output\n%s\n", wRes.LatestOutput)
+		}
+		return textResult(b.String())
 	})
 
 	// 11. agent_stop

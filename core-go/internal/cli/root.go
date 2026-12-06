@@ -63,6 +63,7 @@ func NewRootCommand() *cobra.Command {
 		newSendCmd(),
 		newSteerCmd(),
 		newInterruptCmd(),
+		newWaitCmd(),
 		newStopCmd(),
 		newAdoptCmd(),
 		newInboxCmd(),

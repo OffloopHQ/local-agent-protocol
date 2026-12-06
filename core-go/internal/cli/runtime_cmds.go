@@ -390,6 +390,96 @@ func newInterruptCmd() *cobra.Command {
 	return cmd
 }
 
+func newWaitCmd() *cobra.Command {
+	var timeoutStr, notifyURI string
+	var bg, asJSON bool
+	cmd := &cobra.Command{
+		Use:   "wait <session-uri>",
+		Short: "Wait for a managed or external session to complete (works as a background wakeup task or detached --bg --notify watcher)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			timeout, err := time.ParseDuration(timeoutStr)
+			if err != nil {
+				return fmt.Errorf("invalid --timeout %q: %w", timeoutStr, err)
+			}
+
+			if bg {
+				if notifyURI == "" {
+					return fmt.Errorf("--notify <session-uri> is required with --bg")
+				}
+				exe, err := os.Executable()
+				if err != nil {
+					return err
+				}
+				child := exec.Command(exe, "__internal", "watch-session",
+					"--target", args[0],
+					"--notify", notifyURI,
+					"--timeout", timeout.String(),
+				)
+				child.Env = os.Environ()
+				configureDetached(child)
+				if err := child.Start(); err != nil {
+					return fmt.Errorf("start background watcher: %w", err)
+				}
+				out := map[string]any{
+					"watchingInBackground": true,
+					"targetUri":            args[0],
+					"notifySessionUri":     notifyURI,
+					"pid":                  child.Process.Pid,
+					"timeout":              timeout.String(),
+				}
+				if wantsJSON(cmd, asJSON) {
+					return printJSON(out)
+				}
+				fmt.Printf("Watching %s in background (pid=%d); will notify %s on completion.\n", args[0], child.Process.Pid, notifyURI)
+				return nil
+			}
+
+			st, err := openStore(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			mgr := runtime.NewManager(st)
+			defer mgr.CloseAll(context.Background())
+
+			res, err := engine.WaitForCompletion(cmd.Context(), st, mgr, engine.WatchOptions{
+				SessionURI: args[0],
+				Timeout:    timeout,
+			})
+			if err != nil {
+				return err
+			}
+
+			if !res.TimedOut && notifyURI != "" {
+				delivery, _, dErr := engine.DeliverWatchNotification(cmd.Context(), st, mgr, res, notifyURI)
+				if dErr == nil {
+					res.NotifySessionURI = notifyURI
+					res.NotifyDelivery = delivery
+				}
+			}
+
+			if wantsJSON(cmd, asJSON) {
+				return printJSON(res)
+			}
+			fmt.Printf("Session %s finished (%s, timedOut=%t)\n", res.Session.SessionURI, res.Session.Status, res.TimedOut)
+			if res.Worktree != nil {
+				fmt.Printf("Worktree: %s (dirty=%t, commitsAhead=%d, changedFiles=%d)\n",
+					res.Worktree.Branch, res.Worktree.Dirty, res.Worktree.CommitsAhead, len(res.Worktree.ChangedFiles))
+			}
+			if res.LatestOutput != "" {
+				fmt.Printf("\n%s\n", res.LatestOutput)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&timeoutStr, "timeout", "30m", "Maximum time to wait (e.g. '5m', '1h', '0s' for no timeout)")
+	cmd.Flags().StringVar(&notifyURI, "notify", "", "Optional recipient session URI to notify upon completion")
+	cmd.Flags().BoolVar(&bg, "bg", false, "Run watcher in a detached background process (requires --notify)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
+	return cmd
+}
+
 func newStopCmd() *cobra.Command {
 	var cleanup string
 	var asJSON bool
@@ -774,6 +864,41 @@ func newInternalCmd() *cobra.Command {
 	serveSessionCmd.Flags().StringVar(&readyFile, "ready-file", "", "Readiness JSON output path")
 	serveSessionCmd.Flags().StringVar(&wtMetaJSON, "worktree-meta", "", "Serialized WorktreeMeta JSON")
 
-	internalCmd.AddCommand(skillCmd, serveSessionCmd)
+	var watchTarget, watchNotify, watchTimeoutStr string
+	watchSessionCmd := &cobra.Command{
+		Use:   "watch-session",
+		Short: "Wait for a target session to complete and deliver a completion notification to the notify session",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			timeout, err := time.ParseDuration(watchTimeoutStr)
+			if err != nil || timeout <= 0 {
+				timeout = 2 * time.Hour
+			}
+			ctx, stopSig := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, syscall.SIGINT)
+			defer stopSig()
+
+			st, err := openStore(ctx)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			mgr := runtime.NewManager(st)
+			defer mgr.CloseAll(context.Background())
+
+			res, err := engine.WaitForCompletion(ctx, st, mgr, engine.WatchOptions{
+				SessionURI: watchTarget,
+				Timeout:    timeout,
+			})
+			if err != nil || res == nil || res.TimedOut {
+				return err
+			}
+			_, _, err = engine.DeliverWatchNotification(ctx, st, mgr, res, watchNotify)
+			return err
+		},
+	}
+	watchSessionCmd.Flags().StringVar(&watchTarget, "target", "", "Target session URI to watch")
+	watchSessionCmd.Flags().StringVar(&watchNotify, "notify", "", "Recipient session URI to notify on completion")
+	watchSessionCmd.Flags().StringVar(&watchTimeoutStr, "timeout", "2h", "Maximum watch duration")
+
+	internalCmd.AddCommand(skillCmd, serveSessionCmd, watchSessionCmd)
 	return internalCmd
 }

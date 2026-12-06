@@ -80,12 +80,14 @@ Progressively inspect a session transcript, touched files, multimodal screenshot
 
 ### 4. `agent_wait`
 
-Wait (up to `50s`) for a spawned or running session to reach `idle`, `stopped`, or `crashed`, returning `latestOutput` and a read-only `worktree` diff summary.
+Wait (up to `50s`) for a managed or external session to reach `idle`, `stopped`, or `crashed`, returning `latestOutput` and a read-only `worktree` diff summary. Set `notifyOnComplete: true` to watch in background after `timeoutMs` and automatically push completion back to the calling session (no URI required).
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `sessionUri` | `string` *(required)* | — | Target session URI, full ID, or unambiguous `>= 4`-char prefix/suffix |
-| `timeoutMs` | `integer` | `25000` (max `50000`) | Bounded wait duration in milliseconds; returns `timedOut: true` cleanly if still running |
+| `timeoutMs` | `integer` | `25000` (max `50000`) | Inline wait duration in milliseconds; transitions to background watch if `notifyOnComplete: true` |
+| `notifyOnComplete` | `boolean` | `false` | Watch in background after `timeoutMs` and auto-push completion back to the calling session (auto-inferred via `clientInfo` + JSONL tool-call tail fingerprint; uses `codex queue --resume` for Codex, `.sock` live push for managed sessions, or mailbox/hooks for Claude & Antigravity) |
+| `notifySessionUri` | `string` | auto-inferred | Optional override session URI to receive the completion pushback (e.g. forwarding to a third session) |
 | `format` | `string` | `"markdown"` | `"markdown"` or `"json"` |
 
 ---

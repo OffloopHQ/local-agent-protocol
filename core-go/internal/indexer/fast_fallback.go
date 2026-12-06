@@ -1,0 +1,916 @@
+package indexer
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	goruntime "runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+)
+
+// FastDiscoverRecentSessions reads recent session metadata directly from native harness
+// SQLite databases (mode=ro) and newest Claude project JSONL headers in parallel (<50ms),
+// enabling instant cold-start agents_list / agents ls without waiting for full indexing.
+func FastDiscoverRecentSessions(ctx context.Context, f store.SessionFilter) ([]store.Session, int, map[string]int, error) {
+	perDriverCap := f.Limit + f.Offset + 40
+	if perDriverCap < 80 {
+		perDriverCap = 80
+	}
+	if perDriverCap > 300 {
+		perDriverCap = 300
+	}
+
+	wantDriver := strings.ToLower(strings.TrimSpace(f.Driver))
+	matchDriver := func(d string) bool {
+		return wantDriver == "" || wantDriver == d
+	}
+
+	var mu sync.Mutex
+	var all []store.Session
+	add := func(list []store.Session) {
+		if len(list) == 0 {
+			return
+		}
+		mu.Lock()
+		all = append(all, list...)
+		mu.Unlock()
+	}
+
+	var wg sync.WaitGroup
+	if matchDriver("codex") {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			add(fastDiscoverCodex(ctx, perDriverCap))
+		}()
+	}
+	if matchDriver("antigravity") {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			add(fastDiscoverAntigravity(ctx, perDriverCap))
+		}()
+	}
+	if matchDriver("opencode") {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			add(fastDiscoverOpenCode(ctx, perDriverCap))
+		}()
+	}
+	if matchDriver("claude-code") {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			add(fastDiscoverClaude(ctx, perDriverCap))
+		}()
+	}
+	wg.Wait()
+
+	// Deduplicate by session_uri keeping newest updated_at.
+	dedup := make(map[string]store.Session, len(all))
+	for _, s := range all {
+		if prev, ok := dedup[s.SessionURI]; !ok || s.UpdatedAt > prev.UpdatedAt {
+			dedup[s.SessionURI] = s
+		}
+	}
+
+	cwdSub := strings.ToLower(strings.TrimSpace(f.CwdSubstring))
+	filtered := make([]store.Session, 0, len(dedup))
+	byDriver := map[string]int{}
+	for _, s := range dedup {
+		isActive := s.Status == "starting" || s.Status == "idle" || s.Status == "running" || s.Status == "blocked"
+		if !f.IncludeAll && !isActive {
+			continue
+		}
+		if f.IncludeAll && !f.IncludeSubagents && !isActive && strings.Contains(s.CapabilitiesJSON, `"isSubagent":true`) {
+			continue
+		}
+		if wantDriver != "" && strings.ToLower(s.Driver) != wantDriver {
+			continue
+		}
+		if cwdSub != "" && !strings.Contains(strings.ToLower(s.Cwd), cwdSub) {
+			continue
+		}
+		if f.UpdatedAfterMs > 0 && s.UpdatedAt < f.UpdatedAfterMs {
+			continue
+		}
+		filtered = append(filtered, s)
+		byDriver[s.Driver]++
+	}
+
+	sort.Slice(filtered, func(i, j int) bool {
+		if f.PinActiveFirst {
+			ai := filtered[i].Status == "running" || filtered[i].Status == "starting"
+			aj := filtered[j].Status == "running" || filtered[j].Status == "starting"
+			if ai != aj {
+				return ai
+			}
+		}
+		if filtered[i].UpdatedAt != filtered[j].UpdatedAt {
+			return filtered[i].UpdatedAt > filtered[j].UpdatedAt
+		}
+		return filtered[i].SessionURI < filtered[j].SessionURI
+	})
+
+	total := len(filtered)
+	start := f.Offset
+	if start < 0 {
+		start = 0
+	}
+	if start > total {
+		start = total
+	}
+	end := total
+	if f.Limit > 0 && start+f.Limit < end {
+		end = start + f.Limit
+	}
+	return filtered[start:end], total, byDriver, nil
+}
+
+func fastDiscoverCodex(ctx context.Context, limit int) []store.Session {
+	home := CodexHome()
+	if home == "" {
+		return nil
+	}
+	dbPath := findNewestCodexStateDB(home)
+	if dbPath == "" {
+		return nil
+	}
+	loaded := loadCodexLoadedThreads(home)
+
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(1500)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+
+	colSet, err := sqliteTableColumns(ctx, db, "threads")
+	if err != nil || !colSet["id"] {
+		return nil
+	}
+	desired := []string{"id", "rollout_path", "cwd", "title", "archived", "git_branch", "git_origin_url", "agent_path", "source", "originator", "updated_at", "updated_at_ms", "created_at", "first_user_message"}
+	var cols []string
+	for _, c := range desired {
+		if colSet[c] {
+			cols = append(cols, c)
+		}
+	}
+	orderCol := "updated_at"
+	if colSet["updated_at_ms"] {
+		orderCol = "updated_at_ms"
+	} else if !colSet["updated_at"] {
+		orderCol = "rowid"
+	}
+	query := fmt.Sprintf("SELECT %s FROM threads ORDER BY %s DESC LIMIT ?", strings.Join(cols, ", "), orderCol)
+	rows, err := db.QueryContext(ctx, query, limit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []store.Session
+	for rows.Next() {
+		rawVals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range rawVals {
+			ptrs[i] = &rawVals[i]
+		}
+		if rows.Scan(ptrs...) != nil {
+			continue
+		}
+		m := make(map[string]any, len(cols))
+		for i, c := range cols {
+			m[c] = rawVals[i]
+		}
+		id := sqliteAnyToString(m["id"])
+		if id == "" {
+			continue
+		}
+		status := "stopped"
+		ownership := "observed"
+		if _, ok := loaded[id]; ok {
+			status = "idle"
+			ownership = "attached"
+		}
+		updatedAt := parseTimestampMs(m["updated_at_ms"], parseTimestampMs(m["updated_at"], parseTimestampMs(m["created_at"], time.Now().UnixMilli())))
+		caps := map[string]any{}
+		if v := sqliteAnyToString(m["title"]); v != "" {
+			caps["title"] = v
+		}
+		if v := sqliteAnyToString(m["first_user_message"]); v != "" {
+			caps["preview"] = truncateSnippet(v, 300)
+		}
+		if v := sqliteAnyToString(m["rollout_path"]); v != "" {
+			caps["rolloutPath"] = v
+		}
+		if v := sqliteAnyToString(m["originator"]); v != "" {
+			caps["surface"] = v
+		}
+		if sqliteAnyToBool(m["archived"]) {
+			caps["archived"] = true
+		}
+		capsJSON := "{}"
+		if len(caps) > 0 {
+			if b, err := json.Marshal(caps); err == nil {
+				capsJSON = string(b)
+			}
+		}
+		out = append(out, store.Session{
+			SessionURI:       "lap://codex/" + id,
+			Driver:           "codex",
+			Path:             sqliteAnyToString(m["agent_path"]),
+			Ownership:        ownership,
+			Cwd:              sqliteAnyToString(m["cwd"]),
+			GitRepo:          sqliteAnyToString(m["git_origin_url"]),
+			GitBranch:        sqliteAnyToString(m["git_branch"]),
+			Status:           status,
+			CapabilitiesJSON: capsJSON,
+			UpdatedAt:        updatedAt,
+		})
+	}
+	return out
+}
+
+func fastDiscoverAntigravity(ctx context.Context, limit int) []store.Session {
+	roots := AntigravityRoots()
+	if len(roots) == 0 {
+		return nil
+	}
+	nowMs := time.Now().UnixMilli()
+	var out []store.Session
+	for _, root := range roots {
+		dbPath := filepath.Join(root.Dir, "conversation_summaries.db")
+		if _, err := os.Stat(dbPath); err != nil {
+			continue
+		}
+		dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(1500)", dbPath)
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			continue
+		}
+		colSet, err := sqliteTableColumns(ctx, db, "conversation_summaries")
+		if err != nil || !colSet["conversation_id"] {
+			_ = db.Close()
+			continue
+		}
+		desired := []string{"conversation_id", "title", "preview", "last_modified_time", "workspace_uris", "status", "parent_conversation_id", "not_fully_idle", "killed"}
+		var cols []string
+		for _, c := range desired {
+			if colSet[c] {
+				cols = append(cols, c)
+			}
+		}
+		q := "SELECT " + strings.Join(cols, ", ") + " FROM conversation_summaries"
+		if colSet["last_modified_time"] {
+			q += " ORDER BY last_modified_time DESC"
+		}
+		q += " LIMIT ?"
+		rows, err := db.QueryContext(ctx, q, limit)
+		if err != nil {
+			_ = db.Close()
+			continue
+		}
+		for rows.Next() {
+			rawVals := make([]any, len(cols))
+			ptrs := make([]any, len(cols))
+			for i := range rawVals {
+				ptrs[i] = &rawVals[i]
+			}
+			if rows.Scan(ptrs...) != nil {
+				continue
+			}
+			m := make(map[string]any, len(cols))
+			for i, c := range cols {
+				m[c] = rawVals[i]
+			}
+			convID := sqliteAnyToString(m["conversation_id"])
+			if convID == "" {
+				continue
+			}
+			updatedAt := parseAntigravityTime(m["last_modified_time"], nowMs)
+			transcriptPath := filepath.Join(root.Dir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+			status, ownership := resolveAntigravityStatusAndOwnership(
+				root.Surface,
+				strings.ToUpper(strings.TrimSpace(sqliteAnyToString(m["status"]))),
+				sqliteAnyToBool(m["killed"]),
+				sqliteAnyToBool(m["not_fully_idle"]),
+				updatedAt,
+				transcriptPath,
+				nowMs,
+			)
+			caps := map[string]any{
+				"surface":        root.Surface,
+				"transcriptPath": transcriptPath,
+			}
+			if v := sqliteAnyToString(m["title"]); v != "" {
+				caps["title"] = v
+			}
+			if v := sqliteAnyToString(m["preview"]); v != "" {
+				caps["preview"] = truncateSnippet(v, 300)
+			}
+			if pid := sqliteAnyToString(m["parent_conversation_id"]); pid != "" {
+				caps["isSubagent"] = true
+				caps["parentUri"] = "lap://antigravity/" + pid
+			}
+			capsJSON := "{}"
+			if b, err := json.Marshal(caps); err == nil {
+				capsJSON = string(b)
+			}
+			out = append(out, store.Session{
+				SessionURI:       "lap://antigravity/" + convID,
+				Driver:           "antigravity",
+				Ownership:        ownership,
+				Cwd:              extractAntigravityCwd(sqliteAnyToString(m["workspace_uris"])),
+				Status:           status,
+				CapabilitiesJSON: capsJSON,
+				UpdatedAt:        updatedAt,
+			})
+		}
+		_ = rows.Close()
+		_ = db.Close()
+	}
+	return out
+}
+
+func fastDiscoverOpenCode(ctx context.Context, limit int) []store.Session {
+	dataDir := OpenCodeDataDir()
+	if dataDir == "" {
+		return nil
+	}
+	dbPath := filepath.Join(dataDir, "opencode.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil
+	}
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(1500)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+
+	colSet, err := sqliteTableColumns(ctx, db, "session_v2")
+	if err != nil || !colSet["id"] {
+		return nil
+	}
+	desired := []string{"id", "parent_id", "directory", "title", "model", "time_updated", "time_created", "time_archived"}
+	var cols []string
+	for _, c := range desired {
+		if colSet[c] {
+			cols = append(cols, c)
+		}
+	}
+	q := "SELECT " + strings.Join(cols, ", ") + " FROM session_v2"
+	if colSet["time_updated"] {
+		q += " ORDER BY time_updated DESC"
+	}
+	q += " LIMIT ?"
+	rows, err := db.QueryContext(ctx, q, limit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []store.Session
+	for rows.Next() {
+		rawVals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range rawVals {
+			ptrs[i] = &rawVals[i]
+		}
+		if rows.Scan(ptrs...) != nil {
+			continue
+		}
+		m := make(map[string]any, len(cols))
+		for i, c := range cols {
+			m[c] = rawVals[i]
+		}
+		id := sqliteAnyToString(m["id"])
+		if id == "" {
+			continue
+		}
+		updatedAt := sqliteAnyToInt64(m["time_updated"])
+		if updatedAt == 0 {
+			updatedAt = sqliteAnyToInt64(m["time_created"])
+		}
+		if updatedAt > 0 {
+			updatedAt = normalizeEpochMs(updatedAt)
+		} else {
+			updatedAt = time.Now().UnixMilli()
+		}
+		caps := map[string]any{}
+		if v := sqliteAnyToString(m["title"]); v != "" {
+			caps["title"] = v
+		}
+		if v := sqliteAnyToString(m["parent_id"]); v != "" {
+			caps["isSubagent"] = true
+			caps["parentSessionUri"] = "lap://opencode/" + v
+		}
+		capsJSON := "{}"
+		if len(caps) > 0 {
+			if b, err := json.Marshal(caps); err == nil {
+				capsJSON = string(b)
+			}
+		}
+		out = append(out, store.Session{
+			SessionURI:       "lap://opencode/" + id,
+			Driver:           "opencode",
+			Ownership:        "observed",
+			Cwd:              sqliteAnyToString(m["directory"]),
+			Status:           "stopped",
+			CapabilitiesJSON: capsJSON,
+			UpdatedAt:        updatedAt,
+		})
+	}
+	return out
+}
+
+func fastDiscoverClaude(_ context.Context, limit int) []store.Session {
+	home := ClaudeHome()
+	if home == "" {
+		return nil
+	}
+	projRoot := filepath.Join(home, "projects")
+	projDirs, err := os.ReadDir(projRoot)
+	if err != nil {
+		return nil
+	}
+	type dirInfo struct {
+		path  string
+		mtime int64
+	}
+	dirs := make([]dirInfo, 0, len(projDirs))
+	for _, d := range projDirs {
+		if !d.IsDir() {
+			continue
+		}
+		if fi, err := d.Info(); err == nil {
+			dirs = append(dirs, dirInfo{path: filepath.Join(projRoot, d.Name()), mtime: fi.ModTime().UnixMilli()})
+		}
+	}
+	sort.Slice(dirs, func(i, j int) bool { return dirs[i].mtime > dirs[j].mtime })
+
+	var files []fileWithMtime
+	maxDirs := 40
+	if len(dirs) < maxDirs {
+		maxDirs = len(dirs)
+	}
+	for _, d := range dirs[:maxDirs] {
+		entries, err := os.ReadDir(d.path)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".jsonl") {
+				continue
+			}
+			if fi, err := e.Info(); err == nil {
+				files = append(files, fileWithMtime{
+					path:    filepath.Join(d.path, e.Name()),
+					mtimeMs: fi.ModTime().UnixMilli(),
+				})
+			}
+		}
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mtimeMs > files[j].mtimeMs })
+	if len(files) > limit {
+		files = files[:limit]
+	}
+
+	out := make([]store.Session, 0, len(files))
+	for _, f := range files {
+		if sess := readClaudeJSONLHeaderMeta(f.path, f.mtimeMs); sess != nil {
+			out = append(out, *sess)
+		}
+	}
+	return out
+}
+
+// FallbackSearchTranscripts searches local harness transcript files directly (via ripgrep when
+// available, or a bounded parallel Go scanner fallback) so sessions_search / agents search
+// returns instant hits even while the cold SQLite FTS5 index is still building in the background.
+func FallbackSearchTranscripts(ctx context.Context, opts store.SearchOpts) ([]store.SearchHit, string, error) {
+	q := strings.TrimSpace(opts.Query)
+	if q == "" {
+		return nil, "live_scan_fallback", nil
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 15
+	}
+	maxPerSession := opts.MaxHitsPerSession
+	if maxPerSession <= 0 && opts.SessionURI == "" {
+		maxPerSession = 3
+	}
+
+	roots := fallbackSearchRoots(opts.Driver)
+	if len(roots) == 0 {
+		return nil, "live_scan_fallback", nil
+	}
+
+	// Tier A: ripgrep fast path (searches GBs of JSONL in ~40-150ms).
+	if rgBin, err := exec.LookPath("rg"); err == nil {
+		hits, rgErr := fallbackSearchWithRipgrep(ctx, rgBin, roots, q, opts, limit, maxPerSession)
+		if rgErr == nil {
+			return hits, "live_ripgrep_fallback", nil
+		}
+	}
+
+	// Tier B: pure-Go parallel streaming scanner over newest JSONL files.
+	hits := fallbackSearchGoScan(ctx, roots, q, opts, limit, maxPerSession)
+	return hits, "live_scan_fallback", nil
+}
+
+type fallbackRoot struct {
+	driver string
+	dir    string
+}
+
+func fallbackSearchRoots(driverFilter string) []fallbackRoot {
+	want := strings.ToLower(strings.TrimSpace(driverFilter))
+	match := func(d string) bool { return want == "" || want == d }
+
+	var roots []fallbackRoot
+	addIfExists := func(driver, dir string) {
+		if dir == "" {
+			return
+		}
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			roots = append(roots, fallbackRoot{driver: driver, dir: dir})
+		}
+	}
+
+	if match("codex") {
+		if h := CodexHome(); h != "" {
+			addIfExists("codex", filepath.Join(h, "sessions"))
+		}
+	}
+	if match("claude-code") {
+		if h := ClaudeHome(); h != "" {
+			addIfExists("claude-code", filepath.Join(h, "projects"))
+		}
+	}
+	if match("antigravity") {
+		for _, r := range AntigravityRoots() {
+			addIfExists("antigravity", filepath.Join(r.Dir, "brain"))
+		}
+	}
+	return roots
+}
+
+func fallbackSearchWithRipgrep(ctx context.Context, rgBin string, roots []fallbackRoot, query string, opts store.SearchOpts, limit, maxPerSession int) ([]store.SearchHit, error) {
+	rgCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	defer cancel()
+
+	// Strip wrapping FTS5 quotes if caller passed `"foo bar"`.
+	needle := strings.Trim(query, `"`)
+	perFileMax := maxPerSession
+	if perFileMax <= 0 {
+		perFileMax = 5
+	}
+	args := []string{
+		"--no-heading",
+		"--with-filename",
+		"--line-number",
+		"--ignore-case",
+		"--fixed-strings",
+		"--max-count", strconv.Itoa(perFileMax),
+		"--max-filesize", "20M",
+		"--max-columns", "600",
+		"--max-columns-preview",
+		"--glob", "*.jsonl",
+		"--",
+		needle,
+	}
+	for _, r := range roots {
+		args = append(args, r.dir)
+	}
+
+	cmd := exec.CommandContext(rgCtx, rgBin, args...)
+	out, err := cmd.Output()
+	if err != nil {
+		// Exit code 1 means "no matches", not an execution failure.
+		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+			return []store.SearchHit{}, nil
+		}
+		// Partial output on timeout is still useful.
+		if len(out) == 0 {
+			return nil, err
+		}
+	}
+
+	return parseFallbackMatchLines(out, roots, opts, limit, maxPerSession), nil
+}
+
+func parseFallbackMatchLines(raw []byte, roots []fallbackRoot, opts store.SearchOpts, limit, maxPerSession int) []store.SearchHit {
+	perSession := map[string]int{}
+	var hits []store.SearchHit
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	scanner.Buffer(make([]byte, 64*1024), 512*1024)
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		// Format: <path>:<lineNo>:<text>
+		pEnd := strings.IndexByte(line, ':')
+		if pEnd <= 0 {
+			continue
+		}
+		filePath := line[:pEnd]
+		rest := line[pEnd+1:]
+		nEnd := strings.IndexByte(rest, ':')
+		if nEnd <= 0 {
+			continue
+		}
+		lineNo, _ := strconv.Atoi(rest[:nEnd])
+		body := rest[nEnd+1:]
+
+		driver, uri := deriveSessionFromFallbackPath(filePath, roots)
+		if uri == "" {
+			continue
+		}
+		if opts.SessionURI != "" && uri != opts.SessionURI && !strings.HasSuffix(uri, "/"+opts.SessionURI) {
+			continue
+		}
+		if maxPerSession > 0 {
+			if perSession[uri] >= maxPerSession {
+				continue
+			}
+			perSession[uri]++
+		}
+
+		snippet := extractFallbackSnippet(body)
+		if snippet == "" {
+			continue
+		}
+		hits = append(hits, store.SearchHit{
+			TranscriptEvent: store.TranscriptEvent{
+				SessionURI:  uri,
+				Seq:         lineNo,
+				Role:        "message",
+				Kind:        "live_match",
+				TextSnippet: snippet,
+				RawFile:     filePath,
+			},
+			Driver: driver,
+		})
+		if len(hits) >= limit {
+			break
+		}
+	}
+	return hits
+}
+
+func fallbackSearchGoScan(ctx context.Context, roots []fallbackRoot, query string, opts store.SearchOpts, limit, maxPerSession int) []store.SearchHit {
+	needle := bytes.ToLower([]byte(strings.Trim(query, `"`)))
+	if len(needle) == 0 {
+		return nil
+	}
+
+	type cand struct {
+		driver string
+		path   string
+		mtime  int64
+	}
+	var files []cand
+	for _, r := range roots {
+		_ = filepath.WalkDir(r.dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+				return nil
+			}
+			if fi, statErr := d.Info(); statErr == nil && fi.Size() <= 20*1024*1024 {
+				files = append(files, cand{driver: r.driver, path: p, mtime: fi.ModTime().UnixMilli()})
+			}
+			return nil
+		})
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mtime > files[j].mtime })
+	if len(files) > 120 {
+		files = files[:120]
+	}
+
+	workers := goruntime.NumCPU()
+	if workers > 6 {
+		workers = 6
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	jobs := make(chan cand, len(files))
+	for _, f := range files {
+		jobs <- f
+	}
+	close(jobs)
+
+	var mu sync.Mutex
+	var hits []store.SearchHit
+	perSession := map[string]int{}
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for c := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				mu.Lock()
+				done := len(hits) >= limit
+				mu.Unlock()
+				if done {
+					return
+				}
+				driver, uri := deriveSessionFromFallbackPath(c.path, roots)
+				if uri == "" {
+					continue
+				}
+				f, err := os.Open(c.path)
+				if err != nil {
+					continue
+				}
+				sc := bufio.NewScanner(f)
+				sc.Buffer(make([]byte, 32*1024), 512*1024)
+				lineNo := 0
+				localFound := 0
+				for sc.Scan() {
+					lineNo++
+					rawLine := sc.Bytes()
+					if !bytes.Contains(bytes.ToLower(rawLine), needle) {
+						continue
+					}
+					snip := extractFallbackSnippet(string(rawLine))
+					if snip == "" {
+						continue
+					}
+					mu.Lock()
+					if len(hits) < limit && (maxPerSession <= 0 || perSession[uri] < maxPerSession) {
+						perSession[uri]++
+						hits = append(hits, store.SearchHit{
+							TranscriptEvent: store.TranscriptEvent{
+								SessionURI:  uri,
+								Seq:         lineNo,
+								Role:        "message",
+								Kind:        "live_match",
+								TextSnippet: snip,
+								RawFile:     c.path,
+							},
+							Driver: driver,
+						})
+						localFound++
+					}
+					stop := len(hits) >= limit || (maxPerSession > 0 && localFound >= maxPerSession)
+					mu.Unlock()
+					if stop {
+						break
+					}
+				}
+				_ = f.Close()
+			}
+		}()
+	}
+	wg.Wait()
+	return hits
+}
+
+func deriveSessionFromFallbackPath(filePath string, roots []fallbackRoot) (driver, uri string) {
+	for _, r := range roots {
+		if strings.HasPrefix(filePath, r.dir) {
+			driver = r.driver
+			break
+		}
+	}
+	switch driver {
+	case "antigravity":
+		if cid := antigravityConvIDFromTranscriptPath(filePath); cid != "" {
+			return "antigravity", "lap://antigravity/" + cid
+		}
+	case "claude-code":
+		id := deriveSessionIDFromFilename(filePath)
+		if id != "" {
+			return "claude-code", "lap://claude-code/" + id
+		}
+	case "codex":
+		base := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
+		// Codex rollout filenames end with UUID: rollout-2026-12-06T08-00-21-<uuid>
+		if len(base) >= 36 {
+			cand := base[len(base)-36:]
+			if strings.Count(cand, "-") == 4 {
+				return "codex", "lap://codex/" + cand
+			}
+		}
+		if base != "" {
+			return "codex", "lap://codex/" + base
+		}
+	}
+	return "", ""
+}
+
+func extractFallbackSnippet(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(raw), &obj) == nil {
+		for _, k := range []string{"content", "text", "message", "output"} {
+			if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+				return truncateSnippet(strings.Join(strings.Fields(s), " "), 260)
+			}
+		}
+		if payload, ok := obj["payload"].(map[string]any); ok {
+			for _, k := range []string{"text", "message", "content", "output"} {
+				if s, ok := payload[k].(string); ok && strings.TrimSpace(s) != "" {
+					return truncateSnippet(strings.Join(strings.Fields(s), " "), 260)
+				}
+			}
+		}
+	}
+	return truncateSnippet(strings.Join(strings.Fields(raw), " "), 260)
+}
+
+// ResolveSingleSessionDirect locates a single session directly in native harness stores
+// when state.db is cold/empty, upserts ONLY that one session, and indexes its transcript on demand.
+func ResolveSingleSessionDirect(ctx context.Context, st *store.Store, selector string) (*store.Session, error) {
+	sel := strings.TrimSpace(selector)
+	if sel == "" {
+		return nil, sql.ErrNoRows
+	}
+	var driverHint, idPart string
+	if strings.HasPrefix(sel, "lap://") {
+		trimmed := strings.TrimPrefix(sel, "lap://")
+		if d, id, ok := strings.Cut(trimmed, "/"); ok {
+			driverHint = strings.ToLower(strings.TrimSpace(d))
+			idPart = strings.TrimSpace(id)
+		}
+	} else {
+		idPart = sel
+	}
+	if len(idPart) < 4 {
+		return nil, sql.ErrNoRows
+	}
+
+	candidates, _, _, err := FastDiscoverRecentSessions(ctx, store.SessionFilter{
+		IncludeAll:       true,
+		IncludeSubagents: true,
+		Driver:           driverHint,
+		Limit:            400,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var matched []store.Session
+	for _, s := range candidates {
+		if s.SessionURI == sel {
+			matched = []store.Session{s}
+			break
+		}
+		idx := strings.LastIndex(s.SessionURI, "/")
+		sid := s.SessionURI
+		if idx >= 0 && idx+1 < len(s.SessionURI) {
+			sid = s.SessionURI[idx+1:]
+		}
+		if sid == idPart || strings.HasPrefix(sid, idPart) || strings.HasSuffix(sid, idPart) {
+			matched = append(matched, s)
+		}
+	}
+	if len(matched) == 0 {
+		return nil, sql.ErrNoRows
+	}
+	if len(matched) > 1 {
+		uris := make([]string, 0, min(5, len(matched)))
+		for i := 0; i < len(matched) && i < 5; i++ {
+			uris = append(uris, matched[i].SessionURI)
+		}
+		return nil, &store.AmbiguousSessionError{Selector: sel, Candidates: uris}
+	}
+
+	sess := matched[0]
+	if st != nil {
+		_ = st.UpsertSession(ctx, &sess)
+		_ = EnsureSessionIndexed(ctx, st, sess.SessionURI)
+		if fresh, err := st.GetSession(ctx, sess.SessionURI); err == nil && fresh != nil {
+			return fresh, nil
+		}
+	}
+	return &sess, nil
+}

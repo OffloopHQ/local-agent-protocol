@@ -2,8 +2,11 @@ package cli
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +17,19 @@ import (
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/indexer"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 )
+
+// spawnDetachedBackgroundSync launches `agents sync --quiet` in a detached process so cold CLI
+// queries return immediately via direct-source fallback while full indexing completes in background.
+func spawnDetachedBackgroundSync() bool {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return false
+	}
+	cmd := exec.Command(exe, "sync", "--quiet")
+	cmd.Env = os.Environ()
+	configureDetached(cmd)
+	return cmd.Start() == nil
+}
 
 // runSyncWithStderrProgress runs indexer.SyncAll and emits a clean progress indicator
 // on stderr ONLY if the sync takes longer than 250ms (never touching stdout).
@@ -63,24 +79,53 @@ func runSyncWithStderrProgress(ctx context.Context, st *store.Store, opts indexe
 }
 
 func newSyncCmd() *cobra.Command {
-	var asJSON, includeCloud, fullScan bool
+	var asJSON, includeCloud, fullScan, bg, quiet bool
 	var maxFiles int
 	cmd := &cobra.Command{
 		Use:   "sync",
 		Short: "Incrementally discover and index sessions and transcripts across local harnesses",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if bg {
+				started := spawnDetachedBackgroundSync()
+				if wantsJSON(cmd, asJSON) {
+					return printJSON(map[string]any{"background": true, "started": started})
+				}
+				if !quiet {
+					fmt.Fprintln(os.Stderr, "⟳ Background sync started; queries will use instant direct fallback until indexing finishes.")
+				}
+				return nil
+			}
 			st, err := openStore(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer st.Close()
-			rep, err := runSyncWithStderrProgress(cmd.Context(), st, indexer.SyncOptions{
+			if dbPath := st.DBPath(); dbPath != "" && dbPath != ":memory:" {
+				lock, acquired := indexer.TryAcquireSyncLock(strings.TrimSuffix(dbPath, "/state.db"))
+				if !acquired {
+					if wantsJSON(cmd, asJSON) {
+						return printJSON(map[string]any{"skipped": true, "reason": "another sync process is already running"})
+					}
+					return nil
+				}
+				defer lock.Release()
+			}
+			opts := indexer.SyncOptions{
 				IncludeCloud:      includeCloud,
 				FullScan:          fullScan,
 				MaxFilesPerDriver: maxFiles,
-			})
+			}
+			var rep *indexer.SyncReport
+			if quiet {
+				rep, err = indexer.SyncAll(cmd.Context(), st, opts)
+			} else {
+				rep, err = runSyncWithStderrProgress(cmd.Context(), st, opts)
+			}
 			if err != nil {
 				return err
+			}
+			if quiet {
+				return nil
 			}
 			if wantsJSON(cmd, asJSON) {
 				return printJSON(rep)
@@ -94,6 +139,8 @@ func newSyncCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
 	cmd.Flags().BoolVar(&includeCloud, "cloud", false, "Also query Codex Cloud tasks via `codex cloud list --json`")
 	cmd.Flags().BoolVar(&fullScan, "full", false, "Index full-text bodies of all historical transcript files without cap")
+	cmd.Flags().BoolVar(&bg, "bg", false, "Run indexing in a detached background process and return immediately")
+	cmd.Flags().BoolVar(&quiet, "quiet", false, "Suppress progress and summary output")
 	cmd.Flags().IntVar(&maxFiles, "max-files", 100, "Maximum newest transcript files for eager body indexing per driver")
 	return cmd
 }
@@ -115,8 +162,15 @@ func newListCmd() *cobra.Command {
 				return err
 			}
 			defer st.Close()
+			coldFallback := false
 			if !noSync {
-				_, _ = runSyncWithStderrProgress(cmd.Context(), st, indexer.SyncOptions{IncludeCloud: includeCloud})
+				if !st.HasSessions(cmd.Context()) {
+					// Cold start: kick off detached background indexing and serve instantly via direct-source fallback.
+					_ = spawnDetachedBackgroundSync()
+					coldFallback = true
+				} else {
+					_, _ = runSyncWithStderrProgress(cmd.Context(), st, indexer.SyncOptions{IncludeCloud: includeCloud})
+				}
 			}
 			jsonMode := wantsJSON(cmd, asJSON)
 			effectiveLimit := limit
@@ -125,14 +179,25 @@ func newListCmd() *cobra.Command {
 			} else if effectiveLimit < 0 {
 				effectiveLimit = 0
 			}
-			sessions, totalMatched, byDriver, err := st.ListSessionsFiltered(cmd.Context(), store.SessionFilter{
+			filter := store.SessionFilter{
 				IncludeAll:       includeAll,
 				IncludeSubagents: includeSubagents,
 				Driver:           driverFilter,
 				CwdSubstring:     cwdFilter,
 				UpdatedAfterMs:   updatedAfterMs,
 				Limit:            effectiveLimit,
-			})
+			}
+			var sessions []store.Session
+			var totalMatched int
+			var byDriver map[string]int
+			if coldFallback {
+				sessions, totalMatched, byDriver, err = indexer.FastDiscoverRecentSessions(cmd.Context(), filter)
+				if !jsonMode {
+					fmt.Fprintln(os.Stderr, "ℹ Full SQLite index building in background; served instantly via native direct-source fallback.")
+				}
+			} else {
+				sessions, totalMatched, byDriver, err = st.ListSessionsFiltered(cmd.Context(), filter)
+			}
 			if err != nil {
 				return err
 			}
@@ -192,12 +257,36 @@ func newSearchCmd() *cobra.Command {
 				return err
 			}
 			defer st.Close()
+			coldSearch := false
 			if !noSync {
-				_, _ = runSyncWithStderrProgress(cmd.Context(), st, indexer.SyncOptions{})
+				if !st.HasTranscriptEvents(cmd.Context()) {
+					_ = spawnDetachedBackgroundSync()
+					coldSearch = true
+				} else {
+					_, _ = runSyncWithStderrProgress(cmd.Context(), st, indexer.SyncOptions{})
+				}
 			}
-			hits, err := st.SearchTranscripts(cmd.Context(), args[0], limit)
-			if err != nil {
-				return err
+			var hits []store.TranscriptEvent
+			if coldSearch {
+				fbHits, fbMode, fbErr := indexer.FallbackSearchTranscripts(cmd.Context(), store.SearchOpts{
+					Query: args[0],
+					Limit: limit,
+				})
+				if fbErr != nil {
+					return fbErr
+				}
+				hits = make([]store.TranscriptEvent, len(fbHits))
+				for i, h := range fbHits {
+					hits[i] = h.TranscriptEvent
+				}
+				if !wantsJSON(cmd, asJSON) {
+					fmt.Fprintf(os.Stderr, "ℹ Full FTS5 index building in background; served instantly via %s.\n", fbMode)
+				}
+			} else {
+				hits, err = st.SearchTranscripts(cmd.Context(), args[0], limit)
+				if err != nil {
+					return err
+				}
 			}
 			if wantsJSON(cmd, asJSON) {
 				return printJSON(map[string]any{"hits": hits})
@@ -233,6 +322,9 @@ func newInspectCmd() *cobra.Command {
 				return err
 			}
 			defer st.Close()
+			if _, gErr := st.GetSession(cmd.Context(), args[0]); errors.Is(gErr, sql.ErrNoRows) {
+				_, _ = indexer.ResolveSingleSessionDirect(cmd.Context(), st, args[0])
+			}
 			_ = indexer.EnsureSessionIndexed(cmd.Context(), st, args[0])
 			start, end := 0, 0
 			if turns != "" {
@@ -273,6 +365,9 @@ func newHandoffCmd() *cobra.Command {
 				return err
 			}
 			defer st.Close()
+			if _, gErr := st.GetSession(cmd.Context(), args[0]); errors.Is(gErr, sql.ErrNoRows) {
+				_, _ = indexer.ResolveSingleSessionDirect(cmd.Context(), st, args[0])
+			}
 			_ = indexer.EnsureSessionIndexed(cmd.Context(), st, args[0])
 			pkt, err := indexer.BuildHandoff(cmd.Context(), st, args[0], targetDriver, budget)
 			if err != nil {

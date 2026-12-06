@@ -23,8 +23,9 @@ import (
 
 // Store wraps a Bun ORM DB backed by pure-Go SQLite (WAL + FTS5) and Goose v3 migrations.
 type Store struct {
-	sqldb *sql.DB
-	db    *bun.DB
+	dbPath string
+	sqldb  *sql.DB
+	db     *bun.DB
 }
 
 type Session struct {
@@ -131,7 +132,33 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	}
 
 	bunDB := bun.NewDB(sqldb, sqlitedialect.New())
-	return &Store{sqldb: sqldb, db: bunDB}, nil
+	return &Store{dbPath: dbPath, sqldb: sqldb, db: bunDB}, nil
+}
+
+// DBPath returns the filesystem path of the SQLite state database.
+func (s *Store) DBPath() string {
+	if s == nil {
+		return ""
+	}
+	return s.dbPath
+}
+
+// HasSessions reports whether at least one session row exists in state.db (<0.2ms).
+func (s *Store) HasSessions(ctx context.Context) bool {
+	if s == nil || s.sqldb == nil {
+		return false
+	}
+	var one int
+	return s.sqldb.QueryRowContext(ctx, "SELECT 1 FROM sessions LIMIT 1").Scan(&one) == nil
+}
+
+// HasTranscriptEvents reports whether at least one indexed transcript event exists in state.db (<0.2ms).
+func (s *Store) HasTranscriptEvents(ctx context.Context) bool {
+	if s == nil || s.sqldb == nil {
+		return false
+	}
+	var one int
+	return s.sqldb.QueryRowContext(ctx, "SELECT 1 FROM transcript_events LIMIT 1").Scan(&one) == nil
 }
 
 func (s *Store) Close() error {
