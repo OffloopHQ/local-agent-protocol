@@ -237,7 +237,9 @@ func TestMCPPhase2ZeroConfigListBatchReadSearchSpawnWaitAndWorkflow(t *testing.T
 		t.Fatalf("expected completed wait with latestOutput, got %+v", wOut)
 	}
 
-	// 5. workflow_run MCP tool with `workspace:` alias and `{{steps.a.output}}` mustache interpolation.
+	// 5. Legacy opt-in workflow_run MCP tool (LAP_MCP_ALL_TOOLS=1) with `workspace:` alias and `{{steps.a.output}}`.
+	t.Setenv("LAP_MCP_ALL_TOOLS", "1")
+	csAll, _, _ := setupMCPTestClient(t)
 	specYAML := `
 name: phase2-demo
 steps:
@@ -250,7 +252,7 @@ steps:
     driver: mock
     prompt: "got={{steps.a.output}}"
 `
-	wfRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+	wfRes, err := csAll.CallTool(ctx, &mcp.CallToolParams{
 		Name: "workflow_run",
 		Arguments: map[string]any{
 			"specYaml": specYAML,
@@ -353,11 +355,12 @@ func TestMCPCodexRegressions_SelectorAndAntigravityMailbox(t *testing.T) {
 		t.Fatalf("expected ambiguous error with candidate URIs, got: %s", firstText(t, ambRes))
 	}
 
-	// 4. Antigravity App GUI session: agent_steer must NOT suggest mode='turn', and agent_send(mode='turn') must refuse upfront.
+	// 4. Antigravity App GUI session: agent_send(mode='steer') must NOT suggest mode='turn', and agent_send(mode='turn') must refuse upfront.
 	steerRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name: "agent_steer",
+		Name: "agent_send",
 		Arguments: map[string]any{
 			"sessionUri": targetURI,
+			"mode":       "steer",
 			"message":    "ping",
 			"strategy":   "inject",
 		},
@@ -367,7 +370,20 @@ func TestMCPCodexRegressions_SelectorAndAntigravityMailbox(t *testing.T) {
 	}
 	steerTxt := firstText(t, steerRes)
 	if !strings.Contains(steerTxt, "canSendTurn=false") || strings.Contains(steerTxt, `mode: "turn"`) {
-		t.Fatalf("agent_steer hint should explain canSendTurn=false and never suggest mode='turn', got:\n%s", steerTxt)
+		t.Fatalf("agent_send(mode=steer) hint should explain canSendTurn=false and never suggest mode='turn', got:\n%s", steerTxt)
+	}
+
+	// Consolidated session_read(view='handoff') works cleanly on default 7-tool surface.
+	handoffRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "session_read",
+		Arguments: map[string]any{
+			"sessionUri":   "658db7f1608d",
+			"view":         "handoff",
+			"targetDriver": "codex",
+		},
+	})
+	if err != nil || handoffRes.IsError || !strings.Contains(firstText(t, handoffRes), targetURI) {
+		t.Fatalf("session_read(view=handoff) failed: err=%v text=%s", err, firstText(t, handoffRes))
 	}
 
 	turnRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
@@ -385,7 +401,7 @@ func TestMCPCodexRegressions_SelectorAndAntigravityMailbox(t *testing.T) {
 		t.Fatalf("expected isolated store explanation in mode='turn' refusal, got:\n%s", firstText(t, turnRes))
 	}
 
-	// 5. 3-state mailbox lifecycle: send -> queued_mailbox -> peek (non-mutating) -> ack -> read_acked.
+	// 5. 3-state mailbox lifecycle using default 7-tool surface: agent_send(message) -> session_read(view=inbox) -> agent_send(mode=ack) -> session_read(view=inbox, includeAcked=true).
 	msgRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name: "agent_send",
 		Arguments: map[string]any{
@@ -412,50 +428,51 @@ func TestMCPCodexRegressions_SelectorAndAntigravityMailbox(t *testing.T) {
 		t.Fatalf("unexpected send metadata: %+v", sent)
 	}
 
-	// Peek without ack -> stays queued_unread.
+	// Read-only peek via session_read(view='inbox') -> stays queued_unread.
 	peekRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name: "inbox_read",
+		Name: "session_read",
 		Arguments: map[string]any{
 			"sessionUri": "1ce8f80f",
-			"ack":        false,
+			"view":       "inbox",
 			"format":     "json",
 		},
 	})
 	if err != nil || peekRes.IsError {
-		t.Fatalf("inbox_read(peek) failed: %v", err)
+		t.Fatalf("session_read(view=inbox) failed: %v", err)
 	}
 	if !strings.Contains(firstText(t, peekRes), `"state":"queued_unread"`) {
 		t.Fatalf("expected queued_unread on peek, got: %s", firstText(t, peekRes))
 	}
 
-	// Ack -> transitions to read_acked.
+	// Ack via agent_send(mode='ack') -> transitions to read_acked.
 	ackRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name: "inbox_read",
+		Name: "agent_send",
 		Arguments: map[string]any{
 			"sessionUri": targetURI,
-			"ack":        true,
+			"mode":       "ack",
 			"format":     "json",
 		},
 	})
 	if err != nil || ackRes.IsError {
-		t.Fatalf("inbox_read(ack) failed: %v", err)
+		t.Fatalf("agent_send(mode=ack) failed: err=%v text=%s", err, firstText(t, ackRes))
 	}
-	if !strings.Contains(firstText(t, ackRes), `"state":"read_acked"`) {
-		t.Fatalf("expected read_acked after ack=true, got: %s", firstText(t, ackRes))
+	if !strings.Contains(firstText(t, ackRes), `"acked":1`) {
+		t.Fatalf("expected acked=1, got: %s", firstText(t, ackRes))
 	}
 
-	// Sender checks delivery/read status by messageId with includeAcked=true.
+	// Sender checks delivery/read status by messageId with includeAcked=true via session_read(view='inbox').
 	checkRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name: "inbox_read",
+		Name: "session_read",
 		Arguments: map[string]any{
 			"sessionUri":   targetURI,
+			"view":         "inbox",
 			"messageId":    sent.MessageID,
 			"includeAcked": true,
 			"format":       "json",
 		},
 	})
 	if err != nil || checkRes.IsError {
-		t.Fatalf("inbox_read(messageId) failed: %v", err)
+		t.Fatalf("session_read(view=inbox, messageId) failed: %v", err)
 	}
 	if !strings.Contains(firstText(t, checkRes), `"state":"read_acked"`) || !strings.Contains(firstText(t, checkRes), `"ackedAtIso"`) {
 		t.Fatalf("expected read_acked with ackedAtIso, got: %s", firstText(t, checkRes))

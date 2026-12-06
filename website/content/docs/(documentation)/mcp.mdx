@@ -1,44 +1,39 @@
 ---
 title: MCP Server Reference
-description: Complete reference for the local lap MCP server (agents mcp) — all 15 tools, exact parameters, defaults, ToolAnnotations, Markdown vs JSON output, Resource Templates, Prompts, and error recovery.
+description: Complete reference for the local lap MCP server (agents mcp) — 7 focused core tools, compact Markdown vs JSON output, Resource Templates, Prompts, and CLI-only separation.
 ---
 
 The local **`lap` MCP server** (`agents mcp`) is built on the official Go MCP SDK (`github.com/modelcontextprotocol/go-sdk/mcp`) over stdio (`mcp.StdioTransport`). It is the primary, recommended interface for Claude Code, OpenAI Codex, Google Antigravity, Claude Desktop, OpenCode, and Gemini CLI.
+
+To keep every host agent's tool-schema context window lean and avoid tool-selection confusion, `agents mcp` intentionally exposes **7 core tools** by default (4 read-only + 3 write/lifecycle). Heavy batch pipelines, terminal session adoption, shared task-board administration, and low-level RPC introspection stay in the `agents` CLI (`agents adopt`, `agents run`, `agents fanout`, `agents task`, `agents interrupt`, `agents api`).
 
 ---
 
 ## Runtime Guarantees & Response Contract
 
-- **Markdown-first (`format: "markdown"`)**: Read tools (`agents_list`, `sessions_search`, `session_read`, `session_handoff`, `inbox_read`, `task_board`) return dense Markdown by default, capped at `24,000` characters (`maxMarkdownChars`). Pass `format: "json"` for flattened structured JSON.
+- **Lean 7-tool default surface**: Cuts `tools/list` schema overhead by more than half compared to mirroring every CLI subcommand. Pass `agents mcp --all-tools` (or `LAP_MCP_ALL_TOOLS=1`) only if a legacy client requires standalone aliases (`session_handoff`, `session_adopt`, `agent_steer`, `agent_interrupt`, `inbox_read`, `task_board`, `workflow_run`, `lap_api_describe`).
+- **Markdown-first (`format: "markdown"`)**: Read tools return dense Markdown by default, capped at `24,000` characters (`maxMarkdownChars`). Pass `format: "json"` for flattened structured JSON.
 - **Deduplicated, bounded sync (`syncCoordinator`)**: Foreground sync inside `agents_list` and `sessions_search` caches results for `15s` (`syncTTL`) and enforces a `2s` foreground cap (`syncTimeout`), emitting MCP `notifications/progress` updates whenever the client supplies a `progressToken`.
-- **Actionable `isError: true` recovery contract**: Validation errors, missing sessions, or recovered panics never crash the stdio transport. They return `isError: true` with structured recovery text:
-
-```text
-Error: session "lap://codex/missing" not found
-Retryable: false
-Next step: Call agents_list({includeArchived: true}) or sessions_search to find valid session URIs.
-```
+- **Actionable `isError: true` recovery contract**: Validation errors, ambiguous selectors, unsupported GUI operations, or recovered panics never crash the stdio transport. They return `isError: true` with `Error / Retryable / Next step` guidance.
 
 ---
 
-## Discovery, Search & Inspection Tools (Read-Only)
+## Read-Only Tools (`ReadOnlyHint: true`)
 
-All tools in this section declare `ReadOnlyHint: true`, `IdempotentHint: true`, and `OpenWorldHint: false`.
+All four read-only tools declare `ReadOnlyHint: true`, `IdempotentHint: true`, and `OpenWorldHint: false`.
 
 ### 1. `agents_list`
 
-List active or historical local agent sessions across all detected harnesses.
+List active and recent local agent sessions across all detected harnesses. Zero-argument calls pin live `running`/`starting` sessions first, followed by recent top-level historical sessions.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `activeOnly` | `boolean` | `false` | Return strictly active (`running`, `starting`, `idle` attached/managed) sessions |
 | `includeArchived` | `boolean` | `true` (when omitted) | When omitted, returns active sessions pinned first followed by recent top-level historical sessions; pass `false` for active-only |
-| `includeAll` | `boolean` | `false` | Explicit alias to include archived/historical sessions |
-| `includeSubagents` | `boolean` | `false` | Include child subagent sessions when listing archived sessions |
+| `includeSubagents` | `boolean` | `false` | Include child subagent sessions |
 | `driver` | `string` | all | Filter by `codex`, `claude-code`, `claude-cowork`, `opencode`, `antigravity`, or `gemini-cli` |
 | `cwd` | `string` | all | Filter sessions whose working directory contains this substring |
 | `since` | `string` | unbounded | Relative duration (`"7d"`, `"24h"`, `"168h"`), date (`"2026-11-30"`), or RFC3339 timestamp |
-| `sinceHours` | `integer` | `0` | Only sessions updated within the last N hours |
 | `limit` | `integer` | `25` (max `100`) | Maximum sessions to return per page |
 | `offset` / `cursor` | `integer` / `string` | `0` | Pagination offset or `nextCursor` from previous response |
 | `noSync` | `boolean` | `false` | Skip foreground host sync for instant follow-up pagination |
@@ -56,66 +51,48 @@ SQLite FTS5 BM25 full-text search across normalized transcripts from all harness
 | `cwd` | `string` | all | Optional working directory substring filter |
 | `since` | `string` | unbounded | Optional time filter (`"7d"`, `"24h"`, `"2026-11-30"`) |
 | `sessionUri` | `string` | all | Optional session URI filter to search inside a single session |
-| `maxHitsPerSession` | `integer` | `3` | Maximum hits returned per session (prevents one chatty session from flooding results; ignored if `sessionUri` is set) |
+| `maxHitsPerSession` | `integer` | `3` | Maximum hits returned per session (ignored if `sessionUri` is set) |
 | `limit` | `integer` | `15` (max `50`) | Maximum search hits to return |
 | `noSync` | `boolean` | `false` | Skip foreground host sync |
 | `format` | `string` | `"markdown"` | `"markdown"` or `"json"` |
 
 ### 3. `session_read`
 
-Progressively inspect a session transcript, touched files, or multimodal screenshots/artifacts. Automatically lazily indexes older sessions on demand (`EnsureSessionIndexed`).
+Progressively inspect a session transcript, touched files, multimodal screenshots/artifacts, cross-harness handoff packet, or read-only mailbox peek.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `sessionUri` | `string` | — | Canonical session URI (`lap://<driver>/<id>`), full session ID, or unambiguous ID prefix/suffix (`>= 4` chars) — required unless `sessionUris` is provided |
-| `sessionUris` | `string[]` | — | Batch-summarize up to `10` sessions (canonical URIs, full IDs, or unambiguous `>= 4`-char prefixes/suffixes) in a single `summary` call (total output capped at `<= 12,000` chars) |
-| `view` | `string` | `"summary"` | Granularity: `"summary"`, `"outline"`, `"slice"`, `"files"`, or `"media"` |
+| `sessionUri` | `string` | — | Canonical URI (`lap://<driver>/<id>`), full session ID, or unambiguous ID prefix/suffix (`>= 4` chars) — required unless `sessionUris` is provided |
+| `sessionUris` | `string[]` | — | Batch-summarize up to `10` sessions in one `summary` call (total output capped at `<= 12,000` chars) |
+| `view` | `string` | `"summary"` | `"summary"`, `"outline"`, `"slice"`, `"files"`, `"media"`, `"handoff"`, or `"inbox"` |
 | `turns` | `string` | — | Shorthand turn/seq range (e.g. `"10:25"` or `"15"`) parsed into `turnStart`/`turnEnd` |
 | `turnStart` / `turnEnd` | `integer` | — | Starting and ending event `seq` for `outline` or `slice` |
-| `maxChars` | `integer` | `2400` (`summary`), `8000` (`outline` / `slice`) | Character budget ceiling (hard max `24000`) |
+| `maxChars` | `integer` | `2400` (`summary`), `8000` (`outline`/`slice`) | Character budget ceiling (hard max `24000`) |
 | `offset` / `cursor` | `integer` / `string` | `0` | Pagination offset for `files`, `outline`, or `media` |
-| `limit` | `integer` | `50` (`files`), `40` (`outline`), `20` (`media`) | Page size |
+| `limit` | `integer` | `50` (`files`), `40` (`outline`), `20` (`media`/`inbox`) | Page size |
 | `includeImages` | `boolean` | `false` | Attach inline MCP `ImageContent` blocks (`<= 2 MB` each) alongside `ResourceLink`s |
 | `maxImages` | `integer` | `2` (max `4`) | Maximum inline `ImageContent` blocks to attach |
+| `targetDriver` | `string` | — | Target harness for `view: "handoff"` (e.g. `codex`, `claude-code`, `antigravity`) |
+| `includeAcked` | `boolean` | `false` | For `view: "inbox"`: include already-acknowledged messages to verify `read_acked` state |
+| `messageId` | `string` | — | For `view: "inbox"`: inspect delivery/read state of a specific message ID |
 | `raw` | `boolean` | `false` | Return raw JSONL lines in `slice` view instead of extracted readable text |
 | `format` | `string` | `"markdown"` | `"markdown"` or `"json"` |
 
-### 4. `session_handoff`
+### 4. `agent_wait`
 
-Build a workspace-grounded, token-budgeted handoff packet (`cwd`, Git branch, `git diff --stat`, touched files, condensed recent turns).
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `sessionUri` | `string` *(required)* | — | Source session URI |
-| `targetDriver` | `string` | — | Target harness (`codex`, `claude-code`, `antigravity`, `opencode`, `gemini-cli`) |
-| `budget` | `integer` | `2500` | Approximate token budget |
-| `format` | `string` | `"markdown"` | `"markdown"` (returns `markdownPrompt`) or `"json"` (full structured packet) |
-
-### 5. `lap_api_describe`
-
-Inspect the embedded LAP v0.1 JSON-RPC schema for any PeerHost `.sock` method (for example, `turn.steer`, `session.spawn`, `session.adopt`).
+Wait (up to `50s`) for a spawned or running session to reach `idle`, `stopped`, or `crashed`, returning `latestOutput` and a read-only `worktree` diff summary.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `method` | `string` *(required)* | — | LAP v0.1 JSON-RPC method name |
+| `sessionUri` | `string` *(required)* | — | Target session URI, full ID, or unambiguous `>= 4`-char prefix/suffix |
+| `timeoutMs` | `integer` | `25000` (max `50000`) | Bounded wait duration in milliseconds; returns `timedOut: true` cleanly if still running |
+| `format` | `string` | `"markdown"` | `"markdown"` or `"json"` |
 
 ---
 
-## Execution, Steering & Multi-Agent Coordination Tools
+## Execution & Coordination Tools (`ReadOnlyHint: false`)
 
-### 6. `session_adopt`
-
-*Annotations:* `ReadOnlyHint: false`, `DestructiveHint: false`, `IdempotentHint: false`, `OpenWorldHint: false`.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `sessionUri` | `string` *(required)* | — | Observed or attached session URI to adopt |
-| `onConflict` | `string` | `"fork"` | Active-writer conflict policy: `"fork"`, `"queue"`, or `"error"` |
-| `prompt` | `string` | — | Optional prompt to execute upon adoption |
-| `desktop` | `boolean` | `false` | Reopen a Claude session in Claude Desktop App Code Tab |
-| `background` | `boolean` | `false` | Resume session in background |
-
-### 7. `agent_spawn`
+### 5. `agent_spawn`
 
 *Annotations:* `ReadOnlyHint: false`, `DestructiveHint: false`, `IdempotentHint: false`, `OpenWorldHint: false`.
 
@@ -123,120 +100,69 @@ Inspect the embedded LAP v0.1 JSON-RPC schema for any PeerHost `.sock` method (f
 | --- | --- | --- | --- |
 | `driver` | `string` *(required)* | — | Target driver: `codex`, `claude-code`, `opencode`, `antigravity`, `acp-generic`, or `mock` |
 | `prompt` | `string` | — | Initial turn prompt |
-| `role` | `string` | — | Optional logical role name (also used in `lap/*` worktree branch naming) |
+| `role` | `string` | — | Optional logical role name |
 | `cwd` | `string` | current dir | Working directory |
 | `model` | `string` | — | Optional model override |
-| `workspace` | `string` | `"shared"` | Workspace mode: `"shared"`, `"git_worktree"`, or `"readonly"` |
+| `workspace` | `string` | `"shared"` | `"shared"`, `"git_worktree"`, or `"readonly"` |
 | `worktree` | `boolean` | `false` | Shorthand for `workspace: "git_worktree"` |
-| `background` | `boolean` | `false` | Start hosted session and return immediately (`waitSec: 0`) while the turn runs in background |
-| `waitSec` | `integer` | `25` (max `50`) | Bounded wait before seamlessly returning `status: "running"` so MCP clients never hit 60s tool timeouts (emits `NotifyProgress` heartbeats) |
+| `background` | `boolean` | `false` | Return immediately (`waitSec: 0`) while the turn runs in background |
+| `waitSec` | `integer` | `25` (max `50`) | Bounded wait before seamlessly returning `status: "running"` so MCP clients never hit 60s tool timeouts |
 | `outputSchema` | `object` | — | JSON Schema object for validated `structuredOutput` |
 | `gateCommand` | `string` | — | Deterministic shell gate command (auto-retries up to 2 times in-place in the same worktree/session) |
 | `format` | `string` | `"markdown"` | `"markdown"` or `"json"` |
 
-### 8. `agent_send`
+### 6. `agent_send`
+
+Unified session communication, follow-up turn, mid-turn steering, and mailbox acknowledgement tool.
 
 *Annotations:* `ReadOnlyHint: false`, `DestructiveHint: false`, `IdempotentHint: false`, `OpenWorldHint: false`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `sessionUri` | `string` *(required)* | — | Target session URI |
-| `message` | `string` *(required)* | — | Peer message body or turn prompt |
+| `sessionUri` | `string` *(required)* | — | Target session URI, full ID, or unambiguous `>= 4`-char prefix/suffix |
+| `mode` | `string` | `"message"` | `"message"` (live push or SQLite mailbox), `"turn"` (requires `canSendTurn=true`), `"steer"` (requires `canSteer=true`), or `"ack"` (mark unread mailbox `read_acked`) |
+| `message` | `string` | — | Message body, turn prompt, or steering instruction (required unless `mode: "ack"`) |
 | `fromUri` | `string` | `"lap://mcp/client"` | Sender session URI |
-| `mode` | `string` | `"message"` | `"message"` (async peer mailbox / UDS push) or `"turn"` (execute follow-up turn) |
-| `delivery` | `string` | `"auto"` | Mailbox routing: `"auto"` (live UDS push if online, else SQLite queue), `"push"`, or `"queue"` |
-
-### 9. `agent_steer`
-
-*Annotations:* `ReadOnlyHint: false`, `DestructiveHint: false`, `IdempotentHint: false`, `OpenWorldHint: false`.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `sessionUri` | `string` *(required)* | — | Running hosted session URI |
-| `message` | `string` *(required)* | — | Steering instruction to inject |
-| `expectedTurnId` | `string` | — | Optimistic concurrency guard (`TURN_MISMATCH_OR_ENDED` if turn already ended) |
-| `strategy` | `string` | `"inject"` | `"inject"`, `"queue_next"`, or `"interrupt_and_replace"` |
-
-### 10. `agent_interrupt`
-
-*Annotations:* `ReadOnlyHint: false`, `DestructiveHint: false`, `IdempotentHint: true`, `OpenWorldHint: false`.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `sessionUri` | `string` *(required)* | — | Running hosted session URI |
-| `turnId` | `string` | — | Optional specific `turnId` to cancel |
-
-### 11. `agent_wait`
-
-*Annotations:* `ReadOnlyHint: true`, `IdempotentHint: true`, `OpenWorldHint: false`.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `sessionUri` | `string` *(required)* | — | Target session URI to wait on |
-| `timeoutMs` | `integer` | `25000` (max `50000`) | Bounded wait duration in milliseconds; returns `latestOutput` and `worktree` diff summary on completion, or `timedOut: true` cleanly |
+| `delivery` | `string` | `"auto"` | Mailbox routing for `mode: "message"`: `"auto"`, `"push"`, or `"queue"` |
+| `strategy` | `string` | `"inject"` | Steering strategy for `mode: "steer"`: `"inject"`, `"queue_next"`, or `"interrupt_and_replace"` |
+| `expectedTurnId` | `string` | — | Optimistic concurrency guard for `mode: "steer"` |
+| `messageIds` | `string[]` | all unread | Specific message IDs to acknowledge for `mode: "ack"` |
 | `format` | `string` | `"markdown"` | `"markdown"` or `"json"` |
 
-### 12. `agent_stop`
+### 7. `agent_stop`
+
+Stop a managed subagent session and finalize its Git worktree.
 
 *Annotations:* `ReadOnlyHint: false`, `DestructiveHint: true`, `IdempotentHint: true`, `OpenWorldHint: false`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `sessionUri` | `string` *(required)* | — | Managed session URI to stop |
-| `cleanupWorktree` | `string` | `"auto"` | Worktree finalization: `"auto"` (prune clean, keep dirty), `"keep"`, or `"force"` |
-
-### 13. `inbox_read`
-
-*Annotations:* `ReadOnlyHint: false`, `DestructiveHint: false`, `IdempotentHint: true`, `OpenWorldHint: false`.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `sessionUri` | `string` | — | Recipient session URI, full ID, or unambiguous `>= 4`-char ID prefix/suffix (required unless `messageId` is set) |
-| `messageId` | `string` | — | Optional specific message ID to check delivery/read state (includes already-acknowledged messages) |
-| `includeAcked` | `boolean` | `false` | Include already-acknowledged messages to verify `read_acked` status |
-| `limit` | `integer` | `20` | Maximum messages to fetch |
-| `ack` | `boolean` | `false` | Mark fetched unread messages as `read_acked` (`false` is a strictly non-mutating read-only peek) |
-| `format` | `string` | `"markdown"` | `"markdown"` or `"json"` |
-
-### 14. `task_board`
-
-*Annotations:* `ReadOnlyHint: false`, `DestructiveHint: false`, `IdempotentHint: false`, `OpenWorldHint: false`.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `action` | `string` *(required)* | `"list"` | `"list"`, `"create"`, `"claim"`, or `"update"` |
-| `team` | `string` | `"default"` (for `create`) | Team namespace filter or target |
-| `taskId` | `string` | — | Task ID (required for `claim` and `update`) |
-| `subject` | `string` | — | Task title (required for `create`) |
-| `description` | `string` | — | Task details |
-| `blockedBy` | `string[]` | `[]` | Prerequisite task IDs for `create` |
-| `ownerUri` | `string` | `"lap://mcp/client"` | Claiming session URI for `claim` |
-| `status` | `string` | — | Filter (`list`) or target status (`update`: `pending`, `claimed`, `in_progress`, `completed`, `failed`) |
-| `result` | `string` | — | Optional JSON or text result payload for `update` |
-| `format` | `string` | `"markdown"` | `"markdown"` or `"json"` |
-
-### 15. `workflow_run`
-
-Execute a declarative multi-step YAML workflow DAG (supporting `dependsOn`, `workspace` / `workspaceMode`, `${steps.x.output}` / `{{steps.x.output}}` interpolation, deterministic gates, and JSON Schema outputs) with bounded `waitSec` execution.
-
-*Annotations:* `ReadOnlyHint: false`, `DestructiveHint: false`, `IdempotentHint: false`, `OpenWorldHint: false`.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `filePath` | `string` | — | Path to a YAML workflow specification file (required unless `specYaml` is provided) |
-| `specYaml` | `string` | — | Inline YAML workflow specification string |
-| `cwd` | `string` | current dir | Base working directory for workflow steps |
-| `waitSec` | `integer` | `25` (max `50`) | Maximum foreground wait before returning an in-progress summary |
+| `cleanupWorktree` | `string` | `"auto"` | `"auto"` (prune clean, keep dirty), `"keep"`, or `"force"` |
 | `format` | `string` | `"markdown"` | `"markdown"` or `"json"` |
 
 ---
 
-## MCP Resource Templates
+## Capabilities Kept in CLI Only
 
-| URI Template | Name | MIME Type | Contents |
+These commands remain available in the `agents` CLI (and Python/TypeScript SDKs) so they do not bloat every agent's MCP context:
+
+| Capability | CLI Command |
+| --- | --- |
+| Adopt / reopen Desktop session | `agents adopt <uri> [--fork \| --queue \| --desktop]` |
+| Run YAML DAG or script workflow | `agents run` / `agents fanout` / Python & TS SDKs |
+| Shared SQLite DAG task board | `agents task create \| list \| claim \| update` |
+| Low-level Peer UDS interrupt | `agents interrupt <uri>` |
+| Inspect raw LAP v0.1 JSON-RPC schemas | `agents api list` / `agents api describe <method>` |
+
+---
+
+## MCP Resources & Resource Templates
+
+| URI / Template | Name | MIME Type | Contents |
 | --- | --- | --- | --- |
 | `lap://inbox/unread` | `unread-inbox` | `text/markdown` | All unacknowledged peer mailbox messages waiting across local sessions |
-| `lap://{driver}/{id}` | `session-summary` | `text/markdown` | Compact bounded session summary (`maxChars: 2400`) including capability flags (`canSteer`, `canSendTurn`, `messageDelivery`) and unread inbox count |
+| `lap://{driver}/{id}` | `session-summary` | `text/markdown` | Compact bounded session summary (`maxChars: 2400`) including capability flags and unread inbox count |
 | `lap://{driver}/{id}/files` | `session-files` | `text/markdown` | Complete list of touched files (`limit: 200`, `maxChars: 16000`) |
 | `lap://{driver}/{id}/media/{name}` | `session-media` | `image/*` or `text/markdown` | Binary `Blob` for session screenshots (`<= 2 MB`) or `Text` for Markdown artifacts |
 
@@ -246,6 +172,6 @@ Execute a declarative multi-step YAML workflow DAG (supporting `dependsOn`, `wor
 
 | Prompt Name | Arguments | Purpose |
 | --- | --- | --- |
-| `weekly_recap` | `days` *(optional, default `"7"`)* | Lists recent sessions across all harnesses, groups by repository, inspects key summaries, and outputs a weekly recap |
-| `cross_agent_handoff` | `sessionUri` *(required)*, `targetDriver` *(optional, default `"codex"`)* | Builds a bounded `session_handoff` packet and prepares a clean continuation prompt |
+| `weekly_recap` | `days` *(optional, default `"7"`)* | Lists recent sessions across all harnesses, groups by repository, inspects summaries, and outputs a weekly recap |
+| `cross_agent_handoff` | `sessionUri` *(required)*, `targetDriver` *(optional, default `"codex"`)* | Calls `session_read(view="handoff")` and prepares a clean continuation prompt |
 | `parallel_worktree_fix` | `task` *(required)*, `driver` *(optional, default `"codex"`)*, `gateCommand` *(optional)* | Spawns an isolated worktree fix with a verification gate and stops cleanly with `cleanupWorktree: "auto"` |

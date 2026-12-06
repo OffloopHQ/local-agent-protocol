@@ -74,9 +74,9 @@ AI Client <--stdin/stdout--> LAP MCP Server       Coordinator <--UNIX stream--> 
 The reference MCP server is launched via `agents mcp` and communicates over standard input/output using the official Go MCP SDK (`github.com/modelcontextprotocol/go-sdk/mcp`).
 
 1. **Server Metadata & Instructions**: The server advertises name `lap`, title `Local Agent Protocol`, and concise operational instructions guiding clients toward progressive disclosure (`agents_list` -> `session_read` -> `session_handoff` / `agent_spawn`).
-2. **Tool Annotations**: Every registered tool `MUST` populate `mcp.ToolAnnotations`:
-   - Read-only tools (`agents_list`, `sessions_search`, `session_read`, `session_handoff`, `agent_wait`, `lap_api_describe`) set `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false`.
-   - Mutating tools (`session_adopt`, `agent_spawn`, `agent_send`, `agent_steer`, `agent_interrupt`, `agent_stop`, `inbox_read`, `task_board`, `workflow_run`) set `readOnlyHint: false`, `openWorldHint: false`, and declare explicit `destructiveHint` (for example, `true` on `agent_stop`) and `idempotentHint`.
+2. **Tool Annotations & Lean Surface**: By default, `agents mcp` exposes a lean **7-tool core surface** (keeping CLI-centric capabilities like `adopt`, `task`, `workflow`, and `api` in the `agents` CLI; opt-in `--all-tools` / `LAP_MCP_ALL_TOOLS=1` registers legacy standalone aliases). Every registered tool `MUST` populate `mcp.ToolAnnotations`:
+   - Read-only tools (`agents_list`, `sessions_search`, `session_read`, `agent_wait`) set `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false`.
+   - Mutating tools (`agent_spawn`, `agent_send`, `agent_stop`) set `readOnlyHint: false`, `openWorldHint: false`, and declare explicit `destructiveHint` (`true` on `agent_stop`) and `idempotentHint`.
 3. **Progress Notifications**: When a client supplies a `progressToken` in `tools/call` metadata, foreground index sync `SHOULD` emit `notifications/progress` (`NotifyProgress`) as each driver (`codex`, `claude`, `gemini`, `opencode`, `antigravity`) is scanned.
 4. **Multimodal Content Blocks**: Tools `MAY` return mixed content arrays combining `TextContent`, `ImageContent` (raw bytes + `mimeType`), and `ResourceLink` (`uri`, `name`, `mimeType`, `size`).
 5. **Resources & Prompts**: The server exposes the three URI-templated Resources above and three built-in Prompts (`weekly_recap`, `cross_agent_handoff`, `parallel_worktree_fix`).

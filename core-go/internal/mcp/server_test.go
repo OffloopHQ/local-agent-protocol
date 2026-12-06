@@ -368,23 +368,33 @@ func TestMCPErrorsAnnotationsPromptsAndTaskBoard(t *testing.T) {
 		t.Fatalf("expected actionable error format, got:\n%s", errTxt)
 	}
 
-	// 2. Verify all 15 tools (including workflow_run) and ReadOnlyHint on read tools
+	// 2. Verify default surface has strictly 7 core tools and ReadOnlyHint on all 4 read tools
 	toolsRes, err := cs.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(toolsRes.Tools) != 15 {
-		t.Fatalf("expected 15 tools, got %d", len(toolsRes.Tools))
+	if len(toolsRes.Tools) != 7 {
+		t.Fatalf("expected 7 default core tools, got %d", len(toolsRes.Tools))
+	}
+	expectedCore := map[string]bool{
+		"agents_list":     true,
+		"sessions_search": true,
+		"session_read":    true,
+		"agent_spawn":     true,
+		"agent_wait":      true,
+		"agent_send":      true,
+		"agent_stop":      true,
 	}
 	readOnlyExpected := map[string]bool{
-		"agents_list":      true,
-		"sessions_search":  true,
-		"session_read":     true,
-		"session_handoff":  true,
-		"agent_wait":       true,
-		"lap_api_describe": true,
+		"agents_list":     true,
+		"sessions_search": true,
+		"session_read":    true,
+		"agent_wait":      true,
 	}
 	for _, tl := range toolsRes.Tools {
+		if !expectedCore[tl.Name] {
+			t.Errorf("unexpected tool %q in default 7-tool surface", tl.Name)
+		}
 		if readOnlyExpected[tl.Name] {
 			if tl.Annotations == nil || !tl.Annotations.ReadOnlyHint {
 				t.Errorf("tool %q must have ReadOnlyHint=true", tl.Name)
@@ -408,8 +418,14 @@ func TestMCPErrorsAnnotationsPromptsAndTaskBoard(t *testing.T) {
 		t.Fatalf("GetPrompt weekly_recap failed: %+v err=%v", gp, err)
 	}
 
-	// 4. Verify task_board create -> list -> claim -> update
-	createRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+	// 4. Verify opt-in --all-tools (LAP_MCP_ALL_TOOLS=1) exposes all 15 tools including task_board
+	t.Setenv("LAP_MCP_ALL_TOOLS", "1")
+	csAll, _, _ := setupMCPTestClient(t)
+	allToolsRes, err := csAll.ListTools(ctx, nil)
+	if err != nil || len(allToolsRes.Tools) != 15 {
+		t.Fatalf("expected 15 tools when LAP_MCP_ALL_TOOLS=1, got %d (err=%v)", len(allToolsRes.Tools), err)
+	}
+	createRes, err := csAll.CallTool(ctx, &mcp.CallToolParams{
 		Name: "task_board",
 		Arguments: map[string]any{
 			"action":  "create",
@@ -424,7 +440,7 @@ func TestMCPErrorsAnnotationsPromptsAndTaskBoard(t *testing.T) {
 	if err := json.Unmarshal([]byte(firstText(t, createRes)), &created); err != nil || created.ID == "" {
 		t.Fatalf("unmarshal created task: %v", err)
 	}
-	listRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+	listRes, err := csAll.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "task_board",
 		Arguments: map[string]any{"action": "list", "team": "core"},
 	})

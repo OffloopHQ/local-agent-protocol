@@ -554,11 +554,14 @@ func newAPICmd() *cobra.Command {
 }
 
 func newMCPCmd() *cobra.Command {
-	return &cobra.Command{
+	var allTools bool
+	cmd := &cobra.Command{
 		Use:   "mcp",
-		Short: "Run the compact LAP stdio MCP server",
+		Short: "Run the compact LAP stdio MCP server (7 core tools by default; --all-tools for legacy aliases)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return mcpserver.ServeStdio(cmd.Context(), buildinfo.Version())
+			return mcpserver.ServeStdioWithOptions(cmd.Context(), buildinfo.Version(), allTools || os.Getenv("LAP_MCP_ALL_TOOLS") == "1")
 		},
 	}
+	cmd.Flags().BoolVar(&allTools, "all-tools", false, "Also register legacy/CLI-overlap MCP tools (session_handoff, session_adopt, agent_steer, agent_interrupt, inbox_read, task_board, workflow_run, lap_api_describe)")
+	return cmd
 }
