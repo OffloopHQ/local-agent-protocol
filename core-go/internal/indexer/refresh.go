@@ -96,6 +96,13 @@ func refreshCodexSession(ctx context.Context, st *store.Store, sess *store.Sessi
 		sess.CapabilitiesJSON = marshalCapsMap(caps)
 		sess.UpdatedAt = time.Now().UnixMilli()
 		_ = st.UpsertSession(ctx, sess)
+		// Re-sync rollout incrementally after a lifecycle transition so the terminal
+		// message that triggered idle/stopped is guaranteed to be indexed.
+		if rolloutPath != "" {
+			if fi, err := os.Stat(rolloutPath); err == nil && !fi.IsDir() {
+				syncCodexJSONLFile(ctx, st, rolloutPath, rep)
+			}
+		}
 	}
 }
 
@@ -176,6 +183,13 @@ func refreshAntigravitySession(ctx context.Context, st *store.Store, sess *store
 		sess.CapabilitiesJSON = marshalCapsMap(caps)
 		sess.UpdatedAt = time.Now().UnixMilli()
 		_ = st.UpsertSession(ctx, sess)
+		// Re-sync transcript incrementally after a lifecycle transition so the terminal
+		// assistant reply that triggered idle/stopped is guaranteed to be in transcript_events.
+		if transcriptPath != "" {
+			if fi, err := os.Stat(transcriptPath); err == nil && !fi.IsDir() {
+				syncAntigravityTranscriptFile(ctx, st, transcriptPath, sess.SessionURI, rep)
+			}
+		}
 	}
 }
 
