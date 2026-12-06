@@ -109,7 +109,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create lap home dir: %w", err)
 	}
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(ON)", dbPath)
 	sqldb, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -126,9 +126,25 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		_ = sqldb.Close()
 		return nil, fmt.Errorf("init goose provider: %w", err)
 	}
-	if _, err := provider.Up(ctx); err != nil {
+	var migErr error
+	for attempt := 0; attempt < 15; attempt++ {
+		if _, migErr = provider.Up(ctx); migErr == nil {
+			break
+		}
+		msg := migErr.Error()
+		if !strings.Contains(msg, "SQLITE_BUSY") && !strings.Contains(msg, "database is locked") {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			migErr = ctx.Err()
+			attempt = 15
+		case <-time.After(time.Duration(30*(attempt+1)) * time.Millisecond):
+		}
+	}
+	if migErr != nil {
 		_ = sqldb.Close()
-		return nil, fmt.Errorf("apply migrations: %w", err)
+		return nil, fmt.Errorf("apply migrations: %w", migErr)
 	}
 
 	bunDB := bun.NewDB(sqldb, sqlitedialect.New())

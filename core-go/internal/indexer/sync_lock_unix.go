@@ -41,3 +41,16 @@ func (l *syncFileLock) Release() {
 	_ = l.f.Close()
 	l.f = nil
 }
+
+// IsSyncLockHeld reports whether another process currently holds <dir>/sync.lock.
+func IsSyncLockHeld(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	lock, acquired := TryAcquireSyncLock(dir)
+	if acquired {
+		lock.Release()
+		return false
+	}
+	return true
+}

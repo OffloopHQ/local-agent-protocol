@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +18,17 @@ import (
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/indexer"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 )
+
+func storeDir(st *store.Store) string {
+	if st == nil {
+		return ""
+	}
+	dbPath := st.DBPath()
+	if dbPath == "" || dbPath == ":memory:" {
+		return ""
+	}
+	return filepath.Dir(dbPath)
+}
 
 // spawnDetachedBackgroundSync launches `agents sync --quiet` in a detached process so cold CLI
 // queries return immediately via direct-source fallback while full indexing completes in background.
@@ -164,9 +176,12 @@ func newListCmd() *cobra.Command {
 			defer st.Close()
 			coldFallback := false
 			if !noSync {
-				if !st.HasSessions(cmd.Context()) {
-					// Cold start: kick off detached background indexing and serve instantly via direct-source fallback.
-					_ = spawnDetachedBackgroundSync()
+				syncLocked := indexer.IsSyncLockHeld(storeDir(st))
+				if !st.HasSessions(cmd.Context()) || syncLocked {
+					// Cold start or background sync already in flight: serve instantly via direct-source fallback.
+					if !syncLocked {
+						_ = spawnDetachedBackgroundSync()
+					}
 					coldFallback = true
 				} else {
 					_, _ = runSyncWithStderrProgress(cmd.Context(), st, indexer.SyncOptions{IncludeCloud: includeCloud})
@@ -259,8 +274,11 @@ func newSearchCmd() *cobra.Command {
 			defer st.Close()
 			coldSearch := false
 			if !noSync {
-				if !st.HasTranscriptEvents(cmd.Context()) {
-					_ = spawnDetachedBackgroundSync()
+				syncLocked := indexer.IsSyncLockHeld(storeDir(st))
+				if !st.HasTranscriptEvents(cmd.Context()) || syncLocked {
+					if !syncLocked {
+						_ = spawnDetachedBackgroundSync()
+					}
 					coldSearch = true
 				} else {
 					_, _ = runSyncWithStderrProgress(cmd.Context(), st, indexer.SyncOptions{})
@@ -286,6 +304,20 @@ func newSearchCmd() *cobra.Command {
 				hits, err = st.SearchTranscripts(cmd.Context(), args[0], limit)
 				if err != nil {
 					return err
+				}
+				if len(hits) == 0 && indexer.IsSyncLockHeld(storeDir(st)) {
+					if fbHits, fbMode, fbErr := indexer.FallbackSearchTranscripts(cmd.Context(), store.SearchOpts{
+						Query: args[0],
+						Limit: limit,
+					}); fbErr == nil && len(fbHits) > 0 {
+						hits = make([]store.TranscriptEvent, len(fbHits))
+						for i, h := range fbHits {
+							hits[i] = h.TranscriptEvent
+						}
+						if !wantsJSON(cmd, asJSON) {
+							fmt.Fprintf(os.Stderr, "ℹ Full FTS5 index building in background; served instantly via %s.\n", fbMode)
+						}
+					}
 				}
 			}
 			if wantsJSON(cmd, asJSON) {

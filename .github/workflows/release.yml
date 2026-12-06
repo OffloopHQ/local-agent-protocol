@@ -19,10 +19,23 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Syntax-check install script
+        run: bash -n scripts/install.sh
+      - name: Run Go vet
+        run: go vet ./...
       - name: Run Go race tests
         run: go test -race ./...
       - name: Run LAP conformance suite
         run: make conformance
+      - name: Verify docs & contracts
+        run: make verify-contracts
+      - name: Test SDKs
+        run: make test-sdks
+      - name: Cross-compile release targets
+        run: make cross-build
       - name: Validate GoReleaser config
         uses: goreleaser/goreleaser-action@v6
         with:

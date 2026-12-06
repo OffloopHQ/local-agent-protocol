@@ -19,10 +19,8 @@ When the ` + "`lap`" + ` MCP server is connected, **call its MCP tools directly*
 
 - **Discover sessions**: ` + "`agents_list({includeArchived: true, since: \"7d\", limit: 30})`" + ` (compact Markdown by default; pass ` + "`noSync: true`" + ` on follow-up calls)
 - **Full-text search**: ` + "`sessions_search({query: \"...\", driver, cwd, since, limit: 15})`" + `
-- **Progressive read & multimodal media**: ` + "`session_read({sessionUri, view: \"summary\" | \"outline\" | \"slice\" | \"files\" | \"media\", includeImages: true})`" + `
-- **Handoff & adopt**: ` + "`session_handoff({sessionUri, targetDriver, budget: 2500})`" + `, ` + "`session_adopt({sessionUri, onConflict: \"fork\"})`" + `
-- **Subagent orchestration**: ` + "`agent_spawn({driver, worktree: true, prompt, gateCommand})`" + `, ` + "`agent_steer`" + `, ` + "`agent_interrupt`" + `, ` + "`agent_send`" + `, ` + "`agent_wait`" + `, ` + "`agent_stop`" + `
-- **Mailbox & DAG task board**: ` + "`inbox_read`" + `, ` + "`task_board({action: \"list\"|\"create\"|\"claim\"|\"update\"})`" + `
+- **Progressive read, handoff, inbox & media**: ` + "`session_read({sessionUri, view: \"summary\" | \"outline\" | \"slice\" | \"files\" | \"media\" | \"handoff\" | \"inbox\", includeImages: true})`" + `
+- **Subagent orchestration & steering**: ` + "`agent_spawn({driver, worktree: true, prompt, gateCommand})`" + `, ` + "`agent_send({sessionUri, mode: \"message\" | \"turn\" | \"steer\" | \"ack\", body})`" + `, ` + "`agent_wait({sessionUri, timeoutSec})`" + `, ` + "`agent_stop({sessionUri})`" + `
 
 ## CLI Fallback & Full Version-Synced Guide
 
@@ -57,12 +55,11 @@ LAP coordinates local coding agents across **Codex (CLI + Desktop)**, **Claude C
    Fast, token-budgeted Markdown responses by default (`+"`format: \"markdown\"`"+`, or `+"`format: \"json\"`"+` for flattened JSON), built-in 15s sync TTL, MCP progress notifications, and native multimodal `+"`ImageContent`"+` + `+"`ResourceLink`"+` support for session screenshots and artifacts:
    - `+"`agents_list`"+` (`+"`includeArchived`"+`, `+"`since`"+`, `+"`driver`"+`, `+"`cwd`"+`, `+"`limit`"+`, `+"`cursor`"+`, `+"`noSync`"+`)
    - `+"`sessions_search`"+` (`+"`query`"+`, `+"`driver`"+`, `+"`cwd`"+`, `+"`since`"+`, `+"`limit`"+`)
-   - `+"`session_read`"+` (`+"`sessionUri`"+`, `+"`view: \"summary\"|\"outline\"|\"slice\"|\"files\"|\"media\"`"+`, `+"`turnStart`"+`, `+"`turnEnd`"+`, `+"`maxChars`"+`, `+"`includeImages`"+`)
-   - `+"`session_handoff`"+` (`+"`sessionUri`"+`, `+"`targetDriver`"+`, `+"`budget`"+`)
-   - `+"`session_adopt`"+` (`+"`sessionUri`"+`, `+"`onConflict`"+`, `+"`prompt`"+`, `+"`desktop`"+`, `+"`background`"+`)
-   - `+"`agent_spawn`"+`, `+"`agent_send`"+`, `+"`agent_steer`"+`, `+"`agent_interrupt`"+`, `+"`agent_wait`"+`, `+"`agent_stop`"+`
-   - `+"`inbox_read`"+`, `+"`task_board`"+`, `+"`lap_api_describe`"+`
-   - MCP Resource Templates: `+"`lap://{driver}/{id}`"+`, `+"`lap://{driver}/{id}/files`"+`, `+"`lap://{driver}/{id}/media/{name}`"+`
+   - `+"`session_read`"+` (`+"`sessionUri`"+`, `+"`view: \"summary\"|\"outline\"|\"slice\"|\"files\"|\"media\"|\"handoff\"|\"inbox\"`"+`, `+"`turnStart`"+`, `+"`turnEnd`"+`, `+"`maxChars`"+`, `+"`includeImages`"+`)
+   - `+"`agent_wait`"+` (`+"`sessionUri`"+`, `+"`timeoutSec`"+`, `+"`notifySessionUri`"+`)
+   - `+"`agent_spawn`"+`, `+"`agent_send`"+` (`+"`mode: \"message\"|\"turn\"|\"steer\"|\"ack\"`"+`), `+"`agent_stop`"+`
+   - Need legacy CLI-overlap MCP aliases? Start the server with `+"`agents mcp --all-tools`"+` (or `+"`LAP_MCP_ALL_TOOLS=1`"+`).
+   - MCP Resources & Templates: `+"`lap://inbox/unread`"+`, `+"`lap://{driver}/{id}`"+`, `+"`lap://{driver}/{id}/files`"+`, `+"`lap://{driver}/{id}/media/{name}`"+`
    - MCP Prompts: `+"`weekly_recap`"+`, `+"`cross_agent_handoff`"+`, `+"`parallel_worktree_fix`"+`
 2. **CLI Fallback (`+"`agents ... --json`"+`)**:
    Use when running in a shell-only environment without MCP configured.
