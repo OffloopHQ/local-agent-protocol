@@ -44,6 +44,26 @@ func (s DAGStep) effectiveWorkspaceMode() string {
 	return s.Workspace
 }
 
+func validateWorkspaceMode(raw string) error {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "shared", "git_worktree", "worktree", "readonly":
+		return nil
+	default:
+		return fmt.Errorf("workflow: invalid workspaceMode %q (expected shared|git_worktree|readonly)", raw)
+	}
+}
+
+func validateFailurePolicy(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return "partial_ok", nil
+	}
+	if v == "partial_ok" || v == "fail_fast" {
+		return v, nil
+	}
+	return "", fmt.Errorf("workflow: invalid fanout failurePolicy %q (expected partial_ok|fail_fast)", raw)
+}
+
 // DAGStepResult captures the completed output of a single DAG step.
 type DAGStepResult struct {
 	ID               string        `json:"id"`
@@ -85,6 +105,17 @@ func RunDAG(ctx context.Context, exec Executor, spec WorkflowSpec, args map[stri
 		}
 		if _, dup := stepByID[s.ID]; dup {
 			return nil, fmt.Errorf("workflow: duplicate step id %q", s.ID)
+		}
+		if err := validateWorkspaceMode(s.effectiveWorkspaceMode()); err != nil {
+			return nil, fmt.Errorf("workflow step %q: %w", s.ID, err)
+		}
+		if s.Fanout != nil {
+			if err := validateWorkspaceMode(s.Fanout.WorkspaceMode); err != nil {
+				return nil, fmt.Errorf("workflow step %q fanout: %w", s.ID, err)
+			}
+			if _, err := validateFailurePolicy(s.Fanout.FailurePolicy); err != nil {
+				return nil, fmt.Errorf("workflow step %q fanout: %w", s.ID, err)
+			}
 		}
 		stepByID[s.ID] = s
 	}

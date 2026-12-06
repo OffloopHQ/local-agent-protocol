@@ -111,8 +111,8 @@ func TestPeerHostMidTurnSteerAndStaleRejectOverUDS(t *testing.T) {
 	if err := json.Unmarshal(steerRaw, &receipt); err != nil {
 		t.Fatalf("unmarshal steer receipt: %v", err)
 	}
-	if receipt.DeliveryStatus != "accepted_in_turn" {
-		t.Fatalf("expected accepted_in_turn, got %+v", receipt)
+	if receipt.DeliveryStatus != "accepted_in_turn" || receipt.EffectiveStrategy != "inject" {
+		t.Fatalf("expected accepted_in_turn/inject, got %+v", receipt)
 	}
 	if receipt.TurnID != activeTurnID {
 		t.Fatalf("expected turnId %q, got %q", activeTurnID, receipt.TurnID)

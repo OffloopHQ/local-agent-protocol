@@ -97,6 +97,9 @@ func newSyncCmd() *cobra.Command {
 		Use:   "sync",
 		Short: "Incrementally discover and index sessions and transcripts across local harnesses",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if maxFiles < 0 {
+				return fmt.Errorf("invalid --max-files %d: must be >= 0", maxFiles)
+			}
 			if bg {
 				started := spawnDetachedBackgroundSync()
 				if wantsJSON(cmd, asJSON) {
@@ -165,6 +168,9 @@ func newListCmd() *cobra.Command {
 		Use:   "ls",
 		Short: "List active (and optionally archived) sessions across harnesses",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("limit") && limit < 0 {
+				return fmt.Errorf("invalid --limit %d: must be >= 0", limit)
+			}
 			updatedAfterMs, err := store.ParseSinceStrict(sinceFilter, 0)
 			if err != nil {
 				return err
@@ -267,6 +273,12 @@ func newSearchCmd() *cobra.Command {
 		Short: "Search normalized cross-harness transcripts via SQLite FTS5",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(args[0]) == "" {
+				return fmt.Errorf("search query is required")
+			}
+			if limit < 0 {
+				return fmt.Errorf("invalid --limit %d: must be >= 0", limit)
+			}
 			st, err := openStore(cmd.Context())
 			if err != nil {
 				return err
@@ -349,6 +361,34 @@ func newInspectCmd() *cobra.Command {
 		Short: "Inspect a session transcript progressively (summary | outline | slice)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			normView := strings.ToLower(strings.TrimSpace(view))
+			switch normView {
+			case "", "summary", "outline", "slice", "files", "media":
+			default:
+				return fmt.Errorf("invalid --view %q (expected summary|outline|slice|files|media)", view)
+			}
+			if maxChars < 0 {
+				return fmt.Errorf("invalid --max-chars %d: must be >= 0", maxChars)
+			}
+			start, end := 0, 0
+			if strings.TrimSpace(turns) != "" {
+				a, b, ok := strings.Cut(strings.TrimSpace(turns), ":")
+				if ok {
+					var err1, err2 error
+					start, err1 = strconv.Atoi(strings.TrimSpace(a))
+					end, err2 = strconv.Atoi(strings.TrimSpace(b))
+					if err1 != nil || err2 != nil || start <= 0 || end <= 0 || start > end {
+						return fmt.Errorf("invalid --turns %q (expected positive 'N' or 'start:end' with start <= end)", turns)
+					}
+				} else {
+					var err1 error
+					start, err1 = strconv.Atoi(strings.TrimSpace(turns))
+					if err1 != nil || start <= 0 {
+						return fmt.Errorf("invalid --turns %q (expected positive 'N' or 'start:end')", turns)
+					}
+					end = start
+				}
+			}
 			st, err := openStore(cmd.Context())
 			if err != nil {
 				return err
@@ -358,18 +398,7 @@ func newInspectCmd() *cobra.Command {
 				_, _ = indexer.ResolveSingleSessionDirect(cmd.Context(), st, args[0])
 			}
 			_ = indexer.EnsureSessionIndexed(cmd.Context(), st, args[0])
-			start, end := 0, 0
-			if turns != "" {
-				a, b, ok := strings.Cut(turns, ":")
-				if ok {
-					start, _ = strconv.Atoi(a)
-					end, _ = strconv.Atoi(b)
-				} else {
-					start, _ = strconv.Atoi(turns)
-					end = start
-				}
-			}
-			out, err := st.InspectTranscript(cmd.Context(), args[0], view, start, end, maxChars)
+			out, err := st.InspectTranscript(cmd.Context(), args[0], normView, start, end, maxChars)
 			if err != nil {
 				return err
 			}
@@ -392,6 +421,9 @@ func newHandoffCmd() *cobra.Command {
 		Short: "Build a token-budgeted structured handoff packet for another harness",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if budget < 0 {
+				return fmt.Errorf("invalid --budget %d: must be >= 0", budget)
+			}
 			st, err := openStore(cmd.Context())
 			if err != nil {
 				return err

@@ -2,7 +2,7 @@
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in RFC 2119.
 
-## 1. Wire Format & Transport
+## 1. Wire Format, Transport & Strict Validation
 
 1. Messages MUST be encoded as JSON-RPC 2.0 objects serialized as single-line NDJSON (`\n`-delimited).
 2. Request `id` values MUST be non-empty strings or integers; `null` IDs MUST NOT be used.
@@ -10,6 +10,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 4. Mutating RPC requests SHOULD accept an optional `clientRequestId` for client idempotency.
 5. Vendor-specific or experimental extensions MUST live under the `_ext/<vendor>/<method>` namespace.
 6. Local Unix Domain Sockets MUST be created with mode `0600` inside a `0700` user-owned runtime directory (`$XDG_RUNTIME_DIR/lap/` on Linux or `$TMPDIR/lap-<uid>/` on macOS). Implementations MUST NOT bind to `0.0.0.0` by default.
+7. Implementations MUST strictly validate all RPC and MCP parameters against `spec/v0.1/schema.json` and `spec/v0.1/methods.json`. Invalid enums, malformed identifiers/expressions, negative bounds, inverted ranges (e.g. `turns="25:10"`), or conflicting options (e.g. `worktree=true` with `workspace="readonly"`) MUST be rejected with JSON-RPC `-32602` (`Invalid Params`) or an explicit MCP tool error rather than silently coerced. Documented input aliases MUST normalize deterministically (`in_turn` -> `inject`, `mailbox` -> `queue`, `worktree` -> `git_worktree`).
 
 ## 2. Tier 1 Daemonless Runtime & Storage
 
@@ -21,35 +22,45 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 ## 3. Identity, Addressing & Ownership
 
-1. Every session MUST have a globally unique Canonical URI of the form `lap://<driver>/<session_id>`.
-2. Sessions in a delegation tree SHOULD carry a hierarchical path (`/root`, `/root/codex-reviewer`).
-3. Every session MUST declare one of five `ownership` tiers:
+1. Every session MUST have a globally unique Canonical URI of the form `lap://<driver>/<session_id>` matching `SessionUri` in `spec/v0.1/schema.json`.
+2. User- and agent-facing selectors (`SessionSelector`) MUST resolve in 3 deterministic tiers:
+   1. Canonical `lap://<driver>/<session_id>` URI.
+   2. Exact full `SessionId` match (including IDs shorter than 4 characters).
+   3. Unambiguous `SessionId` prefix or suffix of at least 4 characters (`>= 4`); shorter non-exact fragments MUST fail with a selector-too-short error, and multi-match fragments MUST fail with an ambiguity error listing candidates.
+3. Sessions in a delegation tree SHOULD carry a hierarchical `LogicalPath` (`/root`, `/root/codex-reviewer`).
+4. Every session MUST declare one of five `ownership` tiers:
    - `managed`: spawned and controlled directly by a LAP host.
    - `attached`: live local terminal / app-server / terminal-substrate session attached to LAP.
    - `external_mcp`: external UI client session self-registered via `identity.register` over MCP.
    - `ui_bridged`: closed GUI/Web session bridged by a community out-of-process UI/Browser driver.
-   - `observed`: existing/legacy on-disk session discovered read-only; MAY be upgraded via `session.adopt`.
+   - `observed`: existing/legacy on-disk session discovered read-only; MAY be upgraded via `session.adopt` (`resumed`, `queued`, `forked`, `handed_off`, `desktop`, or `background`).
 
 ## 4. Steering, Messaging & Concurrency Invariants
 
 1. Mid-turn steering (`turn.steer`) MUST be distinct from asynchronous peer messaging (`message.send`) and cancellation (`turn.interrupt`).
-2. `turn.steer` MUST accept an optional optimistic lock `expectedTurnId` and MUST return an explicit `deliveryStatus` (`accepted_in_turn`, `queued_for_next_turn`, `degraded_interrupt`, or `rejected_turn_ended`).
-3. `message.send` MUST return an honest `deliveryActual` (`pushed_live` or `queued_mailbox`).
-4. Only the owning process of a `managed` session MAY write directly to its underlying harness stream; other peers MUST forward via the session's Peer UDS. Exclusive writer conflicts MUST return `-32003` (`ACTIVE_WRITER_CONFLICT`).
-5. Worktree-isolated sessions MUST default to `cleanupWorktree: "auto"`: clean worktrees with zero file changes and zero new commits SHOULD be pruned automatically, while dirty worktrees MUST be preserved and reported via `WorktreeArtifact`.
+2. `turn.steer` MUST accept an optional optimistic lock `expectedTurnId` and MUST return an explicit `SteerDeliveryStatus`: `accepted_in_turn`, `queued_for_next_turn`, `degraded_interrupt`, or `rejected_turn_ended`.
+3. `message.send` accepts `delivery` policy `auto`, `push`, or `queue` (alias `mailbox`) and MUST return an honest `deliveryActual`: `pushed_live`, `codex_queue_resume`, or `queued_mailbox`.
+4. Persisted mailbox messages MUST follow a 3-state lifecycle:
+   - `queued_unread`: stored in SQLite, not yet surfaced to the recipient.
+   - `delivered_unacked`: delivered via push, hook, or read-only inbox peek (`delivered_at` set, `acked_at` unset).
+   - `read_acked`: explicitly acknowledged via `message.ack` or `agent_send(mode="ack")` (`acked_at` set).
+5. Only the owning process of a `managed` session MAY write directly to its underlying harness stream; other peers MUST forward via the session's Peer UDS. Exclusive writer conflicts MUST return `-32003` (`ACTIVE_WRITER_CONFLICT`).
+6. Worktree-isolated sessions MUST default to `cleanupWorktree: "auto"`: clean worktrees with zero file changes and zero new commits SHOULD be pruned automatically, while dirty worktrees MUST be preserved and reported via `WorktreeArtifact`.
 
 ## 5. Transcript Indexing & Harness Safety Boundaries
 
 1. `transcript_events` MUST store truncated text snippets (`<= 4096` bytes) for FTS5 indexing together with `(raw_file, raw_offset, raw_len)` pointers rather than duplicating multi-megabyte raw tool outputs into SQLite.
-2. `transcript_sources` MUST support opaque `cursor_token` values across `jsonl`, `sqlite`, `api`, and `dom` sources.
+2. `transcript_sources` MUST support opaque `cursor_token` values across `jsonl`, `sqlite`, `api`, `dom`, `watermark`, and `sqlite_sig` sources.
 3. Drivers reading external harness SQLite databases (such as `~/.codex/state_*.sqlite`) MUST open them strictly read-only (`mode=ro`).
 4. Drivers MUST NOT read private credential key files (such as `~/.claude/daemon/*.key` or `~/.claude/sessions/*.key`); active session discovery MUST use official CLI/RPC/Hook/MCP interfaces.
 
 ## 6. OSC 7501 Program Status Integration
 
 1. Implementations SHOULD parse OSC 7501 (`ESC ] 7501 ; ... ESC \`) and `OSC 133` prompt marks when observing terminal sessions.
-2. Implementations SHOULD emit OSC 7501 status updates (including hierarchical `id` and `blocked` `kind`) during managed subagent and workflow runs.
+2. Implementations SHOULD emit OSC 7501 status updates (`off`, `idle`, `working`, `blocked`, `error`, `done`, including hierarchical `id` and `blocked` `kind`) during managed subagent and workflow runs.
 
-## 7. Self-Documenting Control API
+## 7. Compact MCP Surface & Self-Documenting Control API
 
-Implementations MUST expose `api.list` and `api.describe` backed by `spec/v0.1/methods.json` and `spec/v0.1/schema.json` so MCP tool surfaces remain compact while full driver and protocol schemas remain discoverable at runtime.
+1. Default stdio MCP servers (`agents mcp`) MUST expose the compact 7-tool core surface: `agents_list`, `sessions_search`, `session_read`, `agent_wait`, `agent_spawn`, `agent_send`, and `agent_stop` (with `--all-tools` or `LAP_MCP_ALL_TOOLS=1` optionally registering legacy CLI-overlap tools).
+2. Read-oriented MCP tools MUST default to compact Markdown (`format="markdown"`) and support structured JSON (`format="json"`).
+3. Implementations MUST expose `api.list` and `api.describe` backed by `spec/v0.1/methods.json` and `spec/v0.1/schema.json` so MCP tool surfaces remain compact while full driver and protocol schemas remain discoverable at runtime.

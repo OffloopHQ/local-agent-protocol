@@ -21,9 +21,9 @@ When spawning a subagent whose task may take several minutes, pass `background: 
 }
 ```
 
-1. `agent_spawn` provisions the Git worktree and `PeerHost` `.sock`, persists the session in `state.db`, dispatches the initial turn in a background goroutine, and returns immediately with `{ "sessionUri": "lap://codex/sess-...", "background": true, "socketPath": "..." }`.
-2. The coordinator monitors progress using bounded waits (`agent_wait` with `timeoutMs`, defaulting to `30,000 ms`, keeping waits `<= 50s` to stay safely below `60s` MCP client timeouts).
-3. `agent_wait` polls `state.db` every `100ms` until `status` leaves `running` / `starting` (reaching `idle`, `stopped`, or `crashed`), or returns `{ "timedOut": true, "session": ... }` cleanly so the caller can inspect intermediate state, steer the running turn (`agent_steer`), or wait again.
+1. `agent_spawn` provisions the Git worktree and `PeerHost` `.sock`, persists the session in `state.db`, dispatches the initial turn in a background goroutine, and returns immediately with `{ "status": "running", "sessionUri": "lap://codex/sess-...", "background": true, "socketPath": "..." }`.
+2. The coordinator monitors progress using bounded waits (`agent_wait` with `timeoutMs`, defaulting to `25,000 ms` and capped at `50,000 ms` to stay safely below `60s` MCP client timeouts).
+3. `agent_wait` polls `state.db` every `200ms` (refreshing external sessions every `1s`) until `status` leaves `running` / `starting` (reaching `idle`, `stopped`, or `crashed`), or returns `{ "timedOut": true, "session": ... }` cleanly so the caller can inspect intermediate state, steer the running turn (`agent_send(mode="steer")`), or wait again. Passing `notifyOnComplete: true` spawns a detached background watcher (`agents __internal watch-session --timeout 2h`) that pushes completion via `pushed_live`, `codex_queue_resume`, or `queued_mailbox`.
 
 ## Live `.sock` Push vs. SQLite Mailbox Fallback
 
@@ -46,7 +46,7 @@ When spawning a subagent whose task may take several minutes, pass `background: 
                 Returns { deliveryActual: "queued_mailbox" }
 ```
 
-Recipients without a live Peer UDS retrieve queued messages either explicitly via `inbox_read({ sessionUri, ack: true })` or automatically at hook boundaries via `agents hook-check`.
+Recipients without a live Peer UDS (`messageDelivery: "mailbox_queue"`, as opposed to `live_push` for `.sock`-hosted sessions) track every message through the canonical 3-state mailbox lifecycle (`queued_unread` -> `delivered_unacked` -> `read_acked`). They inspect unread messages via `session_read({ sessionUri, view: "inbox" })` (read-only peek) and acknowledge them via `agent_send({ sessionUri, mode: "ack" })` — or automatically at hook boundaries via `agents hook-check`.
 
 ## Zero-Polling Lifecycle Hooks (`agents hook-check`)
 

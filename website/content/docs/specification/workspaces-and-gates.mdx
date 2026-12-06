@@ -1,13 +1,22 @@
 ---
-title: Workspaces, Deterministic Gates & Output Contracts
-description: Workspace isolation modes, Git worktree provisioning and cleanup policies, deterministic shell gates, and JSON Schema output validation.
+title: "Workspaces, Deterministic Gates & Declarative DAGs"
+description: "Normative field-by-field contracts for WorkspaceSpec, WorktreeArtifact, GateSpec, JSON Schema output contracts, and declarative YAML DAG workflows."
 ---
 
-Multi-agent orchestration fails silently when concurrent agents overwrite each other's working tree or return unverified claims. LAP v0.1 specifies three composable reliability contracts: **Workspace Isolation**, **Deterministic Shell Gates**, and **Structured Output Contracts**.
+Multi-agent orchestration fails silently when concurrent agents overwrite each other's working tree or return unverified claims. LAP v0.1 specifies four composable reliability contracts: **Workspace Isolation (`WorkspaceSpec`)**, **Worktree Artifacts (`WorktreeArtifact`)**, **Deterministic Shell Gates (`GateSpec`)**, and **Declarative YAML DAG Workflows (`WorkflowSpec` / `DAGStep` / `FanoutSpec`)**.
 
-## Workspace Isolation Modes
+## Workspace Isolation (`WorkspaceSpec`)
 
-A spawned session or workflow step declares one of three workspace modes:
+A spawned session or workflow step declares a workspace isolation mode (`workspace` / `workspaceMode`):
+
+| Field | Type | Required | Default | Normative Semantics |
+| --- | --- | --- | --- | --- |
+| `mode` (`workspace` / `workspaceMode`) | `string` | No | `"shared"` | Enum: `shared`, `git_worktree` (alias `worktree`), `readonly`. |
+| `cwd` | `string` | No | Caller `cwd` | Base working directory or Git repository path. |
+| `worktree` *(MCP shorthand)* | `boolean` | No | `false` | Shorthand for `mode: "git_worktree"`. Combining `worktree: true` with `workspace: "readonly"` `MUST` be rejected. |
+| `cleanupWorktree` | `string` | No | `"auto"` | Finalization policy at `session.stop`: `auto`, `force`, or `keep`. |
+
+### Isolation Mode Semantics
 
 | Mode | Semantics | Recommended Use |
 | --- | --- | --- |
@@ -17,20 +26,37 @@ A spawned session or workflow step declares one of three workspace modes:
 
 ### Git Worktree Provisioning Contract
 
-When `workspace` is `git_worktree` (or MCP `worktree: true`), the runtime `MUST`:
+When `mode` is `git_worktree` (or MCP `worktree: true`), the runtime `MUST`:
 
 1. Resolve the Git repository top-level directory (`git rev-parse --show-toplevel`) and current `HEAD` SHA (`baseCommit`).
-2. Sanitize the unique worktree identifier (retaining `[A-Za-z0-9_-]`, replacing other characters with `-`) to prevent path traversal or invalid ref names.
+2. Sanitize the unique worktree identifier (retaining `[A-Za-z0-9_-]`, replacing other characters with `-`, trimming leading/trailing `-`/`_`, falling back to `"session"` if empty) to prevent path traversal or invalid ref names.
 3. Create the worktree and branch atomically via:
    ```bash
    git -C <repoRoot> worktree add -b lap/<sanitized-id> <LAP_HOME>/worktrees/<sanitized-id> <baseCommit>
    ```
-4. Persist worktree metadata (`repoDir`, `path`, `branch`, `baseCommit`) inside `sessions.capabilities_json.worktree` so `session.stop` can finalize the worktree even from a separate process.
+4. Persist worktree handle metadata (`repoDir`, `path`, `branch`, `baseCommit`) inside `sessions.capabilities_json.worktree` so `session.stop` can finalize the worktree even from a separate process.
 5. Set the spawned session's `cwd` to the worktree `path`.
 
-### `WorktreeArtifact` Contract
+---
 
-When a worktree is preserved at finalization, the runtime `MUST` return a `WorktreeArtifact` object (`spec/v0.1/schema.json` + `core-go/internal/worktree`):
+## `WorktreeArtifact` & `InspectSummary` Contracts
+
+When a worktree is preserved at finalization, the runtime `MUST` return a `WorktreeArtifact` object (`spec/v0.1/schema.json` + `core-go/internal/worktree/worktree.go`):
+
+| Field | Type | Required | Normative Semantics |
+| --- | --- | --- | --- |
+| `path` | `string` | **Yes** | Absolute filesystem path to the preserved Git worktree directory. |
+| `branch` | `string` | **Yes** | Created Git branch name (e.g. `lap/mcp-1733442000`). |
+| `baseCommit` | `string` | **Yes** | Full 40-char Git SHA from which the worktree branched. |
+| `changedFiles` | `string[]` | No | Sorted, deduplicated union of uncommitted porcelain paths (`git status --porcelain`) and committed diff paths (`git diff --name-only <baseCommit>`). |
+| `diffStat` | `string` | No | Trimmed output of `git diff --stat <baseCommit>`. |
+
+For non-destructive live inspection (`agent_wait` / `worktree.Inspect`), `InspectSummary` extends `WorktreeArtifact` with two additional fields:
+
+| Field | Type | Semantics |
+| --- | --- | --- |
+| `dirty` | `boolean` | `true` when `git status --porcelain` is non-empty. |
+| `commitsAhead` | `integer` | Count from `git rev-list --count <baseCommit>..HEAD`. |
 
 ```json
 {
@@ -45,48 +71,42 @@ When a worktree is preserved at finalization, the runtime `MUST` return a `Workt
 }
 ```
 
-Implementations `MAY` additionally include `headSha`, `commitCount`, and `dirty` boolean fields as diagnostic extensions. `changedFiles` `MUST` be the sorted deduplicated union of uncommitted porcelain paths (`git status --porcelain`) and committed diff paths (`git diff --name-only <baseCommit>`).
-
 ### `CleanupPolicy` (`cleanupWorktree`)
 
-At `session.stop` (or step completion), worktree finalization evaluates `hasUncommitted` (`git status --porcelain` non-empty) and `commitsAhead` (`git rev-list --count <baseCommit>..HEAD`):
+At `session.stop` (or `StepFinalizer.FinalizeStep`), `worktree.Finalize` evaluates `hasUncommitted` (`git status --porcelain` non-empty) and `commitsAhead` (`git rev-list --count <baseCommit>..HEAD`):
 
-| Policy | Behavior | Returns `WorktreeArtifact`? |
+| Policy | Behavior | Return Value |
 | --- | --- | --- |
-| `auto` *(default)* | If `!hasUncommitted && commitsAhead == 0`, prunes the worktree (`git worktree remove --force`) and deletes the `lap/<id>` branch (`git branch -D`). Otherwise **preserves** the worktree and branch. | `null` if pruned (`pruned: true`); populated `WorktreeArtifact` if preserved (`pruned: false`). |
-| `force` | Always prunes the worktree and deletes the `lap/<id>` branch, even if dirty or committed. | `null` (`pruned: true`). |
-| `keep` | Never prunes; always preserves the worktree and branch. | Populated `WorktreeArtifact` (`pruned: false`). |
+| `auto` *(default)* | If `!hasUncommitted && commitsAhead == 0`, runs `git worktree remove --force <path>` and `git branch -D <branch>`. Otherwise **preserves** the worktree and branch. | `pruned: true, worktreeArtifact: null` if clean; `pruned: false, worktreeArtifact: {...}` if dirty or ahead. |
+| `force` | Always prunes the worktree and deletes the `lap/<id>` branch, even if dirty or committed. | `pruned: true, worktreeArtifact: null`. |
+| `keep` | Never prunes; always preserves the worktree and branch. | `pruned: false, worktreeArtifact: {...}`. |
+
+---
 
 ## Deterministic Shell Gates (`GateSpec`)
 
 A **Gate** is a deterministic shell verification command executed after an agent finishes a turn. Gates prevent an orchestrator from accepting work that fails compilation, linting, tests, or policy checks.
 
-### `GateSpec` Schema
+### `GateSpec` Field Reference
 
-```json
-{
-  "command": "go test ./internal/store/...",
-  "maxRetries": 2,
-  "timeoutSec": 120
-}
-```
-
-| Field | Type | Default | Semantics |
-| --- | --- | --- | --- |
-| `command` | `string` | *(required)* | Shell command executed via `sh -c <command>` in the session's `workspaceDir` (or `cwd`). |
-| `maxRetries` | `integer` | `2` | Maximum number of automated repair turns after an initial gate block (`0` means check once without retry). |
-| `timeoutSec` | `integer` | `0` *(context deadline)* | Optional per-execution timeout in seconds. |
+| Field | Type | Required | Default | Normative Semantics |
+| --- | --- | --- | --- | --- |
+| `command` | `string` | **Yes** | — | Shell command executed via `sh -c <command>` in the session's `workspaceDir` (or `cwd`). Empty command skips gating and allows immediately. |
+| `maxRetries` *(alias `maxRepairTurns`)* | `integer` | No | `0` in raw `GateSpec` (`2` in `agent_spawn`) | Maximum number of automated in-place repair turns after an initial gate block (`0` checks once without retry; negative values clamp to `0`). |
+| `timeoutSec` | `integer` | No | `0` *(parent context)* | Optional per-execution timeout in seconds. Exceeding `timeoutSec` blocks with `"gate command timed out after <N>s"`. |
+| `requireCleanGit` *(policy pattern)* | `boolean` | No | `false` | Optional policy check enforced inside `command` (e.g. `test -z "$(git status --porcelain)"`) when a workflow requires committed-only state. |
+| `maxChangedFiles` *(policy pattern)* | `integer` | No | *(unbounded)* | Optional diff-blast-radius guard enforced via `command` (e.g. counting `git diff --name-only` lines and emitting `{"decision":"block","reason":"..."}`). |
 
 ### Gate Decision Protocol
 
-`RunGate` determines pass/fail using two deterministic rules in order:
+`workflow.RunGate` determines pass/fail using two deterministic rules in order:
 
-1. **Structured JSON Decision (takes precedence)**: If `stdout` parses as a JSON object containing a non-empty `decision` field:
+1. **Structured JSON Decision (takes precedence)**: If trimmed `stdout` parses as a JSON object with a non-empty `decision` string:
    - `{ "decision": "allow" }` -> Gate **passes**.
-   - `{ "decision": "block", "reason": "..." }` -> Gate **blocks** with the provided `reason`.
+   - `{ "decision": "block", "reason": "..." }` -> Gate **blocks** with `reason` (defaulting to `"gate returned decision=block"` if empty).
 2. **Exit Code Fallback**:
    - Exit code `0` -> Gate **passes**.
-   - Non-zero exit code (or `timeoutSec` exceeded) -> Gate **blocks**, capturing combined `stdout` + `stderr` as `reason`.
+   - Non-zero exit code (or `timeoutSec` exceeded) -> Gate **blocks**, capturing combined `stdout` + `stderr` (or `runErr.Error()`) as `reason`.
 
 ### In-Place Repair Loop Contract
 
@@ -96,30 +116,103 @@ A **Gate** is a deterministic shell verification command executed after an agent
         v
   RunGate(workspaceDir, gate)
         |
-        +---- allow -----------------------------------------> Return StepResult
+        +---- allow -----------------------------------------> FinalizeStep() -> Return StepResult
         |
         +---- block (attempt < maxRetries)
         |       |
         |       v
         |     Append "[Gate Repair Attempt k/N]" + reason
-        |     Re-run repair turn in same workspace / session
+        |     Re-run repair turn in SAME session & workspace (KeepAlive=true)
         |       |
         +-------+
         |
-        +---- block (attempt >= maxRetries) -----------------> Return -32007 GATE_BLOCKED
+        +---- block (attempt >= maxRetries) -----------------> FinalizeStep() -> Return -32007 GATE_BLOCKED
 ```
 
-- Repair turns `SHOULD` preserve the same workspace (`worktree`) and session context so the agent fixes the exact failing diff incrementally rather than starting from scratch.
-- If `attempt >= maxRetries`, the runtime `MUST` fail with `-32007` (`GATE_BLOCKED`), including `command`, `reason`, and `attempts`.
+- When the `Executor` implements `StepFinalizer`, `ExecuteWithControls` sets `KeepAlive = true` so the same session (`activeSessionURI`) and worktree (`WorkspaceDir`) are reused across all schema and gate repair turns, then finalized exactly once via `FinalizeStep`.
+- Exhausting `maxRetries` returns `GateBlockedError` carrying LAP RPC code `-32007` (`GATE_BLOCKED`), `command`, `reason`, and `attempts`.
+
+---
 
 ## Structured Output Contracts (`outputSchema`)
 
 When a caller supplies a JSON Schema in `outputSchema`:
 
 1. **Native Enforcement (Preferred)**: Drivers with `capabilities.outputSchema == "native"` pass the schema directly to the underlying harness:
-   - **Codex**: Normalizes object nodes to set `additionalProperties: false` (required by OpenAI Structured Outputs), writes a temporary schema file, and passes `--output-schema <tmpfile>`.
+   - **Codex**: Recursively injects `additionalProperties: false` on object nodes (OpenAI Structured Outputs requirement) and passes `--output-schema <tmpfile>`.
    - **Claude Code**: Passes `--json-schema <json>`.
    - **Google Antigravity**: Passes `--json-schema <json>`.
-2. **Host-Side Extraction & Validation**: Regardless of driver capability, the LAP control loop (`workflow.ExecuteWithControls`) extracts JSON from the turn output and validates it against `outputSchema`.
-3. **Single Automated Schema Repair**: If validation fails on the first attempt, the runtime `MUST` execute one automatic retry appending `[Schema Validation Retry]` and the exact validation error, instructing the agent to respond with only valid JSON matching the schema.
-4. **Terminal Failure**: If the retry still fails validation, the runtime `MUST` return `-32008` (`SCHEMA_VALIDATION_FAILED`) with the validation error and raw output.
+2. **Host-Side Extraction & Validation**: Regardless of driver capability, `ExecuteWithControls` extracts JSON from turn output and validates it against `outputSchema`.
+3. **Single Automated Schema Repair**: If validation fails on attempt 1, the runtime `MUST` execute one automatic retry on the same session/worktree appending `[Schema Validation Retry]` and the exact validation error.
+4. **Terminal Failure**: If the retry still fails validation, the runtime `MUST` return `SchemaValidationError` carrying LAP RPC code `-32008` (`SCHEMA_VALIDATION_FAILED`) with `message` and `rawOutput`.
+
+---
+
+## Declarative YAML DAG Workflows (`WorkflowSpec`)
+
+`core-go/internal/workflow/dag.go` and `fanout.go` implement a declarative YAML DAG runner (`agents run pipeline.yaml`) that executes dependency-free waves concurrently.
+
+### Top-Level `WorkflowSpec`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `name` | `string` | No | Human-readable workflow name echoed in `DAGResult.name`. |
+| `steps` | `DAGStep[]` | **Yes** | Ordered list of DAG step definitions. Duplicate or empty `id` values are rejected before execution. |
+
+### `DAGStep` Field Reference
+
+| Field | Type | Required | Default | Normative Semantics |
+| --- | --- | --- | --- | --- |
+| `id` | `string` | **Yes** | — | Unique step identifier referenced by downstream `dependsOn` and `${steps.<id>.output}` templates. |
+| `dependsOn` | `string[]` | No | `[]` | Prerequisite step IDs. Unknown IDs or dependency cycles fail validation (`"workflow: cyclic dependency detected in DAG"`). |
+| `driver` | `string` | No | *(executor default)* | Harness driver slug (`codex`, `claude-code`, `opencode`, `antigravity`, `acp-generic`, `mock`). Inherited by nested `fanout` if omitted there. |
+| `role` | `string` | No | `""` | Logical role label passed to `StepRequest`. |
+| `cwd` | `string` | No | Caller `cwd` | Working directory (supports template interpolation). Inherited by nested `fanout`. |
+| `workspaceMode` / `workspace` | `string` | No | `"shared"` | Isolation mode (`shared`, `git_worktree`, `readonly`). `workspaceMode` takes precedence over `workspace`. |
+| `prompt` | `string` | Conditional | `""` | Step prompt (supports template interpolation). Required unless `fanout` is set. |
+| `outputSchema` | `object` | No | `nil` | JSON Schema contract enforced via `ExecuteWithControls` (and inherited by `fanout`). |
+| `gate` | `GateSpec` | No | `nil` | Deterministic verification gate (`command`, `maxRetries`, `timeoutSec`). Inherited by `fanout`. |
+| `fanout` | `FanoutSpec` | No | `nil` | Bounded concurrent map over inline `items[]` or a `csvPath` file. |
+
+### Template Interpolation Grammar
+
+`DAGStep.prompt`, `DAGStep.cwd`, and `FanoutSpec.{promptTemplate, cwd, csvPath}` support two equivalent template syntaxes evaluated before step dispatch:
+
+```text
+Shell-style:    \$\{(steps|args)\.([a-zA-Z0-9_.-]+)\}
+Mustache-style: \{\{\s*(steps|args)\.([a-zA-Z0-9_.-]+)\s*\}\}
+```
+
+- `${steps.<id>.output}` or `{{steps.<id>.output}}` substitutes the completed stdout/text `Output` of step `<id>`.
+- `${args.<key>}` or `{{args.<key>}}` substitutes the workflow input argument `<key>`.
+- Unmatched placeholders are preserved verbatim. Inside `FanoutSpec.promptTemplate`, per-item fields are additionally substituted via `{<columnName>}`.
+
+### Topological Wave Execution & Failure Semantics
+
+1. **Validation**: Before running any step, `RunDAG` verifies non-empty unique `id`s, verifies every `dependsOn` target exists, and computes topological waves via Kahn-style readiness (`topoWaves`). Any cycle fails immediately with `"workflow: cyclic dependency detected in DAG"`.
+2. **Wave Concurrency & Fail-Fast**: All steps within a wave run in parallel goroutines sharing a cancellable `waveCtx`. If any step in a wave fails, `waveCtx` is cancelled immediately (`fail_fast`) and `RunDAG` returns the partial `DAGResult` alongside the first error.
+3. **`FanoutSpec` Failure Policy (`failurePolicy`)**: Within a `fanout` step (`maxConcurrency` default `4`), callers choose between:
+   - `partial_ok` *(default)*: Continues remaining items on error and records per-item `error` inside `FanoutResult.results[]` (`total`, `succeeded`, `failed`).
+   - `fail_fast`: Cancels the fan-out worker pool on the first item failure and returns the error to the enclosing DAG wave.
+
+### Example Declarative DAG YAML
+
+```yaml
+name: security-fix-pipeline
+steps:
+  - id: audit
+    driver: claude-code
+    workspaceMode: readonly
+    prompt: "Audit ${args.package} for SQL injection risks."
+  - id: patch
+    dependsOn: [audit]
+    driver: codex
+    workspaceMode: git_worktree
+    prompt: |
+      Fix the issues found in the audit:
+      {{steps.audit.output}}
+    gate:
+      command: "go test ./..."
+      maxRetries: 2
+      timeoutSec: 120
+```

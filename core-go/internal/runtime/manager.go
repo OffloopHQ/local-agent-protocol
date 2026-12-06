@@ -237,6 +237,13 @@ func (m *Manager) SendTurn(ctx context.Context, req TurnRequest) (*TurnResult, e
 
 // Steer routes a mid-turn steer to a hosted PeerHost, remote Peer UDS, or Codex queue_next fallback.
 func (m *Manager) Steer(ctx context.Context, req SteerRequest) (*SteerReceipt, error) {
+	origStrategy := strings.TrimSpace(req.Strategy)
+	strategy, err := NormalizeSteerStrategy(req.Strategy)
+	if err != nil {
+		return nil, err
+	}
+	req.Strategy = strategy
+
 	if host, ok := m.getHost(req.SessionURI); ok {
 		return host.Steer(ctx, req)
 	}
@@ -269,13 +276,13 @@ func (m *Manager) Steer(ctx context.Context, req SteerRequest) (*SteerReceipt, e
 		driverName = sess.Driver
 	}
 
-	if driverName == "codex" && threadID != "" && (req.Strategy == "queue_next" || req.Strategy == "") {
+	if driverName == "codex" && threadID != "" && (strategy == "queue_next" || origStrategy == "") {
 		if err := CodexQueue(ctx, threadID, req.Message, false); err != nil {
 			return nil, err
 		}
 		return &SteerReceipt{
 			TurnID:            req.ExpectedTurnID,
-			DeliveryStatus:    "queued_next_turn",
+			DeliveryStatus:    "queued_for_next_turn",
 			EffectiveStrategy: "queue_next",
 		}, nil
 	}
@@ -346,6 +353,15 @@ func (m *Manager) Stop(ctx context.Context, sessionURI string) error {
 // RouteMessage delivers a message via Peer UDS (pushed_live), Codex queue (when delivery=="push"),
 // or falls back to persisting in SQLite state.db (queued_mailbox).
 func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*RouteMessageResult, error) {
+	if strings.TrimSpace(req.Body) == "" {
+		return nil, &rpc.Error{Code: errInvalidParams, Message: "message body is required"}
+	}
+	delivery, err := NormalizeMessageDelivery(req.Delivery)
+	if err != nil {
+		return nil, err
+	}
+	req.Delivery = delivery
+
 	if req.FromURI == "" {
 		req.FromURI = "lap://local/caller"
 	}
@@ -444,6 +460,12 @@ func (m *Manager) ActiveTurnID(sessionURI string) string {
 
 // Adopt dispatches session adoption to the driver owning req.SessionURI.
 func (m *Manager) Adopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
+	onConflict, err := NormalizeOnConflict(req.OnConflict)
+	if err != nil {
+		return nil, err
+	}
+	req.OnConflict = onConflict
+
 	driverName, _ := ParseSessionURI(req.SessionURI)
 	var sess *store.Session
 	if found, err := m.st.GetSession(ctx, req.SessionURI); err == nil && found != nil {

@@ -95,6 +95,9 @@ func extractOpenCodeOutput(raw []byte) string {
 
 // OpenCodeAdopt resumes an existing OpenCode session via `opencode run --format json -s <id> <prompt>`.
 func OpenCodeAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
+	if _, err := NormalizeOnConflict(req.OnConflict); err != nil {
+		return nil, err
+	}
 	_, sessionID := ParseSessionURI(req.SessionURI)
 	if sessionID == "" {
 		return nil, fmt.Errorf("invalid opencode session URI %q", req.SessionURI)
@@ -110,7 +113,7 @@ func OpenCodeAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) 
 	}
 	return &AdoptResult{
 		SessionURI: req.SessionURI,
-		Mode:       "resume",
+		Mode:       "resumed",
 		Output:     extractOpenCodeOutput(out),
 	}, nil
 }

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -32,6 +33,11 @@ func newRunCmd() *cobra.Command {
 		Short: "Execute a single turn (optionally with worktree, JSON Schema validation, and deterministic gate)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			switch strings.ToLower(strings.TrimSpace(workspaceMode)) {
+			case "", "shared", "git_worktree", "worktree", "readonly":
+			default:
+				return fmt.Errorf("invalid --workspace %q (expected shared|git_worktree|readonly)", workspaceMode)
+			}
 			st, err := openStore(cmd.Context())
 			if err != nil {
 				return err
@@ -289,6 +295,9 @@ func newSendCmd() *cobra.Command {
 		Short: "Send a peer message (pushed live over .sock UDS when reachable, or queued in SQLite mailbox)",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if _, err := runtime.NormalizeMessageDelivery(delivery); err != nil {
+				return err
+			}
 			st, err := openStore(cmd.Context())
 			if err != nil {
 				return err
@@ -329,6 +338,9 @@ func newSteerCmd() *cobra.Command {
 		Short: "Optimistically steer an active turn over its .sock Peer UDS (requires --turn for strict lock)",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if _, err := runtime.NormalizeSteerStrategy(strategy); err != nil {
+				return err
+			}
 			st, err := openStore(cmd.Context())
 			if err != nil {
 				return err
@@ -488,6 +500,11 @@ func newStopCmd() *cobra.Command {
 		Short: "Stop a managed session and finalize its git worktree (auto prunes clean, preserves dirty)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			switch strings.ToLower(strings.TrimSpace(cleanup)) {
+			case "", "auto", "force", "keep":
+			default:
+				return fmt.Errorf("invalid --cleanup %q (expected auto|force|keep)", cleanup)
+			}
 			st, err := openStore(cmd.Context())
 			if err != nil {
 				return err
@@ -541,6 +558,9 @@ func newAdoptCmd() *cobra.Command {
 		Short: "Adopt a legacy/desktop session (resume, queue, fork, or hand off to Claude Desktop)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if _, err := runtime.NormalizeOnConflict(onConflict); err != nil {
+				return err
+			}
 			st, err := openStore(cmd.Context())
 			if err != nil {
 				return err
@@ -582,6 +602,9 @@ func newInboxCmd() *cobra.Command {
 		Short: "Read unacknowledged mailbox messages for a peer session",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if limit < 0 {
+				return fmt.Errorf("invalid --limit %d: must be >= 0", limit)
+			}
 			st, err := openStore(cmd.Context())
 			if err != nil {
 				return err

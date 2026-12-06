@@ -21,6 +21,7 @@ import (
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/paths"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/validate"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/workflow"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/worktree"
 	"github.com/OffloopHQ/local-agent-protocol/spec"
@@ -387,6 +388,24 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		Description: "List active and recent local agent sessions across harnesses (active sessions pinned first by default; set activeOnly=true for active-only).",
 		Annotations: readOnlyAnnotations("List Local Agent Sessions"),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in listInput) (*mcp.CallToolResult, any, error) {
+		if r, o, e, ok := validateFormat(in.Format); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateDriver("driver", in.Driver, false); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("sinceHours", in.SinceHours); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("limit", in.Limit); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("offset", in.Offset); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateCursor(in.Cursor); !ok {
+			return r, o, e
+		}
 		updatedAfterMs, err := store.ParseSinceStrict(in.Since, in.SinceHours)
 		if err != nil {
 			return toolError(err.Error(), false, "Pass since like '7d', '24h', '2026-11-30', or an RFC3339 timestamp.")
@@ -536,6 +555,21 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		Description: "Full-text search (SQLite FTS5 BM25) across normalized local agent transcripts with auto-sanitized syntax, per-session dedup, and driver/cwd/since/sessionUri filters.",
 		Annotations: readOnlyAnnotations("Search Local Agent Transcripts"),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
+		if r, o, e, ok := validateFormat(in.Format); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateDriver("driver", in.Driver, false); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, false); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("limit", in.Limit); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("maxHitsPerSession", in.MaxHitsPerSession); !ok {
+			return r, o, e
+		}
 		q := strings.TrimSpace(in.Query)
 		if q == "" {
 			return toolError("query is required", false, "Provide a non-empty search query, e.g. `sessions_search({query: \"oauth refresh\"})`.")
@@ -687,10 +721,45 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		Description: "Progressively inspect one session (summary|outline|slice|files|media with inline ImageContent) or batch-summarize up to 10 sessionUris.",
 		Annotations: readOnlyAnnotations("Read Session Transcript & Media"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in readInput) (*mcp.CallToolResult, any, error) {
+		if r, o, e, ok := validateFormat(in.Format); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateEnum("view", in.View, []string{"summary", "outline", "slice", "files", "media", "handoff", "inbox"}, "Pass view='summary'|'outline'|'slice'|'files'|'media'|'handoff'|'inbox'."); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateDriver("targetDriver", in.TargetDriver, false); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("turnStart", in.TurnStart); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("turnEnd", in.TurnEnd); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("maxChars", in.MaxChars); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("offset", in.Offset); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("limit", in.Limit); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("maxImages", in.MaxImages); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateCursor(in.Cursor); !ok {
+			return r, o, e
+		}
 		// Batch summary mode when sessionUris is provided.
 		if len(in.SessionURIs) > 0 {
 			if len(in.SessionURIs) > 10 {
 				return toolError(fmt.Sprintf("batch sessionUris limit is 10 (got %d)", len(in.SessionURIs)), false, "Pass at most 10 URIs per session_read call.")
+			}
+			for _, u := range in.SessionURIs {
+				if r, o, e, ok := validateSessionSelector("sessionUris", u, false); !ok {
+					return r, o, e
+				}
 			}
 			totalCap := in.MaxChars
 			if totalCap <= 0 || totalCap > 12000 {
@@ -737,8 +806,8 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			return textResult(text)
 		}
 
-		if strings.TrimSpace(in.SessionURI) == "" {
-			return toolError("sessionUri (or sessionUris) is required", false, "Call agents_list first to obtain a valid sessionUri.")
+		if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, true); !ok {
+			return r, o, e
 		}
 		if _, gErr := st.GetSession(ctx, in.SessionURI); errors.Is(gErr, sql.ErrNoRows) {
 			_, _ = indexer.ResolveSingleSessionDirect(ctx, st, in.SessionURI)
@@ -749,7 +818,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		if strings.TrimSpace(in.Turns) != "" {
 			ts, te, parseErr := parseTurnsShorthand(in.Turns)
 			if parseErr != nil {
-				return toolError(parseErr.Error(), false, "Use turns like '10:25' or '15'.")
+				return toolError(parseErr.Error(), false, "Use turns like '10:25' or '15' with positive integers and start <= end.")
 			}
 			if turnStart == 0 {
 				turnStart = ts
@@ -757,6 +826,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			if turnEnd == 0 {
 				turnEnd = te
 			}
+		}
+		if turnStart > 0 && turnEnd > 0 && turnStart > turnEnd {
+			return toolError(fmt.Sprintf("invalid turn range: turnStart (%d) > turnEnd (%d)", turnStart, turnEnd), false, "Pass turnStart <= turnEnd (e.g. turns='10:25').")
 		}
 
 		view := strings.ToLower(strings.TrimSpace(in.View))
@@ -890,8 +962,17 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			Description: "Build a token-budgeted cross-harness handoff packet (summary, touched files, git diff stat, recent turns).",
 			Annotations: readOnlyAnnotations("Build Session Handoff Packet"),
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in handoffInput) (*mcp.CallToolResult, any, error) {
-			if strings.TrimSpace(in.SessionURI) == "" {
-				return toolError("sessionUri is required", false, "Call agents_list first to select a source sessionUri.")
+			if r, o, e, ok := validateFormat(in.Format); !ok {
+				return r, o, e
+			}
+			if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, true); !ok {
+				return r, o, e
+			}
+			if r, o, e, ok := validateDriver("targetDriver", in.TargetDriver, false); !ok {
+				return r, o, e
+			}
+			if r, o, e, ok := validateNonNegInt("budget", in.Budget); !ok {
+				return r, o, e
 			}
 			budget := in.Budget
 			if budget <= 0 {
@@ -913,8 +994,14 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			Description: "Adopt an observed or desktop session (fork, queue, resume, or hand off to desktop).",
 			Annotations: writeAnnotations("Adopt Local Agent Session", false, false),
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in adoptInput) (*mcp.CallToolResult, any, error) {
-			if strings.TrimSpace(in.SessionURI) == "" {
-				return toolError("sessionUri is required", false, "Call agents_list() to pick a session to adopt.")
+			if r, o, e, ok := validateFormat(in.Format); !ok {
+				return r, o, e
+			}
+			if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, true); !ok {
+				return r, o, e
+			}
+			if r, o, e, ok := validateEnum("onConflict", in.OnConflict, []string{"fork", "queue", "error"}, "Pass onConflict='fork'|'queue'|'error'."); !ok {
+				return r, o, e
 			}
 			onConflict := strings.TrimSpace(in.OnConflict)
 			if onConflict == "" {
@@ -948,14 +1035,26 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		Description: "Spawn a managed subagent session with optional Git worktree isolation, schema/gate controls, and bounded waitSec timeout immunity.",
 		Annotations: writeAnnotations("Spawn Managed Subagent", false, false),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in spawnInput) (*mcp.CallToolResult, any, error) {
-		if strings.TrimSpace(in.Driver) == "" {
-			return toolError("driver is required", false, "Specify driver: 'codex', 'claude-code', 'opencode', 'antigravity', 'acp-generic', or 'mock'.")
+		if r, o, e, ok := validateFormat(in.Format); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateDriver("driver", in.Driver, true); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateEnum("workspace", in.Workspace, []string{"shared", "git_worktree", "worktree", "readonly"}, "Pass workspace='shared'|'git_worktree'|'readonly'."); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("waitSec", in.WaitSec); !ok {
+			return r, o, e
+		}
+		wsMode := strings.ToLower(strings.TrimSpace(in.Workspace))
+		if in.Worktree && wsMode == "readonly" {
+			return toolError("conflicting options: worktree=true cannot be combined with workspace='readonly'", false, "Set worktree=false with workspace='readonly', or use workspace='git_worktree'.")
 		}
 		cwd := in.Cwd
 		if cwd == "" {
 			cwd, _ = os.Getwd()
 		}
-		wsMode := in.Workspace
 		if in.Worktree && wsMode == "" {
 			wsMode = "git_worktree"
 		}
@@ -1158,6 +1257,24 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		Description: "Send a peer message (default), run a follow-up turn (mode='turn'), steer a running turn (mode='steer'), or acknowledge unread inbox messages (mode='ack').",
 		Annotations: writeAnnotations("Send Message, Turn, Steer, or Ack", false, false),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sendInput) (*mcp.CallToolResult, any, error) {
+		if r, o, e, ok := validateFormat(in.Format); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateEnum("mode", in.Mode, []string{"message", "turn", "steer", "ack"}, "Pass mode='message'|'turn'|'steer'|'ack'."); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateEnum("delivery", in.Delivery, []string{"auto", "push", "queue", "mailbox"}, "Pass delivery='auto'|'push'|'queue'."); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateEnum("strategy", in.Strategy, []string{"inject", "in_turn", "queue_next", "interrupt_and_replace"}, "Pass strategy='inject'|'queue_next'|'interrupt_and_replace'."); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateSessionSelector("fromUri", in.FromURI, false); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, false); !ok {
+			return r, o, e
+		}
 		mode := strings.ToLower(strings.TrimSpace(in.Mode))
 		if mode == "" {
 			mode = "message"
@@ -1275,9 +1392,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		livePushed := res.DeliveryActual == "pushed_live"
 		deliveryNote := "Message pushed live to peer session."
 		if !livePushed {
-			deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox). Recipient has NOT read it yet and is not woken automatically from idle; check read state later via inbox_read({sessionUri, messageId, includeAcked: true})."
+			deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox). Recipient has NOT read it yet and is not woken automatically from idle; check read state later via session_read({sessionUri, view: \"inbox\", messageId, includeAcked: true})."
 			if targetSummary != nil && targetSummary.Driver == "antigravity" && (targetSummary.Surface == "app" || targetSummary.Surface == "ide") {
-				deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox). Antigravity App/IDE GUI sessions cannot be woken or injected externally; the message remains unread until the recipient calls inbox_read(ack=true) or sees the unread badge in agents_list/session_read."
+				deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox). Antigravity App/IDE GUI sessions cannot be woken or injected externally; the message remains unread until the recipient calls agent_send({sessionUri, mode: \"ack\"}) or sees the unread badge in agents_list/session_read."
 			}
 		}
 		if wantsJSONFormat(in.Format) {
@@ -1300,7 +1417,16 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			Description: "Steer a running turn mid-flight with expectedTurnId optimistic locking over Peer UDS (auto-degrades inject->queue_next on CLI drivers).",
 			Annotations: writeAnnotations("Steer Running Agent Turn", false, false),
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in steerInput) (*mcp.CallToolResult, any, error) {
-			if strings.TrimSpace(in.SessionURI) == "" || strings.TrimSpace(in.Message) == "" {
+			if r, o, e, ok := validateFormat(in.Format); !ok {
+				return r, o, e
+			}
+			if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, true); !ok {
+				return r, o, e
+			}
+			if r, o, e, ok := validateEnum("strategy", in.Strategy, []string{"inject", "in_turn", "queue_next", "interrupt_and_replace"}, "Pass strategy='inject'|'queue_next'|'interrupt_and_replace'."); !ok {
+				return r, o, e
+			}
+			if strings.TrimSpace(in.Message) == "" {
 				return toolError("sessionUri and message are required", false, "Provide sessionUri, message, and ideally expectedTurnId.")
 			}
 			receipt, err := mgr.Steer(ctx, runtime.SteerRequest{
@@ -1337,8 +1463,8 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			Description: "Interrupt the active turn of a hosted session over its Peer UDS.",
 			Annotations: writeAnnotations("Interrupt Active Agent Turn", false, true),
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in interruptInput) (*mcp.CallToolResult, any, error) {
-			if strings.TrimSpace(in.SessionURI) == "" {
-				return toolError("sessionUri is required", false, "Provide the sessionUri of the running hosted session.")
+			if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, true); !ok {
+				return r, o, e
 			}
 			if err := mgr.Interrupt(ctx, in.SessionURI, in.TurnID); err != nil {
 				return toolError(fmt.Sprintf("interrupt session: %v", err), true, "Verify the session is currently running via agents_list.")
@@ -1353,8 +1479,17 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		Description: "Wait (up to 50s) for a managed or external session to complete, returning latest output and worktree diff. Set notifyOnComplete=true to watch in background and auto-push completion back to the calling session.",
 		Annotations: readOnlyAnnotations("Wait or Watch Session Completion"),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in waitInput) (*mcp.CallToolResult, any, error) {
-		if strings.TrimSpace(in.SessionURI) == "" {
-			return toolError("sessionUri is required", false, "Provide the target sessionUri (or >=4-char ID prefix/suffix) from agents_list or agent_spawn.")
+		if r, o, e, ok := validateFormat(in.Format); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, true); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateSessionSelector("notifySessionUri", in.NotifySessionURI, false); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("timeoutMs", in.TimeoutMs); !ok {
+			return r, o, e
 		}
 		timeoutMs := in.TimeoutMs
 		if timeoutMs <= 0 {
@@ -1442,8 +1577,14 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		Description: "Stop a managed session and finalize its git worktree (auto prunes clean worktrees, preserves dirty ones).",
 		Annotations: writeAnnotations("Stop Managed Session", true, true),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in stopInput) (*mcp.CallToolResult, any, error) {
-		if strings.TrimSpace(in.SessionURI) == "" {
-			return toolError("sessionUri is required", false, "Provide the sessionUri of the managed session to stop.")
+		if r, o, e, ok := validateFormat(in.Format); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, true); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateEnum("cleanupWorktree", in.CleanupWorktree, []string{"auto", "force", "keep"}, "Pass cleanupWorktree='auto'|'force'|'keep'."); !ok {
+			return r, o, e
 		}
 		sess, _ := st.GetSession(ctx, in.SessionURI)
 		wt := engine.ExtractWorktreeMeta(sess)
@@ -1486,6 +1627,12 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		Description: "Run a declarative YAML DAG workflow (from filePath or inline specYaml) or script workflow (.py/.mjs/.js) with bounded waitSec timeout immunity.",
 		Annotations: writeAnnotations("Run Declarative Workflow", false, false),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflowRunInput) (*mcp.CallToolResult, any, error) {
+		if r, o, e, ok := validateFormat(in.Format); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("waitSec", in.WaitSec); !ok {
+			return r, o, e
+		}
 		if strings.TrimSpace(in.FilePath) == "" && strings.TrimSpace(in.SpecYAML) == "" {
 			return toolError("either filePath or specYaml is required", false, "Pass filePath (e.g. 'pipeline.yaml') or inline specYaml.")
 		}
@@ -1551,6 +1698,15 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		Description: "Read peer mailbox messages for a session with explicit 3-state delivery status (queued_unread | delivered_unacked | read_acked). Pass ack=true to mark read; ack=false is a read-only peek.",
 		Annotations: writeAnnotations("Read Peer Inbox", false, true),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in inboxInput) (*mcp.CallToolResult, any, error) {
+		if r, o, e, ok := validateFormat(in.Format); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, false); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("limit", in.Limit); !ok {
+			return r, o, e
+		}
 		if strings.TrimSpace(in.SessionURI) == "" && strings.TrimSpace(in.MessageID) == "" {
 			return toolError("sessionUri (or messageId) is required", false, "Provide the recipient sessionUri (or unambiguous ID prefix/suffix) or a specific messageId.")
 		}
@@ -1597,6 +1753,18 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		Description: "Interact with the shared SQLite DAG task board (action: list | create | claim | update).",
 		Annotations: writeAnnotations("Manage Shared Task Board", false, false),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in taskBoardInput) (*mcp.CallToolResult, any, error) {
+		if r, o, e, ok := validateFormat(in.Format); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateEnum("action", in.Action, []string{"list", "create", "claim", "update"}, "Use action: 'list', 'create', 'claim', or 'update'."); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateEnum("status", in.Status, []string{"pending", "claimed", "in_progress", "gated", "completed", "failed", "cancelled"}, "Use status: 'pending'|'claimed'|'in_progress'|'gated'|'completed'|'failed'|'cancelled'."); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateSessionSelector("ownerUri", in.OwnerURI, false); !ok {
+			return r, o, e
+		}
 		action := strings.ToLower(strings.TrimSpace(in.Action))
 		switch action {
 		case "list", "":
@@ -2129,23 +2297,7 @@ func formatInspectMarkdown(view string, data map[string]any, maxChars int) strin
 }
 
 func parseTurnsShorthand(raw string) (int, int, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0, 0, nil
-	}
-	if a, b, ok := strings.Cut(raw, ":"); ok {
-		start, err1 := strconv.Atoi(strings.TrimSpace(a))
-		end, err2 := strconv.Atoi(strings.TrimSpace(b))
-		if err1 != nil || err2 != nil || start < 0 || end < 0 {
-			return 0, 0, fmt.Errorf("invalid turns range %q", raw)
-		}
-		return start, end, nil
-	}
-	n, err := strconv.Atoi(raw)
-	if err != nil || n < 0 {
-		return 0, 0, fmt.Errorf("invalid turns value %q", raw)
-	}
-	return n, n, nil
+	return validate.ValidateTurnsExpr(raw)
 }
 
 func sendProgressHeartbeat(ctx context.Context, req *mcp.CallToolRequest, tick int, message string) {

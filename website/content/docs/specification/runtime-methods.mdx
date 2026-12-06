@@ -1,27 +1,271 @@
 ---
-title: Runtime RPC Methods
-description: Normative JSON-RPC 2.0 request/response schemas, wire examples, and concurrency semantics for LAP v0.1 runtime methods.
+title: "Runtime RPC Methods"
+description: "Exhaustive per-method normative JSON-RPC 2.0 parameter tables, result schemas, error contracts, and wire examples for all LAP v0.1 runtime methods and streaming notifications."
 ---
 
-This document specifies the normative wire contracts for LAP v0.1 runtime control methods across both Peer UDS (`.sock`) and orchestrator RPC surfaces (`spec/v0.1/methods.json`).
+This chapter defines the normative wire contract for every core runtime JSON-RPC 2.0 request and streaming notification in LAP v0.1 (`spec/v0.1/methods.json`).
 
-All mutating requests `SHOULD` accept an optional `clientRequestId` string for idempotent retry handling.
+All mutating requests `SHOULD` accept an optional `clientRequestId` string for idempotent retry handling. All enum parameters follow the [Normative Validation Policy](/docs/specification#normative-validation-policy) (unknown enum values and negative integers return `-32602`).
 
-## `session.spawn`
+---
 
-Creates a new `managed` session hosted by a `PeerHost` with an ephemeral `0600` Peer UDS socket, optional Git worktree isolation, recursion/cycle guards, and optional initial prompt execution.
+## Identity & Discovery Namespace
 
-### Recursion & Cycle Guards
+### `identity.handshake`
 
-Implementations `MUST` enforce a `maxDepth` ceiling (default: `5`) against `callStack`:
+Negotiates the LAP protocol version, canonical session URI, ownership tier, and `CapabilityManifest` between two peers.
 
-- If `len(callStack) >= maxDepth`, the server `MUST` reject the request with `-32005` (`MAX_DEPTH_EXCEEDED`).
-- If the target logical `path` (derived from `path`, `role`, or `driver`) already appears in `callStack`, the server `MUST` reject the request with `-32005` (`MAX_DEPTH_EXCEEDED`).
+#### Request Parameters
 
-### Request & Response Schema
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `protocolVersion` | `string` | Yes | — | `"0.1"` (SemVer major.minor) |
+| `client` | `object` | No | `{}` | Optional `{ "name": string, "version"?: string }` |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `protocolVersion` | `string` | Yes | Negotiated protocol version (`"0.1"`). |
+| `sessionUri` | `SessionUri` | Yes | Canonical URI of the responding peer. |
+| `manifest` | `CapabilityManifest` | Yes | Full [CapabilityManifest](/docs/specification/types-and-grammars#32-capabilitymanifest) advertising lifecycle, steering, push, transcript, and schema support. |
+
+#### Normative Rules & Error Codes
+
+- If `protocolVersion` is missing or unsupported, the responder `MUST` return `-32602` (`INVALID_PARAMS`).
+- `manifest.ownership` and `manifest.capabilities` `MUST` accurately reflect runtime capabilities (never advertise `native_in_turn` on one-shot CLI drivers).
+
+**Wire Example — Request**
 
 ```json
-// Request
+{
+  "jsonrpc": "2.0",
+  "id": "req-hs-1",
+  "method": "identity.handshake",
+  "params": {
+    "protocolVersion": "0.1",
+    "client": { "name": "agents-cli", "version": "0.1.0" }
+  }
+}
+```
+
+**Wire Example — Response**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-hs-1",
+  "result": {
+    "protocolVersion": "0.1",
+    "sessionUri": "lap://codex/sess-841c2f",
+    "manifest": {
+      "driver": "codex",
+      "driverVersion": "0.1.0",
+      "ownership": "managed",
+      "capabilities": {
+        "lifecycle": ["spawn", "resume", "fork", "stop", "adopt"],
+        "steering": "native_in_turn",
+        "inboundPush": "native_rpc",
+        "transcript": ["read", "watch", "search"],
+        "outputSchema": "prompt_enforced",
+        "osc7501": true
+      }
+    }
+  }
+}
+```
+
+---
+
+### `identity.register`
+
+Self-registers an external UI or MCP client (`ownership: "external_mcp"`) as an online peer without a local transcript file so other agents can discover it and send mailbox messages.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `clientName` | `string` | Yes | — | Non-empty `DriverSlug`-compatible identifier (normalized lowercase) |
+| `title` | `string` | No | `""` | Human-readable title (`<= 120` chars) |
+| `cwd` | `string` | No | `""` | Active workspace directory |
+| `summary` | `string` | No | `""` | Short description of current work (`<= 160` chars) |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `sessionUri` | `SessionUri` | Yes | Newly assigned canonical `lap://<clientName>/<id>` URI. |
+| `path` | `string` | Yes | Assigned `LogicalPath` (e.g., `/external/<clientName>`). |
+| `ownership` | `Ownership` | Yes | Always `"external_mcp"`. |
+
+#### Normative Rules & Error Codes
+
+- The server `MUST` insert or upsert the session row in `sessions` with `ownership = 'external_mcp'`, `status = 'idle'`, and `capabilities_json.surface = 'mcp'`.
+- Returns `-32602` if `clientName` is empty or invalid.
+
+**Wire Example — Request**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-reg-1",
+  "method": "identity.register",
+  "params": {
+    "clientName": "cursor-ide",
+    "title": "Auth refactor review",
+    "cwd": "/Users/dev/project"
+  }
+}
+```
+
+**Wire Example — Response**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-reg-1",
+  "result": {
+    "sessionUri": "lap://cursor-ide/sess-3b91a0",
+    "path": "/external/cursor-ide",
+    "ownership": "external_mcp"
+  }
+}
+```
+
+---
+
+### `sessions.list`
+
+Lists active and optionally archived sessions across all harnesses after executing lazy PID/UDS liveness verification on active rows.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `driver` | `DriverSlug` | No | `""` (all) | Normalized lowercase `DriverSlug` |
+| `cwd` | `string` | No | `""` (all) | Case-insensitive substring match against `sessions.cwd` |
+| `status` | `SessionStatus[]` | No | Active states unless `includeArchived: true` | Array of valid `SessionStatus` values |
+| `includeArchived` | `boolean` | No | `false` | When `true`, includes `stopped` and `crashed` sessions |
+| `includeSubagents` | `boolean` | No | `false` | When `false` and `includeArchived: true`, hides archived subagents (`isSubagent: true`) |
+| `since` | `SinceExpr` | No | `""` | Valid [SinceExpr](/docs/specification/types-and-grammars#17-sinceexpr) time cutoff |
+| `limit` | `integer` | No | `20` | `>= 0`; clamped cleanly to `<= 200` (negative rejected with `-32602`) |
+| `offset` | `integer` | No | `0` | `>= 0` (negative rejected with `-32602`) |
+| `cursor` | `PaginationCursor` | No | `""` | Opaque cursor from previous `nextCursor`; overrides `offset` |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `sessions` | `SessionSummary[]` | Yes | Flattened [SessionSummary](/docs/specification/types-and-grammars#31-sessionsummary-vs-sessionrecord) objects ordered by `updatedAt DESC` (with active `running`/`starting` sessions optionally pinned first). |
+| `total` | `integer` | No | Total matching sessions before pagination. |
+| `byDriver` | `Record<string, integer>` | No | Per-driver session count breakdown. |
+| `nextCursor` | `PaginationCursor` | No | Present when additional pages remain. |
+
+#### Normative Rules & Error Codes
+
+- Before querying, the server `MUST` run lazy liveness verification (`isPeerAlive`) strictly on rows where `status IN ('starting', 'idle', 'running', 'blocked')` and reconcile dead peers atomically via `markSessionCrashed`.
+- Returns `-32602` on unknown `status` enum values, malformed `since`, or negative `limit`/`offset`.
+
+**Wire Example — Request**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-list-1",
+  "method": "sessions.list",
+  "params": {
+    "driver": "codex",
+    "includeArchived": true,
+    "since": "7d",
+    "limit": 10
+  }
+}
+```
+
+**Wire Example — Response**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-list-1",
+  "result": {
+    "sessions": [
+      {
+        "sessionUri": "lap://codex/sess-841c2f",
+        "driver": "codex",
+        "surface": "cli",
+        "ownership": "managed",
+        "status": "idle",
+        "canSteer": true,
+        "canSendTurn": true,
+        "messageDelivery": "live_push",
+        "title": "OAuth refresh audit",
+        "cwd": "/Users/dev/project",
+        "gitBranch": "lap/mcp-1733442000",
+        "updatedAt": 1765008000000,
+        "updatedAtIso": "2026-12-06T08:00:00Z"
+      }
+    ],
+    "total": 1,
+    "byDriver": { "codex": 1 }
+  }
+}
+```
+
+---
+
+## Session Lifecycle Namespace
+
+### `session.spawn`
+
+Creates a new `managed` session hosted by a `PeerHost` with an ephemeral `0600` Peer UDS socket, recursion/cycle guards, optional Git worktree isolation, deterministic `GateSpec`, and optional initial prompt execution.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `driver` | `DriverSlug` | Yes | — | Registered spawnable driver (`codex`, `claude-code`, `opencode`, `antigravity`, `acp-generic`, `mock`; aliases normalized) |
+| `role` | `string` | No | `""` | Role label; used as `LogicalPath` fallback when `path` is omitted |
+| `path` | `LogicalPath` | No | Derived from `role` or `driver` | Checked against `callStack` for cycles |
+| `cwd` | `string` | Yes | — | Absolute working directory path |
+| `model` | `string` | No | Driver default | Optional model override for configurable drivers |
+| `workspace` | `object` | No | `{ "mode": "shared" }` | `{ "mode": "shared" \| "git_worktree" \| "readonly" }` (alias `"worktree"` -> `"git_worktree"`) |
+| `contextMode` | `ContextMode` | No | `"fresh"` | `fresh \| handoff_slice \| fork` |
+| `substrate` | `SubstrateKind` | No | `"auto"` | `auto \| none \| rex \| cmux \| tmux` |
+| `prompt` | `string` | No | `""` | Optional initial turn prompt executed immediately after host startup |
+| `outputSchema` | `object` | No | `null` | JSON Schema object enforced on initial prompt output |
+| `budget` | `object` | No | `null` | Optional `{ "maxTokens"?: integer, "maxDurationSec"?: integer }` |
+| `gate` | `GateSpec` | No | `null` | `{ "command": string, "maxRetries"?: integer, "timeoutSec"?: integer }` |
+| `maxDepth` | `integer` | No | `5` | `>= 1` (negative rejected with `-32602`) |
+| `callStack` | `LogicalPath[]` | No | `[]` | Ancestor delegation stack |
+| `emitOsc7501` | `boolean` | No | `false` | Emit OSC 7501 status sequences to `stderr` |
+| `trace` | `object` | No | `null` | Optional correlation metadata |
+| `clientRequestId` | `string` | No | `""` | Idempotency key |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `sessionUri` | `SessionUri` | Yes | Canonical URI of the spawned session (`lap://<driver>/sess-<hex>`). |
+| `path` | `LogicalPath` | Yes | Resolved logical path in the delegation tree. |
+| `driver` | `DriverSlug` | Yes | Canonical driver name. |
+| `ownership` | `Ownership` | Yes | Always `"managed"`. |
+| `workspaceDir` | `string` | Yes | Effective working directory (worktree path if `git_worktree`, else `cwd`). |
+| `branch` | `string` | No | Created `lap/<id>` Git branch when `workspace.mode == "git_worktree"`. |
+| `socketPath` | `string` | No | Absolute path to the `0600` Peer UDS socket. |
+| `turnId` | `string` | No | Present if `prompt` was supplied and executed. |
+| `output` | `string` | No | Assistant text output from the initial turn. |
+| `structuredOutput` | `any` | No | Validated JSON object when `outputSchema` was supplied. |
+
+#### Normative Rules & Error Codes
+
+- If `len(callStack) >= maxDepth`, the server `MUST` reject with `-32005` (`MAX_DEPTH_EXCEEDED`).
+- If resolved `path` already exists in `callStack`, the server `MUST` reject with `-32005` (`MAX_DEPTH_EXCEEDED`).
+- Error codes: `-32602` (`INVALID_PARAMS`), `-32004` (`CAPABILITY_UNSUPPORTED`), `-32005` (`MAX_DEPTH_EXCEEDED`), `-32006` (`WORKTREE_DIRTY_OR_CONFLICT`), `-32007` (`GATE_BLOCKED`), `-32008` (`SCHEMA_VALIDATION_FAILED`).
+
+**Wire Example — Request**
+
+```json
 {
   "jsonrpc": "2.0",
   "id": "req-spawn-1",
@@ -31,64 +275,67 @@ Implementations `MUST` enforce a `maxDepth` ceiling (default: `5`) against `call
     "role": "security-reviewer",
     "path": "/root/security-reviewer",
     "cwd": "/Users/dev/project",
-    "workspace": {
-      "mode": "git_worktree"
-    },
+    "workspace": { "mode": "git_worktree" },
     "contextMode": "fresh",
     "substrate": "auto",
-    "gate": {
-      "command": "go test ./...",
-      "maxRetries": 2,
-      "timeoutSec": 120
-    },
+    "gate": { "command": "go test ./...", "maxRetries": 2, "timeoutSec": 120 },
     "clientRequestId": "spawn-9c41"
   }
 }
 ```
 
+**Wire Example — Response**
+
 ```json
-// Response
 {
   "jsonrpc": "2.0",
   "id": "req-spawn-1",
   "result": {
     "sessionUri": "lap://codex/sess-841c2f",
     "path": "/root/security-reviewer",
+    "driver": "codex",
     "ownership": "managed",
     "workspaceDir": "/Users/dev/.agents/lap/worktrees/mcp-1733442000",
-    "branch": "lap/mcp-1733442000"
+    "branch": "lap/mcp-1733442000",
+    "socketPath": "/var/folders/.../lap-501/sess-841c2f.sock"
   }
 }
 ```
 
-| Error Code | Condition |
-| --- | --- |
-| `-32004` (`CAPABILITY_UNSUPPORTED`) | Unknown or unsupported `driver`. |
-| `-32005` (`MAX_DEPTH_EXCEEDED`) | `callStack` depth reaches `maxDepth` or contains a cycle. |
-| `-32006` (`WORKTREE_DIRTY_OR_CONFLICT`) | Git worktree creation failed or branch collision occurred. |
-
 ---
 
-## `session.adopt`
+### `session.adopt`
 
-Upgrades an `observed` historical or desktop UI session into an interactive session.
+Upgrades an `observed` historical or desktop UI session into an interactive session via resume, queue, fork, handoff, desktop, or background execution.
 
-### Conflict Policy (`onConflict`)
+#### Request Parameters
 
-When the target session may already have an active writer (such as an open Desktop tab or terminal):
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `sessionUri` | `SessionSelector` | Yes | — | Resolved via 3-tier `SessionSelector` |
+| `onConflict` | `AdoptConflictPolicy` | No | `"fork"` | `fork \| queue \| error` |
+| `targetDriver` | `DriverSlug` | No | Source driver | Optional different driver triggering cross-harness `handed_off` mode |
+| `prompt` | `string` | No | `""` | Follow-up prompt to execute or enqueue |
+| `desktop` | `boolean` | No | `false` | Hand off to driver's desktop GUI where supported (`claude --desktop --resume`) |
+| `background` | `boolean` | No | `false` | Resume as a detached background job where supported (`claude --bg --resume`) |
 
-| Policy | Normative Behavior |
-| --- | --- |
-| `fork` *(default)* | Branches the session without contending for the active writer lock (e.g. `codex exec fork <threadId>`, `claude --resume <id> --fork-session`). |
-| `queue` | Enqueues the follow-up prompt into the driver's native queue (e.g. `codex queue --thread <threadId> --message <prompt> --resume`). |
-| `error` | Refuses adoption if an active writer exists and returns `-32003` (`ACTIVE_WRITER_CONFLICT`). |
+#### Result Fields
 
-Drivers `MAY` also support driver-specific adoption targets such as `desktop: true` (`claude --desktop --resume <id>`) or `background: true` (`claude --bg --resume <id>`).
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `sessionUri` | `SessionUri` | Yes | Canonical URI of the adopted (or newly forked) session. |
+| `mode` | `AdoptResultMode` | Yes | Actual adoption mode: `resumed \| queued \| forked \| handed_off \| desktop \| background`. |
+| `output` | `string` | No | Optional driver output if a turn ran synchronously. |
 
-### Wire Example
+#### Normative Rules & Error Codes
+
+- When `onConflict == "error"` and the target session has an active `PeerHost` turn or `status IN ('running', 'starting')`, the server `MUST` return `-32003` (`ACTIVE_WRITER_CONFLICT`).
+- Observed GUI-only sessions without headless execution support (such as `claude-cowork` or Antigravity `app`/`ide` without a native bridge) `MUST` return `-32004` (`CAPABILITY_UNSUPPORTED`).
+- Error codes: `-32602`, `-32001` (`SESSION_NOT_FOUND`), `-32003` (`ACTIVE_WRITER_CONFLICT`), `-32004` (`CAPABILITY_UNSUPPORTED`).
+
+**Wire Example — Request**
 
 ```json
-// Request
 {
   "jsonrpc": "2.0",
   "id": "req-adopt-1",
@@ -101,8 +348,9 @@ Drivers `MAY` also support driver-specific adoption targets such as `desktop: tr
 }
 ```
 
+**Wire Example — Response**
+
 ```json
-// Response
 {
   "jsonrpc": "2.0",
   "id": "req-adopt-1",
@@ -113,26 +361,274 @@ Drivers `MAY` also support driver-specific adoption targets such as `desktop: tr
 }
 ```
 
-| Error Code | Condition |
-| --- | --- |
-| `-32001` (`SESSION_NOT_FOUND`) | Session URI does not exist. |
-| `-32003` (`ACTIVE_WRITER_CONFLICT`) | Active writer detected when `onConflict` is `error`. |
-| `-32004` (`CAPABILITY_UNSUPPORTED`) | Target driver does not support session adoption. |
+---
+
+### `session.resume`
+
+Resumes a `stopped` or `crashed` session from its persisted harness state and transitions it back to `idle`.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `sessionUri` | `SessionSelector` | Yes | — | Resolved via 3-tier `SessionSelector` |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `sessionUri` | `SessionUri` | Yes | Canonical URI of the resumed session. |
+| `status` | `SessionStatus` | Yes | `"idle"` upon successful resume. |
+
+#### Normative Rules & Error Codes
+
+- If another active writer already holds the session, the server `MUST` return `-32003` (`ACTIVE_WRITER_CONFLICT`).
+- Error codes: `-32602`, `-32001` (`SESSION_NOT_FOUND`), `-32003` (`ACTIVE_WRITER_CONFLICT`), `-32004` (`CAPABILITY_UNSUPPORTED`).
+
+**Wire Example — Request**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-resume-1",
+  "method": "session.resume",
+  "params": {
+    "sessionUri": "lap://claude-code/sess-7f91"
+  }
+}
+```
+
+**Wire Example — Response**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-resume-1",
+  "result": {
+    "sessionUri": "lap://claude-code/sess-7f91",
+    "status": "idle"
+  }
+}
+```
 
 ---
 
-## `turn.send`
+### `session.fork`
 
-Starts a new turn on a session with single-active-writer protection, optional synchronous wait, and optional JSON `outputSchema` validation.
+Forks an existing session into an isolated child branch with explicit role-boundary framing.
 
-### Single-Active-Writer Invariant
+#### Request Parameters
 
-Only the owning `PeerHost` process `MAY` write directly to the underlying harness stream. Other peers `MUST` forward `turn.send` over the session's Peer UDS (`socket_path`). If `activeTurnId` is already non-empty on the target `PeerHost`, the host `MUST` reject the request with `-32003` (`ACTIVE_WRITER_CONFLICT`).
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `sourceUri` | `SessionSelector` | Yes | — | Source session to fork |
+| `lastTurnId` | `string` | No | Latest turn | Optional turn checkpoint at which to branch |
+| `allowForkContext` | `boolean` | Yes | — | Explicit opt-in (`true`) acknowledging full conversation history inheritance |
 
-### Wire Example
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `sessionUri` | `SessionUri` | Yes | Canonical URI of the newly created child session. |
+| `forkedFrom` | `SessionUri` | Yes | Canonical URI of the source session. |
+
+#### Normative Rules & Error Codes
+
+- If `allowForkContext` is omitted or `false`, the server `MUST` reject with `-32602` (`INVALID_PARAMS`).
+- Error codes: `-32602`, `-32001` (`SESSION_NOT_FOUND`), `-32004` (`CAPABILITY_UNSUPPORTED`).
+
+**Wire Example — Request**
 
 ```json
-// Request
+{
+  "jsonrpc": "2.0",
+  "id": "req-fork-1",
+  "method": "session.fork",
+  "params": {
+    "sourceUri": "lap://claude-code/sess-7f91",
+    "allowForkContext": true
+  }
+}
+```
+
+**Wire Example — Response**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-fork-1",
+  "result": {
+    "sessionUri": "lap://claude-code/sess-9a14e2",
+    "forkedFrom": "lap://claude-code/sess-7f91"
+  }
+}
+```
+
+---
+
+### `session.stop`
+
+Gracefully stops a `managed` session, cancels any in-flight turn, closes and unlinks its `.sock` Peer UDS, marks `status = 'stopped'` in `state.db`, emits OSC 7501 `done`, and applies `cleanupWorktree`.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `sessionUri` | `SessionSelector` | Yes | — | Resolved via 3-tier `SessionSelector` |
+| `cleanupWorktree` | `CleanupPolicy` | No | `"auto"` | `auto \| force \| keep` |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `stopped` | `boolean` | Yes | `true` once the session is stopped (idempotent if already stopped). |
+| `pruned` | `boolean` | No | `true` if an associated Git worktree was removed; `false` if preserved. |
+| `worktreeArtifact` | `WorktreeArtifact` | No | Populated whenever an isolated worktree is preserved (`keep`, or `auto` with uncommitted/unmerged changes). |
+
+#### Normative Rules & Error Codes
+
+- `PeerHost.Stop` `MUST` clear `socket_path`, unlink the `.sock` file, and preserve existing `capabilities_json` when updating `sessions`.
+- Error codes: `-32602`, `-32001` (`SESSION_NOT_FOUND`), `-32006` (`WORKTREE_DIRTY_OR_CONFLICT`).
+
+**Wire Example — Request**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-stop-1",
+  "method": "session.stop",
+  "params": {
+    "sessionUri": "lap://codex/sess-841c2f",
+    "cleanupWorktree": "auto"
+  }
+}
+```
+
+**Wire Example — Response**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-stop-1",
+  "result": {
+    "stopped": true,
+    "pruned": false,
+    "worktreeArtifact": {
+      "path": "/Users/dev/.agents/lap/worktrees/mcp-1733442000",
+      "branch": "lap/mcp-1733442000",
+      "baseCommit": "a1b2c3d4e5f67890",
+      "changedFiles": ["auth/token.go", "auth/token_test.go"],
+      "diffStat": " auth/token.go | 18 +++++++++++++-----\n 1 file changed, 13 insertions(+), 5 deletions(-)"
+    }
+  }
+}
+```
+
+---
+
+### `session.handoff`
+
+Exports a token-budgeted structured [HandoffPacket](/docs/specification/types-and-grammars#38-handoffpacket) from a source session so a different harness can resume the task cleanly.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `sourceUri` | `SessionSelector` | Yes | — | Resolved via 3-tier `SessionSelector` |
+| `targetDriver` | `DriverSlug` | No | `""` | Destination harness slug for prompt framing |
+| `tokenBudget` | `integer` | No | `4000` | `>= 1` (`charBudget = tokenBudget * 4`, default `16,000` chars; clamped `<= 6000` tokens for MCP Markdown cap) |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `sourceUri` | `SessionUri` | Yes | Canonical URI of the source session. |
+| `targetDriver` | `DriverSlug` | Yes | Target driver name (or `""`). |
+| `cwd` | `string` | No | Source working directory. |
+| `gitBranch` | `string` | No | Active Git branch. |
+| `touchedFiles` | `string[]` | No | Sorted unique files touched in the transcript. |
+| `summary` | `string` | Yes | Structured summary of counts, initial request, and latest assistant update. |
+| `recentEvents` | `object[]` | No | Up to `24` chronological recent events within `55%` of `charBudget`. |
+| `diffStat` | `string` | No | Output of `git diff HEAD --stat` (capped at `25%` of `charBudget`). |
+| `markdownPrompt` | `string` | Yes | Ready-to-paste Markdown handoff prompt capped at `charBudget`. |
+
+#### Normative Rules & Error Codes
+
+- If `transcript_events` has zero rows for `sourceUri`, the server `MUST` trigger `EnsureSessionIndexed` before building the handoff packet.
+- Error codes: `-32602`, `-32001` (`SESSION_NOT_FOUND`).
+
+**Wire Example — Request**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-ho-1",
+  "method": "session.handoff",
+  "params": {
+    "sourceUri": "lap://claude-code/sess-7f91",
+    "targetDriver": "codex",
+    "tokenBudget": 4000
+  }
+}
+```
+
+**Wire Example — Response**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-ho-1",
+  "result": {
+    "sourceUri": "lap://claude-code/sess-7f91",
+    "targetDriver": "codex",
+    "cwd": "/Users/dev/project",
+    "gitBranch": "fix/oauth-refresh",
+    "touchedFiles": ["auth/token.go"],
+    "summary": "Session lap://claude-code/sess-7f91 (claude-code): 18 events, 5 tool calls, 0 errors.",
+    "diffStat": " auth/token.go | 12 ++++++++----\n 1 file changed, 8 insertions(+), 4 deletions(-)",
+    "markdownPrompt": "# Session Handoff (lap://claude-code/sess-7f91 -> codex)\n..."
+  }
+}
+```
+
+---
+
+## Turn Execution & Steering Namespace
+
+### `turn.send`
+
+Starts a new turn on a session with single-active-writer protection, optional synchronous wait, deterministic gate verification, and optional JSON `outputSchema` validation.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `sessionUri` | `SessionSelector` | Yes | — | Resolved via 3-tier `SessionSelector` |
+| `input` | `ContentBlock[]` | Yes | — | Non-empty array of [ContentBlock](/docs/specification/types-and-grammars#33-contentblock) (Peer UDS also accepts flat `prompt` string) |
+| `wait` | `boolean` | No | `true` | If `false`, starts turn asynchronously and returns immediately with `status: "running"` |
+| `timeoutMs` | `integer` | No | `30000` | `>= 0`; bounded per transport limits (negative rejected with `-32602`) |
+| `outputSchema` | `object` | No | `null` | Draft 2020-12 JSON Schema object validated against assistant output |
+| `clientRequestId` | `string` | No | `""` | Idempotency key |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `turnId` | `string` | Yes | Unique turn identifier (`turn-<hex>`). |
+| `status` | `TurnStatus` | Yes | `running \| completed \| interrupted \| failed`. |
+| `output` | `string` | No | Final assistant text output. |
+| `structuredOutput` | `any` | No | Parsed and schema-validated JSON payload when `outputSchema` is supplied. |
+| `worktreeArtifact` | `WorktreeArtifact` | No | Present if the session runs in a Git worktree with changes. |
+
+#### Normative Rules & Error Codes
+
+- **Single-Active-Writer Invariant**: Only the owning `PeerHost` `MAY` write to the underlying harness stream. Remote callers `MUST` forward `turn.send` over `socket_path`. If `activeTurnId != ""`, the host `MUST` return `-32003` (`ACTIVE_WRITER_CONFLICT`).
+- Completed assistant output `MUST` be appended to `transcript_events` so `session_read` and `agent_wait` observe it immediately.
+- Error codes: `-32602`, `-32001` (`SESSION_NOT_FOUND`), `-32003` (`ACTIVE_WRITER_CONFLICT`), `-32004` (`CAPABILITY_UNSUPPORTED`), `-32007` (`GATE_BLOCKED`), `-32008` (`SCHEMA_VALIDATION_FAILED`).
+
+**Wire Example — Request**
+
+```json
 {
   "jsonrpc": "2.0",
   "id": "req-turn-1",
@@ -156,8 +652,9 @@ Only the owning `PeerHost` process `MAY` write directly to the underlying harnes
 }
 ```
 
+**Wire Example — Response**
+
 ```json
-// Response
 {
   "jsonrpc": "2.0",
   "id": "req-turn-1",
@@ -172,40 +669,45 @@ Only the owning `PeerHost` process `MAY` write directly to the underlying harnes
 }
 ```
 
-| Error Code | Condition |
-| --- | --- |
-| `-32001` (`SESSION_NOT_FOUND`) | Session URI not found or `PeerHost` is already stopped. |
-| `-32003` (`ACTIVE_WRITER_CONFLICT`) | Session already has an active running turn. |
-| `-32007` (`GATE_BLOCKED`) | Configured deterministic gate blocked completion after exhausting `maxRetries`. |
-| `-32008` (`SCHEMA_VALIDATION_FAILED`) | Output failed `outputSchema` validation after auto-retry. |
-
 ---
 
-## `turn.steer`
+### `turn.steer`
 
-Injects mid-turn guidance into a currently running turn using **optimistic concurrency control** (`expectedTurnId`) and explicit delivery receipts (`SteerReceipt`).
+Injects mid-turn guidance into a currently running turn using **optimistic concurrency control** (`expectedTurnId`) and explicit delivery receipts (`SteerReceipt`). `turn.steer` `MUST` remain semantically distinct from asynchronous messaging (`message.send`) and cancellation (`turn.interrupt`).
 
-`turn.steer` `MUST` remain semantically distinct from asynchronous peer messaging (`message.send`) and turn cancellation (`turn.interrupt`).
+#### Request Parameters
 
-### Steering Strategies & Degradation Rules
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `sessionUri` | `SessionSelector` | Yes | — | Resolved via 3-tier `SessionSelector` |
+| `expectedTurnId` | `string` | No | `""` (any active turn) | Optimistic lock; if non-empty, `MUST` match `activeTurnId` |
+| `input` | `ContentBlock[]` | Yes | — | Non-empty array of `ContentBlock` (Peer UDS also accepts flat `message` string) |
+| `strategy` | `SteerStrategy` | No | `"inject"` | `inject \| queue_next \| interrupt_and_replace` (alias `"in_turn"` normalizes to `"inject"`) |
 
-| Requested `strategy` | Intended Behavior | Degradation / Receipt Behavior |
-| --- | --- | --- |
-| `inject` *(or `in_turn`)* | Deliver guidance directly into the active turn stream (`steerCh` or native RPC like `codex app-server proxy` `turn/steer`). | Returns `deliveryStatus: "accepted_in_turn"`. If the driver lacks native in-turn steering, returns `-32004` (`CAPABILITY_UNSUPPORTED`) unless degraded to `queue_next` or `interrupt_and_replace`. |
-| `queue_next` | Enqueue guidance to execute immediately after the active turn completes (e.g. `codex queue`). | Returns `deliveryStatus: "queued_for_next_turn"` (`effectiveStrategy: "queue_next"`). |
-| `interrupt_and_replace` | Cancel the active turn and start a replacement turn with the new guidance. | Returns `deliveryStatus: "degraded_interrupt"` (`effectiveStrategy: "interrupt_and_replace"`). |
+#### Result Fields (`SteerReceipt`)
 
-### Optimistic Locking (`expectedTurnId`)
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `turnId` | `string` | Yes | Active turn ID (or `expectedTurnId` when rejected). |
+| `deliveryStatus` | `SteerDeliveryStatus` | Yes | `accepted_in_turn \| queued_for_next_turn \| degraded_interrupt \| rejected_turn_ended`. |
+| `effectiveStrategy` | `SteerStrategy` | Yes | Canonical strategy actually executed: `inject \| queue_next \| interrupt_and_replace`. |
+| `messageId` | `string` | No | Optional correlation ID if queued. |
 
-1. If `activeTurnId` is empty, OR if `expectedTurnId` is non-empty and `expectedTurnId != activeTurnId`:
-   - The host `MUST NOT` inject the steering message into a different turn.
-   - The host `MUST` return a `SteerReceipt` with `deliveryStatus: "rejected_turn_ended"` (or error `-32002` `TURN_MISMATCH_OR_ENDED`).
-2. If the in-turn steer channel (`steerCh`) cannot accept the message within `200ms`, the host `MUST` return `deliveryStatus: "rejected_turn_ended"`.
+#### Normative Rules & Error Codes
 
-### Wire Example
+1. **Strategy Normalization & Degradation**:
+   - Input `"in_turn"` `MUST` normalize to `"inject"`. Unknown strategy values `MUST` be rejected with `-32602` (`INVALID_PARAMS`).
+   - `inject`: Delivers into `steerCh` (with `200ms` send timeout) or native app-server `turn/steer`, returning `deliveryStatus: "accepted_in_turn"`, `effectiveStrategy: "inject"`. If the backend does not support native in-turn steering, it auto-degrades to `queue_next`, returning `deliveryStatus: "queued_for_next_turn"`, `effectiveStrategy: "queue_next"`.
+   - `queue_next`: Enqueues guidance to execute immediately after the active turn completes, returning `deliveryStatus: "queued_for_next_turn"`, `effectiveStrategy: "queue_next"`.
+   - `interrupt_and_replace`: Cancels the active turn and immediately starts a replacement turn (keeping `status = "running"`), returning `deliveryStatus: "degraded_interrupt"`, `effectiveStrategy: "interrupt_and_replace"`.
+2. **Optimistic Locking (`expectedTurnId`)**:
+   - If `activeTurnId == ""` or (`expectedTurnId != ""` and `expectedTurnId != activeTurnId`), the host `MUST NOT` inject the message into a different turn and `MUST` return `deliveryStatus: "rejected_turn_ended"` (with `-32002` `TURN_MISMATCH_OR_ENDED` on mismatch).
+   - If `steerCh` cannot accept the message within `200ms`, the host `MUST` return `deliveryStatus: "rejected_turn_ended"`.
+3. Error codes: `-32602`, `-32001` (`SESSION_NOT_FOUND`), `-32002` (`TURN_MISMATCH_OR_ENDED`), `-32004` (`CAPABILITY_UNSUPPORTED`).
+
+**Wire Example — Request**
 
 ```json
-// Request
 {
   "jsonrpc": "2.0",
   "id": "req-steer-1",
@@ -214,15 +716,16 @@ Injects mid-turn guidance into a currently running turn using **optimistic concu
     "sessionUri": "lap://codex/sess-841c2f",
     "expectedTurnId": "turn-2d27a4",
     "input": [
-      { "type": "text", "text": "Keep the public Go API backwards-compatible; do not rename exported structs." }
+      { "type": "text", "text": "Keep exported Go structs backwards-compatible." }
     ],
     "strategy": "inject"
   }
 }
 ```
 
+**Wire Example — Response (Native In-Turn)**
+
 ```json
-// Response (SteerReceipt)
 {
   "jsonrpc": "2.0",
   "id": "req-steer-1",
@@ -234,17 +737,47 @@ Injects mid-turn guidance into a currently running turn using **optimistic concu
 }
 ```
 
+**Wire Example — Response (Auto-Degraded to Queue)**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-steer-1",
+  "result": {
+    "turnId": "turn-2d27a4",
+    "deliveryStatus": "queued_for_next_turn",
+    "effectiveStrategy": "queue_next"
+  }
+}
+```
+
 ---
 
-## `turn.interrupt`
+### `turn.interrupt`
 
 Cancels the active turn on a `managed` session without tearing down the session or its Peer UDS socket.
 
-- If `turnId` is supplied and does not match `activeTurnId` (or no turn is active), the host `MUST` return `-32002` (`TURN_MISMATCH_OR_ENDED`).
-- If `turnId` is omitted and no turn is active, the host `SHOULD` return `{ "interrupted": true }` idempotently (no-op).
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `sessionUri` | `SessionSelector` | Yes | — | Resolved via 3-tier `SessionSelector` |
+| `turnId` | `string` | No | `""` (any active turn) | If non-empty, `MUST` match `activeTurnId` |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `interrupted` | `boolean` | Yes | `true` once cancellation is triggered (or idempotent no-op when `turnId` is omitted and no turn is active). |
+
+#### Normative Rules & Error Codes
+
+- If `turnId` is non-empty and either no turn is active or `turnId != activeTurnId`, the host `MUST` return `-32002` (`TURN_MISMATCH_OR_ENDED`).
+- Error codes: `-32602`, `-32001` (`SESSION_NOT_FOUND`), `-32002` (`TURN_MISMATCH_OR_ENDED`), `-32004` (`CAPABILITY_UNSUPPORTED`).
+
+**Wire Example — Request**
 
 ```json
-// Request
 {
   "jsonrpc": "2.0",
   "id": "req-int-1",
@@ -256,8 +789,9 @@ Cancels the active turn on a `managed` session without tearing down the session 
 }
 ```
 
+**Wire Example — Response**
+
 ```json
-// Response
 {
   "jsonrpc": "2.0",
   "id": "req-int-1",
@@ -269,62 +803,113 @@ Cancels the active turn on a `managed` session without tearing down the session 
 
 ---
 
-## `session.stop`
+### `turn.wait`
 
-Gracefully stops a `managed` session, cancels any in-flight turn, closes and unlinks its `.sock` UDS, marks `status = 'stopped'` in `state.db`, emits OSC 7501 `done`, and applies the requested `cleanupWorktree` policy (`auto`, `force`, or `keep`).
+Blocks cleanly (within a bounded timeout) until `any` or `all` target sessions leave `running`/`starting` and reach `idle`, `blocked`, `stopped`, or `crashed`.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `targets` | `SessionSelector[]` | Yes | — | Non-empty array of session selectors |
+| `mode` | `WaitAggregateMode` | No | `"all"` | `any \| all` |
+| `timeoutMs` | `integer` | No | `30000` | `>= 0`; clamped `<= 50000` on MCP stdio (negative rejected with `-32602`) |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `completed` | `WatchResult[]` | Yes | Array of [WatchResult](/docs/specification/types-and-grammars#310-watchresult) snapshots for target sessions. |
+| `timedOut` | `boolean` | Yes | `true` if `timeoutMs` elapsed before the `mode` condition was satisfied. |
+
+#### Normative Rules & Error Codes
+
+- Polls `state.db` every `200ms` for managed sessions and invokes targeted single-driver `RefreshSession` every `1000ms` for external `observed`/`attached` sessions.
+- On timeout, `MUST` return `{ "timedOut": true, ... }` cleanly rather than returning an RPC error.
+- Error codes: `-32602`, `-32001` (`SESSION_NOT_FOUND`).
+
+**Wire Example — Request**
 
 ```json
-// Request
 {
   "jsonrpc": "2.0",
-  "id": "req-stop-1",
-  "method": "session.stop",
+  "id": "req-wait-1",
+  "method": "turn.wait",
   "params": {
-    "sessionUri": "lap://codex/sess-841c2f",
-    "cleanupWorktree": "auto"
+    "targets": ["lap://codex/sess-841c2f"],
+    "mode": "all",
+    "timeoutMs": 30000
   }
 }
 ```
 
+**Wire Example — Response**
+
 ```json
-// Response (dirty worktree preserved)
 {
   "jsonrpc": "2.0",
-  "id": "req-stop-1",
+  "id": "req-wait-1",
   "result": {
-    "stopped": true,
-    "pruned": false,
-    "worktreeArtifact": {
-      "path": "/Users/dev/.agents/lap/worktrees/mcp-1733442000",
-      "branch": "lap/mcp-1733442000",
-      "baseCommit": "a1b2c3d4e5f67890",
-      "changedFiles": ["auth/token.go", "auth/token_test.go"],
-      "diffStat": " auth/token.go | 18 +++++++++++++-----\n 1 file changed, 13 insertions(+), 5 deletions(-)"
-    }
+    "completed": [
+      {
+        "session": {
+          "sessionUri": "lap://codex/sess-841c2f",
+          "driver": "codex",
+          "ownership": "managed",
+          "status": "idle",
+          "canSteer": true,
+          "canSendTurn": true,
+          "messageDelivery": "live_push",
+          "updatedAt": 1765008050000,
+          "updatedAtIso": "2026-12-06T08:00:50Z"
+        },
+        "timedOut": false,
+        "latestOutput": "All 14 OAuth refresh tests pass."
+      }
+    ],
+    "timedOut": false
   }
 }
 ```
 
 ---
 
-## `message.send`
+## Peer Messaging & Mailbox Namespace
+
+### `message.send`
 
 Delivers an asynchronous peer-to-peer or channel message with **honest delivery reporting** (`deliveryActual`).
 
-### Routing & Delivery Modes (`delivery`)
+#### Request Parameters
 
-| Requested `delivery` | Resolution Order | Honest `deliveryActual` |
-| --- | --- | --- |
-| `auto` *(default)* | 1. In-process `PeerHost.PushMessage` -> 2. Remote Peer UDS `message.push` -> 3. SQLite `messages` table fallback. | `pushed_live` if steps 1–2 succeed; `queued_mailbox` if step 3 is used. |
-| `push` | Same as `auto`, plus driver-native live queue fallback (e.g. `codex queue`) before falling back to SQLite mailbox. | `pushed_live` or `queued_mailbox`. |
-| `queue` *(or `mailbox`)* | Persists directly to SQLite `messages` (`delivered_at = NULL`, `acked_at = NULL`) for retrieval via `message.inbox` or `agents hook-check`. | `queued_mailbox`. |
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `from` | `SessionUri` | No | `"lap://local/caller"` | Sender session URI |
+| `to` | `SessionSelector` | Conditional | `""` | Required unless `channel` is set; resolved via 3-tier `SessionSelector` |
+| `channel` | `string` | Conditional | `""` | Broadcast channel name (e.g., `"#backend"`) |
+| `threadId` | `string` | No | `""` | Optional conversation thread grouping ID |
+| `replyTo` | `string` | No | `""` | Optional parent `messageId` |
+| `body` | `string` | Yes | — | Non-empty UTF-8 message body |
+| `delivery` | `MessageDeliveryPolicy` | No | `"auto"` | `auto \| push \| queue` (alias `"mailbox"` normalizes to `"queue"`) |
 
-Implementations `MUST NOT` report `pushed_live` unless the message was actually delivered to an active peer socket or live driver queue.
+#### Result Fields
 
-### Wire Example
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `messageId` | `string` | Yes | Unique message identifier (`msg-<hex>`). |
+| `deliveryActual` | `MessageDeliveryActual` | Yes | Honest delivery outcome: `pushed_live \| codex_queue_resume \| queued_mailbox`. |
+
+#### Normative Rules & Error Codes
+
+- `auto`: Tries in-process `PeerHost.PushMessage` -> remote Peer UDS `message.push` -> SQLite `messages` fallback.
+- `push`: Same as `auto`, plus driver-native live queue (e.g., `codex queue`) before falling back to SQLite `messages`.
+- `queue` (or alias `mailbox`): Persists directly to SQLite `messages` with `delivered_at = NULL`, `acked_at = NULL`, returning `deliveryActual: "queued_mailbox"`.
+- Implementations `MUST NOT` report `pushed_live` unless live delivery actually succeeded.
+- Error codes: `-32602` (empty `body`, neither `to` nor `channel` provided, or unknown `delivery` enum).
+
+**Wire Example — Request**
 
 ```json
-// Request
 {
   "jsonrpc": "2.0",
   "id": "req-msg-1",
@@ -332,20 +917,230 @@ Implementations `MUST NOT` report `pushed_live` unless the message was actually 
   "params": {
     "from": "lap://antigravity/1ce8f80f",
     "to": "lap://claude-code/7f91c2a8",
-    "body": "API schema migration is merged on main; please rebase your branch.",
+    "body": "API schema migration is merged on main; please rebase.",
     "delivery": "auto"
   }
 }
 ```
 
+**Wire Example — Response**
+
 ```json
-// Response
 {
   "jsonrpc": "2.0",
   "id": "req-msg-1",
   "result": {
     "messageId": "msg-51e90a",
     "deliveryActual": "queued_mailbox"
+  }
+}
+```
+
+---
+
+### `message.inbox`
+
+Fetches undelivered, delivered-unacked, or (optionally) acknowledged mailbox messages for a peer or channel. Read-only; does not set `acked_at`.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `recipient` | `SessionSelector` | No | `""` (all recipients) | Resolved via 3-tier `SessionSelector` |
+| `channel` | `string` | No | `""` | Optional channel filter |
+| `includeAcked` | `boolean` | No | `false` | Include messages where `acked_at IS NOT NULL` |
+| `messageId` | `string` | No | `""` | Inspect delivery/read state of one specific message ID (implicitly includes acked) |
+| `limit` | `integer` | No | `50` | `>= 0`; clamped `<= 200` (negative rejected with `-32602`) |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `messages` | `MailboxMessageView[]` | Yes | Ordered array (`created_at ASC`) of [MailboxMessageView](/docs/specification/types-and-grammars#39-mailboxmessageview) objects with explicit 3-state `state`. |
+
+#### Normative Rules & Error Codes
+
+- `message.inbox` `MUST NOT` mutate `acked_at`. Callers acknowledge messages explicitly via `message.ack`.
+- Error codes: `-32602` (negative `limit` or ambiguous `recipient` selector).
+
+**Wire Example — Request**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-inbox-1",
+  "method": "message.inbox",
+  "params": {
+    "recipient": "lap://claude-code/7f91c2a8",
+    "limit": 20
+  }
+}
+```
+
+**Wire Example — Response**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-inbox-1",
+  "result": {
+    "messages": [
+      {
+        "id": "msg-51e90a",
+        "fromUri": "lap://antigravity/1ce8f80f",
+        "toUri": "lap://claude-code/7f91c2a8",
+        "state": "queued_unread",
+        "body": "API schema migration is merged on main; please rebase.",
+        "createdAtIso": "2026-12-06T08:02:10Z"
+      }
+    ]
+  }
+}
+```
+
+---
+
+### `message.ack`
+
+Explicitly acknowledges processed mailbox messages, transitioning them to `read_acked`.
+
+#### Request Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `messageIds` | `string[]` | Yes | — | Array of `msg-*` IDs to acknowledge |
+
+#### Result Fields
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `acked` | `integer` | Yes | Number of previously unacknowledged rows newly transitioned to `read_acked`. |
+
+#### Normative Rules & Error Codes
+
+- Executes `UPDATE messages SET acked_at = <now> WHERE id IN (...) AND acked_at IS NULL`.
+- Idempotent: re-acknowledging an already-acked `messageId` succeeds without error and does not increment `acked`.
+- Error codes: `-32602` if `messageIds` is not an array of strings.
+
+**Wire Example — Request**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-ack-1",
+  "method": "message.ack",
+  "params": {
+    "messageIds": ["msg-51e90a"]
+  }
+}
+```
+
+**Wire Example — Response**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-ack-1",
+  "result": {
+    "acked": 1
+  }
+}
+```
+
+---
+
+## Streaming Notifications (`event.*`)
+
+Notifications omit the JSON-RPC `id` field and `MUST NOT` receive a response frame.
+
+### `event.turn`
+
+Streaming turn lifecycle notification emitted while a turn executes.
+
+#### Notification Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `sessionUri` | `SessionUri` | Yes | — | Owning session URI |
+| `turnId` | `string` | Yes | — | Active turn identifier |
+| `kind` | `TurnNotificationKind` | Yes | — | `thinking \| text_delta \| tool_start \| tool_end \| file_diff \| completed \| failed` |
+| `payload` | `any` | Yes | — | Kind-specific structured payload object |
+
+**Wire Example — Notification**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "event.turn",
+  "params": {
+    "sessionUri": "lap://codex/sess-841c2f",
+    "turnId": "turn-2d27a4",
+    "kind": "tool_start",
+    "payload": { "toolName": "apply_patch", "input": { "path": "auth/token.go" } }
+  }
+}
+```
+
+---
+
+### `event.status`
+
+Normalized session status notification mapped 1:1 with OSC 7501 terminal status events.
+
+#### Notification Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `sessionUri` | `SessionUri` | Yes | — | Owning session URI |
+| `state` | `OSC7501State` | Yes | — | `working \| idle \| blocked \| done \| error` |
+| `blockedKind` | `BlockedKind` | No | `""` | `permission \| question \| auth` (recommended when `state == "blocked"`) |
+| `progress` | `integer` | No | `null` | `0..100` percentage |
+| `title` | `string` | No | `""` | Short status title |
+| `message` | `string` | No | `""` | Short status message |
+
+**Wire Example — Notification**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "event.status",
+  "params": {
+    "sessionUri": "lap://codex/sess-841c2f",
+    "state": "blocked",
+    "blockedKind": "permission",
+    "title": "Awaiting shell approval",
+    "message": "Run `go test ./...`?"
+  }
+}
+```
+
+---
+
+### `event.message`
+
+Inbound peer message notification emitted when a message arrives for a subscribed session or channel.
+
+#### Notification Parameters
+
+| Field | Type | Required | Default | Constraints / Enum |
+| --- | --- | --- | --- | --- |
+| `messageId` | `string` | Yes | — | Unique `msg-*` identifier |
+| `from` | `SessionUri` | Yes | — | Sender session URI |
+| `to` | `SessionUri` | No | `""` | Recipient session URI |
+| `channel` | `string` | No | `""` | Broadcast channel name |
+| `preview` | `string` | Yes | — | Truncated single-line preview of the message body (`<= 160` chars) |
+
+**Wire Example — Notification**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "event.message",
+  "params": {
+    "messageId": "msg-51e90a",
+    "from": "lap://antigravity/1ce8f80f",
+    "to": "lap://claude-code/7f91c2a8",
+    "preview": "API schema migration is merged on main; please rebase."
   }
 }
 ```

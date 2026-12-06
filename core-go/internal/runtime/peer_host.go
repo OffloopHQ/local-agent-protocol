@@ -287,12 +287,12 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 }
 
 // Steer performs optimistic-locked mid-turn steering against expectedTurnId.
-// Supports in_turn/inject (auto-degrading to queue_next on one-shot CLI backends),
+// Supports inject (alias: in_turn; auto-degrading to queue_next on one-shot CLI backends),
 // queue_next, and interrupt_and_replace.
 func (h *PeerHost) Steer(_ context.Context, req SteerRequest) (*SteerReceipt, error) {
-	strategy := strings.ToLower(strings.TrimSpace(req.Strategy))
-	if strategy == "" || strategy == "inject" {
-		strategy = "in_turn"
+	strategy, err := NormalizeSteerStrategy(req.Strategy)
+	if err != nil {
+		return nil, err
 	}
 
 	h.mu.Lock()
@@ -326,7 +326,7 @@ func (h *PeerHost) Steer(_ context.Context, req SteerRequest) (*SteerReceipt, er
 		}
 		return &SteerReceipt{
 			TurnID:            active,
-			DeliveryStatus:    "accepted_interrupt_and_replace",
+			DeliveryStatus:    "degraded_interrupt",
 			EffectiveStrategy: "interrupt_and_replace",
 		}, nil
 
@@ -335,18 +335,18 @@ func (h *PeerHost) Steer(_ context.Context, req SteerRequest) (*SteerReceipt, er
 		h.mu.Unlock()
 		return &SteerReceipt{
 			TurnID:            active,
-			DeliveryStatus:    "queued_next_turn",
+			DeliveryStatus:    "queued_for_next_turn",
 			EffectiveStrategy: "queue_next",
 		}, nil
 
-	case "in_turn":
-		// Auto-degrade in_turn/inject -> queue_next for one-shot CLI backends that cannot inject mid-turn.
+	case "inject":
+		// Auto-degrade inject -> queue_next for one-shot CLI backends that cannot inject mid-turn.
 		if !supportsInTurnSteer(h.backend) || ch == nil {
 			h.queuedTurns = append(h.queuedTurns, req.Message)
 			h.mu.Unlock()
 			return &SteerReceipt{
 				TurnID:            active,
-				DeliveryStatus:    "queued_next_turn",
+				DeliveryStatus:    "queued_for_next_turn",
 				EffectiveStrategy: "queue_next",
 			}, nil
 		}
@@ -356,7 +356,7 @@ func (h *PeerHost) Steer(_ context.Context, req SteerRequest) (*SteerReceipt, er
 			return &SteerReceipt{
 				TurnID:            active,
 				DeliveryStatus:    "accepted_in_turn",
-				EffectiveStrategy: "in_turn",
+				EffectiveStrategy: "inject",
 			}, nil
 		case <-time.After(200 * time.Millisecond):
 			return &SteerReceipt{
@@ -365,13 +365,11 @@ func (h *PeerHost) Steer(_ context.Context, req SteerRequest) (*SteerReceipt, er
 				EffectiveStrategy: strategy,
 			}, nil
 		}
-
-	default:
-		h.mu.Unlock()
-		return nil, &rpc.Error{
-			Code:    rpc.ErrCapabilityUnsupported,
-			Message: fmt.Sprintf("unsupported steer strategy %q (expected in_turn|inject|queue_next|interrupt_and_replace)", req.Strategy),
-		}
+	}
+	h.mu.Unlock()
+	return nil, &rpc.Error{
+		Code:    errInvalidParams,
+		Message: fmt.Sprintf("invalid steer strategy %q (expected inject|queue_next|interrupt_and_replace)", req.Strategy),
 	}
 }
 
@@ -486,8 +484,11 @@ func (h *PeerHost) handleRPC(ctx context.Context, req rpc.Request) (any, *rpc.Er
 		var params TurnRequest
 		if len(req.Params) > 0 {
 			if err := json.Unmarshal(req.Params, &params); err != nil {
-				return nil, &rpc.Error{Code: -32602, Message: "invalid params: " + err.Error()}
+				return nil, &rpc.Error{Code: errInvalidParams, Message: "invalid params: " + err.Error()}
 			}
+		}
+		if strings.TrimSpace(params.Prompt) == "" {
+			return nil, &rpc.Error{Code: errInvalidParams, Message: "invalid params: prompt is required"}
 		}
 		res, err := h.SendTurn(ctx, params)
 		if err != nil {
@@ -532,8 +533,11 @@ func (h *PeerHost) handleRPC(ctx context.Context, req rpc.Request) (any, *rpc.Er
 		var params RouteMessageRequest
 		if len(req.Params) > 0 {
 			if err := json.Unmarshal(req.Params, &params); err != nil {
-				return nil, &rpc.Error{Code: -32602, Message: "invalid params: " + err.Error()}
+				return nil, &rpc.Error{Code: errInvalidParams, Message: "invalid params: " + err.Error()}
 			}
+		}
+		if strings.TrimSpace(params.Body) == "" {
+			return nil, &rpc.Error{Code: errInvalidParams, Message: "invalid params: body is required"}
 		}
 		res, err := h.PushMessage(ctx, params)
 		if err != nil {

@@ -137,8 +137,9 @@ The Claude driver **never** reads private credential key files under `~/.claude/
 | **Session Discovery** | SQLite + JSONL + Cloud | CLI probe + JSONL + Desktop | Desktop JSONL | SQLite + Brain JSONL | SQLite + JSON | Glob JSON |
 | **Spawn (`agent_spawn`)** | `codex exec` | `claude -p` | Read-only | `agy -p` | `opencode run` | `acp-generic` (`gemini --acp`) |
 | **Adopt (`session_adopt`)** | `fork`, `queue`, `resume` | `fork`, `resume`, `desktop`, `bg` | Not supported | `resume`, `fork` | `resume` | Not supported |
-| **Steering** | `native_in_turn` | `queue_next` | `none` | Peer UDS + `--resume` | `queue_next` | `queue_next` |
-| **Inbound Push** | `native_rpc` / `codex queue` | `hook_boundary` (`hook-check`) | `none` | Peer UDS / mailbox | `native_rpc` | `mailbox_poll` |
+| **Steering (`SteeringCapability`)** | `native_in_turn` | `queue_next` | `none` | `queue_next` *(Peer UDS + `--resume`)* | `queue_next` | `queue_next` |
+| **Inbound Push (`InboundPushCapability`)** | `native_rpc` *(`codex_queue_resume` on watch)* | `hook_boundary` (`hook-check`) | `none` | `mailbox_poll` *(`native_rpc` when hosted)* | `native_rpc` | `mailbox_poll` |
+| **Message Delivery (`messageDelivery`)** | `live_push` (hosted) / `mailbox_queue` | `live_push` (hosted) / `mailbox_queue` | `mailbox_queue` | `live_push` (hosted) / `mailbox_queue` | `live_push` (hosted) / `mailbox_queue` | `live_push` (hosted) / `mailbox_queue` |
 | **JSON `outputSchema`** | `native` (`--output-schema`) | `native` (`--json-schema`) | `none` | `native` (`--json-schema`) | `prompt_enforced` | `prompt_enforced` |
 | **Multimodal Evidence** | `files_touched` images | `files_touched` images | `files_touched` images | `.user_uploaded`, `browser_evidence`, `*.md` | `files_touched` images | `files_touched` images |
 | **OSC 7501 Support** | Supported | Supported | No | Supported | Declared (`true`) | Declared (`false`) |

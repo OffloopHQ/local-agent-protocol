@@ -153,7 +153,7 @@ echo '{"conversation_id":"conv-adopt-99","result":"adopted ok"}'
 	if err != nil {
 		t.Fatalf("Adopt failed: %v", err)
 	}
-	if res.Mode != "fork" || res.Output != "adopted ok" {
+	if res.Mode != "forked" || res.Output != "adopted ok" {
 		b, _ := json.Marshal(res)
 		t.Fatalf("unexpected adopt result: %s", string(b))
 	}

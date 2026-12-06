@@ -48,17 +48,16 @@ func RunFanout(ctx context.Context, exec Executor, spec FanoutSpec) (*FanoutResu
 	if exec == nil {
 		return nil, errors.New("workflow: executor is nil")
 	}
-	items, err := loadFanoutItems(spec)
+	if err := validateWorkspaceMode(spec.WorkspaceMode); err != nil {
+		return nil, err
+	}
+	policy, err := validateFailurePolicy(spec.FailurePolicy)
 	if err != nil {
 		return nil, err
 	}
-
-	policy := spec.FailurePolicy
-	if policy == "" {
-		policy = "partial_ok"
-	}
-	if policy != "partial_ok" && policy != "fail_fast" {
-		return nil, fmt.Errorf("workflow: invalid fanout failurePolicy %q", policy)
+	items, err := loadFanoutItems(spec)
+	if err != nil {
+		return nil, err
 	}
 
 	maxConc := spec.MaxConcurrency

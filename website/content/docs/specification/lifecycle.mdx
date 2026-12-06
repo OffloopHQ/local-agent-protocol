@@ -1,6 +1,6 @@
 ---
-title: Session Lifecycle, Ownership & Liveness
-description: Normative ownership tiers, session status state machine, lazy PID/UDS liveness probing, crash reconciliation, and watermarked index sync.
+title: "Session Lifecycle, Ownership & Liveness"
+description: "Normative ownership tiers, UpsertSessionsBatch preservation rules, session status transition matrix, numeric liveness probe thresholds, crash reconciliation, and watermarked index sync."
 ---
 
 Because LAP operates without a mandatory global daemon, session state is maintained cooperatively in SQLite (`state.db`) and reconciled lazily whenever any client lists, inspects, or routes work to sessions.
@@ -12,18 +12,24 @@ Every row in `sessions` `MUST` declare one of five `ownership` tiers (`spec/v0.1
 | Ownership | Meaning | Writer Authority | Live Peer UDS |
 | --- | --- | --- | --- |
 | `managed` | Spawned and hosted directly by a LAP `PeerHost`. | Exclusive to the owning `PeerHost` process; other peers `MUST` forward RPCs over `socket_path`. | Required (`0600` `.sock`) |
-| `attached` | Live local terminal, app-server, or hook-connected session registered with LAP (e.g. via `agents hook-check`, `claude agents`, or Codex `loaded-threads.json`). | External harness process; LAP interacts via official CLI, hooks, or app-server proxy. | Optional |
+| `attached` | Live local terminal, app-server, or hook-connected session registered with LAP (e.g., via `agents hook-check`, `claude agents`, Codex `loaded-threads.json`, or `agy` CLI). | External harness process; LAP interacts via official CLI, hooks, or native queue. | Optional |
 | `external_mcp` | External UI client session self-registered via `identity.register` over MCP without a local transcript file. | External UI client. | None (uses SQLite mailbox) |
 | `ui_bridged` | Closed GUI or web session bridged by an out-of-process community UI/browser adapter. | Bridge adapter. | Optional |
 | `observed` | Historical or passive on-disk session discovered read-only by the indexer. `MAY` be upgraded via `session.adopt`. | None until adopted. | None |
 
-### Ownership Preservation Rule
+### `UpsertSessionsBatch` Ownership Preservation Contract
 
-Batch upserts from the read-only indexer (`UpsertSessionsBatch`) `MUST NOT` downgrade an existing `managed` (or `hosted`) or `attached` session to `observed`, and `MUST NOT` overwrite its live `status`, `pid`, `socket_path`, or rich `capabilities_json` with stale on-disk metadata.
+Batch upserts from the read-only indexer (`Store.UpsertSessionsBatch`) operate in 80-row SQLite chunks (`960` bind parameters `< 999` SQLite limit) with the following normative `ON CONFLICT(session_uri) DO UPDATE` rules:
+
+1. **Protected Managed / Live-Socket Rows**: If the existing row has `ownership IN ('managed', 'hosted')` **OR** a non-empty `socket_path != ''`, and the incoming indexer row has `ownership = 'observed'`, the upsert `MUST` preserve the existing row's `ownership`, `status`, `pid`, `socket_path`, and non-empty `capabilities_json`.
+2. **Dynamic Transitions for `observed` and `attached` Rows**: When the existing row is `observed` or `attached` (without a live `socket_path`), incoming indexer rows `MUST` be allowed to update `ownership` (for example, `attached` -> `observed` when a CLI session exits) and `status` (for example, `running` -> `idle` -> `stopped` as turns complete or windows close).
+3. **Monotonic Timestamps & Non-Empty Enrichment**: `updated_at` `MUST` advance monotonically via `MAX(sessions.updated_at, excluded.updated_at)`. Non-empty `driver`, `path`, `cwd`, `git_repo`, and `git_branch` values overwrite empty fields without erasing existing metadata when the incoming row omits them.
+
+---
 
 ## Session Status State Machine
 
-Every session carries a normalized `status` enum: `starting`, `idle`, `running`, `blocked`, `stopped`, or `crashed`. When `status` is `blocked`, `blocked_kind` `SHOULD` be set to `permission`, `question`, or `auth`.
+Every session carries a normalized `SessionStatus`: `starting`, `idle`, `running`, `blocked`, `stopped`, or `crashed`. When `status` is `blocked`, `blocked_kind` `SHOULD` be set to `permission`, `question`, or `auth`.
 
 ```text
                       +------------+
@@ -57,52 +63,89 @@ Every session carries a normalized `status` enum: `starting`, `idle`, `running`,
    +----------+
 ```
 
-### Legal State Transitions
+### State Transition Matrix
 
-| From | To | Trigger | Side Effects |
+Cells list the legal trigger (`—` indicates an illegal direct transition).
+
+| From \ To | `starting` | `idle` | `running` | `blocked` | `stopped` | `crashed` |
+| --- | --- | --- | --- | --- | --- | --- |
+| *(none)* | `session.spawn` | Indexer discovery (idle) | Indexer discovery (active) | Indexer discovery (blocked) | Indexer discovery (historical) | — |
+| `starting` | — | `PeerHost` binds `.sock` | Driver starts initial turn | — | `session.stop` | Liveness probe fails |
+| `idle` | — | *(no-op)* | `turn.send` / external activity | Harness requests approval | `session.stop` / harness exit | Liveness probe fails |
+| `running` | — | Turn completes, fails, or `turn.interrupt`; tail idle `> 3000ms` / quiet `> 90000ms` | `queue_next` or `interrupt_and_replace` handoff | Harness awaits `permission` / `question` / `auth` | `session.stop` / harness exit | Liveness probe fails |
+| `blocked` | — | Turn aborted/completed | User or coordinator unblocks | — | `session.stop` / harness exit | Liveness probe fails |
+| `stopped` | `session.spawn` (new URI) | `session.resume` / `session.adopt` | `session.adopt` with prompt | — | *(no-op)* | — |
+| `crashed` | — | `session.resume` / `session.adopt` | — | — | `session.stop` (cleanup) | *(no-op)* |
+
+### Transition Side Effects
+
+| Transition | Mandatory Side Effects |
+| --- | --- |
+| `starting` -> `idle` | Bind `0600` `.sock`, record `pid`, `proc_start_ms`, `socket_path` in `sessions`, emit OSC 7501 `idle`. |
+| `idle` -> `running` | Acquire single-active-writer lock, assign `activeTurnId`, allocate `steerCh` (capacity `16`), emit OSC 7501 `working`. |
+| `running` -> `running` *(steer handoff)* | On `queue_next` or `interrupt_and_replace`, seamlessly assign next `activeTurnId` and keep `status = 'running'` without dropping through `idle`. |
+| `running` -> `blocked` | Populate `blocked_kind` (`permission \| question \| auth`), emit OSC 7501 `blocked`. |
+| `running` -> `idle` | Persist assistant output to `transcript_events`, clear `activeTurnId` and `steerCh`, update `sessions`, emit OSC 7501 `idle`. |
+| *(active)* -> `stopped` | Cancel active turn, close listener, unlink `.sock`, clear `socket_path`, emit OSC 7501 `done`, apply `cleanupWorktree` policy. |
+| *(active)* -> `crashed` | Unlink stale `.sock`, update `status = 'crashed'`, atomically release `claimed`/`in_progress` tasks back to `pending`. |
+
+---
+
+## Liveness Verification & Numeric Thresholds
+
+LAP combines **lazy process/socket probing** (for `managed` and PID-backed sessions) with **O(1) tail-window inspection** (for external `observed`/`attached` harness transcripts).
+
+### Summary of Normative Liveness Thresholds
+
+| Parameter | Normative Value | Scope | Purpose |
 | --- | --- | --- | --- |
-| *(none)* | `starting` | `session.spawn` begins provisioning | Reserve URI, create worktree if requested. |
-| `starting` | `idle` | `PeerHost` binds `0600` `.sock` and upserts `sessions` | Emit OSC 7501 `idle`; record `pid`, `proc_start_ms`, `socket_path`. |
-| `idle` | `running` | `turn.send` acquires single-active-writer lock | Assign `activeTurnId`, create `steerCh`, emit OSC 7501 `working`. |
-| `running` | `blocked` | Harness awaits user permission, question, or auth | Set `blocked_kind` (`permission`, `question`, or `auth`), emit OSC 7501 `blocked`. |
-| `blocked` | `running` | User/coordinator unblocks harness | Clear `blocked_kind`, resume turn execution. |
-| `running` | `idle` | Turn completes, fails, or is interrupted (`turn.interrupt`) | Clear `activeTurnId`, close turn context, emit OSC 7501 `idle`. |
-| `idle` or `running` or `blocked` | `stopped` | `session.stop` (graceful shutdown) | Cancel active turn, close listener, unlink `.sock`, clear `socket_path`, emit OSC 7501 `done`, finalize worktree. |
-| `starting` or `idle` or `running` or `blocked` | `crashed` | Lazy liveness probe fails | Unlink stale `.sock`, mark `status = 'crashed'`, release claimed/in-progress tasks back to `pending`. |
-| `stopped` or `crashed` | `idle` | `session.resume` or `session.adopt` | Re-attach or spawn host for persisted harness state. |
+| **UDS Dial Timeout** | `150 ms` | `isPeerAlive` (`socket_path != ""`) | Non-blocking Unix socket connect probe (`net.DialTimeout("unix", socket_path, 150ms)`). |
+| **Process Signal Probe** | `kill(pid, 0)` + `proc_start_ms` | `isPeerAlive` (`socket_path == ""` and `pid > 0`) | POSIX liveness check (`nil` or `EPERM` = alive; `ESRCH` = dead); `proc_start_ms` guards against PID reuse. |
+| **Active JSONL Quiet Window** | `3,000 ms` (`3s`) | External transcript tail (`PLANNER_RESPONSE` without tool calls) | If a terminal assistant response has no pending tool calls and transcript `mtime` is quiet for `> 3000 ms`, transition `running` -> `idle`. |
+| **Turn-in-Progress Staleness Window** | `90,000 ms` (`90s`) | External harness activity (`max(updated_at, transcript_mtime)`) | If neither harness SQLite nor transcript JSONL has any activity for `> 90,000 ms`, downgrade stale `running` reports to `idle`. |
+| **O(1) Tail Inspection Window** | `16,384` bytes (Antigravity status tail) / `32,768` bytes (`32 KiB` caller & multi-harness JSONL tail) | Antigravity, Codex, Claude Code | Bounded `Seek(size - tailBytes)` tail scan so status refresh and caller auto-detection remain O(1) even on multi-hundred-MB JSONL files. |
+| **Directory Watermark Skew** | `2,000 ms` (`2s`) | Warm directory walk pruning | Prune directories with `mtime < watermark - 2000ms` to tolerate coarse filesystem timestamp granularity. |
+| **Live CLI Probe Throttle** | `30,000 ms` (`30s`), `2s` exec timeout | `claude agents --json --all` | Prevents slow external CLI subprocesses from stalling interactive reads. |
+| **Watch Poll & Refresh Cadence** | `200 ms` poll / `1,000 ms` external refresh / `3,000 ms` heartbeat | `WaitForCompletion` / `agent_wait` | Detects managed `.sock` completion within `200 ms` and external session completion within `1 s` while keeping MCP clients alive via `3 s` progress heartbeats. |
 
-## Lazy Liveness Probing & Crash Reconciliation
+### Lazy Liveness Probe Algorithm (`isPeerAlive`)
 
-Because there is no background daemon watching child processes, LAP performs **lazy liveness verification** strictly on active rows (`status IN ('starting', 'idle', 'running', 'blocked')`) whenever `ListSessionsFiltered` / `sessions.list` is invoked.
+Executed strictly on active rows (`status IN ('starting', 'idle', 'running', 'blocked')`) during `ListSessionsFiltered` / `sessions.list`:
 
-### Probe Algorithm
+1. **Socket Connect Probe (`socket_path != ""`)**:
+   - Dial `unix` socket `socket_path` with a `150 ms` timeout.
+   - On success: close the connection immediately and return **alive** (`true`).
+   - On failure (`ECONNREFUSED`, `ENOENT`, timeout): return **dead** (`false`).
+2. **Process Signal Probe (`socket_path == ""` and `pid > 0`)**:
+   - On POSIX systems, invoke `kill(pid, 0)`. Return **alive** on `nil` or `EPERM`; return **dead** on `ESRCH`.
+   - Implementations recording `proc_start_ms` `SHOULD` verify process start time where OS APIs expose it to prevent false positives from recycled PIDs.
+3. **Virtual / External Sessions (`socket_path == ""` and `pid == 0`)**:
+   - Treated as **alive** until stopped or transitioned by a targeted driver refresh (`RefreshSession`) or watermarked sync.
 
-For each active session row, `isPeerAlive(sess)` executes the following normative checks in order:
+### External Transcript Tail Inspection (Antigravity / Codex / Claude)
 
-1. **Socket Connect Probe (when `socket_path` is non-empty)**:
-   Attempt a non-blocking Unix domain socket dial (`net.DialTimeout("unix", socket_path, 150ms)`).
-   - If the dial succeeds, close the connection immediately and treat the peer as **alive**.
-   - If the dial fails (e.g., `ECONNREFUSED`, `ENOENT`, or timeout), treat the peer as **dead**.
-2. **Process Signal Probe (when `socket_path` is empty and `pid > 0`)**:
-   - On POSIX systems, send `kill(pid, 0)` (`syscall.Signal(0)`). The process is **alive** if the call returns `nil` or `EPERM`; `ESRCH` indicates **dead**.
-   - Implementations tracking `proc_start_ms` `SHOULD` verify process start time where available to guard against PID reuse.
-3. **External / Virtual Sessions (no `socket_path` and `pid == 0`)**:
-   Treated as **alive** until explicitly stopped or superseded by a harness sync.
+External GUI and CLI harnesses (such as Antigravity App's `not_fully_idle=1` / `CASCADE_RUN_STATUS_RUNNING` flags) can leave stale "running" metadata in their SQLite databases after a turn finishes. Conformant indexers and `RefreshSession` `MUST` cross-check the transcript file tail in O(1) time (reading at most the final `16,384` to `32,768` bytes via `Seek`):
+
+- If the final parsed JSONL entry is a terminal assistant response with no pending tool calls and `(nowMs - mtimeMs) > 3000`, report `status = "idle"`.
+- If `nowMs - max(updatedAtMs, mtimeMs) > 90000`, report `status = "idle"`.
+- Otherwise, report `status = "running"`.
 
 ### Crash Reconciliation Transaction
 
 When `isPeerAlive(sess)` returns `false`, the caller `MUST` reconcile the crashed peer atomically:
 
-1. Remove the stale `socket_path` from the filesystem if present (`os.Remove`).
-2. Inside a single SQLite transaction (`markSessionCrashed`):
-   - Update `sessions`: `SET status = 'crashed', updated_at = <now> WHERE session_uri = <uri>`.
-   - Release orphaned tasks in `tasks`: `SET status = 'pending', owner_uri = '', updated_at = <now> WHERE owner_uri = <uri> AND status IN ('claimed', 'in_progress')`.
+1. Unlink stale `socket_path` from the filesystem if non-empty (`os.Remove`).
+2. Execute a single SQLite transaction (`markSessionCrashed`):
+   - `UPDATE sessions SET status = 'crashed', updated_at = <now> WHERE session_uri = <uri>`
+   - `UPDATE tasks SET status = 'pending', owner_uri = '', updated_at = <now> WHERE owner_uri = <uri> AND status IN ('claimed', 'in_progress')`
 
 This guarantees that a crashed subagent never permanently deadlocks a shared team DAG task board.
 
+---
+
 ## Watermarked Index Sync Contract
 
-To keep warm sync latencies well under the `2s` MCP foreground timeout even on workstations with thousands of historical sessions, LAP uses multi-layer watermarks persisted in `transcript_sources`.
+To keep warm sync latencies well under the `2s` MCP foreground timeout even on workstations with thousands of historical sessions, LAP persists multi-layer watermarks in `transcript_sources`.
 
 ### 1. External SQLite DB Signatures (`sqliteDBSignature`)
 
@@ -112,18 +155,17 @@ Before opening an external harness SQLite database (`~/.codex/state_*.sqlite`, `
 db:<dbSize>:<dbMtimeMs>|wal:<walSize>:<walMtimeMs>
 ```
 
-- If `FullScan` is `false` and the stored `transcript_sources.cursor_token` for that signature source ID matches both the signature string and `locator` path, the indexer `MUST` skip opening and scanning the external SQLite database.
-- When scanning is required, external SQLite databases `MUST` be opened with `mode=ro` and a bounded busy timeout (`_pragma=busy_timeout(3000)`).
+- If `FullScan` is `false` and the stored `transcript_sources.cursor_token` matches both the signature string and `locator` path, the indexer `MUST` skip opening the external SQLite database.
+- When scanning is required, external SQLite databases `MUST` be opened strictly read-only (`mode=ro`) with `_pragma=busy_timeout(3000)`.
 
 ### 2. Directory & File Mtime Watermarks
 
 - Recursive filesystem walks (`~/.claude/projects`, Claude Desktop/Cowork directories, `~/.gemini/antigravity*/brain`) store high-water `mtime_ms` records (`source_kind = 'watermark'`).
-- On warm sync, directories whose `mtime` is strictly older than `watermark - 2000ms` (a 2-second safety skew window for coarse filesystems) are pruned via `filepath.SkipDir`.
-- Live CLI subprocess probes (such as `claude agents --json --all`) are throttled via a `30,000 ms` (`30s`) watermark (`claude:live:watermark`) with a `2s` command timeout so slow or missing binaries cannot stall interactive reads.
+- On warm sync, directories whose `mtime` is strictly older than `watermark - 2000ms` are pruned via `filepath.SkipDir`.
 
 ### 3. Uncapped Metadata vs. Capped Eager Body Indexing
 
 - **Phase A (Session Metadata)**: Discovery of session headers is **uncapped** so `agents_list` always reflects every local session across all drivers.
 - **Phase B (Transcript Body)**: Eager FTS5 body indexing is ordered newest-first and capped at `defaultMaxFilesPerDriver = 100` files per sync pass (unless `FullScan: true` / `agents sync --full`).
-- **Lazy On-Demand Indexing (`EnsureSessionIndexed`)**: Whenever `session_read`, `session_handoff`, or an MCP Resource read targets a session with zero rows in `transcript_events`, the runtime `MUST` locate its raw transcript file (via `capabilities_json.rolloutPath` or `capabilities_json.transcriptPath`) and index it immediately before serving the request.
+- **Lazy On-Demand Indexing (`EnsureSessionIndexed`)**: Whenever `session_read`, `session_handoff`, `agent_wait`, or an MCP Resource read targets a session with zero rows in `transcript_events`, the runtime `MUST` locate its raw transcript file (`capabilities_json.rolloutPath` or `capabilities_json.transcriptPath`) and index it immediately before serving the request.
 - **Byte-Offset Cursors**: JSONL sources persist their last read byte offset in `transcript_sources.cursor_token`. If a file shrinks below `startOffset` (truncation/rotation), the cursor resets to `0`.

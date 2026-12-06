@@ -1,30 +1,129 @@
 ---
-title: Transcript Index, Mailbox, Task DAG & Error Codes
-description: Canonical SQLite WAL schema, FTS5 BM25 search, byte-offset raw pointers, atomic DAG task claiming, and LAP error code mappings.
+title: "Transcript Index, Mailbox, Task DAG & Error Codes"
+description: "Column-by-column SQLite WAL schema (0001_init.sql), FTS5 auto-sanitization and deduplication, 3-state mailbox lifecycle, atomic task claiming, and JSON-RPC/MCP error mappings."
 ---
 
-This document specifies the canonical SQLite storage schema (`spec/v0.1/migrations/0001_init.sql`), full-text search behavior, atomic task-board concurrency, and error code mappings between JSON-RPC 2.0 and MCP.
+This document specifies the canonical SQLite storage schema (`spec/v0.1/migrations/0001_init.sql`), FTS5 BM25 search sanitization, 3-state peer mailbox lifecycle, atomic task-board concurrency, and error code mappings between JSON-RPC 2.0 and MCP.
 
 ## Canonical SQLite WAL Schema (`state.db`)
 
 All persistent LAP state resides in `<LAP_HOME>/state.db` (default `~/.agents/lap/state.db`), opened with:
 
-```text
+```sql
 PRAGMA journal_mode = WAL;
 PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 ```
 
-### Core Tables
+### 1. `sessions`
 
-| Table | Primary Key | Purpose |
+Stores live and historical sessions across all discovered and managed harnesses.
+
+| Column | SQLite Type | Constraints | Semantics |
+| --- | --- | --- | --- |
+| `session_uri` | `TEXT` | `PRIMARY KEY` | Canonical URI `lap://<driver>/<session_id>`. |
+| `driver` | `TEXT` | `NOT NULL` | Driver slug (`codex`, `claude-code`, `claude-cowork`, `opencode`, `antigravity`, `gemini-cli`, `mock`). |
+| `path` | `TEXT` | nullable | Optional harness agent path or logical sub-path. |
+| `ownership` | `TEXT` | `NOT NULL` | Enum: `managed`, `attached`, `external_mcp`, `ui_bridged`, `observed`. |
+| `cwd` | `TEXT` | nullable | Session working directory. |
+| `git_repo` | `TEXT` | nullable | Git repository root or origin URL. |
+| `git_branch` | `TEXT` | nullable | Active Git branch name. |
+| `pid` | `INTEGER` | nullable | OS process ID of the hosting/observed process (used for liveness checks). |
+| `proc_start_ms` | `INTEGER` | nullable | Process start timestamp in Unix milliseconds (guards against PID reuse). |
+| `socket_path` | `TEXT` | nullable | Path to live Peer UDS `.sock` file when managed. |
+| `substrate_ref` | `TEXT` | nullable | Terminal multiplexer reference (e.g. `rex:$REX_BLOCK` or `tmux:%3`). |
+| `status` | `TEXT` | `NOT NULL` | Enum: `starting`, `idle`, `running`, `blocked`, `stopped`, `crashed`. |
+| `blocked_kind` | `TEXT` | nullable | Enum when `status = 'blocked'`: `permission`, `question`, `auth`. |
+| `capabilities_json` | `TEXT` | `NOT NULL DEFAULT '{}'` | JSON object holding flattened metadata (`surface`, `title`, `preview`, `parentUri`, `isSubagent`, `rolloutPath`, `transcriptPath`, `rawFile`, `nativeThreadId`, `nativeSessionId`, `nativeConversationId`, `worktree`). |
+| `updated_at` | `INTEGER` | `NOT NULL` | Last update timestamp in Unix epoch milliseconds. |
+
+**Indexes:** `idx_sessions_driver_status ON sessions(driver, status)`, `idx_sessions_cwd ON sessions(cwd)`.
+
+### 2. `transcript_sources`
+
+Tracks incremental sync watermarks, SQLite WAL signatures, and per-file byte-offset cursors.
+
+| Column | SQLite Type | Constraints | Semantics |
+| --- | --- | --- | --- |
+| `source_id` | `TEXT` | `PRIMARY KEY` | Stable key (e.g. `codex:sqlite:threads:sig`, `claude:live:watermark`, `gemini-cli:json:<path>`). |
+| `driver` | `TEXT` | `NOT NULL` | Owning driver slug. |
+| `session_uri` | `TEXT` | `NOT NULL` | Associated session URI (or driver-level sentinel for watermarks/signatures). |
+| `source_kind` | `TEXT` | `NOT NULL` | Source type: `jsonl`, `sqlite`, `api`, `dom` (plus internal watermark/signature records). |
+| `locator` | `TEXT` | `NOT NULL` | Filesystem path or logical source locator. |
+| `cursor_token` | `TEXT` | `NOT NULL DEFAULT '0'` | Byte offset, timestamp watermark, or `(size, mtime)` signature token. |
+| `mtime_ms` | `INTEGER` | `NOT NULL DEFAULT 0` | Last observed source modification time in Unix milliseconds. |
+
+### 3. `transcript_events`
+
+Stores normalized cross-harness conversation events with byte-offset pointers back to the native raw file.
+
+| Column | SQLite Type | Constraints | Semantics |
+| --- | --- | --- | --- |
+| `id` | `INTEGER` | `PRIMARY KEY AUTOINCREMENT` | Row ID linked 1:1 with `transcript_fts.rowid`. |
+| `session_uri` | `TEXT` | `NOT NULL` | Owning session URI. |
+| `turn_id` | `TEXT` | nullable | Optional logical turn identifier. |
+| `seq` | `INTEGER` | `NOT NULL` | Monotonic per-session event sequence number (referenced by `turns="start:end"`). |
+| `role` | `TEXT` | `NOT NULL` | Enum: `user`, `assistant`, `tool`, `system`. |
+| `kind` | `TEXT` | `NOT NULL` | Enum: `message`, `thinking`, `tool_call`, `tool_result`, `file_edit`, `error`. |
+| `tool_name` | `TEXT` | nullable | Tool name for `tool_call` / `tool_result` events. |
+| `files_touched` | `TEXT` | nullable | JSON array of file paths touched by this event (e.g. `["a.go","b.go"]`). |
+| `text_snippet` | `TEXT` | nullable | Normalized text truncated to `<= 4096` bytes for FTS5 indexing. |
+| `raw_file` | `TEXT` | `NOT NULL` | Native harness transcript file path. |
+| `raw_offset` | `INTEGER` | `NOT NULL` | Byte offset of the raw record inside `raw_file`. |
+| `raw_len` | `INTEGER` | `NOT NULL` | Byte length of the raw record inside `raw_file`. |
+| `created_at` | `INTEGER` | `NOT NULL` | Event timestamp in Unix epoch milliseconds. |
+
+**Index:** `idx_transcript_events_session ON transcript_events(session_uri, seq)`.
+
+### 4. `transcript_fts` (Virtual Table)
+
+External-content SQLite FTS5 index synchronized automatically via `AFTER INSERT` (`transcript_events_ai`), `AFTER DELETE` (`transcript_events_ad`), and `AFTER UPDATE` (`transcript_events_au`) triggers:
+
+| Column | Source Column | Purpose |
 | --- | --- | --- |
-| `sessions` | `session_uri` | Live & historical session directory (`driver`, `path`, `ownership`, `cwd`, `git_repo`, `git_branch`, `pid`, `proc_start_ms`, `socket_path`, `substrate_ref`, `status`, `blocked_kind`, `capabilities_json`, `updated_at`). |
-| `transcript_sources` | `source_id` | Watermarks and byte-offset / timestamp cursors (`driver`, `session_uri`, `source_kind` in `jsonl`, `sqlite`, `api`, `dom`, `watermark`, `sqlite_sig`, `locator`, `cursor_token`, `mtime_ms`). |
-| `transcript_events` | `id` (autoincrement) | Normalized cross-harness transcript events (`session_uri`, `turn_id`, `seq`, `role`, `kind`, `tool_name`, `files_touched`, `text_snippet`, `raw_file`, `raw_offset`, `raw_len`, `created_at`). |
-| `transcript_fts` | `rowid` (external content) | SQLite FTS5 virtual table indexing `text_snippet`, `tool_name`, and `files_touched`, synchronized automatically via `AFTER INSERT`, `AFTER DELETE`, and `AFTER UPDATE` triggers on `transcript_events`. |
-| `messages` | `id` | Durable peer-to-peer and channel mailbox (`thread_id`, `reply_to`, `from_uri`, `to_uri`, `channel`, `body`, `artifacts_json`, `delivered_at`, `acked_at`, `created_at`). |
-| `tasks` | `id` | Shared team DAG task board (`team_id`, `subject`, `description`, `status`, `owner_uri`, `blocked_by_json`, `gate_json`, `result_json`, `updated_at`). |
+| `rowid` | `transcript_events.id` | Join key back to `transcript_events`. |
+| `text_snippet` | `transcript_events.text_snippet` | Full-text searchable message/tool text (`<= 4096` bytes). |
+| `tool_name` | `transcript_events.tool_name` | Searchable tool identifier. |
+| `files_touched` | `transcript_events.files_touched` | Searchable file paths touched by the event. |
+
+### 5. `messages`
+
+Durable peer-to-peer and channel mailbox supporting both live UDS delivery audit and offline queued delivery.
+
+| Column | SQLite Type | Constraints | Semantics |
+| --- | --- | --- | --- |
+| `id` | `TEXT` | `PRIMARY KEY` | Unique message ID (e.g. `msg-...` or `msg-watch-...`). |
+| `thread_id` | `TEXT` | nullable | Optional thread grouping ID. |
+| `reply_to` | `TEXT` | nullable | Optional parent message ID. |
+| `from_uri` | `TEXT` | `NOT NULL` | Sender session URI (e.g. `lap://mcp/client` or `lap://codex/...`). |
+| `to_uri` | `TEXT` | nullable | Recipient session URI (canonicalized when resolvable). |
+| `channel` | `TEXT` | nullable | Optional logical channel name (e.g. `"watch"`). |
+| `body` | `TEXT` | `NOT NULL` | UTF-8 message payload. |
+| `artifacts_json` | `TEXT` | nullable | Optional JSON array of attached artifact references. |
+| `delivered_at` | `INTEGER` | nullable | Unix ms timestamp when pushed live (`.sock` or `codex queue`), or `NULL` if queued offline. |
+| `acked_at` | `INTEGER` | nullable | Unix ms timestamp when explicitly acknowledged by recipient (`mode="ack"` or `agents hook-check`). |
+| `created_at` | `INTEGER` | `NOT NULL` | Creation timestamp in Unix epoch milliseconds. |
+
+**Indexes:** `idx_messages_to_unacked ON messages(to_uri, acked_at, created_at)`, `idx_messages_channel ON messages(channel, created_at)`.
+
+### 6. `tasks`
+
+Shared team DAG task board with atomic SQLite claiming.
+
+| Column | SQLite Type | Constraints | Semantics |
+| --- | --- | --- | --- |
+| `id` | `TEXT` | `PRIMARY KEY` | Unique task ID (e.g. `task-<unix-nano>`). |
+| `team_id` | `TEXT` | `NOT NULL` | Logical team/workspace namespace (default `"default"`). |
+| `subject` | `TEXT` | `NOT NULL` | Short imperative task title. |
+| `description` | `TEXT` | `NOT NULL` | Detailed task instructions. |
+| `status` | `TEXT` | `NOT NULL` | Enum: `pending`, `claimed`, `in_progress`, `gated`, `completed`, `failed`, `cancelled`. |
+| `owner_uri` | `TEXT` | nullable | Claiming agent's `session_uri`. |
+| `blocked_by_json` | `TEXT` | `NOT NULL DEFAULT '[]'` | JSON array of prerequisite task IDs (e.g. `["task-1","task-2"]`). |
+| `gate_json` | `TEXT` | nullable | Optional serialized `GateSpec` JSON object. |
+| `result_json` | `TEXT` | nullable | Optional JSON or text completion result. |
+| `updated_at` | `INTEGER` | `NOT NULL` | Last update timestamp in Unix epoch milliseconds. |
+
+**Index:** `idx_tasks_team_status ON tasks(team_id, status)`.
 
 ### Byte-Offset Raw Pointers
 
@@ -34,41 +133,56 @@ To prevent multi-megabyte tool outputs from bloating `state.db`:
 - Every event `MUST` record `(raw_file, raw_offset, raw_len)` pointing to the exact byte range in the harness's native transcript file.
 - When `session_read(view="slice", raw=true)` is requested, the store performs a bounded `os.File.ReadAt` against `(raw_file, raw_offset, raw_len)` capped by `maxChars` without loading the entire transcript file into memory.
 
-### Normalized Event Taxonomy
+---
 
-| Column | Allowed Values |
-| --- | --- |
-| `role` | `user`, `assistant`, `tool`, `system` |
-| `kind` | `message`, `thinking`, `tool_call`, `tool_result`, `file_edit`, `error` |
+## FTS5 BM25 Search, Auto-Sanitization & Deduplication
 
-## FTS5 BM25 Search & Query Handling
-
-Cross-harness search (`transcript.search` / `sessions_search`) joins `transcript_events` with `transcript_fts` (and `sessions` when filtering by `driver`, `cwd`, or `since`):
+Cross-harness search (`transcript.search` / `sessions_search`) joins `transcript_events` with `transcript_fts` and left-joins `sessions` for metadata enrichment (`driver`, `cwd`, `title`):
 
 ```sql
-SELECT te.*
+SELECT te.*, COALESCE(s.driver, ''), COALESCE(s.cwd, ''), COALESCE(s.capabilities_json, '{}')
 FROM transcript_events te
 JOIN transcript_fts fts ON fts.rowid = te.id
-JOIN sessions s ON s.session_uri = te.session_uri
+LEFT JOIN sessions s ON s.session_uri = te.session_uri
 WHERE transcript_fts MATCH ?
   AND s.driver = ?
   AND s.cwd LIKE ?
+  AND te.session_uri = ?
   AND s.updated_at >= ?
 ORDER BY bm25(transcript_fts), te.created_at DESC
 LIMIT ?
 ```
 
-- **Ranking**: Results are ordered by `bm25(transcript_fts)` ascending (best relevance first), with `te.created_at DESC` as tie-breaker.
-- **Query Safety**: FTS5 syntax errors (e.g. unquoted hyphens, colons, or punctuation) `MUST` be surfaced cleanly with actionable recovery guidance (such as quoting special characters) rather than crashing the server.
-- **Result & Snippet Capping**: `sessions_search` defaults to `limit = 15` (hard max `50`) and collapses whitespace in each hit snippet to `<= 240` chars in Markdown (`<= 280` chars in JSON).
+- **Ranking**: Ordered by `bm25(transcript_fts)` ascending (best relevance first), with `te.created_at DESC` as tie-breaker.
+- **Automatic Punctuation Sanitization (`sanitizeFTS5Query`)**: Raw user queries are executed first so valid FTS5 expressions (`AND`, `OR`, `"exact phrase"`, `prefix*`) work natively. If SQLite returns an FTS5 syntax error (`"fts5"`, `"syntax error"`, `"no such column"`, or `"unterminated string"` — commonly caused by `/`, `-`, `.`, `:`, or unbalanced quotes like `server.go:350` or `lap/agents_list`), `SearchTranscriptsRich` automatically splits the query on whitespace, strips embedded `"`, wraps each token in double quotes (`"server.go:350"`), and retries cleanly.
+- **Per-Session Deduplication (`maxHitsPerSession`)**: Defaults to `3` hits per session (over-fetching `max(60, limit * 4)` rows before deduplicating) so one chatty session cannot monopolize top results. Setting `sessionUri` disables the per-session cap (`maxHitsPerSession = 0`).
+- **Snippet Capping**: Collapses whitespace to `<= 240` chars in Markdown (`<= 280` chars in JSON).
+
+---
+
+## 3-State Mailbox Lifecycle
+
+Every row in `messages` has a deterministic 3-state delivery/read lifecycle derived from `(delivered_at, acked_at)`:
+
+```text
+  queued_unread (delivered_at IS NULL, acked_at IS NULL)
+        |
+        +--- live UDS push or `codex queue` ---> delivered_unacked (delivered_at IS NOT NULL, acked_at IS NULL)
+        |                                               |
+        +--- recipient `mode="ack"` or hook-check ------+---> read_acked (acked_at IS NOT NULL)
+```
+
+| State | DB Condition | Meaning |
+| --- | --- | --- |
+| `queued_unread` | `delivered_at IS NULL AND acked_at IS NULL` | Persisted durably in SQLite mailbox; recipient has not been woken and has not read it yet. |
+| `delivered_unacked` | `delivered_at IS NOT NULL AND acked_at IS NULL` | Pushed live over Peer UDS (`.sock`) or `codex queue --resume`, awaiting explicit acknowledgement. |
+| `read_acked` | `acked_at IS NOT NULL` | Explicitly acknowledged by recipient via `agent_send(mode="ack")`, `inbox_read(ack=true)`, or `agents hook-check`. |
+
+`session_read(view="inbox")` is strictly a **read-only peek** (`ackedNow = 0`) and never mutates `acked_at`.
+
+---
 
 ## Atomic Task-Board DAG Claiming
-
-The `tasks` table models a directed acyclic graph via `blocked_by_json` (a JSON array of prerequisite task IDs).
-
-Task statuses: `pending`, `claimed`, `in_progress`, `gated`, `completed`, `failed`, `cancelled`.
-
-### Atomic `ClaimTask` Contract
 
 `task.claim` `MUST` execute inside a single SQLite write transaction (`RunInTx`):
 
@@ -82,45 +196,36 @@ Task statuses: `pending`, `claimed`, `in_progress`, `gated`, `completed`, `faile
    ```
 4. Return `claimed: true` if and only if `RowsAffected() == 1`.
 
-Because SQLite serializes write transactions under WAL mode with `busy_timeout >= 5000`, two concurrent subagents racing to claim the same unblocked task are guaranteed that at most one receives `claimed: true`.
+Under WAL mode with `busy_timeout >= 5000`, concurrent subagents racing to claim the same unblocked task are guaranteed mutual exclusion.
 
-## Canonical LAP Error Codes
+---
 
-LAP v0.1 reserves eight application error codes (`-32001` through `-32008`) in addition to standard JSON-RPC 2.0 protocol errors (`-32700` Parse Error, `-32601` Method Not Found, `-32602` Invalid Params):
+## Canonical JSON-RPC 2.0 & MCP Error Mapping Table
 
-| Code | Symbolic Name | Retryable | Normative Meaning & Recovery |
-| --- | --- | --- | --- |
-| `-32001` | `SESSION_NOT_FOUND` | No | Target `sessionUri` does not exist in `state.db` or its `PeerHost` is stopped. Call `agents_list` / `sessions_search` to discover valid URIs. |
-| `-32002` | `TURN_MISMATCH_OR_ENDED` | No | `expectedTurnId` in `turn.steer` or `turnId` in `turn.interrupt` does not match the active turn, or the turn already finished. Start a new turn with `turn.send` or queue a peer message. |
-| `-32003` | `ACTIVE_WRITER_CONFLICT` | Yes | Session already has an active turn or an exclusive external writer (`session.adopt` with `onConflict: "error"`). Wait for turn completion, steer the active turn, or adopt with `onConflict: "fork"`. |
-| `-32004` | `CAPABILITY_UNSUPPORTED` | No | Target driver does not support the requested operation (e.g. native in-turn steering or session adoption). Inspect `CapabilityManifest` or choose a fallback strategy (`queue_next`, `handoff`). |
-| `-32005` | `MAX_DEPTH_EXCEEDED` | No | `session.spawn` reached `maxDepth` (default `5`) or detected a cycle in `callStack`. Flatten the delegation hierarchy. |
-| `-32006` | `WORKTREE_DIRTY_OR_CONFLICT` | No | Git worktree provisioning failed (not a Git repo, no initial commit, or branch collision) or worktree finalization encountered a conflict. Inspect Git state or use `cleanupWorktree: "keep"`. |
-| `-32007` | `GATE_BLOCKED` | Yes | Deterministic shell gate returned `decision: "block"` or non-zero exit code after exhausting `maxRetries`. Inspect gate `reason`, fix workspace state, or adjust `gateCommand`. |
-| `-32008` | `SCHEMA_VALIDATION_FAILED` | Yes | Turn output failed `outputSchema` JSON Schema validation after the automatic schema repair retry. Simplify the schema or prompt and retry. |
+LAP v0.1 combines standard JSON-RPC 2.0 protocol errors (`-32700` to `-32603`) with eight reserved application error codes (`-32001` through `-32008`):
 
-## Normative Mapping to MCP Tool Errors
+| Code | Symbolic Name | Layer | Retryable | Normative Meaning & MCP Recovery (`Next step`) |
+| --- | --- | --- | --- | --- |
+| `-32700` | `PARSE_ERROR` | JSON-RPC | No | Malformed JSON payload over stdio or Peer UDS. Fix JSON syntax and resend. |
+| `-32600` | `INVALID_REQUEST` | JSON-RPC | No | Missing `jsonrpc: "2.0"` or invalid request envelope. |
+| `-32601` | `METHOD_NOT_FOUND` | JSON-RPC | No | Unknown JSON-RPC method. Inspect supported methods via `agents api list`. |
+| `-32602` | `INVALID_PARAMS` | JSON-RPC | No | Invalid parameter type, enum value, range, or mutually exclusive flags (e.g. `worktree=true` + `workspace="readonly"`). Maps to MCP `isError: true`, `Retryable: false`. |
+| `-32603` | `INTERNAL_ERROR` | JSON-RPC | Yes | Unexpected internal error or recovered panic. In MCP `tools/call`, maps to `isError: true`, `Retryable: true`. |
+| `-32001` | `SESSION_NOT_FOUND` | LAP App | No | Target `sessionUri` does not exist in `state.db`, selector is `< 4` chars or ambiguous, or `PeerHost` is stopped. Call `agents_list` / `sessions_search` for canonical URIs. |
+| `-32002` | `TURN_MISMATCH_OR_ENDED` | LAP App | No | `expectedTurnId` in `turn.steer` or `turnId` in `turn.interrupt` does not match the active turn, or the turn already finished. Start a new turn with `agent_send(mode="turn")` or queue a message. |
+| `-32003` | `ACTIVE_WRITER_CONFLICT` | LAP App | Yes | Session already has an active turn or exclusive external writer (`session.adopt` with `onConflict: "error"`). Wait via `agent_wait`, steer, or adopt with `onConflict: "fork"`. |
+| `-32004` | `CAPABILITY_UNSUPPORTED` | LAP App | No | Target driver/surface does not support the requested operation (e.g. `canSendTurn=false` on Antigravity App GUI or Claude Cowork). Use `agent_send(mode="message")` or `session_read(view="handoff")` + `agent_spawn`. |
+| `-32005` | `MAX_DEPTH_EXCEEDED` | LAP App | No | `session.spawn` reached `maxDepth` (default `5`) or detected a cycle in `callStack`. Flatten the delegation hierarchy. |
+| `-32006` | `WORKTREE_DIRTY_OR_CONFLICT` | LAP App | No | Git worktree provisioning failed (not a Git repo, no initial commit, or branch collision) or finalization conflicted. Inspect Git state or use `cleanupWorktree: "keep"`. |
+| `-32007` | `GATE_BLOCKED` | LAP App | Yes | Deterministic shell gate returned `decision: "block"` or non-zero exit code after exhausting `maxRetries`. Inspect gate `reason`, fix workspace state, or adjust `gateCommand`. |
+| `-32008` | `SCHEMA_VALIDATION_FAILED` | LAP App | Yes | Turn output failed `outputSchema` JSON Schema validation after the automatic schema repair retry. Simplify the schema or prompt and retry. |
 
-When a LAP RPC error or validation failure occurs inside an MCP tool call (`agents mcp`), the server `MUST` return a `CallToolResult` with `isError: true` (keeping JSON-RPC transport `err = nil` so the MCP session remains healthy) formatted as three structured lines:
+### Normative MCP Error Envelope
+
+When any error above occurs inside an MCP `tools/call`, `agents mcp` `MUST` return `CallToolResult{ isError: true }` (keeping JSON-RPC transport `err = nil`) formatted as:
 
 ```text
 Error: <concise human- and model-readable reason>
 Retryable: <true|false>
 Next step: <concrete actionable recovery instruction>
 ```
-
-### Example MCP Error Payload
-
-```json
-{
-  "isError": true,
-  "content": [
-    {
-      "type": "text",
-      "text": "Error: steer failed: rpc error -32002: expected turn \"turn-2d27\" does not match active turn \"turn-9f31\"\nRetryable: true\nNext step: If the turn already finished, send a new turn with agent_send(mode='turn') or queue a peer message."
-    }
-  ]
-}
-```
-
-This uniform `Error / Retryable / Next step` contract allows any LLM client to recover autonomously without parsing driver-specific stack traces.

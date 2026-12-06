@@ -86,8 +86,8 @@ func TestPeerHostSteerQueueNextInterruptReplaceAndAutoDegrade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Steer inject auto-degrade failed: %v", err)
 	}
-	if rcpt.EffectiveStrategy != "queue_next" || rcpt.DeliveryStatus != "queued_next_turn" {
-		t.Fatalf("expected auto-degrade to queue_next, got %+v", rcpt)
+	if rcpt.EffectiveStrategy != "queue_next" || rcpt.DeliveryStatus != "queued_for_next_turn" {
+		t.Fatalf("expected auto-degrade to queue_next/queued_for_next_turn, got %+v", rcpt)
 	}
 	if err := <-done1; err != nil {
 		t.Fatalf("turn 1 failed: %v", err)
@@ -125,7 +125,7 @@ func TestPeerHostSteerQueueNextInterruptReplaceAndAutoDegrade(t *testing.T) {
 		Message:        "replacement-turn",
 		Strategy:       "interrupt_and_replace",
 	})
-	if err != nil || rcpt2.EffectiveStrategy != "interrupt_and_replace" {
+	if err != nil || rcpt2.EffectiveStrategy != "interrupt_and_replace" || rcpt2.DeliveryStatus != "degraded_interrupt" {
 		t.Fatalf("interrupt_and_replace failed: rcpt=%+v err=%v", rcpt2, err)
 	}
 	<-done2 // cancelled turn returns
@@ -201,5 +201,82 @@ echo '{"thread_id":"thr_native_99","item":{"type":"agent_message","text":"ok"}}'
 	}
 	if !strings.HasPrefix(lines[1], "exec resume thr_native_99 --json --full-auto --skip-git-repo-check") {
 		t.Fatalf("turn 2 did not resume native thread properly: %s", lines[1])
+	}
+}
+
+func TestStrictRPCValidationAndAliases(t *testing.T) {
+	st, tmpDir := setupTestEnv(t)
+	ctx := context.Background()
+	mgr := NewManager(st)
+	t.Cleanup(func() { mgr.CloseAll(ctx) })
+
+	// 1. Manager.Steer invalid strategy -> -32602
+	_, err := mgr.Steer(ctx, SteerRequest{
+		SessionURI: "lap://mock/s1",
+		Message:    "hi",
+		Strategy:   "bogus_strategy",
+	})
+	var rpcErr *rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.Code != -32602 {
+		t.Fatalf("expected -32602 for invalid steer strategy, got %v", err)
+	}
+
+	// 2. Manager.Adopt invalid onConflict -> -32602
+	_, err = mgr.Adopt(ctx, AdoptRequest{
+		SessionURI: "lap://codex/s1",
+		OnConflict: "overwrite",
+	})
+	rpcErr = nil
+	if !errors.As(err, &rpcErr) || rpcErr.Code != -32602 {
+		t.Fatalf("expected -32602 for invalid onConflict, got %v", err)
+	}
+
+	// 3. Manager.RouteMessage invalid delivery -> -32602
+	_, err = mgr.RouteMessage(ctx, RouteMessageRequest{
+		ToURI:    "lap://codex/s1",
+		Body:     "hello",
+		Delivery: "carrier_pigeon",
+	})
+	rpcErr = nil
+	if !errors.As(err, &rpcErr) || rpcErr.Code != -32602 {
+		t.Fatalf("expected -32602 for invalid delivery, got %v", err)
+	}
+
+	// 4. Manager.RouteMessage empty body -> -32602
+	_, err = mgr.RouteMessage(ctx, RouteMessageRequest{
+		ToURI:    "lap://codex/s1",
+		Body:     "   ",
+		Delivery: "auto",
+	})
+	rpcErr = nil
+	if !errors.As(err, &rpcErr) || rpcErr.Code != -32602 {
+		t.Fatalf("expected -32602 for empty body, got %v", err)
+	}
+
+	// 5. Manager.RouteMessage accepts "mailbox" alias -> queued_mailbox
+	res, err := mgr.RouteMessage(ctx, RouteMessageRequest{
+		ToURI:    "lap://codex/s-mailbox",
+		Body:     "queued via alias",
+		Delivery: "mailbox",
+	})
+	if err != nil || res.DeliveryActual != "queued_mailbox" {
+		t.Fatalf("expected mailbox alias to succeed with queued_mailbox, got res=%+v err=%v", res, err)
+	}
+
+	// 6. PeerHost.handleRPC rejects empty prompt on turn.send with -32602
+	spawned, err := mgr.StartHostedSession(ctx, SpawnRequest{
+		Driver: "mock",
+		Cwd:    tmpDir,
+	})
+	if err != nil {
+		t.Fatalf("StartHostedSession: %v", err)
+	}
+	_, err = rpc.CallUnix(ctx, spawned.SocketPath, "turn.send", TurnRequest{
+		SessionURI: spawned.SessionURI,
+		Prompt:     "   ",
+	})
+	rpcErr = nil
+	if !errors.As(err, &rpcErr) || rpcErr.Code != -32602 {
+		t.Fatalf("expected -32602 for empty prompt over UDS, got %v", err)
 	}
 }

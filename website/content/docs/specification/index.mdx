@@ -1,6 +1,6 @@
 ---
-title: LAP Specification (v0.1)
-description: Normative specification for Local Agent Protocol (LAP) v0.1 — daemonless cross-harness coordination, transports, lifecycle, and schemas.
+title: "LAP Specification (v0.1)"
+description: "Normative RFC-grade specification for Local Agent Protocol (LAP) v0.1 — data types, transports, lifecycle, runtime RPC, MCP surface, workspaces, and storage schemas."
 ---
 
 **Protocol Revision:** `v0.1` (`2026-12` Draft)
@@ -8,26 +8,46 @@ description: Normative specification for Local Agent Protocol (LAP) v0.1 — dae
 
 Local Agent Protocol (**LAP**) defines a standardized, daemonless coordination plane for local coding agents running on a developer's workstation. It enables heterogeneous agent harnesses — including OpenAI Codex, Claude Code / Desktop / Cowork, Google Antigravity, OpenCode, Gemini CLI, and ACP-compatible runtimes — to discover sessions, search normalized transcripts, exchange peer messages, coordinate work through a shared task DAG, isolate concurrent edits in Git worktrees, and steer running turns over local Unix Domain Sockets.
 
-## Conformance & RFC 2119 Keywords
+## Conformance & RFC 2119 Requirement Levels
 
 The key words **`MUST`**, **`MUST NOT`**, **`REQUIRED`**, **`SHALL`**, **`SHALL NOT`**, **`SHOULD`**, **`SHOULD NOT`**, **`RECOMMENDED`**, **`MAY`**, and **`OPTIONAL`** in the Specification pillar are to be interpreted as described in [RFC 2119](https://datatracker.ietf.org/doc/html/rfc2119) and [RFC 8174](https://datatracker.ietf.org/doc/html/rfc8174) when, and only when, they appear in all capitals, as shown here.
 
+- **`MUST` / `REQUIRED` / `SHALL`**: Absolute requirement of the specification. Violating a `MUST` clause renders an implementation non-conformant.
+- **`MUST NOT` / `SHALL NOT`**: Absolute prohibition of the specification.
+- **`SHOULD` / `RECOMMENDED`**: Strong recommendation that `MAY` be omitted only when valid, documented reasons exist and the full implications are understood.
+- **`MAY` / `OPTIONAL`**: Truly optional behavior. Implementations `MUST` interoperate with peers that either include or omit `OPTIONAL` features.
+
 All JSON examples in this specification are normative with respect to field names, types, and enum values. Whitespace and key ordering in JSON objects are non-normative except where single-line NDJSON framing is explicitly specified.
+
+## Normative Validation Policy
+
+To guarantee deterministic, fail-fast interoperability across CLI, JSON-RPC 2.0, MCP, and SDK implementations, every conformant LAP v0.1 server `MUST` enforce the following input validation rules:
+
+1. **Strict Enum Validation**: Any unrecognized or misspelled enum value (for example, `view: "full"`, `strategy: "force"`, `mode: "broadcast"`, or `onConflict: "overwrite"`) `MUST` be rejected immediately.
+   - Over JSON-RPC 2.0 (Peer UDS or orchestrator RPC), the server `MUST` return error code `-32602` (`Invalid params`).
+   - Over MCP stdio (`agents mcp`), the server `MUST` return a tool result with `isError: true` and a concise remediation message listing valid values.
+2. **Rejection of Negative Integers**: Negative integer values for pagination offsets, limits, turn sequence bounds, character/image budgets, or wait durations (`offset`, `limit`, `turnStart`, `turnEnd`, `maxChars`, `maxImages`, `waitSec`, `timeoutMs`, `maxRetries`, `maxDepth`) `MUST` be rejected (`-32602` on RPC, `isError: true` on MCP) rather than silently coerced.
+3. **Clean Upper-Bound Clamping**: Positive integer budgets and pagination ceilings (`limit`, `maxChars`, `maxImages`, `waitSec`, `timeoutMs`) that exceed their documented maxima `MUST` be clamped cleanly to the normative ceiling for that operation (rather than failing with an error) so clients cannot accidentally trigger stdio buffer exhaustion or MCP tool-call timeouts.
+4. **Documented Backwards-Compatible Input Aliases**: Where explicitly specified in [Data Types, Grammars & Enumerations](/docs/specification/types-and-grammars), servers `MUST` normalize legacy input aliases to their canonical wire values prior to execution and always emit the canonical wire value in responses:
+   - `SteerStrategy`: `"in_turn"` normalizes to `"inject"`
+   - `MessageDeliveryPolicy`: `"mailbox"` normalizes to `"queue"`
+   - `WorkspaceMode`: `"worktree"` normalizes to `"git_worktree"`
+   - `DriverSlug`: `"claude"` normalizes to `"claude-code"`; `"agy"` normalizes to `"antigravity"`; `"gemini"` normalizes to `"gemini-cli"`
 
 ## Architectural Design Invariants
 
 Every conformant LAP v0.1 implementation `MUST` uphold five foundational invariants:
 
 1. **Tier 1 Daemonless Runtime (SQLite WAL)**
-   Implementations `MUST` operate without requiring a mandatory global resident daemon. Shared persistent state `MUST` live inside a single isolated namespace (`~/.agents/lap/`, overridable via `LAP_HOME`), with `state.db` configured in SQLite `WAL` journal mode and `busy_timeout >= 5000` ms.
+   Implementations `MUST` operate without requiring a mandatory global resident daemon. Shared persistent state `MUST` live inside a single isolated namespace (`~/.agents/lap/`, overridable via `LAP_HOME`), with `state.db` configured in SQLite `WAL` journal mode, `foreign_keys = ON`, and `busy_timeout >= 5000` ms.
 2. **Ephemeral Per-Session Peer Hosts (`.sock` UDS)**
    Live interactive control (`turn.send`, `turn.steer`, `turn.interrupt`, `message.push`, `session.stop`, `status.get`) is served by ephemeral, peer-owned Unix Domain Sockets created with mode `0600` inside a `0700` user-owned runtime directory (`$XDG_RUNTIME_DIR/lap/` on Linux or `$TMPDIR/lap-<uid>/` on macOS). Implementations `MUST NOT` bind control sockets to `0.0.0.0` by default.
 3. **MCP-First Client Surface**
-   AI clients interact with LAP primarily through a Model Context Protocol (MCP) stdio server (`agents mcp`) exposing compact, token-efficient tools, URI-templated Resources, and Prompts, plus self-documenting schema introspection (`api.list` / `api.describe` / `lap_api_describe`).
+   AI clients interact with LAP primarily through a Model Context Protocol (MCP) stdio server (`agents mcp`) exposing a lean, token-efficient core tool surface, URI-templated Resources, and Prompts, plus self-documenting schema introspection (`api.list` / `api.describe` / `lap_api_describe`).
 4. **Token-Efficient Progressive Disclosure**
-   Read operations `MUST` protect model context windows by capping transcript snippets (`<= 4096` bytes in SQLite FTS5), referencing multi-megabyte raw logs via byte-offset pointers (`raw_file`, `raw_offset`, `raw_len`), defaulting MCP tool responses to compact Markdown (`<= 24,000` chars), and supporting progressive views (`summary` -> `outline` -> `slice` -> `files` -> `media`).
+   Read operations `MUST` protect model context windows by capping transcript snippets (`<= 4096` bytes in SQLite FTS5), referencing multi-megabyte raw logs via byte-offset pointers (`raw_file`, `raw_offset`, `raw_len`), defaulting MCP tool responses to compact Markdown (`<= 24,000` chars), and supporting progressive views (`summary` -> `outline` -> `slice` -> `files` -> `media` -> `handoff` -> `inbox`).
 5. **Harness Safety & Credential Boundaries**
-   Drivers reading external harness SQLite databases (such as `~/.codex/state_*.sqlite` or `~/.local/share/opencode/opencode.db`) `MUST` open them strictly read-only (`mode=ro`). Drivers `MUST NOT` read private credential or OAuth key files (such as `~/.claude/daemon/*.key` or `~/.claude/sessions/*.key`).
+   Drivers reading external harness SQLite databases (such as `~/.codex/state_*.sqlite`, `~/.local/share/opencode/opencode.db`, or `~/.gemini/antigravity*/conversation_summaries.db`) `MUST` open them strictly read-only (`mode=ro`). Drivers `MUST NOT` read private credential or OAuth key files (such as `~/.claude/daemon/*.key` or `~/.claude/sessions/*.key`).
 
 ```text
 +-----------------------------------------------------------------------------+
@@ -64,20 +84,22 @@ Implementations `MAY` target one of three cumulative conformance tiers. A higher
 
 | Tier | Role | Required Capabilities | Typical Implementation |
 | --- | --- | --- | --- |
-| **Tier A: Observer** | Read-only discovery & search | `state.db` WAL schema (`0001_init.sql`), canonical `lap://{driver}/{session-id}` URIs, read-only external harness sync (`mode=ro`), watermarked incremental indexing, FTS5 search, progressive transcript inspection (`summary`, `outline`, `slice`). | Analytics dashboards, audit tools, lightweight IDE session browsers. |
+| **Tier A: Observer** | Read-only discovery & search | `state.db` WAL schema (`0001_init.sql`), canonical `lap://{driver}/{session-id}` URIs, read-only external harness sync (`mode=ro`), watermarked incremental indexing, FTS5 search, progressive transcript inspection (`summary`, `outline`, `slice`, `files`, `media`). | Analytics dashboards, audit tools, lightweight IDE session browsers. |
 | **Tier B: Coordinator** | Observer + async collaboration | All Observer requirements plus SQLite mailbox (`message.send`, `message.inbox`, `message.ack`), atomic DAG task board (`task.create`, `task.claim`, `task.update`, `task.list`), cross-harness `session.handoff`, and MCP server (`agents mcp`). | Team orchestrators, hook-based peer messaging bridges (`agents hook-check`). |
 | **Tier C: Full Runtime** | Coordinator + live execution | All Coordinator requirements plus ephemeral `0600` Peer UDS (`PeerHost`), `session.spawn`, `session.adopt`, `turn.send`, optimistic-locked `turn.steer`, `turn.interrupt`, `session.stop`, Git worktree isolation (`WorktreeArtifact` + `CleanupPolicy`), deterministic shell gates (`GateSpec`), and JSON Schema `outputSchema` validation. | Reference `agents` Go binary (`core-go`), custom multi-agent orchestrators. |
 
-## Normative Document Map
+## Chapter Roadmap
 
-The LAP v0.1 specification is organized into six normative sections:
+The LAP v0.1 specification is organized into seven normative chapters:
 
-| Document | Scope |
-| --- | --- |
-| [Base Protocol, Addressing & Transports](/docs/specification/base-protocol) | `lap://` URI ABNF grammar, reserved driver slugs, sub-resource URIs, dual-plane MCP stdio & Peer UDS transports, NDJSON framing, `maxChars`, bounded sync, and `waitSec` invariants. |
-| [Session Lifecycle, Ownership & Liveness](/docs/specification/lifecycle) | Five ownership tiers, session status state machine, legal transitions, lazy PID + `.sock` liveness probing, crash reconciliation, and watermarked index sync. |
-| [Runtime RPC Methods](/docs/specification/runtime-methods) | Request/response schemas, JSON-RPC 2.0 wire examples, and conflict semantics for `session.spawn`, `session.adopt`, `turn.send`, `turn.steer`, `turn.interrupt`, `session.stop`, and `message.send`. |
-| [Workspaces, Deterministic Gates & Output Contracts](/docs/specification/workspaces-and-gates) | Workspace modes (`shared`, `git_worktree`, `readonly`), `lap/<id>` branch provisioning, `WorktreeArtifact`, `CleanupPolicy`, deterministic `GateSpec` repair loops, and `outputSchema` enforcement. |
-| [Transcript Index, Mailbox, Task DAG & Error Codes](/docs/specification/data-and-errors) | SQLite WAL tables, FTS5 BM25 search, byte-offset raw pointers, atomic task DAG claiming, canonical error codes (`-32001` through `-32008`), and MCP `isError` mapping. |
+| Chapter | Document | Normative Scope |
+| --- | --- | --- |
+| **1** | [Data Types, Grammars & Enumerations](/docs/specification/types-and-grammars) | Primitive identifier RE2/ABNF grammars, 3-tier `SessionSelector` resolution, `SinceExpr`/`TurnsExpr`/`PaginationCursor` syntaxes, exhaustive global enum registry, and canonical wire DTO schemas. |
+| **2** | [Base Protocol, Addressing & Transports](/docs/specification/base-protocol) | JSON-RPC 2.0 request/response/notification/error envelopes, `lap://` URI addressing, Peer UDS framing (`0600`, `108`-byte `sun_path` limit), MCP stdio framing (`24,000`-char cap), and bounded-latency invariants. |
+| **3** | [Session Lifecycle, Ownership & Liveness](/docs/specification/lifecycle) | Five ownership tiers, `UpsertSessionsBatch` preservation semantics, session status state machine & transition matrix, numeric liveness probe thresholds (`150ms`, `3000ms`, `90000ms`, `32768`-byte tail), and crash reconciliation. |
+| **4** | [Runtime RPC Methods](/docs/specification/runtime-methods) | Exhaustive per-method parameter tables, result tables, error codes, and wire examples for `identity.*`, `sessions.list`, `session.*`, `turn.*`, `message.*`, and streaming `event.*` notifications. |
+| **5** | [MCP Server Surface, Resources & Prompts](/docs/specification/mcp-surface) | Normative MCP stdio tool contracts (`agents_list`, `sessions_search`, `session_read`, `agent_spawn`, `agent_send`, `agent_wait`, `agent_stop`), opt-in `--all-tools` surface, URI-templated Resources, Prompts, and progress heartbeats. |
+| **6** | [Workspaces, Deterministic Gates & Output Contracts](/docs/specification/workspaces-and-gates) | Workspace modes (`shared`, `git_worktree`, `readonly`), `lap/<id>` branch provisioning, `WorktreeArtifact`, `CleanupPolicy`, deterministic `GateSpec` repair loops, and `outputSchema` enforcement. |
+| **7** | [Transcript Index, Mailbox, Task DAG & Error Codes](/docs/specification/data-and-errors) | SQLite WAL tables (`0001_init.sql`), FTS5 BM25 search & sanitization, byte-offset raw pointers, atomic task DAG claiming, canonical error codes (`-32001` through `-32008`), and MCP `isError` mapping. |
 
 For optional capabilities, harness-specific drivers, multimodal media, lifecycle hooks, and OSC 7501 terminal integration, see the [Extensions](/docs/extensions) pillar.

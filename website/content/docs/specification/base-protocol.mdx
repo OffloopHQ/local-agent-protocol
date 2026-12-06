@@ -1,36 +1,30 @@
 ---
-title: Base Protocol, Addressing & Transports
-description: Canonical lap:// URI grammar, dual-plane MCP stdio and Peer UDS transports, NDJSON framing, and bounded execution invariants.
+title: "Base Protocol, Addressing & Transports"
+description: "Normative JSON-RPC 2.0 envelope contracts, lap:// URI addressing, Peer UDS and MCP stdio framing, error object schema, and bounded-latency invariants."
 ---
 
-This document defines the canonical addressing scheme, dual-plane transport architecture, wire framing, and resource-budget invariants for Local Agent Protocol (`LAP`) v0.1.
+This chapter specifies the canonical addressing scheme, JSON-RPC 2.0 wire envelopes, dual-plane local transports, framing limits, error object contract, and resource-budget invariants for Local Agent Protocol (`LAP`) v0.1.
 
-## Canonical Session URI Grammar
+For the full RE2/ABNF lexical grammars of `DriverSlug`, `SessionId`, `SessionUri`, `SessionSelector`, and `ResourceUri`, see [Data Types, Grammars & Enumerations](/docs/specification/types-and-grammars).
 
-Every session known to LAP `MUST` be identified by a globally unique Canonical URI matching the regex `^lap://[a-z0-9._-]+/[A-Za-z0-9._:-]+$` (`spec/v0.1/schema.json`).
+## Canonical Session URI & Addressing
 
-### ABNF Definition (RFC 5234)
+Every session known to LAP `MUST` be identified by a globally unique canonical `SessionUri` matching `^lap://[a-z0-9._-]+/[A-Za-z0-9._:-]+$` (`spec/v0.1/schema.json`).
 
 ```text
 lap-uri        = "lap://" driver "/" session-id [ sub-resource ]
-
 driver         = 1*( lcalpha / DIGIT / "." / "_" / "-" )
 session-id     = 1*( ALPHA / DIGIT / "." / "_" / ":" / "-" )
-
-sub-resource   = "/files"
-               / "/media/" media-name
-
+sub-resource   = "/files" / ( "/media/" media-name )
 media-name     = 1*( pchar ) ; percent-encoded basename (RFC 3986)
 lcalpha        = %x61-7A     ; lowercase a-z
 ```
 
 - Implementations `MUST` normalize driver slugs to lowercase.
-- Lookup APIs (`GetSession`, `session_read`, `session_adopt`) `MAY` accept an unambiguous `<session-id>` suffix and resolve it via `session_uri LIKE '%/' || id`. If more than one session matches the suffix, the implementation `MUST` return an ambiguity error rather than guessing.
-- Sessions participating in a delegation tree `SHOULD` also carry a hierarchical logical `path` (for example, `/root` or `/root/codex-reviewer`) for cycle and recursion-depth detection.
+- Lookup APIs (`GetSession`, `session_read`, `agent_send`, `agent_wait`, `agent_stop`, `session.adopt`) `MUST` implement the 3-tier `SessionSelector` resolution algorithm (exact URI -> exact bare ID -> `>= 4`-char unambiguous prefix/suffix) defined in [Section 1.5 of Data Types & Grammars](/docs/specification/types-and-grammars#15-sessionselector--3-tier-resolution-algorithm).
+- Sessions participating in a delegation tree `SHOULD` carry a hierarchical `LogicalPath` (e.g., `/root/codex-reviewer`) for recursion-depth and cycle guards.
 
 ### Reserved Driver Slugs
-
-The following driver slugs are reserved in LAP v0.1:
 
 | Driver Slug | Target Harness | Ownership Support |
 | --- | --- | --- |
@@ -43,44 +37,111 @@ The following driver slugs are reserved in LAP v0.1:
 | `acp-generic` | Generic Agent Client Protocol (ACP) subprocess | `managed` |
 | `mock` | In-process deterministic test backend | `managed` |
 
-Vendor-specific or experimental RPC methods outside the core namespaces `MUST` use the `_ext/<vendor>/<method>` namespace.
+Vendor-specific or experimental RPC methods outside core namespaces `MUST` use the `_ext/<vendor>/<method>` prefix.
 
 ### Sub-Resource URIs
 
-LAP defines three canonical MCP Resource URI templates rooted at a session URI:
-
 | URI Template | MIME Type | Representation |
 | --- | --- | --- |
+| `lap://inbox/unread` | `text/markdown` | All unacknowledged peer mailbox messages across local sessions. |
 | `lap://{driver}/{id}` | `text/markdown` | Compact Markdown summary of the session (`maxChars: 2400`). |
 | `lap://{driver}/{id}/files` | `text/markdown` | Paginated list of files touched during the session (`limit: 200`, `maxChars: 16000`). |
-| `lap://{driver}/{id}/media/{name}` | Image MIME or `text/markdown` | Binary `Blob` for images (`image/png`, `image/jpeg`, `image/webp`, `image/gif`) or UTF-8 `Text` for Markdown artifacts, capped at `2 MB`. |
+| `lap://{driver}/{id}/media/{name}` | Image MIME or `text/markdown` | Binary `Blob` for images (`image/png`, `image/jpeg`, `image/webp`, `image/gif`) or UTF-8 `Text` for Markdown artifacts, capped at `2 MiB`. |
+
+---
+
+## JSON-RPC 2.0 Wire Envelopes
+
+All Peer UDS and orchestrator RPC frames conform to JSON-RPC 2.0 with the following strict LAP v0.1 constraints:
+
+- JSON-RPC batch arrays (`[...]`) `MUST NOT` be used.
+- Request `id` values `MUST` be non-empty strings or integers; `null` IDs `MUST NOT` be used on requests.
+- Mutating requests `SHOULD` accept an optional `clientRequestId` string inside `params` for idempotent retries.
+
+### Request Envelope
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `jsonrpc` | `string` | Yes | Exact literal `"2.0"` | JSON-RPC protocol version. |
+| `id` | `string \| integer` | Yes | Non-empty string or integer (never `null`) | Caller-assigned request correlation ID echoed verbatim in the response. |
+| `method` | `string` | Yes | `<namespace>.<verb>` or `_ext/<vendor>/<method>` | Target RPC method name. |
+| `params` | `object` | No | Named-parameter JSON object (omitted or `{}` if parameterless) | Method parameters; positional arrays `MUST NOT` be used. |
+
+### Response Envelope
+
+A response `MUST` contain **either** `result` **or** `error`, and `MUST NOT` contain both.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `jsonrpc` | `string` | Yes | Exact literal `"2.0"` | JSON-RPC protocol version. |
+| `id` | `string \| integer` | Yes | Matches request `id` (`0` if request JSON failed to parse) | Request correlation ID. |
+| `result` | `any` | Conditional | Present iff request succeeded | Method-specific JSON result object. |
+| `error` | `RpcError` | Conditional | Present iff request failed | Structured JSON-RPC 2.0 error object. |
+
+### Notification Envelope
+
+Messages without an `id` field are JSON-RPC notifications (`event.turn`, `event.status`, `event.message`) and `MUST NOT` elicit a response frame.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `jsonrpc` | `string` | Yes | Exact literal `"2.0"` | JSON-RPC protocol version. |
+| `method` | `string` | Yes | `event.turn \| event.status \| event.message` | Notification event name. |
+| `params` | `object` | Yes | Named-parameter JSON object | Event payload. |
+
+### Error Object Contract (`RpcError`)
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `code` | `integer` | Yes | Standard JSON-RPC (`-32700`..`-32603`) or LAP domain (`-32001`..`-32008`) | Machine-readable error code. |
+| `message` | `string` | Yes | Concise single-sentence diagnostic | Human- and agent-readable error description. |
+| `data` | `any` | No | Optional structured JSON object | Diagnostic metadata (e.g., `expectedTurnId`, `activeTurnId`, `candidates`, `gateExitCode`). |
+
+#### Complete Error Code Table
+
+| Code | Constant | Scope | Normative Meaning |
+| --- | --- | --- | --- |
+| `-32700` | `PARSE_ERROR` | JSON-RPC 2.0 | Malformed JSON frame received on the wire. |
+| `-32600` | `INVALID_REQUEST` | JSON-RPC 2.0 | Valid JSON but missing required JSON-RPC 2.0 envelope fields or batch array used. |
+| `-32601` | `METHOD_NOT_FOUND` | JSON-RPC 2.0 | Unknown or unsupported RPC method name. |
+| `-32602` | `INVALID_PARAMS` | JSON-RPC 2.0 | Invalid parameter type, unknown enum value, negative integer, invalid `SinceExpr`/`TurnsExpr`, `SelectorTooShortError`, or `AmbiguousSessionError`. |
+| `-32603` | `INTERNAL_ERROR` | JSON-RPC 2.0 | Unhandled internal server or SQLite error. |
+| `-32001` | `SESSION_NOT_FOUND` | LAP v0.1 | Target session URI/selector does not exist or `PeerHost` is stopped. |
+| `-32002` | `TURN_MISMATCH_OR_ENDED` | LAP v0.1 | `expectedTurnId` / `turnId` does not match `activeTurnId` or no turn is active. |
+| `-32003` | `ACTIVE_WRITER_CONFLICT` | LAP v0.1 | Single-active-writer lock held by an active turn or `onConflict: "error"` triggered. |
+| `-32004` | `CAPABILITY_UNSUPPORTED` | LAP v0.1 | Target driver or session surface does not support the requested operation or strategy. |
+| `-32005` | `MAX_DEPTH_EXCEEDED` | LAP v0.1 | `callStack` depth reached `maxDepth` (default `5`) or a cycle was detected. |
+| `-32006` | `WORKTREE_DIRTY_OR_CONFLICT` | LAP v0.1 | Git worktree creation failed, branch collision occurred, or dirty state blocked an operation. |
+| `-32007` | `GATE_BLOCKED` | LAP v0.1 | Deterministic `GateSpec` command failed after exhausting `maxRetries`. |
+| `-32008` | `SCHEMA_VALIDATION_FAILED` | LAP v0.1 | Turn output failed JSON Schema `outputSchema` validation after auto-retry. |
+
+---
 
 ## Dual-Plane Transport Architecture
 
-LAP separates **client-facing orchestration** from **peer-to-peer live control** across two local transports:
+LAP separates **client-facing orchestration** from **peer-to-peer live control** across two strictly local transports:
 
 ```text
 Plane 1: MCP stdio (`agents mcp`)                 Plane 2: Peer UDS (`.sock`)
 ---------------------------------                 ---------------------------
 AI Client <--stdin/stdout--> LAP MCP Server       Coordinator <--UNIX stream--> PeerHost
   - Official MCP SDK (JSON-RPC 2.0)                 - Mode 0600 inside 0700 dir
-  - Tools, Resources, Prompts                       - Single-line NDJSON JSON-RPC 2.0
-  - ToolAnnotations & NotifyProgress                - 4 MiB scanner frame limit
-  - TextContent, ImageContent, ResourceLink         - 5s default client dial/IO deadline
+  - Lean 7-tool core surface (+ --all-tools)        - Single-line NDJSON JSON-RPC 2.0 (`\n`)
+  - ToolAnnotations & NotifyProgress                - 64 KiB init / 4 MiB max frame limit
+  - 24,000-char Markdown cap                        - 108-byte sun_path limit (< 80-char LAP_HOME)
 ```
 
 ### Plane 1: MCP Stdio Transport (`agents mcp`)
 
-The reference MCP server is launched via `agents mcp` and communicates over standard input/output using the official Go MCP SDK (`github.com/modelcontextprotocol/go-sdk/mcp`).
+The reference MCP server is launched via `agents mcp` and communicates over `stdin`/`stdout` using the official MCP stdio JSON-RPC 2.0 framing (`github.com/modelcontextprotocol/go-sdk/mcp`).
 
-1. **Server Metadata & Instructions**: The server advertises name `lap`, title `Local Agent Protocol`, and concise operational instructions guiding clients toward progressive disclosure (`agents_list` -> `session_read` -> `session_handoff` / `agent_spawn`).
-2. **Tool Annotations & Lean Surface**: By default, `agents mcp` exposes a lean **7-tool core surface** (keeping CLI-centric capabilities like `adopt`, `task`, `workflow`, and `api` in the `agents` CLI; opt-in `--all-tools` / `LAP_MCP_ALL_TOOLS=1` registers legacy standalone aliases). Every registered tool `MUST` populate `mcp.ToolAnnotations`:
+1. **Stdout Exclusivity**: `stdout` `MUST` be reserved exclusively for valid MCP JSON-RPC 2.0 frames. Diagnostics, warnings, OSC 7501 sequences, and panic traces `MUST` be written to `stderr`.
+2. **24,000-Character Markdown Cap**: Default Markdown responses `MUST` be capped at `maxMarkdownChars = 24,000` characters. When a formatted payload exceeds `24,000` characters, the server `MUST` truncate cleanly and append `...[truncated to 24,000 char cap]` (or `...[truncated to maxChars]` when a smaller per-call `maxChars` was specified).
+3. **Tool Annotations**: Every registered MCP tool `MUST` populate `ToolAnnotations`:
    - Read-only tools (`agents_list`, `sessions_search`, `session_read`, `agent_wait`) set `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false`.
    - Mutating tools (`agent_spawn`, `agent_send`, `agent_stop`) set `readOnlyHint: false`, `openWorldHint: false`, and declare explicit `destructiveHint` (`true` on `agent_stop`) and `idempotentHint`.
-3. **Progress Notifications**: When a client supplies a `progressToken` in `tools/call` metadata, foreground index sync `SHOULD` emit `notifications/progress` (`NotifyProgress`) as each driver (`codex`, `claude`, `gemini`, `opencode`, `antigravity`) is scanned.
-4. **Multimodal Content Blocks**: Tools `MAY` return mixed content arrays combining `TextContent`, `ImageContent` (raw bytes + `mimeType`), and `ResourceLink` (`uri`, `name`, `mimeType`, `size`).
-5. **Resources & Prompts**: The server exposes the three URI-templated Resources above and three built-in Prompts (`weekly_recap`, `cross_agent_handoff`, `parallel_worktree_fix`).
-6. **Panic Isolation**: The server `MUST` install receiving middleware that recovers unexpected panics, logs stack traces to `stderr` (never `stdout`), and returns a structured `isError: true` tool result rather than crashing the stdio pipe.
+4. **Progress Notifications**: When a client supplies a `progressToken` in `tools/call` metadata, foreground sync and blocking waits `SHOULD` emit `notifications/progress` (`NotifyProgress`) heartbeats (every `3s` during waits, and per-driver during sync).
+5. **Multimodal Content Blocks**: Tools `MAY` return mixed content arrays combining `TextContent`, `ImageContent` (raw bytes + `mimeType`, capped at `2 MiB`), and `ResourceLink` (`uri`, `name`, `mimeType`, `size`).
+6. **Panic Isolation**: The server `MUST` install receiving middleware that recovers unexpected panics, logs stack traces to `stderr`, and returns a structured `isError: true` tool result rather than terminating the stdio pipe.
 
 ### Plane 2: Peer Unix Domain Socket (`.sock`)
 
@@ -90,17 +151,17 @@ Managed sessions host a dedicated local Unix stream socket (`PeerHost`) for dire
    - On Linux, sockets `MUST` be created under `$XDG_RUNTIME_DIR/lap/` if `XDG_RUNTIME_DIR` is set, otherwise `$TMPDIR/lap-<uid>/`.
    - On macOS, sockets `MUST` be created under `$TMPDIR/lap-<uid>/`.
    - The runtime directory `MUST` be created with mode `0700`.
-   - Each socket file `<safe-session-id>.sock` (where `/`, `:`, and spaces are replaced with `_`) `MUST` be `chmod`ed to `0600` immediately after `listen`.
-   - Implementations `MUST` unlink stale socket files before binding and upon graceful shutdown (`session.stop`).
-2. **NDJSON JSON-RPC 2.0 Framing**:
-   - Every message `MUST` be a single JSON-RPC 2.0 object serialized without embedded unescaped newlines and terminated by a single `\n` (`0x0A`).
-   - Request `id` values `MUST` be non-empty strings or integers; `null` IDs `MUST NOT` be used.
-   - JSON-RPC batch arrays `MUST NOT` be used.
-   - Messages without an `id` field are treated as JSON-RPC notifications and produce no response.
-   - Mutating RPC requests `SHOULD` accept an optional `clientRequestId` for idempotency.
-3. **Frame Size & Deadline Limits**:
-   - Peer UDS readers `MUST` enforce a bounded line buffer (reference implementation: `64 KiB` initial buffer, `4 MiB` maximum frame size).
-   - Peer UDS clients `SHOULD` apply a default `5s` deadline when the caller context does not specify one.
+   - Each socket file `<safe-session-id>.sock` (where `/`, `:`, and ASCII spaces are replaced with `_`) `MUST` be `chmod`ed to `0600` immediately after `listen`.
+2. **`108`-Byte `sun_path` Limit & `< 80`-Char `LAP_HOME` Invariant**:
+   - POSIX `sockaddr_un.sun_path` is strictly bounded to `104` bytes on macOS and `108` bytes on Linux (including the NUL terminator).
+   - Operators and tests configuring `LAP_HOME`, `XDG_RUNTIME_DIR`, or `TMPDIR` `MUST` keep base directory paths `< 80` bytes so that `<runtime-dir>/<safe-session-id>.sock` never overflows `sun_path`. Implementations `SHOULD` keep generated `sessionId` values `<= 24` bytes (reference `sess-<16-hex>` = `21` bytes).
+3. **Stale Socket Unlink**:
+   - Before calling `listen("unix", sockPath)`, a `PeerHost` `MUST` unlink any pre-existing stale socket file (`os.Remove(sockPath)`).
+   - Upon graceful shutdown (`session.stop`) or lazy crash reconciliation (`markSessionCrashed`), the runtime `MUST` unlink `sockPath`.
+4. **NDJSON Framing & Size Limits**:
+   - Every message `MUST` be a single JSON-RPC 2.0 object serialized without unescaped embedded newlines and terminated by a single `\n` (`0x0A`). Empty lines `MUST` be ignored.
+   - Peer UDS readers `MUST` enforce a bounded scanner buffer (`64 KiB` initial buffer, `4 MiB` maximum frame size).
+   - Peer UDS clients `SHOULD` apply a default `5s` I/O deadline when the caller context has no deadline.
 
 #### Wire Envelope Example (Peer UDS)
 
@@ -116,11 +177,13 @@ Response (`\n`-terminated):
 {"jsonrpc":"2.0","id":1,"result":{"activeTurnId":"turn-9f31a","driver":"codex","ownership":"managed","pid":48210,"sessionUri":"lap://codex/sess-841c","socketPath":"/var/folders/.../lap-501/sess-841c.sock","status":"running"}}
 ```
 
-Parse Error Response:
+Parse Error Response (`\n`-terminated):
 
 ```json
 {"jsonrpc":"2.0","id":0,"error":{"code":-32700,"message":"parse error"}}
 ```
+
+---
 
 ## Resource-Budget & Bounded-Latency Invariants
 
@@ -129,15 +192,15 @@ To prevent stdio buffer exhaustion, LLM context blowup, and MCP client tool-call
 | Invariant | Normative Limit | Behavior When Exceeded |
 | --- | --- | --- |
 | **MCP Markdown Cap** | `maxMarkdownChars = 24,000` | Truncates output cleanly and appends `...[truncated to 24,000 char cap]`. |
-| **Per-View `maxChars`** | `summary`: `2400` default; `outline` / `slice`: `8000` default | Truncates formatted output to `min(maxChars, 24000)` and appends pagination hint (`turnStart`, `offset`, `cursor`). |
-| **FTS5 Snippet Cap** | `<= 4096` bytes per `transcript_events.text_snippet` | Truncated at UTF-8 boundary during indexing; full content remains accessible via `(raw_file, raw_offset, raw_len)`. |
-| **Inline Image Cap** | `<= 2 MiB` (`2,097,152` bytes) per file; `maxImages` default `2`, max `4` | Oversized images are omitted from inline `ImageContent` and linked via `ResourceLink` only. |
+| **Per-View `maxChars`** | `summary`: `2400`; `outline`/`slice`: `8000`; `files`: `12000` (clamped `<= 24000`) | Truncates formatted output to `min(maxChars, 24000)` and emits pagination hints (`nextOffset`, `nextTurnStart`, `nextCursor`). |
+| **FTS5 Snippet Cap** | `<= 4096` bytes per `transcript_events.text_snippet` | Truncated during indexing; full content remains accessible via `(raw_file, raw_offset, raw_len)`. |
+| **Inline Image Cap** | `<= 2 MiB` (`2,097,152` bytes) per file; `maxImages` default `2`, clamped max `4` | Oversized images are omitted from inline `ImageContent` and linked via `ResourceLink` only. |
 | **Foreground Sync TTL** | `syncTTL = 15s` | Repeated `agents_list` / `sessions_search` calls within `15s` (or with `noSync: true`) skip host rescans and read `state.db` directly. |
 | **Foreground Sync Timeout** | `syncTimeout = 2s` | If `SyncAll` exceeds `2s`, the call returns cached index data immediately with a `syncNote` warning rather than blocking the MCP client. |
-| **Bounded `waitSec` / `timeoutMs`** | `agent_wait` defaults to `30,000 ms`; CLI/async waits `SHOULD` stay `<= 50s` | Returns `{ "timedOut": true, "session": ... }` cleanly before typical `60s` MCP client tool timeouts, allowing callers to re-wait or inspect progress. |
+| **Bounded `waitSec` / `timeoutMs`** | `agent_wait` defaults to `30s` (`30,000 ms`); clamped `<= 50s` | Returns `{ "timedOut": true, "session": ... }` cleanly before typical `60s` MCP client tool timeouts, optionally spawning a detached background watcher. |
 
 ## Security Considerations
 
-- **No Network Listeners by Default**: Peer UDS sockets are strictly local filesystem objects protected by `0700` directory and `0600` socket permissions.
-- **No Stdout Pollution**: An MCP stdio server `MUST` reserve `stdout` exclusively for JSON-RPC 2.0 frames. Diagnostics, warnings, OSC 7501 sequences, and panic traces `MUST` be written to `stderr`.
-- **Single Namespace Isolation**: All LAP-owned persistent files `MUST` reside inside `LAP_HOME` (`~/.agents/lap/`). Implementations `MUST NOT` mutate external harness databases or configuration files during read or sync operations.
+- **No Network Listeners by Default**: Peer UDS sockets are strictly local filesystem objects protected by `0700` directory and `0600` socket permissions. Implementations `MUST NOT` bind control sockets to TCP `0.0.0.0` by default.
+- **No Stdout Pollution**: MCP stdio servers `MUST` never write non-protocol output to `stdout`.
+- **Single Namespace Isolation**: All LAP-owned persistent files `MUST` reside inside `LAP_HOME` (`~/.agents/lap/`). Drivers `MUST NOT` mutate external harness databases or read private OAuth/daemon key files.

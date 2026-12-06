@@ -82,3 +82,5 @@ Any client supporting MCP Resources can fetch a specific image or Markdown artif
 - When `item.Kind == "image"`, the server populates `ResourceContents.Blob` (binary bytes) and `MIMEType`.
 - When `item.Kind == "artifact"`, the server populates `ResourceContents.Text` (UTF-8 Markdown) and `MIMEType: "text/markdown"`.
 - If the asset does not exist or fails security validation, the server returns standard MCP `ResourceNotFoundError`.
+
+For the full `session_read` parameter table and `ResourceTemplate` matrix, see the [MCP Surface Specification](/docs/specification/mcp-surface).

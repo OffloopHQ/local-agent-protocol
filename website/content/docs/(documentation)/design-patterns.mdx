@@ -14,9 +14,9 @@ This guide documents the seven core design patterns built into Local Agent Proto
 A naive MCP server that dumps raw SQLite rows or escaped JSON blobs can easily emit 100 KB–32 MB on a single `list` or `read` call — causing context rot, high token bills, or stdio transport failures.
 
 LAP enforces strict token discipline across every read tool:
-- **Compact Markdown by default (`format: "markdown"`)**: `agents_list`, `sessions_search`, `session_read`, `session_handoff`, `inbox_read`, and `task_board` return dense, human- and LLM-readable Markdown that saves **60%+ tokens** compared to pretty-printed or nested JSON.
-- **Zero nested JSON strings**: Even when you pass `format: "json"` for scripting, LAP flattens metadata (`title`, `preview`, `driver`, `surface`, `status`, `cwd`, `gitBranch`, `updatedAtISO`) instead of returning escaped `capabilitiesJson` blobs.
-- **Hard character & page ceilings**: Every Markdown response is capped at `24,000` characters (`maxMarkdownChars`), `agents_list` defaults to `limit=30` (max `100`) with `cursor` pagination, and `sessions_search` defaults to `limit=15` (max `50`).
+- **Compact Markdown by default (`format: "markdown"`)**: `agents_list`, `sessions_search`, `session_read` (including `view="handoff"` and `view="inbox"`), and `agent_wait` return dense, human- and LLM-readable Markdown that saves **60%+ tokens** compared to pretty-printed or nested JSON.
+- **Zero nested JSON strings**: Even when you pass `format: "json"` for scripting, LAP flattens metadata (`title`, `preview`, `driver`, `surface`, `status`, `canSteer`, `canSendTurn`, `messageDelivery`, `cwd`, `gitBranch`, `updatedAtIso`) instead of returning escaped `capabilitiesJson` blobs.
+- **Hard character & page ceilings**: Every Markdown response is capped at `24,000` characters (`maxMarkdownChars`), `agents_list` defaults to `limit=25` (max `100`) with `cursor` pagination, and `sessions_search` defaults to `limit=15` (max `50`).
 
 ---
 
@@ -100,9 +100,9 @@ Asynchronous steering has a classic race condition: you observe a background age
 
 LAP eliminates this race with optimistic concurrency locking via `expectedTurnId`:
 
-- Pass `expectedTurnId` to `agent_steer` alongside your chosen `strategy` (`inject`, `queue_next`, or `interrupt_and_replace`).
-- If `expectedTurnId` is still active on the PeerHost, the steer is delivered and LAP returns `deliveryStatus: "accepted_in_turn"` or `"queued_next_turn"`.
-- If `expectedTurnId` already ended, the PeerHost rejects the steer cleanly with `TURN_MISMATCH_OR_ENDED` (`-32002`) so the caller can decide whether to start a fresh turn via `agent_send(mode="turn")`.
+- Pass `expectedTurnId` to `agent_send(mode="steer")` alongside your chosen `strategy` (`inject`, `queue_next`, or `interrupt_and_replace`).
+- If `expectedTurnId` is still active on the PeerHost, the steer is delivered and LAP returns a `SteerReceipt` with `deliveryStatus` in `accepted_in_turn`, `queued_for_next_turn`, or `degraded_interrupt` (auto-degrading `inject` to `queue_next` on one-shot CLI drivers).
+- If `expectedTurnId` already ended, the PeerHost rejects the steer cleanly with `deliveryStatus: "rejected_turn_ended"` and `TURN_MISMATCH_OR_ENDED` (`-32002`) so the caller can decide whether to start a fresh turn via `agent_send(mode="turn")`.
 
 ---
 
@@ -110,7 +110,7 @@ LAP eliminates this race with optimistic concurrency locking via `expectedTurnId
 
 Summarizing only chat messages causes drift: agents frequently claim they edited a file that was later reverted, or forget untracked files left on disk.
 
-`session_handoff` always grounds the handoff packet in **live workspace reality first**:
+`session_read(view="handoff")` always grounds the handoff packet in **live workspace reality first**:
 1. Current working directory (`cwd`) and active Git branch.
 2. Live `git diff --stat` and deduplicated list of touched files.
 3. Token-budgeted digest (`budget`, default `2500` in MCP / `4000` in CLI) of recent user prompts, assistant conclusions, and tool errors.

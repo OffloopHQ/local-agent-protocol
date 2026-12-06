@@ -1,58 +1,372 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/OffloopHQ/local-agent-protocol/spec/v0.1/schema.json",
-  "title": "Local Agent Protocol (LAP) v0.1 Schema",
+  "title": "Local Agent Protocol (LAP) v0.1 Canonical Schema",
+  "description": "Exhaustive, machine-verifiable JSON Schema Draft 2020-12 specification for Local Agent Protocol (LAP) v0.1 identifiers, enums, DTOs, and core MCP tool inputs.",
   "type": "object",
   "$defs": {
+    "DriverSlug": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "Lowercase driver slug (1-64 chars, starting with [a-z0-9], followed by [a-z0-9._-])."
+    },
+    "BuiltinDriverId": {
+      "type": "string",
+      "enum": [
+        "codex",
+        "claude-code",
+        "claude-cowork",
+        "opencode",
+        "antigravity",
+        "gemini-cli",
+        "acp-generic",
+        "mock"
+      ],
+      "description": "Canonical built-in LAP harness driver identifiers."
+    },
+    "SessionId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9._:-]{1,256}$",
+      "description": "Driver-scoped session identifier (1-256 URL-safe identifier characters)."
+    },
     "SessionUri": {
       "type": "string",
-      "pattern": "^lap://[a-z0-9._-]+/[A-Za-z0-9._:-]+$",
-      "description": "Canonical LAP session URI: lap://<driver>/<session_id>"
+      "minLength": 9,
+      "maxLength": 327,
+      "pattern": "^lap://[a-z0-9][a-z0-9._-]{0,63}/[A-Za-z0-9._:-]{1,256}$",
+      "description": "Canonical LAP session URI of the form lap://<driver>/<session_id>."
+    },
+    "SessionSelector": {
+      "description": "3-tier session selector: (1) canonical lap://<driver>/<session_id> URI, (2) exact full SessionId (including <4 chars when exact-matched), or (3) unambiguous session ID prefix/suffix of >=4 characters.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/SessionUri"
+        },
+        {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9._:-]{4,256}$",
+          "description": "Bare session ID, prefix, or suffix (>=4 chars; exact full SessionId <4 chars is also valid when uniquely resolved)."
+        }
+      ]
+    },
+    "LogicalPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^(/[A-Za-z0-9._-]+)+$|^[A-Za-z0-9._-]+$",
+      "description": "Hierarchical delegation path (e.g. '/root/codex-reviewer') or single logical role segment (e.g. 'reviewer')."
+    },
+    "SinceExpr": {
+      "description": "Time bound expression: relative days/weeks ('7d', '2w'), non-empty Go duration ('24h', '30m', '1h30m'), ISO calendar date ('2026-11-30'), or RFC3339/RFC3339Nano timestamp.",
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 16,
+          "pattern": "^[0-9]+[dw]$",
+          "description": "Relative days or weeks (e.g. '7d', '2w')."
+        },
+        {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^([0-9]+h)?([0-9]+m)?([0-9]+s)?$",
+          "description": "Non-empty Go duration composed of hours, minutes, and/or seconds (e.g. '24h', '1h30m', '45s')."
+        },
+        {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "ISO 8601 calendar date (YYYY-MM-DD, interpreted at UTC midnight)."
+        },
+        {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 64,
+          "format": "date-time",
+          "description": "RFC3339 or RFC3339Nano timestamp."
+        }
+      ]
+    },
+    "TurnsExpr": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[1-9][0-9]*(:[1-9][0-9]*)?$",
+      "description": "Single 1-based sequence number 'N' or inclusive range 'start:end' with start <= end."
+    },
+    "PaginationCursor": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 20,
+      "pattern": "^[0-9]+$",
+      "description": "Non-negative decimal integer pagination cursor returned by a previous page."
+    },
+    "ResourceUri": {
+      "type": "string",
+      "minLength": 18,
+      "maxLength": 512,
+      "pattern": "^lap://(inbox/unread|[a-z0-9][a-z0-9._-]{0,63}/[A-Za-z0-9._:-]{1,256}(/(files|media/[A-Za-z0-9._-]+))?)$",
+      "description": "Canonical LAP MCP resource URI: lap://inbox/unread, lap://<driver>/<id>, lap://<driver>/<id>/files, or lap://<driver>/<id>/media/<name>."
+    },
+    "SurfaceId": {
+      "type": "string",
+      "enum": ["cli", "app", "ide", "desktop", "cowork", "cloud"],
+      "description": "Client surface on which a session is running or originated."
     },
     "Ownership": {
       "type": "string",
-      "enum": ["managed", "attached", "external_mcp", "ui_bridged", "observed"]
+      "enum": ["managed", "attached", "external_mcp", "ui_bridged", "observed"],
+      "description": "Control and lifecycle ownership tier of a LAP session."
     },
     "SessionStatus": {
       "type": "string",
-      "enum": ["starting", "idle", "running", "blocked", "stopped", "crashed"]
+      "enum": ["starting", "idle", "running", "blocked", "stopped", "crashed"],
+      "description": "Normalized lifecycle status of a session."
+    },
+    "TurnStatus": {
+      "type": "string",
+      "enum": ["completed", "failed", "interrupted", "running"],
+      "description": "Outcome or active state of a single agent turn."
     },
     "BlockedKind": {
       "type": "string",
-      "enum": ["permission", "question", "auth"]
+      "enum": ["permission", "question", "auth"],
+      "description": "Reason a session is in the 'blocked' status."
     },
     "SteeringCapability": {
       "type": "string",
-      "enum": ["native_in_turn", "queue_next", "interrupt_reprompt", "pty_inject", "ui_inject", "none"]
+      "enum": [
+        "native_in_turn",
+        "queue_next",
+        "interrupt_reprompt",
+        "pty_inject",
+        "ui_inject",
+        "none"
+      ],
+      "description": "Mid-turn steering mechanism supported by a driver."
     },
     "InboundPushCapability": {
       "type": "string",
-      "enum": ["native_rpc", "channel", "hook_boundary", "substrate", "mailbox_poll", "none"]
+      "enum": [
+        "native_rpc",
+        "channel",
+        "hook_boundary",
+        "substrate",
+        "mailbox_poll",
+        "none"
+      ],
+      "description": "Inbound peer message delivery mechanism supported by a driver."
     },
     "OutputSchemaCapability": {
       "type": "string",
-      "enum": ["native", "prompt_enforced", "none"]
+      "enum": ["native", "prompt_enforced", "none"],
+      "description": "How a driver enforces structured JSON outputSchema constraints."
+    },
+    "LifecycleCapability": {
+      "type": "string",
+      "enum": ["spawn", "resume", "fork", "stop", "adopt"],
+      "description": "Session lifecycle operation supported by a driver."
+    },
+    "TranscriptCapability": {
+      "type": "string",
+      "enum": ["read", "watch", "search"],
+      "description": "Transcript access capability supported by a driver."
+    },
+    "SteerStrategy": {
+      "type": "string",
+      "enum": ["inject", "queue_next", "interrupt_and_replace"],
+      "description": "Mid-turn steering strategy (input alias 'in_turn' normalizes to 'inject')."
+    },
+    "SteerDeliveryStatus": {
+      "type": "string",
+      "enum": [
+        "accepted_in_turn",
+        "queued_for_next_turn",
+        "degraded_interrupt",
+        "rejected_turn_ended"
+      ],
+      "description": "Truthful delivery outcome reported by turn.steer."
+    },
+    "WorkspaceMode": {
+      "type": "string",
+      "enum": ["shared", "git_worktree", "readonly"],
+      "description": "Filesystem isolation mode for a spawned session (input alias 'worktree' normalizes to 'git_worktree')."
+    },
+    "CleanupPolicy": {
+      "type": "string",
+      "enum": ["auto", "force", "keep"],
+      "description": "Worktree cleanup policy applied on session.stop."
+    },
+    "AdoptConflictPolicy": {
+      "type": "string",
+      "enum": ["fork", "queue", "error"],
+      "description": "Conflict resolution policy when session.adopt encounters an active writer."
+    },
+    "AdoptResultMode": {
+      "type": "string",
+      "enum": ["resumed", "queued", "forked", "handed_off", "desktop", "background"],
+      "description": "Effective adoption mode returned by session.adopt."
+    },
+    "ContextMode": {
+      "type": "string",
+      "enum": ["fresh", "handoff_slice", "fork"],
+      "description": "Initial context seeding mode for session.spawn."
+    },
+    "SubstrateKind": {
+      "type": "string",
+      "enum": ["auto", "none", "rex", "cmux", "tmux"],
+      "description": "Optional terminal multiplexer substrate for managed sessions."
+    },
+    "MessageDeliveryCapability": {
+      "type": "string",
+      "enum": ["live_push", "mailbox_queue"],
+      "description": "Session-level inbound message delivery capability surfaced in SessionSummary."
+    },
+    "MessageDeliveryPolicy": {
+      "type": "string",
+      "enum": ["auto", "push", "queue"],
+      "description": "Requested message delivery policy (input alias 'mailbox' normalizes to 'queue')."
+    },
+    "MessageDeliveryActual": {
+      "type": "string",
+      "enum": ["pushed_live", "codex_queue_resume", "queued_mailbox"],
+      "description": "Actual message delivery channel achieved by message.send."
+    },
+    "MessageLifecycleState": {
+      "type": "string",
+      "enum": ["queued_unread", "delivered_unacked", "read_acked"],
+      "description": "3-state mailbox lifecycle state of a persisted peer message."
+    },
+    "WatchDeliveryChannel": {
+      "type": "string",
+      "enum": ["pushed_live", "codex_queue_resume", "queued_mailbox"],
+      "description": "Delivery channel used for asynchronous completion notifications from agent_wait."
+    },
+    "ReadView": {
+      "type": "string",
+      "enum": ["summary", "outline", "slice", "files", "media", "handoff", "inbox"],
+      "description": "Progressive disclosure granularity for session_read."
+    },
+    "SendMode": {
+      "type": "string",
+      "enum": ["message", "turn", "steer", "ack"],
+      "description": "Operation mode for the unified agent_send MCP tool."
+    },
+    "OutputFormat": {
+      "type": "string",
+      "enum": ["markdown", "json"],
+      "description": "Response rendering format for MCP tools."
+    },
+    "WaitAggregateMode": {
+      "type": "string",
+      "enum": ["any", "all"],
+      "description": "Completion aggregation semantics for multi-target turn.wait."
+    },
+    "FailurePolicy": {
+      "type": "string",
+      "enum": ["fail_fast", "partial_ok"],
+      "description": "Failure handling policy for workflow.fanout."
+    },
+    "TaskAction": {
+      "type": "string",
+      "enum": ["list", "create", "claim", "update"],
+      "description": "Operation action for the shared task board."
+    },
+    "TaskStatus": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "claimed",
+        "in_progress",
+        "gated",
+        "completed",
+        "failed",
+        "cancelled"
+      ],
+      "description": "Lifecycle status of a shared DAG task item."
+    },
+    "SourceKind": {
+      "type": "string",
+      "enum": ["jsonl", "sqlite", "api", "dom", "watermark", "sqlite_sig"],
+      "description": "Underlying transcript source storage/probe mechanism tracked in transcript_sources."
+    },
+    "EventRole": {
+      "type": "string",
+      "enum": ["user", "assistant", "tool", "system"],
+      "description": "Normalized speaker/origin role of a transcript event."
+    },
+    "EventKind": {
+      "type": "string",
+      "enum": ["message", "thinking", "tool_call", "tool_result", "file_edit", "error"],
+      "description": "Normalized semantic kind of a transcript event."
+    },
+    "TurnNotificationKind": {
+      "type": "string",
+      "enum": [
+        "thinking",
+        "text_delta",
+        "tool_start",
+        "tool_end",
+        "file_diff",
+        "completed",
+        "failed"
+      ],
+      "description": "Streaming notification kind emitted by event.turn."
+    },
+    "OSC7501State": {
+      "type": "string",
+      "enum": ["off", "idle", "working", "blocked", "error", "done"],
+      "description": "Normalized terminal program status state mapped 1:1 with OSC 7501."
+    },
+    "ErrorCode": {
+      "type": "integer",
+      "enum": [
+        -32700,
+        -32600,
+        -32601,
+        -32602,
+        -32603,
+        -32001,
+        -32002,
+        -32003,
+        -32004,
+        -32005,
+        -32006,
+        -32007,
+        -32008
+      ],
+      "description": "JSON-RPC 2.0 standard errors (-32700 Parse, -32600 Invalid Request, -32601 Method Not Found, -32602 Invalid Params, -32603 Internal) and LAP application errors (-32001 SESSION_NOT_FOUND, -32002 TURN_MISMATCH_OR_ENDED, -32003 ACTIVE_WRITER_CONFLICT, -32004 CAPABILITY_UNSUPPORTED, -32005 MAX_DEPTH_EXCEEDED, -32006 WORKTREE_DIRTY_OR_CONFLICT, -32007 GATE_BLOCKED, -32008 SCHEMA_VALIDATION_FAILED)."
     },
     "CapabilityManifest": {
       "type": "object",
+      "additionalProperties": false,
       "required": ["driver", "ownership", "capabilities"],
       "properties": {
-        "driver": { "type": "string" },
+        "driver": { "$ref": "#/$defs/DriverSlug" },
         "driverVersion": { "type": "string" },
         "ownership": { "$ref": "#/$defs/Ownership" },
         "capabilities": {
           "type": "object",
+          "additionalProperties": false,
           "required": ["lifecycle", "steering", "inboundPush", "transcript"],
           "properties": {
             "lifecycle": {
               "type": "array",
-              "items": { "type": "string", "enum": ["spawn", "resume", "fork", "stop", "adopt"] }
+              "items": { "$ref": "#/$defs/LifecycleCapability" }
             },
             "steering": { "$ref": "#/$defs/SteeringCapability" },
             "inboundPush": { "$ref": "#/$defs/InboundPushCapability" },
             "transcript": {
               "type": "array",
-              "items": { "type": "string", "enum": ["read", "watch", "search"] }
+              "items": { "$ref": "#/$defs/TranscriptCapability" }
             },
             "outputSchema": { "$ref": "#/$defs/OutputSchemaCapability" },
             "osc7501": { "type": "boolean" }
@@ -60,74 +374,428 @@
         }
       }
     },
-    "SessionSummary": {
+    "SessionRecord": {
       "type": "object",
+      "additionalProperties": false,
+      "description": "Full persisted SQLite/RPC session row.",
       "required": ["sessionUri", "driver", "ownership", "status", "updatedAt"],
       "properties": {
         "sessionUri": { "$ref": "#/$defs/SessionUri" },
-        "driver": { "type": "string" },
-        "path": { "type": "string" },
+        "driver": { "$ref": "#/$defs/DriverSlug" },
+        "path": { "$ref": "#/$defs/LogicalPath" },
         "ownership": { "$ref": "#/$defs/Ownership" },
         "cwd": { "type": "string" },
         "gitRepo": { "type": "string" },
         "gitBranch": { "type": "string" },
-        "pid": { "type": "integer" },
+        "pid": { "type": "integer", "minimum": 0 },
+        "procStartMs": { "type": "integer", "minimum": 0 },
         "socketPath": { "type": "string" },
         "substrateRef": { "type": "string" },
         "status": { "$ref": "#/$defs/SessionStatus" },
         "blockedKind": { "$ref": "#/$defs/BlockedKind" },
-        "updatedAt": { "type": "integer" }
+        "capabilitiesJson": { "type": "string" },
+        "updatedAt": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SessionSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Flattened, token-efficient session DTO promoted out of SessionRecord and capabilities metadata.",
+      "required": [
+        "sessionUri",
+        "driver",
+        "ownership",
+        "status",
+        "canSteer",
+        "canSendTurn",
+        "messageDelivery",
+        "updatedAt",
+        "updatedAtIso"
+      ],
+      "properties": {
+        "sessionUri": { "$ref": "#/$defs/SessionUri" },
+        "driver": { "$ref": "#/$defs/DriverSlug" },
+        "surface": { "$ref": "#/$defs/SurfaceId" },
+        "ownership": { "$ref": "#/$defs/Ownership" },
+        "status": { "$ref": "#/$defs/SessionStatus" },
+        "canSteer": { "type": "boolean" },
+        "canSendTurn": { "type": "boolean" },
+        "messageDelivery": { "$ref": "#/$defs/MessageDeliveryCapability" },
+        "unreadInbox": { "type": "integer", "minimum": 0 },
+        "title": { "type": "string" },
+        "preview": { "type": "string" },
+        "cwd": { "type": "string" },
+        "gitBranch": { "type": "string" },
+        "parentUri": { "$ref": "#/$defs/SessionUri" },
+        "isSubagent": { "type": "boolean" },
+        "updatedAt": { "type": "integer", "minimum": 0 },
+        "updatedAtIso": { "type": "string", "format": "date-time" }
+      }
+    },
+    "ContentBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Structured content element for turn.send and turn.steer inputs.",
+      "required": ["type"],
+      "properties": {
+        "type": { "type": "string", "enum": ["text", "image", "file", "json"] },
+        "text": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "data": { "type": "string" },
+        "uri": { "type": "string" },
+        "name": { "type": "string" },
+        "json": {}
+      }
+    },
+    "WorkspaceSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Workspace isolation specification for session.spawn.",
+      "required": ["mode"],
+      "properties": {
+        "mode": { "$ref": "#/$defs/WorkspaceMode" },
+        "baseBranch": { "type": "string" },
+        "branchName": { "type": "string" },
+        "cleanup": { "$ref": "#/$defs/CleanupPolicy" },
+        "worktreeDir": { "type": "string" }
+      }
+    },
+    "BudgetSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Resource budget limits for a spawned session or workflow.",
+      "properties": {
+        "maxTokens": { "type": "integer", "minimum": 1 },
+        "maxCostUsd": { "type": "number", "minimum": 0 },
+        "maxDurationMs": { "type": "integer", "minimum": 1 },
+        "maxTurns": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "GateSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Deterministic verification gate specification.",
+      "required": ["command"],
+      "properties": {
+        "command": { "type": "string", "minLength": 1 },
+        "timeoutMs": { "type": "integer", "minimum": 1 },
+        "maxRetries": { "type": "integer", "minimum": 0 },
+        "required": { "type": "boolean" }
+      }
+    },
+    "TraceSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Distributed trace and delegation depth propagation metadata.",
+      "required": ["traceId"],
+      "properties": {
+        "traceId": { "type": "string", "minLength": 1 },
+        "parentSpanId": { "type": "string" },
+        "spanId": { "type": "string" },
+        "depth": { "type": "integer", "minimum": 0 }
       }
     },
     "SteerReceipt": {
       "type": "object",
+      "additionalProperties": false,
+      "description": "Explicit delivery receipt returned by turn.steer.",
       "required": ["turnId", "deliveryStatus", "effectiveStrategy"],
       "properties": {
         "turnId": { "type": "string" },
-        "deliveryStatus": {
-          "type": "string",
-          "enum": ["accepted_in_turn", "queued_for_next_turn", "degraded_interrupt", "rejected_turn_ended"]
-        },
-        "effectiveStrategy": {
-          "type": "string",
-          "enum": ["inject", "queue_next", "interrupt_and_replace"]
-        },
+        "deliveryStatus": { "$ref": "#/$defs/SteerDeliveryStatus" },
+        "effectiveStrategy": { "$ref": "#/$defs/SteerStrategy" },
         "messageId": { "type": "string" }
       }
     },
     "WorktreeArtifact": {
       "type": "object",
+      "additionalProperties": false,
+      "description": "Preserved Git worktree summary reported on turn completion or session stop.",
       "required": ["path", "branch", "baseCommit"],
       "properties": {
         "path": { "type": "string" },
         "branch": { "type": "string" },
         "baseCommit": { "type": "string" },
-        "changedFiles": { "type": "array", "items": { "type": "string" } },
-        "diffStat": { "type": "string" }
+        "changedFiles": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "diffStat": { "type": "string" },
+        "commitCount": { "type": "integer", "minimum": 0 },
+        "dirty": { "type": "boolean" }
       }
     },
     "NormalizedEvent": {
       "type": "object",
-      "required": ["sessionUri", "seq", "role", "kind", "rawFile", "rawOffset", "rawLen", "createdAt"],
+      "additionalProperties": false,
+      "description": "Normalized transcript event indexed in SQLite with raw byte-offset pointers.",
+      "required": [
+        "sessionUri",
+        "seq",
+        "role",
+        "kind",
+        "rawFile",
+        "rawOffset",
+        "rawLen",
+        "createdAt"
+      ],
       "properties": {
         "sessionUri": { "$ref": "#/$defs/SessionUri" },
         "turnId": { "type": "string" },
-        "seq": { "type": "integer" },
-        "role": { "type": "string", "enum": ["user", "assistant", "tool", "system"] },
-        "kind": { "type": "string", "enum": ["message", "thinking", "tool_call", "tool_result", "file_edit", "error"] },
+        "seq": { "type": "integer", "minimum": 0 },
+        "role": { "$ref": "#/$defs/EventRole" },
+        "kind": { "$ref": "#/$defs/EventKind" },
         "toolName": { "type": "string" },
-        "filesTouched": { "type": "array", "items": { "type": "string" } },
+        "filesTouched": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
         "textSnippet": { "type": "string", "maxLength": 4096 },
         "rawFile": { "type": "string" },
-        "rawOffset": { "type": "integer" },
-        "rawLen": { "type": "integer" },
-        "createdAt": { "type": "integer" }
+        "rawOffset": { "type": "integer", "minimum": 0 },
+        "rawLen": { "type": "integer", "minimum": 0 },
+        "createdAt": { "type": "integer", "minimum": 0 }
       }
     },
-    "ErrorCode": {
-      "type": "integer",
-      "enum": [-32001, -32002, -32003, -32004, -32005, -32006, -32007, -32008],
-      "description": "-32001 SESSION_NOT_FOUND, -32002 TURN_MISMATCH_OR_ENDED, -32003 ACTIVE_WRITER_CONFLICT, -32004 CAPABILITY_UNSUPPORTED, -32005 MAX_DEPTH_EXCEEDED, -32006 WORKTREE_DIRTY_OR_CONFLICT, -32007 GATE_BLOCKED, -32008 SCHEMA_VALIDATION_FAILED"
+    "MediaItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Safe, non-symlink image or markdown artifact associated with a session.",
+      "required": ["name", "kind", "mimeType", "path", "sizeBytes", "resourceUri"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["image", "artifact"] },
+        "mimeType": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "sizeBytes": { "type": "integer", "minimum": 0 },
+        "resourceUri": { "$ref": "#/$defs/ResourceUri" }
+      }
+    },
+    "HandoffPacket": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Token-budgeted structured handoff payload for cross-harness context transfer.",
+      "required": ["sourceUri", "targetDriver", "summary", "markdownPrompt"],
+      "properties": {
+        "sourceUri": { "$ref": "#/$defs/SessionUri" },
+        "targetDriver": { "$ref": "#/$defs/DriverSlug" },
+        "cwd": { "type": "string" },
+        "gitBranch": { "type": "string" },
+        "touchedFiles": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "summary": { "type": "string" },
+        "recentEvents": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "diffStat": { "type": "string" },
+        "openItems": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "markdownPrompt": { "type": "string" }
+      }
+    },
+    "MailboxMessageView": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Peer mailbox message with 3-state delivery/acknowledgement lifecycle.",
+      "required": ["id", "fromUri", "body", "state", "createdAt"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "threadId": { "type": "string" },
+        "replyTo": { "type": "string" },
+        "fromUri": { "$ref": "#/$defs/SessionUri" },
+        "toUri": { "$ref": "#/$defs/SessionUri" },
+        "channel": { "type": "string" },
+        "body": { "type": "string" },
+        "state": { "$ref": "#/$defs/MessageLifecycleState" },
+        "deliveryActual": { "$ref": "#/$defs/MessageDeliveryActual" },
+        "createdAt": { "type": "integer", "minimum": 0 },
+        "deliveredAt": { "type": "integer", "minimum": 0 },
+        "ackedAt": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "TaskItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Shared DAG task item stored in SQLite.",
+      "required": ["id", "teamId", "subject", "description", "status", "updatedAt"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "teamId": { "type": "string", "minLength": 1 },
+        "subject": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "status": { "$ref": "#/$defs/TaskStatus" },
+        "ownerUri": { "$ref": "#/$defs/SessionUri" },
+        "blockedBy": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "gate": { "$ref": "#/$defs/GateSpec" },
+        "result": {},
+        "updatedAt": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "WatchResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Completion or timeout summary returned by agent_wait.",
+      "required": ["session", "timedOut"],
+      "properties": {
+        "session": { "$ref": "#/$defs/SessionSummary" },
+        "timedOut": { "type": "boolean" },
+        "latestOutput": { "type": "string" },
+        "worktree": { "$ref": "#/$defs/WorktreeArtifact" },
+        "watchingInBackground": { "type": "boolean" },
+        "notifySessionUri": { "$ref": "#/$defs/SessionUri" },
+        "notifyDelivery": { "$ref": "#/$defs/WatchDeliveryChannel" },
+        "notifyNote": { "type": "string" }
+      }
+    },
+    "ErrorObject": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "JSON-RPC 2.0 structured error payload.",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "$ref": "#/$defs/ErrorCode" },
+        "message": { "type": "string", "minLength": 1 },
+        "data": {}
+      }
+    },
+    "AgentsListInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Input schema for the core MCP tool agents_list.",
+      "properties": {
+        "includeArchived": { "type": "boolean", "default": true },
+        "includeAll": { "type": "boolean", "default": false },
+        "activeOnly": { "type": "boolean", "default": false },
+        "includeSubagents": { "type": "boolean", "default": false },
+        "driver": { "$ref": "#/$defs/DriverSlug" },
+        "cwd": { "type": "string" },
+        "since": { "$ref": "#/$defs/SinceExpr" },
+        "sinceHours": { "type": "integer", "minimum": 0, "maximum": 8760 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 },
+        "offset": { "type": "integer", "minimum": 0, "default": 0 },
+        "cursor": { "$ref": "#/$defs/PaginationCursor" },
+        "noSync": { "type": "boolean", "default": false },
+        "includeCloud": { "type": "boolean", "default": false },
+        "format": { "$ref": "#/$defs/OutputFormat", "default": "markdown" }
+      }
+    },
+    "SessionsSearchInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Input schema for the core MCP tool sessions_search.",
+      "required": ["query"],
+      "properties": {
+        "query": { "type": "string", "minLength": 1 },
+        "driver": { "$ref": "#/$defs/DriverSlug" },
+        "cwd": { "type": "string" },
+        "sessionUri": { "$ref": "#/$defs/SessionSelector" },
+        "since": { "$ref": "#/$defs/SinceExpr" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 15 },
+        "maxHitsPerSession": { "type": "integer", "minimum": 1, "maximum": 20, "default": 3 },
+        "noSync": { "type": "boolean", "default": false },
+        "format": { "$ref": "#/$defs/OutputFormat", "default": "markdown" }
+      }
+    },
+    "SessionReadInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Input schema for the core MCP tool session_read.",
+      "properties": {
+        "sessionUri": { "$ref": "#/$defs/SessionSelector" },
+        "sessionUris": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": { "$ref": "#/$defs/SessionSelector" }
+        },
+        "view": { "$ref": "#/$defs/ReadView", "default": "summary" },
+        "turns": { "$ref": "#/$defs/TurnsExpr" },
+        "turnStart": { "type": "integer", "minimum": 1 },
+        "turnEnd": { "type": "integer", "minimum": 1 },
+        "maxChars": { "type": "integer", "minimum": 1, "maximum": 24000, "default": 2400 },
+        "offset": { "type": "integer", "minimum": 0, "default": 0 },
+        "cursor": { "$ref": "#/$defs/PaginationCursor" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 40 },
+        "includeImages": { "type": "boolean", "default": false },
+        "maxImages": { "type": "integer", "minimum": 1, "maximum": 4, "default": 2 },
+        "targetDriver": { "$ref": "#/$defs/DriverSlug" },
+        "includeAcked": { "type": "boolean", "default": false },
+        "messageId": { "type": "string", "minLength": 1 },
+        "raw": { "type": "boolean", "default": false },
+        "format": { "$ref": "#/$defs/OutputFormat", "default": "markdown" }
+      }
+    },
+    "AgentWaitInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Input schema for the core MCP tool agent_wait.",
+      "required": ["sessionUri"],
+      "properties": {
+        "sessionUri": { "$ref": "#/$defs/SessionSelector" },
+        "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 50000, "default": 25000 },
+        "notifyOnComplete": { "type": "boolean", "default": false },
+        "notifySessionUri": { "$ref": "#/$defs/SessionSelector" },
+        "format": { "$ref": "#/$defs/OutputFormat", "default": "markdown" }
+      }
+    },
+    "AgentSpawnInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Input schema for the core MCP tool agent_spawn.",
+      "required": ["driver"],
+      "properties": {
+        "driver": { "$ref": "#/$defs/DriverSlug" },
+        "prompt": { "type": "string" },
+        "role": { "$ref": "#/$defs/LogicalPath" },
+        "cwd": { "type": "string" },
+        "model": { "type": "string" },
+        "workspace": { "$ref": "#/$defs/WorkspaceMode" },
+        "worktree": { "type": "boolean", "default": false },
+        "background": { "type": "boolean", "default": false },
+        "waitSec": { "type": "integer", "minimum": 0, "maximum": 50, "default": 25 },
+        "outputSchema": { "type": "object" },
+        "gateCommand": { "type": "string" },
+        "format": { "$ref": "#/$defs/OutputFormat", "default": "markdown" }
+      }
+    },
+    "AgentSendInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Input schema for the core MCP tool agent_send.",
+      "required": ["sessionUri"],
+      "properties": {
+        "sessionUri": { "$ref": "#/$defs/SessionSelector" },
+        "fromUri": { "$ref": "#/$defs/SessionUri" },
+        "message": { "type": "string" },
+        "mode": { "$ref": "#/$defs/SendMode", "default": "message" },
+        "delivery": { "$ref": "#/$defs/MessageDeliveryPolicy", "default": "auto" },
+        "strategy": { "$ref": "#/$defs/SteerStrategy", "default": "inject" },
+        "expectedTurnId": { "type": "string" },
+        "messageIds": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "format": { "$ref": "#/$defs/OutputFormat", "default": "markdown" }
+      }
+    },
+    "AgentStopInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Input schema for the core MCP tool agent_stop.",
+      "required": ["sessionUri"],
+      "properties": {
+        "sessionUri": { "$ref": "#/$defs/SessionSelector" },
+        "cleanupWorktree": { "$ref": "#/$defs/CleanupPolicy", "default": "auto" },
+        "format": { "$ref": "#/$defs/OutputFormat", "default": "markdown" }
+      }
     }
   }
 }

@@ -1,13 +1,15 @@
 {
   "title": "Specification",
-  "description": "Normative LAP v0.1 protocol specification, transports, lifecycle, and schemas",
+  "description": "Normative LAP v0.1 protocol specification, types, transports, lifecycle, and schemas",
   "root": true,
   "pages": [
     "---Specification (v0.1)---",
     "index",
+    "types-and-grammars",
     "base-protocol",
     "lifecycle",
     "runtime-methods",
+    "mcp-surface",
     "workspaces-and-gates",
     "data-and-errors"
   ]

@@ -1,0 +1,776 @@
+---
+title: "Data Types, Grammars & Enumerations"
+description: "Normative primitive identifier grammars, 3-tier session selector resolution, exhaustive global enum registry, and canonical wire DTO schemas for LAP v0.1."
+---
+
+This chapter defines the normative lexical grammars, input normalization rules, global enumeration registry, and canonical JSON wire DTOs shared across all Local Agent Protocol (`LAP`) v0.1 transports, RPC methods, MCP tools, and SQLite tables.
+
+All regular expressions in this chapter use **RE2** syntax. All ABNF grammars conform to [RFC 5234](https://datatracker.ietf.org/doc/html/rfc5234).
+
+---
+
+## 1. Primitive Identifiers & Input Syntaxes
+
+### 1.1 `DriverSlug`
+
+Identifies an agent harness driver namespace in canonical URIs and filter parameters.
+
+```text
+; RE2
+^[a-z0-9._-]+$
+
+; ABNF (RFC 5234)
+driver-slug = 1*( lcalpha / DIGIT / "." / "_" / "-" )
+lcalpha     = %x61-7A ; lowercase a-z
+```
+
+- **Length**: `1` to `64` ASCII bytes.
+- **Case sensitivity & normalization**: Case-insensitive on input; servers `MUST` trim surrounding whitespace and normalize to lowercase before lookup or storage. Documented shorthand aliases `MUST` normalize as follows: `"claude"` -> `"claude-code"`, `"agy"` -> `"antigravity"`, `"gemini"` -> `"gemini-cli"`.
+- **Valid examples**: `codex`, `claude-code`, `antigravity`, `acp-generic`, `acme.custom_v2`.
+- **Invalid counter-examples**:
+  - `""` (empty) -> rejected (`-32602` / `isError: true`).
+  - `"claude/code"` (contains `/`) -> rejected (`-32602` / `isError: true`).
+  - `"my driver"` (contains whitespace) -> rejected (`-32602` / `isError: true`).
+
+### 1.2 `BuiltinDriverId`
+
+The closed set of first-party reserved `DriverSlug` values defined by LAP v0.1.
+
+```text
+; RE2
+^(codex|claude-code|claude-cowork|opencode|antigravity|gemini-cli|acp-generic|mock)$
+
+; ABNF
+builtin-driver-id = "codex" / "claude-code" / "claude-cowork"
+                  / "opencode" / "antigravity" / "gemini-cli"
+                  / "acp-generic" / "mock"
+```
+
+- **Length**: `4` to `13` ASCII bytes.
+- **Case sensitivity & normalization**: Lowercase canonical values; aliases `"claude"` -> `"claude-code"`, `"agy"` -> `"antigravity"`, `"gemini"` -> `"gemini-cli"` are normalized prior to dispatch.
+- **Valid examples**: `codex`, `claude-code`, `claude-cowork`, `opencode`, `antigravity`, `gemini-cli`, `acp-generic`, `mock`.
+- **Invalid counter-examples**:
+  - `"cursor"` (unregistered backend on `session.spawn`) -> `-32004` (`CAPABILITY_UNSUPPORTED`).
+  - `"CODEX"` -> normalized to `"codex"` on input; canonical wire output is always `"codex"`.
+
+### 1.3 `SessionId`
+
+The driver-scoped unique identifier segment following `lap://<driver>/`.
+
+```text
+; RE2
+^[A-Za-z0-9._:-]+$
+
+; ABNF
+session-id = 1*( ALPHA / DIGIT / "." / "_" / ":" / "-" )
+```
+
+- **Length**: `1` to `128` ASCII bytes (`<= 64` bytes `RECOMMENDED` so derived Unix socket paths stay well below the `108`-byte `sun_path` limit).
+- **Case sensitivity & normalization**: Case-sensitive; preserved verbatim from the originating harness (UUIDs, ULIDs, `sess-<hex>`, etc.). Leading/trailing whitespace is trimmed on lookup input. When deriving a Peer UDS filename, `/`, `:`, and ASCII spaces are replaced with `_`.
+- **Valid examples**: `sess-841c2f90a1b2c3d4`, `1ce8f80f-42fb-4b0d-a0c4-658db7f1608d`, `019c8e12:thread_42`.
+- **Invalid counter-examples**:
+  - `""` (empty) -> rejected (`-32602`).
+  - `"sess/nested"` (contains `/`) -> rejected (`-32602`).
+  - `"sess id"` (contains space) -> rejected (`-32602`).
+
+### 1.4 `SessionUri`
+
+Globally unique canonical identifier for any LAP session (`spec/v0.1/schema.json`).
+
+```text
+; RE2
+^lap://[a-z0-9._-]+/[A-Za-z0-9._:-]+$
+
+; ABNF
+session-uri = "lap://" driver-slug "/" session-id
+```
+
+- **Length**: `9` to `200` ASCII bytes.
+- **Case sensitivity & normalization**: Scheme (`lap://`) and `driver-slug` `MUST` be lowercase; `session-id` is case-sensitive.
+- **Valid examples**: `lap://codex/019c8e12-4a10`, `lap://antigravity/1ce8f80f-42fb-4b0d-a0c4-658db7f1608d`, `lap://claude-code/sess-7f91`.
+- **Invalid counter-examples**:
+  - `"http://codex/sess-1"` (wrong scheme) -> rejected (`-32602`).
+  - `"lap://Codex/sess-1"` (uppercase driver in canonical wire output) -> non-conformant; normalize driver to lowercase.
+  - `"lap://codex/"` (missing `session-id`) -> rejected (`-32602`).
+  - `"lap://codex/a/b"` (extra path segment) -> rejected (`-32602`, unless parsed as a `ResourceUri`).
+
+### 1.5 `SessionSelector` & 3-Tier Resolution Algorithm
+
+Human- and LLM-ergonomic input syntax accepted by lookup APIs (`GetSession`, `session_read`, `agent_send`, `agent_wait`, `agent_stop`, `session.adopt`, `message.inbox`).
+
+```text
+; RE2
+^(lap://[a-z0-9._-]+/[A-Za-z0-9._:-]+|[A-Za-z0-9._:-]+)$
+
+; ABNF
+session-selector = session-uri / session-id-fragment
+session-id-fragment = 1*( ALPHA / DIGIT / "." / "_" / ":" / "-" )
+```
+
+- **Length**: Full `SessionUri` (`9..200` bytes), full bare `SessionId` (`1..128` bytes), or partial prefix/suffix fragment (`>= 4` bytes).
+- **Case sensitivity & normalization**: Leading and trailing whitespace is trimmed. Empty strings resolve to not found (`-32001` `SESSION_NOT_FOUND`).
+
+#### Normative 3-Tier Resolution Algorithm
+
+Given a trimmed non-empty selector `S`, `GetSession(S)` `MUST` execute the following tiers strictly in order:
+
+1. **Tier 1 — Exact Canonical URI Match**:
+   - Query `SELECT ... FROM sessions WHERE session_uri = S`.
+   - If a row is found, return it immediately.
+2. **Tier 2 — Exact Bare Session ID Match**:
+   - Escape SQLite `LIKE` metacharacters in `S`: replace `\` with `\\`, `%` with `\%`, and `_` with `\_` to produce `escaped`.
+   - Query `SELECT ... FROM sessions WHERE session_uri LIKE '%/' || escaped ESCAPE '\' LIMIT 6`.
+   - If exactly `1` row matches, return it.
+   - If `> 1` rows match, fail with `AmbiguousSessionError` listing the matching candidate URIs (`-32602` on RPC / `isError: true` on MCP).
+3. **Tier 3 — Unambiguous Prefix/Suffix Match (`>= 4` characters)**:
+   - If `S` contains `/` (e.g., an unmatched `lap://...` URI), stop and return `-32001` (`SESSION_NOT_FOUND`).
+   - If `len(S) < 4`, fail immediately with `SelectorTooShortError` (`minimum 4 characters`) rather than scanning.
+   - Query `SELECT ... FROM sessions WHERE session_uri LIKE '%/' || escaped || '%' ESCAPE '\' OR session_uri LIKE '%/%' || escaped ESCAPE '\' ORDER BY updated_at DESC LIMIT 12`.
+   - Filter candidate rows in memory so that the `session-id` segment (the substring after the final `/`) satisfies `HasPrefix(id, S) || HasSuffix(id, S)`.
+   - If exactly `1` candidate remains, return it.
+   - If `> 1` candidates remain, fail with `AmbiguousSessionError` containing up to `5` most-recently-updated candidate URIs.
+   - If `0` candidates remain, return `-32001` (`SESSION_NOT_FOUND`).
+
+- **Valid examples**: `"lap://antigravity/1ce8f80f-42fb-4b0d-a0c4-658db7f1608d"` (Tier 1), `"1ce8f80f-42fb-4b0d-a0c4-658db7f1608d"` (Tier 2), `"1ce8f80f"` (Tier 3 prefix), `"658db7f1608d"` (Tier 3 suffix).
+- **Invalid counter-examples**:
+  - `"1ce"` (3 chars, no exact Tier 2 match) -> `SelectorTooShortError` (`minimum 4 characters`).
+  - `"sess"` (matches multiple `sess-*` rows) -> `AmbiguousSessionError` with candidate list.
+  - `"lap://codex/does-not-exist"` -> `-32001` (`SESSION_NOT_FOUND`).
+
+### 1.6 `LogicalPath`
+
+Hierarchical delegation-tree path used for `callStack` cycle detection and recursion-depth enforcement.
+
+```text
+; RE2
+^(/[A-Za-z0-9._-]+)+$|^[A-Za-z0-9._-]+$
+
+; ABNF
+logical-path = 1*( "/" path-segment ) / path-segment
+path-segment = 1*( ALPHA / DIGIT / "." / "_" / "-" )
+```
+
+- **Length**: `1` to `256` ASCII bytes.
+- **Case sensitivity & normalization**: Case-sensitive exact string comparison in `callStack`. Canonical multi-agent trees `SHOULD` use leading-slash paths such as `/root/security-reviewer`. When `path` is omitted on `session.spawn`, the runtime derives it from `role`, falling back to `driver`.
+- **Valid examples**: `/root`, `/root/codex-reviewer`, `/root/team-a/worker-1`, `security-reviewer`.
+- **Invalid counter-examples**:
+  - `""` -> falls back to `role` or `driver`.
+  - `"/root/../escape"` -> `..` segments `MUST NOT` be used for filesystem path resolution.
+
+### 1.7 `SinceExpr`
+
+Time-bound filter expression accepted by `agents_list`, `sessions_search`, and `sessions.list` (`since` parameter).
+
+```text
+; RE2 (disjunction of supported forms)
+^([0-9]+[dDwW]|([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2}))$
+
+; ABNF
+since-expr    = rel-days / rel-weeks / go-duration / iso-date / rfc3339-ts
+rel-days      = 1*DIGIT ( "d" / "D" )
+rel-weeks     = 1*DIGIT ( "w" / "W" )
+go-duration   = 1*( 1*DIGIT [ "." 1*DIGIT ] ( "h" / "m" / "s" / "ms" / "us" / "ns" ) )
+iso-date      = 4DIGIT "-" 2DIGIT "-" 2DIGIT
+rfc3339-ts    = iso-date ( "T" / "t" ) 2DIGIT ":" 2DIGIT ":" 2DIGIT [ "." 1*DIGIT ] ( "Z" / "z" / ( ("+" / "-") 2DIGIT ":" 2DIGIT ) )
+```
+
+- **Length**: `2` to `64` ASCII bytes.
+- **Case sensitivity & normalization**: Surrounding whitespace is trimmed; relative suffixes (`Nd`, `Nw`, Go durations) are matched case-insensitively.
+  - `Nd`: `now - N * 24h` (`N >= 0`).
+  - `Nw`: `now - N * 7 * 24h` (`N >= 0`).
+  - Go duration (`Nh`, `Nm`, `Ns`, compound `1h30m`): `now - duration` (`duration >= 0`).
+  - `YYYY-MM-DD`: Parsed as `00:00:00Z` UTC midnight on that calendar date.
+  - RFC 3339 / RFC 3339 Nano: Converted directly to Unix epoch milliseconds.
+- **Valid examples**: `"7d"`, `"2w"`, `"24h"`, `"168h"`, `"30m"`, `"2026-11-30"`, `"2026-12-06T08:00:00Z"`, `"2026-12-06T16:00:00+08:00"`.
+- **Invalid counter-examples**:
+  - `"-7d"` or `"-24h"` (negative duration) -> rejected (`-32602` / `isError: true`).
+  - `"yesterday"` or `"2026/12/06"` (unrecognized format) -> rejected (`-32602` / `isError: true`).
+
+### 1.8 `TurnsExpr`
+
+Compact 1-based inclusive event `seq` selector accepted by `session_read` (`turns` parameter) as shorthand for `turnStart` / `turnEnd`.
+
+```text
+; RE2
+^[0-9]+(:[0-9]+)?$
+
+; ABNF
+turns-expr = seq-num [ ":" seq-num ]
+seq-num    = 1*DIGIT
+```
+
+- **Length**: `1` to `32` ASCII bytes.
+- **Semantics & normalization**:
+  - Single integer `N` expands to `turnStart = N, turnEnd = N` (selects event `seq == N`).
+  - Range `M:N` expands to `turnStart = M, turnEnd = N` (selects events where `M <= seq <= N`, 1-based inclusive).
+  - Surrounding whitespace around `M` and `N` is trimmed.
+  - Conformant validators `MUST` enforce `M <= N` when both bounds are positive; negative integers `MUST` be rejected.
+- **Valid examples**: `"1"`, `"10:25"`, `"42:42"`.
+- **Invalid counter-examples**:
+  - `"-1:5"` (negative integer) -> rejected (`-32602` / `isError: true`).
+  - `"25:10"` (`M > N`) -> rejected (`-32602` / `isError: true`).
+  - `"10-25"` (wrong delimiter) -> rejected (`-32602` / `isError: true`).
+
+### 1.9 `PaginationCursor`
+
+Opaque pagination token returned as `nextCursor` and passed back as `cursor` on paginated read operations (`agents_list`, `session_read`).
+
+```text
+; RE2 (reference integer-offset encoding)
+^[0-9]+$
+
+; ABNF
+pagination-cursor = 1*DIGIT
+```
+
+- **Length**: `1` to `12` ASCII bytes (in the reference implementation, a non-negative base-10 integer offset).
+- **Semantics**: Callers `MUST` treat `nextCursor` as opaque and pass it back unchanged alongside the same filter parameters (and `noSync: true` where supported to avoid page drift). When both `cursor` and `offset` are provided, `cursor` takes precedence.
+- **Valid examples**: `"0"`, `"20"`, `"100"`.
+- **Invalid counter-examples**:
+  - `"-5"` -> rejected (`-32602` / `isError: true`).
+  - `"not-a-cursor"` -> rejected (`-32602` / `isError: true`).
+
+### 1.10 `ResourceUri`
+
+MCP Resource URI addressing LAP virtual collections or session sub-resources.
+
+```text
+; RE2
+^lap://(inbox/unread|[a-z0-9._-]+/[A-Za-z0-9._:-]+(/files|/media/[A-Za-z0-9._~%!$&'()*+,;=:@-]+)?)$
+
+; ABNF
+resource-uri = "lap://inbox/unread"
+             / ( session-uri [ "/files" / ( "/media/" media-name ) ] )
+media-name   = 1*( pchar ) ; percent-encoded basename (RFC 3986)
+```
+
+- **Length**: `18` to `512` ASCII bytes.
+- **Case sensitivity & normalization**: `media-name` `MUST` be a single percent-encoded basename (no path separators `/` or `..` traversal segments).
+- **Valid examples**: `lap://inbox/unread`, `lap://codex/sess-841c`, `lap://codex/sess-841c/files`, `lap://antigravity/1ce8f80f/media/screenshot_1.png`.
+- **Invalid counter-examples**:
+  - `"lap://codex/sess-841c/media/../../etc/passwd"` (path traversal) -> rejected (`isError: true`).
+  - `"lap://codex/sess-841c/unknown"` (unknown sub-resource) -> rejected (`isError: true`).
+
+---
+
+## 2. Global Enum Registry
+
+All enum values are case-sensitive lowercase `snake_case` (or `kebab-case` for `DriverSlug`) ASCII strings on the wire. Unknown values `MUST` be rejected per the [Normative Validation Policy](/docs/specification#normative-validation-policy).
+
+### 2.1 Session Identity, Ownership & Lifecycle
+
+#### `SurfaceId`
+
+Identifies the user-facing client surface hosting an observed or attached harness session (promoted from `capabilities_json.surface`).
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `cli` | Interactive or headless terminal CLI session (e.g., `codex`, `claude`, `agy`). | Often supports direct turn execution (`canSendTurn: true`). |
+| `app` | Standalone desktop GUI application (e.g., Codex Desktop, Antigravity App). | GUI-owned store; Antigravity `app` sessions have `canSendTurn: false` unless a native conversation bridge is present. |
+| `ide` | IDE-embedded agent pane (e.g., Antigravity IDE, VS Code extension). | Same store boundary rules as `app`. |
+| `desktop` | Claude Desktop Code tab or Cowork desktop surface. | Produced by Claude Desktop / Cowork indexers. |
+| `web` | Browser or cloud-hosted session bridged locally. | Typically paired with `ownership: "ui_bridged"` or `"observed"`. |
+| `mcp` | External MCP client self-registered via `identity.register`. | Paired with `ownership: "external_mcp"`. |
+
+#### `Ownership`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `managed` | Spawned and hosted directly by a LAP `PeerHost` with a `0600` Peer UDS. | Exclusive write authority belongs to the `PeerHost`; peers forward RPCs via `socket_path`. |
+| `attached` | Live external terminal, app-server, or hook-connected session registered with LAP. | Interacted with via official CLI, hooks (`agents hook-check`), or native queue. |
+| `external_mcp` | External UI client self-registered via `identity.register` without a local transcript file. | Uses SQLite mailbox (`message.send` / `message.inbox`). |
+| `ui_bridged` | Closed GUI or web session bridged by an out-of-process UI/browser adapter. | Optional Peer UDS exposed by the bridge process. |
+| `observed` | Historical or passive on-disk session discovered read-only by the indexer. | Read-only until upgraded via `session.adopt`. |
+
+#### `SessionStatus`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `starting` | Session is being provisioned (worktree creation, socket binding, driver launch). | Active state; included in lazy liveness checks. |
+| `idle` | Session is alive and ready to accept a new turn or message. | Active state; terminal wait target for `turn.wait` / `agent_wait`. |
+| `running` | Session is actively executing a turn (`activeTurnId` non-empty on `managed` hosts). | Active state; single-active-writer lock held. |
+| `blocked` | Session execution is paused waiting for external input. | `blockedKind` `SHOULD` be populated (`permission`, `question`, or `auth`). |
+| `stopped` | Session terminated cleanly via `session.stop` or harness exit. | Terminal inactive state; `.sock` unlinked. |
+| `crashed` | Active session failed lazy PID/UDS liveness probe. | Terminal inactive state; orphaned tasks released back to `pending`. |
+
+#### `TurnStatus`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `running` | Turn is currently executing. | Returned when `turn.send` is invoked with `wait: false`. |
+| `completed` | Turn finished normally (and passed any configured `gate` and `outputSchema`). | Normal terminal turn outcome. |
+| `interrupted` | Turn was cancelled by `turn.interrupt`, `interrupt_and_replace`, or timeout (`context.DeadlineExceeded`). | Session returns to `idle` unless replaced. |
+| `failed` | Turn terminated due to a driver, tool, or runtime error. | Error details included in diagnostics / RPC error. |
+
+#### `BlockedKind`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `permission` | Harness awaits user or coordinator approval for a tool/command execution. | Maps 1:1 with OSC 7501 `kind=permission`. |
+| `question` | Harness asked an interactive clarifying question. | Maps 1:1 with OSC 7501 `kind=question`. |
+| `auth` | Harness requires re-authentication or credential refresh. | Maps 1:1 with OSC 7501 `kind=auth`. |
+
+---
+
+### 2.2 Capabilities & Steering
+
+#### `SteeringCapability`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `native_in_turn` | Driver natively injects guidance into an active turn (`steerCh` or app-server `turn/steer`). | Supports `strategy: "inject"` without degradation. |
+| `queue_next` | Driver queues follow-up guidance for the next turn boundary (e.g., `codex queue`). | `inject` auto-degrades to `queue_next`. |
+| `interrupt_reprompt` | Driver must cancel the active turn and start a replacement turn. | Supports `strategy: "interrupt_and_replace"`. |
+| `pty_inject` | Guidance injected via terminal/PTY substrate. | Extension capability when running inside `rex`/`cmux`/`tmux`. |
+| `ui_inject` | Guidance injected via out-of-process UI bridge. | Used by `ui_bridged` adapters. |
+| `none` | Session cannot be steered. | `turn.steer` returns `-32004` (`CAPABILITY_UNSUPPORTED`). |
+
+#### `InboundPushCapability`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `native_rpc` | Accepts direct `message.push` over Peer UDS (`.sock`). | Advertised by `managed` `PeerHost` sessions. |
+| `channel` | Receives messages over a harness-native channel subscription. | Extension capability. |
+| `hook_boundary` | Receives queued mailbox messages at turn/tool hook boundaries (`agents hook-check`). | Common for `attached` Claude Code sessions. |
+| `substrate` | Receives messages via terminal multiplexer substrate (`rex`/`cmux`/`tmux`). | Extension capability. |
+| `mailbox_poll` | Consumer polls `message.inbox` / `session_read(view="inbox")`. | Supported by all Tier B+ sessions. |
+| `none` | Session cannot receive inbound messages. | Read-only archived sessions without a mailbox consumer. |
+
+#### `OutputSchemaCapability`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `native` | Driver enforces JSON Schema natively via provider structured-output APIs. | Lowest retry overhead. |
+| `prompt_enforced` | LAP injects schema instructions and validates/repairs output post-turn. | Reference `core-go` fallback; returns `-32008` if retries exhaust. |
+| `none` | Driver does not support `outputSchema`. | Requests supplying `outputSchema` fail with `-32004`. |
+
+#### `LifecycleCapability`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `spawn` | Driver supports `session.spawn`. | Listed in `CapabilityManifest.capabilities.lifecycle`. |
+| `resume` | Driver supports `session.resume`. | Listed in `CapabilityManifest.capabilities.lifecycle`. |
+| `fork` | Driver supports `session.fork`. | Listed in `CapabilityManifest.capabilities.lifecycle`. |
+| `stop` | Driver supports `session.stop`. | Listed in `CapabilityManifest.capabilities.lifecycle`. |
+| `adopt` | Driver supports `session.adopt`. | Listed in `CapabilityManifest.capabilities.lifecycle`. |
+
+#### `TranscriptCapability`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `read` | Supports progressive transcript reads (`summary`, `outline`, `slice`, `files`, `media`). | Listed in `CapabilityManifest.capabilities.transcript`. |
+| `watch` | Supports live tailing / `event.turn` streaming or `turn.wait` refresh. | Listed in `CapabilityManifest.capabilities.transcript`. |
+| `search` | Indexed in SQLite FTS5 (`transcript.search` / `sessions_search`). | Listed in `CapabilityManifest.capabilities.transcript`. |
+
+#### `SteerStrategy`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `inject` | Deliver guidance directly into the active turn stream without cancelling it. | **Alias**: input `"in_turn"` `MUST` normalize to `"inject"`. Canonical wire output is `"inject"`. |
+| `queue_next` | Enqueue guidance to run immediately after the active turn completes. | Safe non-destructive fallback for one-shot CLI drivers. |
+| `interrupt_and_replace` | Cancel the active turn and immediately launch a replacement turn with the new guidance. | Preserves session continuity (`status` stays `running`). |
+
+#### `SteerDeliveryStatus`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `accepted_in_turn` | Guidance was delivered live into the active turn (`effectiveStrategy: "inject"`). | Only emitted when the driver actually consumed the mid-turn message. |
+| `queued_for_next_turn` | Guidance was queued to run after the active turn ends (`effectiveStrategy: "queue_next"`). | Emitted for explicit `queue_next` or auto-degraded `inject`. |
+| `degraded_interrupt` | Active turn was interrupted and replaced (`effectiveStrategy: "interrupt_and_replace"`). | Emitted when `interrupt_and_replace` is executed. |
+| `rejected_turn_ended` | Target turn had already ended, did not match `expectedTurnId`, or `steerCh` timed out (`200ms`). | Host `MUST NOT` inject guidance into a different turn. |
+
+---
+
+### 2.3 Workspaces, Adoption & Execution
+
+#### `WorkspaceMode`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `shared` | Subagent operates directly in the caller's `cwd`. | Default when `workspace` is omitted. |
+| `git_worktree` | Provisions an isolated Git worktree and `lap/<id>` branch under `$LAP_HOME/worktrees/`. | **Alias**: input `"worktree"` `MUST` normalize to `"git_worktree"`. |
+| `readonly` | Advisory read-only workspace mode (no source mutations expected). | Enforced by driver sandbox flags where supported. |
+
+#### `CleanupPolicy`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `auto` | Prune worktree on `session.stop` only if clean (no uncommitted changes or unmerged commits); preserve if dirty. | Default on `session.stop`. |
+| `force` | Unconditionally remove worktree directory and branch on `session.stop`. | Destructive; discards uncommitted edits. |
+| `keep` | Always preserve the worktree directory and branch on `session.stop`. | Returns `WorktreeArtifact` for manual inspection/merging. |
+
+#### `AdoptConflictPolicy`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `fork` | Branch the target session without contending for an active writer lock. | Default on `session.adopt`. |
+| `queue` | Enqueue the prompt into the driver's native queue (e.g., `codex queue --resume`). | Preserves the original thread without forking. |
+| `error` | Reject adoption with `-32003` (`ACTIVE_WRITER_CONFLICT`) if an active writer exists. | Strictest concurrency policy. |
+
+#### `AdoptResultMode`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `resumed` | Target session was resumed in place. | No active writer conflict existed. |
+| `queued` | Prompt was enqueued onto the target session's native queue. | Returned when `onConflict: "queue"` succeeds. |
+| `forked` | Target session was forked into a new child session. | Returned when `onConflict: "fork"` executes. |
+| `handed_off` | Cross-harness handoff packet was generated and spawned on `targetDriver`. | Used when `targetDriver` differs from source driver. |
+| `desktop` | Session was handed off to the driver's desktop GUI (`desktop: true`). | e.g., `claude --desktop --resume <id>`. |
+| `background` | Session was resumed as a detached background job (`background: true`). | e.g., `claude --bg --resume <id>`. |
+
+#### `ContextMode`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `fresh` | Start with a clean context window (no prior transcript). | Default on `session.spawn`. |
+| `handoff_slice` | Seed initial prompt with a token-budgeted `HandoffPacket` from a source session. | Cross-harness compatible. |
+| `fork` | Clone native harness conversation history with explicit role-boundary framing. | Requires `allowForkContext: true` on `session.fork`. |
+
+#### `SubstrateKind`
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `auto` | Auto-detect the active terminal multiplexer substrate (`rex`, `cmux`, `tmux`, or `none`). | Default on `session.spawn`. |
+| `none` | Run headless without attaching to a terminal multiplexer. | Always available. |
+| `rex` | Attach/coordinate via Rex terminal multiplexer. | Detected via `$REX_SESSION` / `rex` CLI. |
+| `cmux` | Attach/coordinate via `cmux` workspace substrate. | Detected via `$CMUX_WORKSPACE_ID`. |
+| `tmux` | Attach/coordinate via `tmux` pane substrate. | Detected via `$TMUX`. |
+
+---
+
+### 2.4 Messaging, Read Views, Workflows & Tasks
+
+#### `MessageDeliveryCapability`
+
+Advertised on `SessionSummary.messageDelivery` to inform callers truthfully before sending.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `live_push` | Session exposes a live Peer UDS (`.sock`) accepting instant `message.push`. | Derived when `socket_path != ""`. |
+| `mailbox_queue` | Messages persist durably to SQLite `messages` until read/acked by the recipient. | Derived when `socket_path == ""`. |
+
+#### `MessageDeliveryPolicy`
+
+Requested delivery mode on `message.send` and `agent_send(mode="message")`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `auto` | Try in-process `PeerHost` -> remote Peer UDS -> SQLite mailbox fallback. | Default when `delivery` is omitted. |
+| `push` | Same as `auto`, plus driver-native live queue (e.g., `codex queue`) before SQLite fallback. | Best-effort live delivery. |
+| `queue` | Bypass live sockets and persist directly to the SQLite `messages` table. | **Alias**: input `"mailbox"` `MUST` normalize to `"queue"`. |
+
+#### `MessageDeliveryActual`
+
+Honest delivery receipt returned by `message.send` and `DeliverWatchNotification`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `pushed_live` | Delivered directly to an active in-process or remote Peer UDS `PeerHost` (`delivered_at` set). | Implementations `MUST NOT` emit this unless live delivery succeeded. |
+| `codex_queue_resume` | Delivered via `codex queue --thread <id> --message ... --resume`. | Used by background watch notifications targeting Codex CLI/Desktop sessions. |
+| `queued_mailbox` | Stored durably in SQLite `messages` (`delivered_at = NULL`, `acked_at = NULL`). | Recipient has not read it yet; inspect via `view="inbox"`. |
+
+#### `MessageLifecycleState`
+
+3-state delivery/read lifecycle exposed on `MailboxMessageView.state`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `queued_unread` | Persisted in SQLite (`delivered_at IS NULL AND acked_at IS NULL`). | Default state after `queued_mailbox` insert. |
+| `delivered_unacked` | Delivered to a live peer or hook (`delivered_at IS NOT NULL AND acked_at IS NULL`). | Recipient has received but not acknowledged processing. |
+| `read_acked` | Explicitly acknowledged via `message.ack` or `agent_send(mode="ack")` (`acked_at IS NOT NULL`). | Terminal mailbox state. |
+
+#### `ReadView`
+
+Granularity selector for `session_read` and `transcript.inspect`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `summary` | Compact session overview (counts, first user prompt, last assistant reply, file/media samples). | Default view (`maxChars` default `2400`). |
+| `outline` | Paginated compact index of transcript events (`seq`, `role`, `kind`, `toolName`, 140-char preview). | Default `limit: 40` (max `200`), `maxChars: 8000`. |
+| `slice` | Full readable (or opt-in `raw: true` JSONL) event content for a `turns` / `turnStart..turnEnd` range. | Default `maxChars: 8000`. |
+| `files` | Paginated sorted list of unique files touched during the session. | Default `limit: 50` (max `200`), `maxChars: 12000`. |
+| `media` | Paginated list of non-symlink images and Markdown artifacts (`MediaItem[]`). | Default `limit: 20` (max `100`). |
+| `handoff` | Token-budgeted cross-harness `HandoffPacket` including `git diff --stat`. | MCP `session_read` consolidated view; RPC equivalent is `session.handoff`. |
+| `inbox` | Read-only peek of the session's mailbox messages (`MailboxMessageView[]`). | Does not set `acked_at`. |
+
+#### `SendMode`
+
+Consolidated action selector for the MCP `agent_send` tool.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `message` | Send an asynchronous peer message (`message.send`). | Default mode. |
+| `turn` | Execute a follow-up turn (`turn.send`); requires `canSendTurn: true`. | Returns `TurnResult`. |
+| `steer` | Steer an active running turn (`turn.steer`); requires `canSteer: true`. | Returns `SteerReceipt`. |
+| `ack` | Acknowledge unread inbox messages (`message.ack`). | Transitions messages to `read_acked`. |
+
+#### `OutputFormat`
+
+Response rendering format for MCP tools (`format` parameter).
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `markdown` | Token-efficient compact Markdown capped at `24,000` characters. | Default for all MCP tools. |
+| `json` | Structured JSON payload matching the canonical DTO schemas. | Opt-in for programmatic parsers and tests. |
+
+#### `WaitAggregateMode`
+
+Aggregation policy for `turn.wait`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `any` | Return as soon as at least one target reaches a non-running state (`idle`, `blocked`, `stopped`, `crashed`). | Useful for racing or event-loop dispatch. |
+| `all` | Wait until every target reaches a non-running state or `timeoutMs` elapses. | Useful for fan-out/fan-in barriers. |
+
+#### `FailurePolicy`
+
+Error handling policy for `workflow.fanout`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `fail_fast` | Cancel remaining fan-out workers on the first worker failure. | Default for strict pipelines. |
+| `partial_ok` | Continue remaining workers and collect both successes and errors. | Returns aggregate `failed` count alongside partial results. |
+
+#### `TaskStatus`
+
+Lifecycle state of a shared DAG task in `tasks.status`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `pending` | Created and awaiting claim (possibly waiting on `blockedBy` dependencies). | Initial state; also target state on owner crash recovery. |
+| `claimed` | Atomically claimed by `ownerUri` via `task.claim`. | Exclusive ownership held. |
+| `in_progress` | Owner is actively executing work for the task. | Released back to `pending` if owner crashes. |
+| `gated` | Work submitted and awaiting deterministic `GateSpec` verification. | Transitions to `completed` on pass or stays `gated`/`failed` on `-32007`. |
+| `completed` | Task finished and all gates passed. | Unblocks downstream tasks listing this ID in `blockedBy`. |
+| `failed` | Task terminated unsuccessfully. | Downstream dependent tasks remain blocked. |
+| `cancelled` | Task explicitly cancelled. | Terminal state. |
+
+---
+
+### 2.5 Transcript Index, Notifications & Terminal Protocol
+
+#### `SourceKind`
+
+Discriminator stored in `transcript_sources.source_kind`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `jsonl` | Append-only JSONL transcript file tracked by byte-offset `cursor_token`. | Used by Codex, Claude Code, Antigravity `transcript.jsonl`. |
+| `sqlite` | External harness SQLite database opened strictly `mode=ro`. | Used by Codex `state_*.sqlite` and OpenCode `opencode.db`. |
+| `api` | Harness HTTP/IPC or CLI-backed metadata source (e.g., Codex Cloud tasks). | Throttled via `watermark` TTL. |
+| `dom` | UI-bridged or desktop application DOM/state extraction source. | Used by `ui_bridged` adapters. |
+| `watermark` | Directory high-water `mtime_ms` or throttled CLI probe timestamp. | Enables warm sync pruning (`watermark - 2000ms` or `30s` CLI throttle). |
+| `sqlite_sig` | Combined DB + WAL size/mtime signature (`db:<size>:<mtime>` and `wal:<size>:<mtime>`). | Skips unchanged SQLite files in O(1) stat time. |
+
+#### `EventRole`
+
+Normalized speaker role in `transcript_events.role` (`spec/v0.1/schema.json`).
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `user` | Human or orchestrator prompt input. | Used to extract `firstUser` summary anchor. |
+| `assistant` | Model response, reasoning, or tool invocation. | Used to extract `lastAssistant` and `latestOutput`. |
+| `tool` | Tool execution output or structured result. | Paired with `kind: "tool_result"`. |
+| `system` | Harness lifecycle, instruction, or error event. | Non-conversational metadata. |
+
+#### `EventKind`
+
+Normalized event category in `transcript_events.kind` (`spec/v0.1/schema.json`).
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `message` | Conversational text content. | Indexed in `transcript_fts`. |
+| `thinking` | Model reasoning / chain-of-thought block. | Truncated to `<= 4096` bytes in `text_snippet`. |
+| `tool_call` | Tool invocation request (`toolName` populated). | Counted in `summary.toolCalls`. |
+| `tool_result` | Result returned from a tool call. | May reference `filesTouched`. |
+| `file_edit` | File creation, patch, or deletion event. | Populates `filesTouched` array. |
+| `error` | Runtime, tool, or model error event. | Counted in `summary.errors`. |
+
+#### `TurnNotificationKind`
+
+Event discriminator in streaming `event.turn` JSON-RPC notifications.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `thinking` | Streaming reasoning delta or summary. | `payload` contains `{ "text": string }`. |
+| `text_delta` | Incremental assistant output text chunk. | `payload` contains `{ "text": string }`. |
+| `tool_start` | Tool invocation started. | `payload` contains `{ "toolName": string, "input"?: any }`. |
+| `tool_end` | Tool invocation completed. | `payload` contains `{ "toolName": string, "ok": boolean, "output"?: string }`. |
+| `file_diff` | File modification diff emitted during the turn. | `payload` contains `{ "path": string, "diff"?: string }`. |
+| `completed` | Turn completed successfully. | Terminal notification for `turnId`. |
+| `failed` | Turn failed or was interrupted. | `payload` contains `{ "error": string, "interrupted"?: boolean }`. |
+
+#### `OSC7501State`
+
+Terminal Program Status Protocol (OSC 7501) `state` field emitted to `stderr` when `LAP_EMIT_OSC7501=1`.
+
+| Wire Value | Semantics | Producer / Consumer Notes |
+| --- | --- | --- |
+| `working` | Agent is actively executing a turn (`SessionStatus: "running"`). | Emitted when `PeerHost` starts a turn. |
+| `idle` | Agent is ready and awaiting input (`SessionStatus: "idle"`). | Emitted on `PeerHost` ready and turn completion. |
+| `blocked` | Agent requires user intervention (`SessionStatus: "blocked"`). | Paired with `kind=permission|question|auth`. |
+| `done` | Session stopped cleanly (`SessionStatus: "stopped"`). | Emitted on `session.stop`. |
+| `error` | Unrecoverable failure or crash (`SessionStatus: "crashed"`). | Emitted on fatal host error. |
+
+---
+
+## 3. Canonical Wire DTO Schemas
+
+### 3.1 `SessionSummary` vs. `SessionRecord`
+
+LAP distinguishes between two session representations:
+
+- **`SessionSummary`** (Flattened Wire DTO — `store.SessionSummary`): Returned by `agents_list`, `session_read(view="summary")`, and `WatchResult.session`. It promotes human- and agent-relevant fields out of `capabilities_json` (`surface`, `title`, `preview`, `parentUri`, `isSubagent`), computes truthful control/delivery flags (`canSteer`, `canSendTurn`, `messageDelivery`, `unreadInbox`), and omits raw internal columns (`capabilitiesJson`, `socketPath`, `pid`, `procStartMs`) to conserve tokens.
+- **`SessionRecord`** (Low-Level Storage / RPC Row — `store.Session` / `spec/v0.1/schema.json#/$defs/SessionSummary`): Mirrors the `sessions` SQLite table (`sessionUri`, `driver`, `path`, `ownership`, `cwd`, `gitRepo`, `gitBranch`, `pid`, `procStartMs`, `socketPath`, `substrateRef`, `status`, `blockedKind`, `capabilitiesJson`, `updatedAt`). Used internally by `state.db`, `UpsertSession`, and low-level `status.get` responses.
+
+#### `SessionSummary` (Flattened Wire DTO)
+
+| Field | Type | Required | Default | Constraints / Pattern | Description |
+| --- | --- | --- | --- | --- | --- |
+| `sessionUri` | `SessionUri` | Yes | — | `^lap://[a-z0-9._-]+/[A-Za-z0-9._:-]+$` | Canonical globally unique session URI. |
+| `driver` | `DriverSlug` | Yes | — | `^[a-z0-9._-]+$` | Owning harness driver slug. |
+| `surface` | `SurfaceId` | No | `""` (omitted) | `SurfaceId` enum | Hosting UI/CLI surface promoted from `capabilities_json.surface`. |
+| `ownership` | `Ownership` | Yes | — | `Ownership` enum | Ownership and writer-authority tier. |
+| `status` | `SessionStatus` | Yes | — | `SessionStatus` enum | Current normalized session lifecycle status. |
+| `canSteer` | `boolean` | Yes | — | `socket_path != ""` or (`driver == "codex"` and `ownership == "attached"`) | Whether `turn.steer` / `agent_send(mode="steer")` is supported. |
+| `canSendTurn` | `boolean` | Yes | — | `true` for live `.sock` or supported headless CLI drivers | Whether `turn.send` / `agent_send(mode="turn")` is supported. |
+| `messageDelivery` | `MessageDeliveryCapability` | Yes | — | `live_push \| mailbox_queue` | Truthful transport capability for `message.send`. |
+| `unreadInbox` | `integer` | No | `0` (omitted if `0`) | `>= 0` | Count of unacknowledged mailbox messages (`acked_at IS NULL`). |
+| `title` | `string` | No | `""` (omitted) | Single-line, `<= 120` runes | Human-readable session title promoted from `capabilities_json.title`. |
+| `preview` | `string` | No | `""` (omitted) | Single-line, `<= 160` runes | Short preview of latest prompt/reply from `capabilities_json.preview`. |
+| `cwd` | `string` | No | `""` (omitted) | Absolute filesystem path | Working directory of the session. |
+| `gitBranch` | `string` | No | `""` (omitted) | Git ref name | Active Git branch if known. |
+| `parentUri` | `SessionUri` | No | `""` (omitted) | `SessionUri` | Parent session URI for subagent trees. |
+| `isSubagent` | `boolean` | No | `false` (omitted if `false`) | Boolean | `true` if spawned as a subagent (hidden from archived listings unless `includeSubagents: true`). |
+| `updatedAt` | `integer` | Yes | — | Unix epoch milliseconds (`>= 0`) | Last state or transcript update timestamp. |
+| `updatedAtIso` | `string` | Yes | — | RFC 3339 UTC timestamp | ISO-8601 UTC formatting of `updatedAt`. |
+
+### 3.2 `CapabilityManifest`
+
+Returned by `identity.handshake` (`spec/v0.1/schema.json#/$defs/CapabilityManifest`).
+
+| Field | Type | Required | Default | Constraints / Pattern | Description |
+| --- | --- | --- | --- | --- | --- |
+| `driver` | `DriverSlug` | Yes | — | `^[a-z0-9._-]+$` | Driver identifier advertising these capabilities. |
+| `driverVersion` | `string` | No | `""` | SemVer or build string | Version of the underlying harness or driver adapter. |
+| `ownership` | `Ownership` | Yes | — | `Ownership` enum | Ownership tier of this peer. |
+| `capabilities` | `object` | Yes | — | Object (fields below) | Nested capability declarations. |
+| `capabilities.lifecycle` | `LifecycleCapability[]` | Yes | `[]` | Array of `spawn \| resume \| fork \| stop \| adopt` | Supported lifecycle RPC methods. |
+| `capabilities.steering` | `SteeringCapability` | Yes | — | `SteeringCapability` enum | Highest-fidelity mid-turn steering mechanism supported. |
+| `capabilities.inboundPush` | `InboundPushCapability` | Yes | — | `InboundPushCapability` enum | Highest-fidelity inbound message delivery mechanism. |
+| `capabilities.transcript` | `TranscriptCapability[]` | Yes | `[]` | Array of `read \| watch \| search` | Supported transcript inspection capabilities. |
+| `capabilities.outputSchema` | `OutputSchemaCapability` | No | `"none"` | `native \| prompt_enforced \| none` | Structured JSON output enforcement capability. |
+| `capabilities.osc7501` | `boolean` | No | `false` | Boolean | Whether the peer emits OSC 7501 terminal status sequences. |
+
+### 3.3 `ContentBlock`
+
+Structured input block passed in `turn.send` and `turn.steer` `input` arrays.
+
+| Field | Type | Required | Default | Constraints / Pattern | Description |
+| --- | --- | --- | --- | --- | --- |
+| `type` | `string` | Yes | — | `text \| image \| resource` | Discriminator for the content payload. |
+| `text` | `string` | Conditional | — | Required when `type == "text"` | UTF-8 prompt or steering text. |
+| `mimeType` | `string` | Conditional | — | Required when `type == "image"` (`image/png`, `image/jpeg`, `image/webp`, `image/gif`) | MIME type of inline binary data. |
+| `data` | `string` | Conditional | — | Base64-encoded bytes (`<= 2 MiB` decoded) | Inline binary payload for `type == "image"`. |
+| `uri` | `ResourceUri` | Conditional | — | Required when `type == "resource"` | Reference to a LAP resource URI or local file path. |
+
+### 3.4 `SteerReceipt`
+
+Returned by `turn.steer` (`spec/v0.1/schema.json#/$defs/SteerReceipt`).
+
+| Field | Type | Required | Default | Constraints / Pattern | Description |
+| --- | --- | --- | --- | --- | --- |
+| `turnId` | `string` | Yes | — | Non-empty turn ID (or `expectedTurnId` when rejected) | Identifier of the active or targeted turn. |
+| `deliveryStatus` | `SteerDeliveryStatus` | Yes | — | `accepted_in_turn \| queued_for_next_turn \| degraded_interrupt \| rejected_turn_ended` | Honest outcome of the steering attempt. |
+| `effectiveStrategy` | `SteerStrategy` | Yes | — | `inject \| queue_next \| interrupt_and_replace` | Actual strategy executed after any capability degradation. |
+| `messageId` | `string` | No | `""` (omitted) | `msg-*` ID | Optional message correlation ID if persisted to mailbox/queue. |
+
+### 3.5 `WorktreeArtifact`
+
+Returned by `session.stop` and `turn.send` when a Git worktree is preserved (`spec/v0.1/schema.json#/$defs/WorktreeArtifact`).
+
+| Field | Type | Required | Default | Constraints / Pattern | Description |
+| --- | --- | --- | --- | --- | --- |
+| `path` | `string` | Yes | — | Absolute directory path | Filesystem path to the Git worktree checkout. |
+| `branch` | `string` | Yes | — | `lap/<id>` | Git branch name created for the isolated session. |
+| `baseCommit` | `string` | Yes | — | 40-char (or abbreviated) Git SHA | Base commit from which the worktree branch was created. |
+| `changedFiles` | `string[]` | No | `[]` | Repo-relative file paths | List of modified, added, or untracked files in the worktree. |
+| `diffStat` | `string` | No | `""` | Output of `git diff --stat` | Human-readable summary of insertions and deletions. |
+
+### 3.6 `NormalizedEvent`
+
+Canonical transcript event persisted in `transcript_events` and returned by `transcript.search` (`spec/v0.1/schema.json#/$defs/NormalizedEvent`).
+
+| Field | Type | Required | Default | Constraints / Pattern | Description |
+| --- | --- | --- | --- | --- | --- |
+| `sessionUri` | `SessionUri` | Yes | — | `SessionUri` | Owning session URI. |
+| `turnId` | `string` | No | `""` | Driver or LAP turn ID | Logical turn grouping identifier. |
+| `seq` | `integer` | Yes | — | `>= 1` (1-based monotonic per session) | Sequence number within the session transcript. |
+| `role` | `EventRole` | Yes | — | `user \| assistant \| tool \| system` | Normalized speaker role. |
+| `kind` | `EventKind` | Yes | — | `message \| thinking \| tool_call \| tool_result \| file_edit \| error` | Normalized event kind. |
+| `toolName` | `string` | No | `""` | Tool identifier | Name of the invoked or responding tool. |
+| `filesTouched` | `string[]` | No | `[]` | Array of file paths | Files read, edited, or created by this event. |
+| `textSnippet` | `string` | No | `""` | `<= 4096` UTF-8 bytes | Indexed text excerpt stored in SQLite FTS5. |
+| `rawFile` | `string` | Yes | — | Absolute file path (or `""` for synthetic PeerHost events) | Source raw log file path for byte-range slicing. |
+| `rawOffset` | `integer` | Yes | `0` | `>= 0` | Byte offset of the raw record inside `rawFile`. |
+| `rawLen` | `integer` | Yes | `0` | `>= 0` | Byte length of the raw record inside `rawFile`. |
+| `createdAt` | `integer` | Yes | — | Unix epoch milliseconds (`>= 0`) | Event creation timestamp. |
+
+### 3.7 `MediaItem`
+
+Describes a safe, non-symlink image or Markdown artifact discovered for a session (`store.SessionMediaItem`).
+
+| Field | Type | Required | Default | Constraints / Pattern | Description |
+| --- | --- | --- | --- | --- | --- |
+| `name` | `string` | Yes | — | Unique basename within session (disambiguated as `stem_2.ext`) | Artifact display filename; hidden dotfiles and sensitive filenames are excluded. |
+| `kind` | `string` | Yes | — | `image \| artifact` | Media category (`image` for raster images, `artifact` for `.md` files). |
+| `mimeType` | `string` | Yes | — | `image/png`, `image/jpeg`, `image/webp`, `image/gif`, or `text/markdown` | MIME content type. |
+| `path` | `string` | Yes | — | Absolute regular file path (non-symlink) | Local filesystem path verified via `Lstat`. |
+| `sizeBytes` | `integer` | Yes | — | `>= 0` (inline MCP reads capped at `2,097,152` bytes) | File size in bytes. |
+| `resourceUri` | `ResourceUri` | Yes | — | `lap://<driver>/<id>/media/<percent-encoded-name>` | Canonical MCP Resource URI for fetching the media item. |
+
+### 3.8 `HandoffPacket`
+
+Token-budgeted structured cross-harness transfer payload (`indexer.HandoffPacket`).
+
+| Field | Type | Required | Default | Constraints / Pattern | Description |
+| --- | --- | --- | --- | --- | --- |
+| `sourceUri` | `SessionUri` | Yes | — | `SessionUri` | Canonical URI of the source session. |
+| `targetDriver` | `DriverSlug` | Yes | `""` | `DriverSlug` (or empty if unspecified) | Intended destination harness driver. |
+| `cwd` | `string` | No | `""` (omitted) | Absolute directory path | Working directory of the source session. |
+| `gitBranch` | `string` | No | `""` (omitted) | Git branch name | Active Git branch collected from session metadata or `git rev-parse`. |
+| `touchedFiles` | `string[]` | No | `[]` (omitted if empty) | Sorted unique file paths | All files touched across indexed transcript events. |
+| `summary` | `string` | Yes | — | Multi-line summary string | Event/tool/error counts plus truncated first user request and latest assistant update. |
+| `recentEvents` | `object[]` | No | `[]` (omitted if empty) | Up to `24` chronological items (`seq`, `role`, `kind`, `text`, optional `toolName`/`turnId`) | Most recent transcript events fitting within `55%` of the character budget (`tokenBudget * 4`). |
+| `diffStat` | `string` | No | `""` (omitted) | `<= charBudget / 4` chars | Output of `git diff HEAD --stat` (with `2s` timeout). |
+| `markdownPrompt` | `string` | Yes | — | `<= tokenBudget * 4` chars (default `16,000` chars for `tokenBudget: 4000`) | Ready-to-paste Markdown handoff prompt combining all fields above. |
+
+### 3.9 `MailboxMessageView`
+
+Normalized mailbox message view returned by `session_read(view="inbox")`, `inbox_read`, and `message.inbox`.
+
+| Field | Type | Required | Default | Constraints / Pattern | Description |
+| --- | --- | --- | --- | --- | --- |
+| `id` | `string` | Yes | — | `msg-<hex>` | Globally unique message identifier. |
+| `fromUri` | `SessionUri` | Yes | — | `SessionUri` | Canonical URI of the sending session or caller. |
+| `toUri` | `SessionUri` | Yes | — | `SessionUri` | Canonical URI of the recipient session. |
+| `state` | `MessageLifecycleState` | Yes | — | `queued_unread \| delivered_unacked \| read_acked` | Explicit 3-state delivery/acknowledgement status. |
+| `body` | `string` | Yes | — | UTF-8 string | Message text content. |
+| `createdAtIso` | `string` | Yes | — | RFC 3339 UTC timestamp | Message creation time. |
+| `deliveredAtIso` | `string` | No | `""` (omitted if `NULL`) | RFC 3339 UTC timestamp | Timestamp when delivered via live UDS push or hook. |
+| `ackedAtIso` | `string` | No | `""` (omitted if `NULL`) | RFC 3339 UTC timestamp | Timestamp when explicitly acknowledged by recipient. |
+
+### 3.10 `WatchResult`
+
+Returned by `agent_wait` / `WaitForCompletion` (`engine.WatchResult`).
+
+| Field | Type | Required | Default | Constraints / Pattern | Description |
+| --- | --- | --- | --- | --- | --- |
+| `session` | `SessionSummary` | Yes | — | `SessionSummary` DTO | Latest flattened session summary including `status` and `unreadInbox`. |
+| `timedOut` | `boolean` | Yes | `false` | `true` only if deadline elapsed while `status` is still `running` or `starting` | Indicates whether the bounded wait window expired before completion. |
+| `latestOutput` | `string` | No | `""` (omitted) | `<= 2000` chars when sourced from transcript index | Most recent assistant response from in-process `PeerHost` or `transcript_events`. |
+| `worktree` | `WorktreeArtifact` | No | `null` (omitted) | `WorktreeArtifact` / `InspectSummary` | Live Git worktree inspection summary if the session owns an isolated worktree. |
+| `watchingInBackground` | `boolean` | No | `false` (omitted if `false`) | Boolean | `true` if a detached background watcher (`agents __internal watch-session`) was launched on timeout. |
+| `notifySessionUri` | `SessionUri` | No | `""` (omitted) | `SessionUri` | Recipient session URI that will be notified when the background watcher completes. |
+| `notifyDelivery` | `MessageDeliveryActual` | No | `""` (omitted) | `pushed_live \| codex_queue_resume \| queued_mailbox` | Actual delivery channel used for the completion notification. |
+| `notifyNote` | `string` | No | `""` (omitted) | Human-readable string | Additional explanation of background watch delivery behavior. |

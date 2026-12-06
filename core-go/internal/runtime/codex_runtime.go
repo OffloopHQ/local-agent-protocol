@@ -230,19 +230,23 @@ func CodexQueue(ctx context.Context, threadID, message string, resume bool) erro
 
 // CodexAdopt adopts an existing Codex thread via resume, queue, or fork.
 func CodexAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
+	onConflict, err := NormalizeOnConflict(req.OnConflict)
+	if err != nil {
+		return nil, err
+	}
 	_, threadID := ParseSessionURI(req.SessionURI)
 	if threadID == "" {
 		return nil, fmt.Errorf("invalid codex session URI %q", req.SessionURI)
 	}
 
-	switch req.OnConflict {
+	switch onConflict {
 	case "queue":
 		if err := CodexQueue(ctx, threadID, req.Prompt, true); err != nil {
 			return nil, err
 		}
 		return &AdoptResult{
 			SessionURI: req.SessionURI,
-			Mode:       "queue",
+			Mode:       "queued",
 		}, nil
 
 	case "fork":
@@ -260,7 +264,7 @@ func CodexAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
 		msg, _ := parseCodexExecJSONL(stdout.Bytes())
 		return &AdoptResult{
 			SessionURI: req.SessionURI,
-			Mode:       "fork",
+			Mode:       "forked",
 			Output:     msg,
 		}, nil
 
@@ -279,7 +283,7 @@ func CodexAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
 		msg, _ := parseCodexExecJSONL(stdout.Bytes())
 		return &AdoptResult{
 			SessionURI: req.SessionURI,
-			Mode:       "resume",
+			Mode:       "resumed",
 			Output:     msg,
 		}, nil
 	}
@@ -340,7 +344,7 @@ func CodexAppServerProxySteer(ctx context.Context, sockPath, threadID, expectedT
 				return &SteerReceipt{
 					TurnID:            expectedTurnID,
 					DeliveryStatus:    "rejected_turn_ended",
-					EffectiveStrategy: "in_turn",
+					EffectiveStrategy: "inject",
 				}, resp.Error
 			}
 			turnID := resp.Result.TurnID
@@ -350,7 +354,7 @@ func CodexAppServerProxySteer(ctx context.Context, sockPath, threadID, expectedT
 			return &SteerReceipt{
 				TurnID:            turnID,
 				DeliveryStatus:    "accepted_in_turn",
-				EffectiveStrategy: "in_turn",
+				EffectiveStrategy: "inject",
 			}, nil
 		}
 	}
@@ -358,7 +362,7 @@ func CodexAppServerProxySteer(ctx context.Context, sockPath, threadID, expectedT
 	return &SteerReceipt{
 		TurnID:            expectedTurnID,
 		DeliveryStatus:    "accepted_in_turn",
-		EffectiveStrategy: "in_turn",
+		EffectiveStrategy: "inject",
 	}, nil
 }
 

@@ -36,17 +36,23 @@ transcript:                           # Optional: passive transcript discovery
 
 ### Field Reference
 
-| Section / Field | Type | Required | Purpose |
-| --- | --- | --- | --- |
-| `id` | `string` | Yes | Canonical driver slug matching `^[a-z0-9._-]+$`. Forms `lap://<id>/<session-id>`. |
-| `displayName` | `string` | Yes | Human-readable label displayed by `agents doctor` and `agents list`. |
-| `runtime.base` | `string` | Yes | Base runtime adapter. Use `acp-generic` for any ACP-compatible CLI. |
-| `runtime.command` | `string[]` | Yes | Exact command and flags used to launch the ACP session (e.g. `["gemini", "--acp"]`). |
-| `runtime.capabilities` | `object` | No | Declares supported `lifecycle` verbs, `steering`, `inboundPush`, `outputSchema`, and `osc7501` flags. |
-| `presence.detectBinary` | `string` | Yes | Executable name resolved in `PATH` during host probing (`agents doctor`). |
-| `presence.mcpConfigPath` | `string` | No | Path to the harness's MCP client configuration file for automated registration. |
-| `transcript.glob` | `string` | No | Glob pattern locating on-disk chat/transcript logs for read-only indexing. |
-| `transcript.sourceKind` | `string` | No | Storage format (`jsonl`, `sqlite`, `api`, or `dom`) recorded in `transcript_sources.source_kind`. |
+| Section / Field | Type | Required | Pattern / Enum | Default | Purpose |
+| --- | --- | --- | --- | --- | --- |
+| `id` | `string` | **Yes** | `^[a-z0-9._-]+$` | — | Canonical driver slug forming `lap://<id>/<session-id>`. |
+| `displayName` | `string` | **Yes** | non-empty string | — | Human-readable label displayed by `agents doctor` and `agents list`. |
+| `runtime.base` | `string` | **Yes** | `acp-generic` | — | Base runtime adapter. Use `acp-generic` for any ACP-compatible CLI. |
+| `runtime.command` | `string[]` | **Yes** | non-empty argv | — | Exact command and flags used to launch the ACP session (e.g. `["gemini", "--acp"]`). |
+| `runtime.capabilities.lifecycle` | `string[]` | No | `spawn`, `resume`, `fork`, `stop`, `adopt` | `["spawn","resume","stop"]` | Supported lifecycle verbs advertised in `CapabilityManifest`. |
+| `runtime.capabilities.steering` | `string` | No | `native_in_turn`, `queue_next`, `interrupt_reprompt`, `pty_inject`, `ui_inject`, `none` | `queue_next` | Steering capability level advertised by this driver. |
+| `runtime.capabilities.inboundPush` | `string` | No | `native_rpc`, `channel`, `hook_boundary`, `substrate`, `mailbox_poll`, `none` | `mailbox_poll` | Inbound peer push mechanism advertised by this driver. |
+| `runtime.capabilities.outputSchema` | `string` | No | `native`, `prompt_enforced`, `none` | `prompt_enforced` | JSON Schema output enforcement capability. |
+| `runtime.capabilities.osc7501` | `boolean` | No | `true` \| `false` | `false` | Whether the harness emits OSC 7501 terminal state sequences. |
+| `presence.detectBinary` | `string` | **Yes** | executable name | — | Binary name resolved in `PATH` via `exec.LookPath` during host probing (`agents doctor`). |
+| `presence.mcpConfigPath` | `string` | No | path (supports `~`) | `""` | Path to the harness's MCP client configuration file for automated registration (`agents setup`). |
+| `transcript.glob` | `string` | No | glob (supports `~`) | `""` | Glob pattern locating on-disk chat/transcript logs for read-only indexing. |
+| `transcript.sourceKind` | `string` | No | `jsonl`, `sqlite`, `api`, `dom` | `"jsonl"` | Storage format recorded in `transcript_sources.source_kind`. |
+
+> **Note on `driver.LoadManifest` vs. Level 2 adapters:** Level 1 manifests delegate `spawn`, `turn`, and `stop` execution to `runtime.base: acp-generic` using `runtime.command`. If a harness requires custom non-ACP CLI subcommands for `spawn`, `turn`, `adopt`, or custom version flags (`versionArgs`), implement a Level 2 Native Go Adapter (see Step 3 below).
 
 ## Built-In Reference Manifests
 

@@ -7,6 +7,8 @@ The local **`lap` MCP server** (`agents mcp`) is built on the official Go MCP SD
 
 To keep every host agent's tool-schema context window lean and avoid tool-selection confusion, `agents mcp` intentionally exposes **7 core tools** by default (4 read-only + 3 write/lifecycle). Heavy batch pipelines, terminal session adoption, shared task-board administration, and low-level RPC introspection stay in the `agents` CLI (`agents adopt`, `agents run`, `agents fanout`, `agents task`, `agents interrupt`, `agents api`).
 
+For the full normative contract — including exact JSON output schemas, `ToolAnnotations`, the 4-stage caller inference algorithm, and parameter bounds — see the [MCP Surface Specification](/docs/specification/mcp-surface) and [Types & Grammars](/docs/specification/types-and-grammars).
+
 ---
 
 ## Runtime Guarantees & Response Contract
@@ -14,7 +16,7 @@ To keep every host agent's tool-schema context window lean and avoid tool-select
 - **Lean 7-tool default surface**: Cuts `tools/list` schema overhead by more than half compared to mirroring every CLI subcommand. Pass `agents mcp --all-tools` (or `LAP_MCP_ALL_TOOLS=1`) only if a legacy client requires standalone aliases (`session_handoff`, `session_adopt`, `agent_steer`, `agent_interrupt`, `inbox_read`, `task_board`, `workflow_run`, `lap_api_describe`).
 - **Markdown-first (`format: "markdown"`)**: Read tools return dense Markdown by default, capped at `24,000` characters (`maxMarkdownChars`). Pass `format: "json"` for flattened structured JSON.
 - **Zero-wait cold start & non-blocking background indexing**: `agents_list` and `sessions_search` never block on a cold index. Warm watermarked syncs (~37ms) finish within a `150ms` fast grace window; on a cold or heavy sync, full SQLite WAL + FTS5 indexing continues uninterrupted in a detached background worker (using its own WAL connection + `sync.lock`) while queries degrade immediately to read-only native store lookups (`agents_list` -> direct SQLite/header discovery, `sessions_search` -> live ripgrep/streaming scan, `session_read` -> single-session direct resolution).
-- **Actionable `isError: true` recovery contract**: Validation errors, ambiguous selectors, unsupported GUI operations, or recovered panics never crash the stdio transport. They return `isError: true` with `Error / Retryable / Next step` guidance.
+- **Strict enum/range validation & actionable `isError: true` recovery contract**: Invalid enums (`view`, `mode`, `delivery`, `strategy`, `cleanupWorktree`, `workspace`), invalid `since` or `turns` syntax, conflicting flags (`worktree: true` with `workspace: "readonly"`), ambiguous/short selectors (`< 4` chars), unsupported GUI operations, or recovered panics never crash the stdio transport. They return `isError: true` with `Error / Retryable / Next step` guidance.
 
 ---
 

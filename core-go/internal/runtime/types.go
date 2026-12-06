@@ -8,8 +8,44 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/rpc"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/validate"
 )
+
+const errInvalidParams = -32602
+
+// NormalizeSteerStrategy validates and canonicalizes a steering strategy.
+// Accepts "", "inject", "in_turn" (alias -> "inject"), "queue_next", "interrupt_and_replace".
+func NormalizeSteerStrategy(raw string) (string, error) {
+	v, err := validate.ValidateSteerStrategy(raw)
+	if err != nil {
+		return "", &rpc.Error{Code: errInvalidParams, Message: err.Error()}
+	}
+	return v, nil
+}
+
+// NormalizeOnConflict validates an adoption conflict policy ("", "fork", "queue", "error").
+func NormalizeOnConflict(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	v, err := validate.ValidateConflictPolicy(raw)
+	if err != nil {
+		return "", &rpc.Error{Code: errInvalidParams, Message: err.Error()}
+	}
+	return v, nil
+}
+
+// NormalizeMessageDelivery validates and canonicalizes message delivery mode.
+// Accepts "", "auto", "push", "queue", and alias "mailbox" (-> "queue").
+func NormalizeMessageDelivery(raw string) (string, error) {
+	v, err := validate.ValidateDeliveryPolicy(raw)
+	if err != nil {
+		return "", &rpc.Error{Code: errInvalidParams, Message: err.Error()}
+	}
+	return v, nil
+}
 
 type SpawnRequest struct {
 	Driver       string         `json:"driver"`

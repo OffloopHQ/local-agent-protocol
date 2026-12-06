@@ -147,13 +147,17 @@ func storeClaudeNativeSessionID(session *store.Session, id string) {
 
 // ClaudeAdopt adopts an existing Claude Code or Desktop Code session.
 func ClaudeAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
+	onConflict, err := NormalizeOnConflict(req.OnConflict)
+	if err != nil {
+		return nil, err
+	}
 	_, sessionID := ParseSessionURI(req.SessionURI)
 	if sessionID == "" {
 		return nil, fmt.Errorf("invalid claude-code session URI %q", req.SessionURI)
 	}
 
 	var args []string
-	mode := "resume"
+	mode := "resumed"
 	headless := false
 	switch {
 	case req.Desktop:
@@ -165,8 +169,8 @@ func ClaudeAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
 		if strings.TrimSpace(req.Prompt) != "" {
 			args = append(args, req.Prompt)
 		}
-	case req.OnConflict == "fork":
-		mode = "fork"
+	case onConflict == "fork":
+		mode = "forked"
 		headless = true
 		args = []string{
 			"-p",

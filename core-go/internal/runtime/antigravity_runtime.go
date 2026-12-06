@@ -190,14 +190,18 @@ func antigravitySurface(session *store.Session) string {
 
 // AntigravityAdopt adopts an existing Antigravity CLI conversation via `agy --resume <id> -p <prompt>`.
 func AntigravityAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
+	onConflict, err := NormalizeOnConflict(req.OnConflict)
+	if err != nil {
+		return nil, err
+	}
 	_, convID := ParseSessionURI(req.SessionURI)
 	if convID == "" {
 		return nil, fmt.Errorf("invalid antigravity session URI %q", req.SessionURI)
 	}
 
-	mode := "resume"
-	if strings.EqualFold(strings.TrimSpace(req.OnConflict), "fork") {
-		mode = "fork"
+	mode := "resumed"
+	if onConflict == "fork" {
+		mode = "forked"
 	}
 
 	prompt := strings.TrimSpace(req.Prompt)
