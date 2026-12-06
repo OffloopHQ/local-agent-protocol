@@ -131,7 +131,8 @@ def verify_lap_worktree(candidate: dict[str, Any]) -> dict[str, Any]:
 
     reached: set[str] = {"repo.patch_guard_checked"}
 
-    with tempfile.TemporaryDirectory(prefix="telic-lap-repo-oracle-") as tmp_dir:
+    sock_tmp_base = "/tmp" if os.path.isdir("/tmp") else None
+    with tempfile.TemporaryDirectory(prefix="lap-ro-", dir=sock_tmp_base) as tmp_dir:
         env = followup_oracle._make_isolated_env(tmp_dir)
         built_bin = Path(tmp_dir) / "agents"
 
