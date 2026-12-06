@@ -1,0 +1,617 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// SessionSummary is the flattened, token-efficient session representation
+// promoted out of raw Session + CapabilitiesJSON (no nested capabilitiesJson string).
+type SessionSummary struct {
+	SessionURI   string `json:"sessionUri"`
+	Driver       string `json:"driver"`
+	Surface      string `json:"surface,omitempty"`
+	Ownership    string `json:"ownership"`
+	Status       string `json:"status"`
+	Title        string `json:"title,omitempty"`
+	Preview      string `json:"preview,omitempty"`
+	Cwd          string `json:"cwd,omitempty"`
+	GitBranch    string `json:"gitBranch,omitempty"`
+	ParentURI    string `json:"parentUri,omitempty"`
+	IsSubagent   bool   `json:"isSubagent,omitempty"`
+	UpdatedAt    int64  `json:"updatedAt"`
+	UpdatedAtISO string `json:"updatedAtIso"`
+}
+
+// SummarizeSession converts a raw Session row into a flattened SessionSummary.
+func SummarizeSession(s Session) SessionSummary {
+	out := SessionSummary{
+		SessionURI: s.SessionURI,
+		Driver:     s.Driver,
+		Ownership:  s.Ownership,
+		Status:     s.Status,
+		Cwd:        s.Cwd,
+		GitBranch:  s.GitBranch,
+		UpdatedAt:  s.UpdatedAt,
+	}
+	if s.UpdatedAt > 0 {
+		out.UpdatedAtISO = time.UnixMilli(s.UpdatedAt).UTC().Format(time.RFC3339)
+	}
+	if s.CapabilitiesJSON != "" && s.CapabilitiesJSON != "{}" {
+		var caps map[string]any
+		if json.Unmarshal([]byte(s.CapabilitiesJSON), &caps) == nil {
+			out.Surface = capString(caps, "surface")
+			out.Title = singleLineTruncate(capString(caps, "title"), 120)
+			out.Preview = singleLineTruncate(capString(caps, "preview"), 160)
+			out.ParentURI = capString(caps, "parentUri", "parentSessionUri")
+			if v, ok := caps["isSubagent"].(bool); ok {
+				out.IsSubagent = v
+			}
+		}
+	}
+	return out
+}
+
+// SummarizeSessions converts a slice of raw Sessions into flattened SessionSummaries.
+func SummarizeSessions(sessions []Session) []SessionSummary {
+	out := make([]SessionSummary, len(sessions))
+	for i, s := range sessions {
+		out[i] = SummarizeSession(s)
+	}
+	return out
+}
+
+func capString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func singleLineTruncate(s string, maxChars int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	if maxChars <= 0 {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxChars {
+		return s
+	}
+	if maxChars <= 3 {
+		return string(runes[:maxChars])
+	}
+	return string(runes[:maxChars-3]) + "..."
+}
+
+// ParseSince converts a human-friendly time bound ("7d", "24h", "168h", "2026-11-30", RFC3339)
+// or sinceHours into a Unix epoch millisecond cutoff. Returns 0 if neither is set or invalid.
+func ParseSince(since string, sinceHours int) int64 {
+	ms, err := ParseSinceStrict(since, sinceHours)
+	if err != nil {
+		return 0
+	}
+	return ms
+}
+
+// ParseSinceStrict parses a time bound and returns an error on unrecognized non-empty input.
+func ParseSinceStrict(since string, sinceHours int) (int64, error) {
+	since = strings.TrimSpace(since)
+	if since == "" {
+		if sinceHours > 0 {
+			return time.Now().Add(-time.Duration(sinceHours) * time.Hour).UnixMilli(), nil
+		}
+		return 0, nil
+	}
+	lower := strings.ToLower(since)
+	// Relative days: "7d", "1d", "30d"
+	if strings.HasSuffix(lower, "d") && len(lower) > 1 {
+		if days, err := strconv.Atoi(lower[:len(lower)-1]); err == nil && days >= 0 {
+			return time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli(), nil
+		}
+	}
+	// Relative weeks: "2w"
+	if strings.HasSuffix(lower, "w") && len(lower) > 1 {
+		if weeks, err := strconv.Atoi(lower[:len(lower)-1]); err == nil && weeks >= 0 {
+			return time.Now().Add(-time.Duration(weeks) * 7 * 24 * time.Hour).UnixMilli(), nil
+		}
+	}
+	// Go duration: "24h", "168h", "30m"
+	if dur, err := time.ParseDuration(lower); err == nil && dur >= 0 {
+		return time.Now().Add(-dur).UnixMilli(), nil
+	}
+	// ISO date: "2026-11-30"
+	if t, err := time.Parse("2006-01-02", since); err == nil {
+		return t.UTC().UnixMilli(), nil
+	}
+	// RFC3339 / RFC3339Nano
+	if t, err := time.Parse(time.RFC3339Nano, since); err == nil {
+		return t.UnixMilli(), nil
+	}
+	if t, err := time.Parse(time.RFC3339, since); err == nil {
+		return t.UnixMilli(), nil
+	}
+	return 0, fmt.Errorf("invalid since value %q (expected e.g. '7d', '24h', '168h', '2026-11-30', or RFC3339)", since)
+}
+
+// InspectTranscriptOpts configures progressive transcript inspection across 5 bounded views.
+type InspectTranscriptOpts struct {
+	SessionURI string
+	View       string // summary | outline | slice | files | media
+	TurnStart  int
+	TurnEnd    int
+	MaxChars   int
+	Offset     int
+	Limit      int
+	Raw        bool // opt-in raw JSONL lines for slice view
+}
+
+// InspectTranscriptWithOpts progressively discloses a session transcript at summary, outline,
+// slice, files, or media granularity with strict maxChars enforcement.
+func (s *Store) InspectTranscriptWithOpts(ctx context.Context, opts InspectTranscriptOpts) (map[string]any, error) {
+	view := strings.ToLower(strings.TrimSpace(opts.View))
+	if view == "" {
+		view = "summary"
+	}
+	sess, err := s.GetSession(ctx, opts.SessionURI)
+	if err != nil {
+		return nil, err
+	}
+	events, err := s.ListTranscriptEvents(ctx, sess.SessionURI)
+	if err != nil {
+		return nil, err
+	}
+
+	switch view {
+	case "summary":
+		return s.inspectSummaryView(ctx, sess, events, opts.MaxChars), nil
+
+	case "files":
+		return inspectFilesView(sess, events, opts.Offset, opts.Limit, opts.MaxChars), nil
+
+	case "outline":
+		return inspectOutlineView(sess, events, opts.TurnStart, opts.TurnEnd, opts.Offset, opts.Limit, opts.MaxChars), nil
+
+	case "slice":
+		return inspectSliceView(sess, events, opts.TurnStart, opts.TurnEnd, opts.MaxChars, opts.Raw), nil
+
+	case "media":
+		return inspectMediaView(ctx, sess, events, opts.Offset, opts.Limit), nil
+
+	default:
+		return nil, fmt.Errorf("unsupported inspect view %q (expected summary|outline|slice|files|media)", view)
+	}
+}
+
+func collectTouchedFiles(events []TranscriptEvent) []string {
+	fileSet := map[string]struct{}{}
+	for _, ev := range events {
+		if ev.FilesTouched != "" && ev.FilesTouched != "[]" {
+			var fs []string
+			if json.Unmarshal([]byte(ev.FilesTouched), &fs) == nil {
+				for _, f := range fs {
+					if f != "" {
+						fileSet[f] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	files := make([]string, 0, len(fileSet))
+	for f := range fileSet {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+	return files
+}
+
+func (s *Store) inspectSummaryView(ctx context.Context, sess *Session, events []TranscriptEvent, maxChars int) map[string]any {
+	if maxChars <= 0 {
+		maxChars = 2400
+	}
+	toolCalls := 0
+	errCount := 0
+	var firstUser, lastAssistant string
+	for _, ev := range events {
+		if ev.Kind == "tool_call" {
+			toolCalls++
+		}
+		if ev.Kind == "error" {
+			errCount++
+		}
+		if ev.Role == "user" && firstUser == "" && strings.TrimSpace(ev.TextSnippet) != "" {
+			firstUser = singleLineTruncate(ev.TextSnippet, 240)
+		}
+		if ev.Role == "assistant" && strings.TrimSpace(ev.TextSnippet) != "" {
+			lastAssistant = singleLineTruncate(ev.TextSnippet, 360)
+		}
+	}
+
+	allFiles := collectTouchedFiles(events)
+	const maxFilesSample = 8
+	filesSample := allFiles
+	remainingFiles := 0
+	if len(filesSample) > maxFilesSample {
+		remainingFiles = len(filesSample) - maxFilesSample
+		filesSample = filesSample[:maxFilesSample]
+	}
+
+	allMedia := DiscoverSessionMedia(ctx, sess, events)
+	const maxMediaSample = 5
+	mediaSample := allMedia
+	if len(mediaSample) > maxMediaSample {
+		mediaSample = mediaSample[:maxMediaSample]
+	}
+
+	summary := SummarizeSession(*sess)
+
+	// Enforce maxChars strictly on the resulting summary payload.
+	build := func() map[string]any {
+		return map[string]any{
+			"view":           "summary",
+			"session":        summary,
+			"eventCount":     len(events),
+			"toolCalls":      toolCalls,
+			"errors":         errCount,
+			"totalFiles":     len(allFiles),
+			"filesSample":    filesSample,
+			"remainingFiles": remainingFiles,
+			"mediaCount":     len(allMedia),
+			"mediaSample":    mediaSample,
+			"firstUser":      firstUser,
+			"lastAssistant":  lastAssistant,
+		}
+	}
+
+	res := build()
+	if b, err := json.Marshal(res); err == nil && len(b) > maxChars {
+		// Progressively trim long fields to fit within maxChars.
+		if len(lastAssistant) > 160 {
+			lastAssistant = singleLineTruncate(lastAssistant, 160)
+		}
+		if len(firstUser) > 120 {
+			firstUser = singleLineTruncate(firstUser, 120)
+		}
+		if len(summary.Preview) > 80 {
+			summary.Preview = singleLineTruncate(summary.Preview, 80)
+		}
+		res = build()
+		if b2, err2 := json.Marshal(res); err2 == nil && len(b2) > maxChars {
+			for len(filesSample) > 2 {
+				filesSample = filesSample[:len(filesSample)-1]
+				remainingFiles = len(allFiles) - len(filesSample)
+				res = build()
+				if b3, err3 := json.Marshal(res); err3 == nil && len(b3) <= maxChars {
+					break
+				}
+			}
+		}
+		if b2, err2 := json.Marshal(res); err2 == nil && len(b2) > maxChars {
+			for len(mediaSample) > 0 {
+				mediaSample = mediaSample[:len(mediaSample)-1]
+				res = build()
+				if b3, err3 := json.Marshal(res); err3 == nil && len(b3) <= maxChars {
+					break
+				}
+			}
+		}
+	}
+	return res
+}
+
+func inspectFilesView(sess *Session, events []TranscriptEvent, offset, limit, maxChars int) map[string]any {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if maxChars <= 0 {
+		maxChars = 12000
+	}
+	allFiles := collectTouchedFiles(events)
+	total := len(allFiles)
+	if offset > total {
+		offset = total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	page := make([]string, 0, end-offset)
+	used := 128
+	for i := offset; i < end; i++ {
+		if used+len(allFiles[i])+8 > maxChars && len(page) > 0 {
+			break
+		}
+		page = append(page, allFiles[i])
+		used += len(allFiles[i]) + 8
+	}
+	nextOffset := offset + len(page)
+	hasMore := nextOffset < total
+	out := map[string]any{
+		"view":       "files",
+		"sessionUri": sess.SessionURI,
+		"totalFiles": total,
+		"offset":     offset,
+		"files":      page,
+		"hasMore":    hasMore,
+	}
+	if hasMore {
+		out["nextOffset"] = nextOffset
+	}
+	return out
+}
+
+func inspectOutlineView(sess *Session, events []TranscriptEvent, turnStart, turnEnd, offset, limit, maxChars int) map[string]any {
+	if limit <= 0 {
+		limit = 40
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if maxChars <= 0 {
+		maxChars = 8000
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	var filtered []TranscriptEvent
+	for _, ev := range events {
+		if turnStart > 0 && ev.Seq < turnStart {
+			continue
+		}
+		if turnEnd > 0 && ev.Seq > turnEnd {
+			continue
+		}
+		filtered = append(filtered, ev)
+	}
+	total := len(filtered)
+	if offset > total {
+		offset = total
+	}
+
+	items := make([]map[string]any, 0, limit)
+	used := 160
+	consumed := 0
+	for i := offset; i < total && len(items) < limit; i++ {
+		ev := filtered[i]
+		preview := singleLineTruncate(ev.TextSnippet, 140)
+		est := len(preview) + len(ev.ToolName) + len(ev.TurnID) + 64
+		if used+est > maxChars && len(items) > 0 {
+			break
+		}
+		item := map[string]any{
+			"seq":     ev.Seq,
+			"role":    ev.Role,
+			"kind":    ev.Kind,
+			"preview": preview,
+		}
+		if ev.TurnID != "" {
+			item["turnId"] = ev.TurnID
+		}
+		if ev.ToolName != "" {
+			item["toolName"] = ev.ToolName
+		}
+		items = append(items, item)
+		used += est
+		consumed++
+	}
+
+	hasMore := offset+consumed < total
+	out := map[string]any{
+		"view":        "outline",
+		"sessionUri":  sess.SessionURI,
+		"totalEvents": len(events),
+		"matched":     total,
+		"items":       items,
+		"hasMore":     hasMore,
+	}
+	if hasMore {
+		out["nextOffset"] = offset + consumed
+		out["nextTurnStart"] = filtered[offset+consumed].Seq
+	}
+	return out
+}
+
+func inspectSliceView(sess *Session, events []TranscriptEvent, turnStart, turnEnd, maxChars int, rawMode bool) map[string]any {
+	if maxChars <= 0 {
+		maxChars = 8000
+	}
+	var out []map[string]any
+	budget := maxChars
+	var nextTurnStart int
+	hasMore := false
+
+	for idx, ev := range events {
+		if turnStart > 0 && ev.Seq < turnStart {
+			continue
+		}
+		if turnEnd > 0 && ev.Seq > turnEnd {
+			continue
+		}
+		if budget <= 0 {
+			hasMore = true
+			nextTurnStart = ev.Seq
+			break
+		}
+
+		var content string
+		if rawMode {
+			content = readRawSlice(ev.RawFile, ev.RawOffset, ev.RawLen, budget)
+			if content == "" {
+				content = truncateStr(ev.TextSnippet, budget)
+			}
+		} else {
+			raw := readRawSlice(ev.RawFile, ev.RawOffset, ev.RawLen, budget*4)
+			if raw != "" {
+				content = extractReadableJSONLContent(raw)
+			}
+			if content == "" {
+				content = ev.TextSnippet
+			}
+			content = truncateStr(content, budget)
+		}
+
+		budget -= len(content)
+		item := map[string]any{
+			"seq":       ev.Seq,
+			"turnId":    ev.TurnID,
+			"role":      ev.Role,
+			"kind":      ev.Kind,
+			"toolName":  ev.ToolName,
+			"rawFile":   ev.RawFile,
+			"rawOffset": ev.RawOffset,
+			"rawLen":    ev.RawLen,
+			"content":   content,
+		}
+		out = append(out, item)
+
+		if budget <= 0 {
+			// Check if another matching event remains.
+			for j := idx + 1; j < len(events); j++ {
+				if turnEnd > 0 && events[j].Seq > turnEnd {
+					break
+				}
+				hasMore = true
+				nextTurnStart = events[j].Seq
+				break
+			}
+			break
+		}
+	}
+	if out == nil {
+		out = []map[string]any{}
+	}
+	res := map[string]any{
+		"view":        "slice",
+		"sessionUri":  sess.SessionURI,
+		"totalEvents": len(events),
+		"events":      out,
+		"hasMore":     hasMore,
+	}
+	if hasMore && nextTurnStart > 0 {
+		res["nextTurnStart"] = nextTurnStart
+	}
+	return res
+}
+
+func inspectMediaView(ctx context.Context, sess *Session, events []TranscriptEvent, offset, limit int) map[string]any {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	all := DiscoverSessionMedia(ctx, sess, events)
+	total := len(all)
+	if offset > total {
+		offset = total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	page := all[offset:end]
+	if page == nil {
+		page = []SessionMediaItem{}
+	}
+	hasMore := end < total
+	out := map[string]any{
+		"view":       "media",
+		"sessionUri": sess.SessionURI,
+		"totalMedia": total,
+		"items":      page,
+		"hasMore":    hasMore,
+	}
+	if hasMore {
+		out["nextOffset"] = end
+	}
+	return out
+}
+
+// extractReadableJSONLContent extracts clean human-readable text from a raw JSONL event line
+// across Antigravity, Codex, Claude Code, and OpenCode transcript schemas.
+func extractReadableJSONLContent(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		return raw
+	}
+	if t := extractTextFromAny(obj["content"]); t != "" {
+		return t
+	}
+	if msg, ok := obj["message"].(map[string]any); ok {
+		if t := extractTextFromAny(msg["content"]); t != "" {
+			return t
+		}
+	}
+	if payload, ok := obj["payload"].(map[string]any); ok {
+		if t := extractTextFromAny(payload["content"]); t != "" {
+			return t
+		}
+		if t := extractTextFromAny(payload["text"]); t != "" {
+			return t
+		}
+		if t := extractTextFromAny(payload["message"]); t != "" {
+			return t
+		}
+		if t := extractTextFromAny(payload["output"]); t != "" {
+			return t
+		}
+	}
+	if t := extractTextFromAny(obj["text"]); t != "" {
+		return t
+	}
+	if t := extractTextFromAny(obj["output"]); t != "" {
+		return t
+	}
+	return ""
+}
+
+func extractTextFromAny(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case []any:
+		var parts []string
+		for _, elem := range x {
+			switch item := elem.(type) {
+			case string:
+				if s := strings.TrimSpace(item); s != "" {
+					parts = append(parts, s)
+				}
+			case map[string]any:
+				if s, ok := item["text"].(string); ok && strings.TrimSpace(s) != "" {
+					parts = append(parts, strings.TrimSpace(s))
+				} else if s, ok := item["content"].(string); ok && strings.TrimSpace(s) != "" {
+					parts = append(parts, strings.TrimSpace(s))
+				}
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	return ""
+}

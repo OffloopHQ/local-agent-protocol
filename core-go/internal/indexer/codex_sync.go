@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,8 +26,8 @@ func syncCodex(ctx context.Context, st *store.Store, opts SyncOptions, rep *Sync
 		return
 	}
 
-	syncCodexSQLite(ctx, st, home, rep)
-	syncCodexJSONL(ctx, st, home, effectiveMaxFiles(opts), rep)
+	syncCodexSQLite(ctx, st, home, opts, rep)
+	syncCodexJSONL(ctx, st, home, opts, rep)
 
 	if opts.IncludeCloud && !LiveCLIProbesDisabled() {
 		syncCodexCloud(ctx, st, rep)
@@ -130,10 +131,20 @@ func loadCodexLoadedThreads(codexHome string) map[string]struct{} {
 	return out
 }
 
-func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, rep *SyncReport) {
+func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, opts SyncOptions, rep *SyncReport) {
 	dbPath := findNewestCodexStateDB(codexHome)
 	if dbPath == "" {
 		return
+	}
+
+	const sigSourceID = "codex:sqlite:threads:sig"
+	sig := sqliteDBSignature(dbPath)
+	if !opts.FullScan {
+		if prev, err := st.GetTranscriptSource(ctx, sigSourceID); err == nil && prev != nil && prev.CursorToken == sig && prev.Locator == dbPath {
+			// DB unchanged: skip full SQLite scan/upsert, but quickly check loaded-threads.json if its mtime changed.
+			syncCodexLoadedThreadsFast(ctx, st, codexHome, rep)
+			return
+		}
 	}
 	rep.SourcesScanned++
 
@@ -302,6 +313,71 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, rep
 			rep.SessionsUpserted += len(batch)
 		}
 	}
+	_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+		SourceID:    sigSourceID,
+		Driver:      "codex",
+		SessionURI:  "lap://codex/_sqlite_sig",
+		SourceKind:  "sqlite_sig",
+		Locator:     dbPath,
+		CursorToken: sig,
+		MtimeMs:     time.Now().UnixMilli(),
+	})
+	recordCodexLoadedThreadsSig(ctx, st, codexHome)
+}
+
+func codexLoadedThreadsSig(codexHome string) (string, string) {
+	p := filepath.Join(codexHome, "app-server-daemon", "loaded-threads.json")
+	fi, err := os.Stat(p)
+	if err != nil {
+		return p, "missing"
+	}
+	return p, fmt.Sprintf("%d:%d", fi.Size(), fi.ModTime().UnixMilli())
+}
+
+func recordCodexLoadedThreadsSig(ctx context.Context, st *store.Store, codexHome string) {
+	p, sig := codexLoadedThreadsSig(codexHome)
+	_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+		SourceID:    "codex:loaded-threads:sig",
+		Driver:      "codex",
+		SessionURI:  "lap://codex/_loaded_threads",
+		SourceKind:  "file_sig",
+		Locator:     p,
+		CursorToken: sig,
+		MtimeMs:     time.Now().UnixMilli(),
+	})
+}
+
+func syncCodexLoadedThreadsFast(ctx context.Context, st *store.Store, codexHome string, rep *SyncReport) {
+	p, sig := codexLoadedThreadsSig(codexHome)
+	if prev, err := st.GetTranscriptSource(ctx, "codex:loaded-threads:sig"); err == nil && prev != nil && prev.CursorToken == sig {
+		return
+	}
+	loaded := loadCodexLoadedThreads(codexHome)
+	if len(loaded) > 0 {
+		batch := make([]*store.Session, 0, len(loaded))
+		now := time.Now().UnixMilli()
+		for id := range loaded {
+			batch = append(batch, &store.Session{
+				SessionURI: "lap://codex/" + id,
+				Driver:     "codex",
+				Ownership:  "attached",
+				Status:     "idle",
+				UpdatedAt:  now,
+			})
+		}
+		if err := st.UpsertSessionsBatch(ctx, batch); err == nil {
+			rep.SessionsUpserted += len(batch)
+		}
+	}
+	_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+		SourceID:    "codex:loaded-threads:sig",
+		Driver:      "codex",
+		SessionURI:  "lap://codex/_loaded_threads",
+		SourceKind:  "file_sig",
+		Locator:     p,
+		CursorToken: sig,
+		MtimeMs:     time.Now().UnixMilli(),
+	})
 }
 
 func sqliteTableColumns(ctx context.Context, db *sql.DB, table string) (map[string]bool, error) {
@@ -369,10 +445,41 @@ func sqliteAnyToInt64(v any) int64 {
 	return 0
 }
 
-func syncCodexJSONL(ctx context.Context, st *store.Store, codexHome string, maxFiles int, rep *SyncReport) {
+func syncCodexJSONL(ctx context.Context, st *store.Store, codexHome string, opts SyncOptions, rep *SyncReport) {
+	maxFiles := effectiveMaxFiles(opts)
+	const wmID = "codex:jsonl:dirwatermark"
+	var watermarkMs int64
+	if !opts.FullScan {
+		if src, err := st.GetTranscriptSource(ctx, wmID); err == nil && src != nil {
+			watermarkMs = src.MtimeMs
+		}
+	}
+
 	var files []string
-	files = append(files, collectFiles(filepath.Join(codexHome, "sessions"), ".jsonl", maxFiles)...)
-	files = append(files, collectFiles(filepath.Join(codexHome, "archived_sessions"), ".jsonl", maxFiles)...)
+	var maxMtime int64 = watermarkMs
+	if !opts.FullScan && watermarkMs > 0 {
+		sessFiles, m1 := collectCodexFilesWatermarked(filepath.Join(codexHome, "sessions"), watermarkMs, maxFiles)
+		files = append(files, sessFiles...)
+		if m1 > maxMtime {
+			maxMtime = m1
+		}
+		archDir := filepath.Join(codexHome, "archived_sessions")
+		if fi, err := os.Stat(archDir); err == nil && fi.IsDir() && fi.ModTime().UnixMilli() >= watermarkMs-2000 {
+			archFiles, m2 := collectCodexFilesWatermarked(archDir, watermarkMs, maxFiles)
+			files = append(files, archFiles...)
+			if m2 > maxMtime {
+				maxMtime = m2
+			}
+		}
+	} else {
+		files = append(files, collectFiles(filepath.Join(codexHome, "sessions"), ".jsonl", maxFiles)...)
+		files = append(files, collectFiles(filepath.Join(codexHome, "archived_sessions"), ".jsonl", maxFiles)...)
+		for _, fp := range files {
+			if fi, err := os.Stat(fp); err == nil && fi.ModTime().UnixMilli() > maxMtime {
+				maxMtime = fi.ModTime().UnixMilli()
+			}
+		}
+	}
 	if maxFiles > 0 && len(files) > maxFiles {
 		files = files[:maxFiles]
 	}
@@ -382,6 +489,134 @@ func syncCodexJSONL(ctx context.Context, st *store.Store, codexHome string, maxF
 			return
 		}
 		syncCodexJSONLFile(ctx, st, filePath, rep)
+	}
+
+	if maxMtime == 0 {
+		maxMtime = time.Now().UnixMilli()
+	}
+	if maxMtime >= watermarkMs {
+		_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+			SourceID:    wmID,
+			Driver:      "codex",
+			SessionURI:  "lap://codex/_dirwatermark",
+			SourceKind:  "watermark",
+			Locator:     codexHome,
+			CursorToken: strconv.FormatInt(maxMtime, 10),
+			MtimeMs:     maxMtime,
+		})
+	}
+}
+
+// collectCodexFilesWatermarked walks a Codex JSONL directory while pruning old YYYY/MM/DD
+// date subdirectories (older than watermark day - 1 day) and stale subdirs so warm sync
+// avoids tens of thousands of stat syscalls.
+func collectCodexFilesWatermarked(root string, watermarkMs int64, maxFiles int) ([]string, int64) {
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		return nil, watermarkMs
+	}
+	cutoffDay := time.UnixMilli(watermarkMs).UTC().Truncate(24 * time.Hour).Add(-24 * time.Hour)
+	cutoffMtime := watermarkMs - 2000
+
+	type fileEntry struct {
+		path  string
+		mtime int64
+	}
+	var entries []fileEntry
+	maxMtime := watermarkMs
+
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p == root {
+				return nil
+			}
+			rel, err := filepath.Rel(root, p)
+			if err != nil {
+				return nil
+			}
+			fi, err := d.Info()
+			if err != nil {
+				return nil
+			}
+			dirMtime := fi.ModTime().UnixMilli()
+			// If directory mtime is recent, always descend (covers newly created test/session dirs).
+			if dirMtime >= cutoffMtime {
+				return nil
+			}
+			// Check YYYY / YYYY/MM / YYYY/MM/DD date directory pruning.
+			if older, isDate := isCodexDateDirOlderThan(rel, cutoffDay); isDate {
+				if older {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			// Non-date subdir older than watermark.
+			return filepath.SkipDir
+		}
+		if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		mt := fi.ModTime().UnixMilli()
+		if mt > maxMtime {
+			maxMtime = mt
+		}
+		if mt >= cutoffMtime {
+			entries = append(entries, fileEntry{path: p, mtime: mt})
+		}
+		return nil
+	})
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].mtime != entries[j].mtime {
+			return entries[i].mtime > entries[j].mtime
+		}
+		return entries[i].path < entries[j].path
+	})
+	if maxFiles > 0 && len(entries) > maxFiles {
+		entries = entries[:maxFiles]
+	}
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e.path
+	}
+	return out, maxMtime
+}
+
+func isCodexDateDirOlderThan(rel string, cutoffDay time.Time) (older bool, isDate bool) {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	switch len(parts) {
+	case 1:
+		y, err := strconv.Atoi(parts[0])
+		if err != nil || len(parts[0]) != 4 {
+			return false, false
+		}
+		return y < cutoffDay.Year(), true
+	case 2:
+		y, err1 := strconv.Atoi(parts[0])
+		m, err2 := strconv.Atoi(parts[1])
+		if err1 != nil || err2 != nil || m < 1 || m > 12 {
+			return false, false
+		}
+		endOfMonth := time.Date(y, time.Month(m)+1, 0, 23, 59, 59, 0, time.UTC)
+		return endOfMonth.Before(cutoffDay), true
+	case 3:
+		y, err1 := strconv.Atoi(parts[0])
+		m, err2 := strconv.Atoi(parts[1])
+		d, err3 := strconv.Atoi(parts[2])
+		if err1 != nil || err2 != nil || err3 != nil || m < 1 || m > 12 || d < 1 || d > 31 {
+			return false, false
+		}
+		day := time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC)
+		return day.Before(cutoffDay), true
+	default:
+		return false, false
 	}
 }
 

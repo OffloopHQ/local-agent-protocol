@@ -154,6 +154,7 @@ func ClaudeAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
 
 	var args []string
 	mode := "resume"
+	headless := false
 	switch {
 	case req.Desktop:
 		mode = "desktop"
@@ -166,25 +167,54 @@ func ClaudeAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
 		}
 	case req.OnConflict == "fork":
 		mode = "fork"
-		args = []string{"--resume", sessionID, "--fork-session"}
+		headless = true
+		args = []string{
+			"-p",
+			"--output-format", "json",
+			"--permission-mode", "dontAsk",
+			"--exclude-dynamic-system-prompt-sections",
+			"--prompt-suggestions=false",
+			"--resume", sessionID,
+			"--fork-session",
+		}
 		if strings.TrimSpace(req.Prompt) != "" {
 			args = append(args, req.Prompt)
 		}
 	default:
-		args = []string{"--resume", sessionID}
+		headless = true
+		args = []string{
+			"-p",
+			"--output-format", "json",
+			"--permission-mode", "dontAsk",
+			"--exclude-dynamic-system-prompt-sections",
+			"--prompt-suggestions=false",
+			"--resume", sessionID,
+		}
 		if strings.TrimSpace(req.Prompt) != "" {
 			args = append(args, req.Prompt)
 		}
 	}
 
 	cmd := exec.CommandContext(ctx, "claude", args...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("claude adopt (%s) failed: %w: %s", mode, err, strings.TrimSpace(string(out)))
+	cmd.Env = filteredClaudeEnv()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("claude adopt (%s) failed: %w: %s", mode, err, strings.TrimSpace(stderr.String()))
+	}
+	output := strings.TrimSpace(stdout.String())
+	if headless && output != "" {
+		var payload struct {
+			Result string `json:"result"`
+		}
+		if json.Unmarshal([]byte(output), &payload) == nil && payload.Result != "" {
+			output = payload.Result
+		}
 	}
 	return &AdoptResult{
 		SessionURI: req.SessionURI,
 		Mode:       mode,
-		Output:     strings.TrimSpace(string(out)),
+		Output:     output,
 	}, nil
 }

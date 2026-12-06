@@ -94,8 +94,12 @@ func BuildHandoff(ctx context.Context, st *store.Store, sourceURI, targetDriver 
 	}
 	summary := strings.Join(summaryParts, "\n")
 
+	gitBranch := sess.GitBranch
 	diffStat := ""
 	if sess.Cwd != "" {
+		if gitBranch == "" {
+			gitBranch = collectGitBranch(ctx, sess.Cwd)
+		}
 		diffStat = collectGitDiffStat(ctx, sess.Cwd)
 		if len(diffStat) > charBudget/4 {
 			diffStat = truncateSnippet(diffStat, charBudget/4)
@@ -151,7 +155,7 @@ func BuildHandoff(ctx context.Context, st *store.Store, sourceURI, targetDriver 
 		SourceURI:    sess.SessionURI,
 		TargetDriver: targetDriver,
 		Cwd:          sess.Cwd,
-		GitBranch:    sess.GitBranch,
+		GitBranch:    gitBranch,
 		TouchedFiles: touchedFiles,
 		Summary:      summary,
 		RecentEvents: recentEvents,
@@ -159,6 +163,20 @@ func BuildHandoff(ctx context.Context, st *store.Store, sourceURI, targetDriver 
 	}
 	pkt.MarkdownPrompt = renderHandoffMarkdown(pkt, charBudget)
 	return pkt, nil
+}
+
+func collectGitBranch(ctx context.Context, cwd string) string {
+	fi, err := os.Stat(cwd)
+	if err != nil || !fi.IsDir() {
+		return ""
+	}
+	gitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(gitCtx, "git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func collectGitDiffStat(ctx context.Context, cwd string) string {
@@ -169,10 +187,14 @@ func collectGitDiffStat(ctx context.Context, cwd string) string {
 	gitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(gitCtx, "git", "-C", cwd, "diff", "--stat")
+	cmd := exec.CommandContext(gitCtx, "git", "-C", cwd, "diff", "HEAD", "--stat")
 	out, err := cmd.Output()
 	if err != nil {
-		return ""
+		// Fallback for repos without an initial commit.
+		out, err = exec.CommandContext(gitCtx, "git", "-C", cwd, "diff", "--stat").Output()
+		if err != nil {
+			return ""
+		}
 	}
 	return strings.TrimSpace(string(out))
 }
@@ -198,8 +220,18 @@ func renderHandoffMarkdown(pkt *HandoffPacket, charBudget int) string {
 
 	if len(pkt.TouchedFiles) > 0 {
 		b.WriteString("\n## Touched Files\n\n")
-		for _, f := range pkt.TouchedFiles {
+		const maxInlineFiles = 20
+		shown := pkt.TouchedFiles
+		remaining := 0
+		if len(shown) > maxInlineFiles {
+			remaining = len(shown) - maxInlineFiles
+			shown = shown[:maxInlineFiles]
+		}
+		for _, f := range shown {
 			fmt.Fprintf(&b, "- `%s`\n", f)
+		}
+		if remaining > 0 {
+			fmt.Fprintf(&b, "- _...and %d more files_\n", remaining)
 		}
 	}
 

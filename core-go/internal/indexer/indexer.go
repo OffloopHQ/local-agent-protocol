@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -32,6 +33,28 @@ type SyncOptions struct {
 	IncludeCloud      bool
 	FullScan          bool
 	MaxFilesPerDriver int
+	OnProgress        func(driver, message string, current, total int)
+}
+
+func emitProgress(opts SyncOptions, driver, message string, current, total int) {
+	if opts.OnProgress != nil {
+		opts.OnProgress(driver, message, current, total)
+	}
+}
+
+// sqliteDBSignature returns a fast metadata signature combining (size, mtimeMs)
+// of dbPath and its companion -wal file so unchanged SQLite DBs can be skipped on warm sync.
+func sqliteDBSignature(dbPath string) string {
+	var dbSize, dbMtime, walSize, walMtime int64
+	if fi, err := os.Stat(dbPath); err == nil {
+		dbSize = fi.Size()
+		dbMtime = fi.ModTime().UnixMilli()
+	}
+	if fi, err := os.Stat(dbPath + "-wal"); err == nil {
+		walSize = fi.Size()
+		walMtime = fi.ModTime().UnixMilli()
+	}
+	return fmt.Sprintf("db:%d:%d|wal:%d:%d", dbSize, dbMtime, walSize, walMtime)
 }
 
 func effectiveMaxFiles(opts SyncOptions) int {
@@ -59,26 +82,32 @@ func SyncAll(ctx context.Context, st *store.Store, opts SyncOptions) (*SyncRepor
 		return rep, err
 	}
 
+	const totalDrivers = 5
+	emitProgress(opts, "codex", "Syncing codex sessions", 1, totalDrivers)
 	syncCodex(ctx, st, opts, rep)
 	if err := ctx.Err(); err != nil {
 		return rep, err
 	}
 
+	emitProgress(opts, "claude", "Syncing claude sessions", 2, totalDrivers)
 	syncClaude(ctx, st, opts, rep)
 	if err := ctx.Err(); err != nil {
 		return rep, err
 	}
 
+	emitProgress(opts, "gemini", "Syncing gemini sessions", 3, totalDrivers)
 	syncGemini(ctx, st, opts, rep)
 	if err := ctx.Err(); err != nil {
 		return rep, err
 	}
 
+	emitProgress(opts, "opencode", "Syncing opencode sessions", 4, totalDrivers)
 	syncOpenCode(ctx, st, opts, rep)
 	if err := ctx.Err(); err != nil {
 		return rep, err
 	}
 
+	emitProgress(opts, "antigravity", "Syncing antigravity sessions", 5, totalDrivers)
 	syncAntigravity(ctx, st, opts, rep)
 	return rep, ctx.Err()
 }

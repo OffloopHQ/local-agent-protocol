@@ -1,16 +1,66 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/indexer"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 )
+
+// runSyncWithStderrProgress runs indexer.SyncAll and emits a clean progress indicator
+// on stderr ONLY if the sync takes longer than 250ms (never touching stdout).
+func runSyncWithStderrProgress(ctx context.Context, st *store.Store, opts indexer.SyncOptions) (*indexer.SyncReport, error) {
+	start := time.Now()
+	var mu sync.Mutex
+	shown := false
+	lastDriver := ""
+
+	timer := time.AfterFunc(250*time.Millisecond, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		shown = true
+		if lastDriver != "" {
+			fmt.Fprintf(os.Stderr, "⟳ Syncing local sessions (%s)...\n", lastDriver)
+		} else {
+			fmt.Fprintf(os.Stderr, "⟳ Syncing local sessions (codex, claude, antigravity)...\n")
+		}
+	})
+	defer timer.Stop()
+
+	origCB := opts.OnProgress
+	opts.OnProgress = func(driver, message string, current, total int) {
+		mu.Lock()
+		lastDriver = driver
+		isShown := shown
+		mu.Unlock()
+		if isShown {
+			fmt.Fprintf(os.Stderr, "⟳ [%d/%d] %s...\n", current, total, message)
+		}
+		if origCB != nil {
+			origCB(driver, message, current, total)
+		}
+	}
+
+	rep, err := indexer.SyncAll(ctx, st, opts)
+	timer.Stop()
+
+	mu.Lock()
+	wasShown := shown
+	mu.Unlock()
+	if wasShown && err == nil && rep != nil {
+		fmt.Fprintf(os.Stderr, "✓ Synced %d sources, %d sessions, %d events in %s\n",
+			rep.SourcesScanned, rep.SessionsUpserted, rep.EventsIndexed, time.Since(start).Round(time.Millisecond))
+	}
+	return rep, err
+}
 
 func newSyncCmd() *cobra.Command {
 	var asJSON, includeCloud, fullScan bool
@@ -24,7 +74,7 @@ func newSyncCmd() *cobra.Command {
 				return err
 			}
 			defer st.Close()
-			rep, err := indexer.SyncAll(cmd.Context(), st, indexer.SyncOptions{
+			rep, err := runSyncWithStderrProgress(cmd.Context(), st, indexer.SyncOptions{
 				IncludeCloud:      includeCloud,
 				FullScan:          fullScan,
 				MaxFilesPerDriver: maxFiles,
@@ -50,19 +100,23 @@ func newSyncCmd() *cobra.Command {
 
 func newListCmd() *cobra.Command {
 	var asJSON, includeAll, includeSubagents, noSync, includeCloud bool
-	var driverFilter, cwdFilter string
+	var driverFilter, cwdFilter, sinceFilter string
 	var limit int
 	cmd := &cobra.Command{
 		Use:   "ls",
 		Short: "List active (and optionally archived) sessions across harnesses",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			updatedAfterMs, err := store.ParseSinceStrict(sinceFilter, 0)
+			if err != nil {
+				return err
+			}
 			st, err := openStore(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer st.Close()
 			if !noSync {
-				_, _ = indexer.SyncAll(cmd.Context(), st, indexer.SyncOptions{IncludeCloud: includeCloud})
+				_, _ = runSyncWithStderrProgress(cmd.Context(), st, indexer.SyncOptions{IncludeCloud: includeCloud})
 			}
 			jsonMode := wantsJSON(cmd, asJSON)
 			effectiveLimit := limit
@@ -76,6 +130,7 @@ func newListCmd() *cobra.Command {
 				IncludeSubagents: includeSubagents,
 				Driver:           driverFilter,
 				CwdSubstring:     cwdFilter,
+				UpdatedAfterMs:   updatedAfterMs,
 				Limit:            effectiveLimit,
 			})
 			if err != nil {
@@ -83,7 +138,7 @@ func newListCmd() *cobra.Command {
 			}
 			if jsonMode {
 				return printJSON(map[string]any{
-					"sessions":       sessions,
+					"sessions":       store.SummarizeSessions(sessions),
 					"totalMatched":   totalMatched,
 					"countsByDriver": byDriver,
 				})
@@ -119,6 +174,7 @@ func newListCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&includeCloud, "cloud", false, "Include Codex Cloud tasks")
 	cmd.Flags().StringVar(&driverFilter, "driver", "", "Filter by driver (codex | claude-code | claude-cowork | opencode | antigravity | gemini-cli)")
 	cmd.Flags().StringVar(&cwdFilter, "cwd", "", "Filter sessions whose cwd contains this substring")
+	cmd.Flags().StringVar(&sinceFilter, "since", "", "Filter sessions updated since (e.g. 7d, 24h, 2026-11-30, RFC3339)")
 	cmd.Flags().IntVar(&limit, "limit", -1, "Maximum rows to return (default: 100 for text --all, 0/unlimited for --json)")
 	return cmd
 }
@@ -137,7 +193,7 @@ func newSearchCmd() *cobra.Command {
 			}
 			defer st.Close()
 			if !noSync {
-				_, _ = indexer.SyncAll(cmd.Context(), st, indexer.SyncOptions{})
+				_, _ = runSyncWithStderrProgress(cmd.Context(), st, indexer.SyncOptions{})
 			}
 			hits, err := st.SearchTranscripts(cmd.Context(), args[0], limit)
 			if err != nil {
@@ -196,7 +252,7 @@ func newInspectCmd() *cobra.Command {
 			return printJSON(out)
 		},
 	}
-	cmd.Flags().StringVar(&view, "view", "summary", "Granularity: summary | outline | slice")
+	cmd.Flags().StringVar(&view, "view", "summary", "Granularity: summary | outline | slice | files | media")
 	cmd.Flags().StringVar(&turns, "turns", "", "Sequence range start:end for slice view")
 	cmd.Flags().IntVar(&maxChars, "max-chars", 16384, "Max characters for slice view")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")

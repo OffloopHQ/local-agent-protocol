@@ -23,22 +23,44 @@ import (
 
 func syncClaude(ctx context.Context, st *store.Store, opts SyncOptions, rep *SyncReport) {
 	if !LiveCLIProbesDisabled() {
-		syncClaudeLiveAgents(ctx, st, rep)
+		syncClaudeLiveAgents(ctx, st, opts, rep)
 	}
 
 	maxFiles := effectiveMaxFiles(opts)
 	if home := ClaudeHome(); home != "" {
-		syncClaudeProjectJSONL(ctx, st, home, maxFiles, rep)
+		syncClaudeProjectJSONL(ctx, st, home, opts, maxFiles, rep)
 	}
 
 	if appSupport := ClaudeAppSupport(); appSupport != "" {
-		syncClaudeDesktopMetadata(ctx, st, appSupport, "claude-code", "lap://claude-code/", "claude-code-sessions", "claude-desktop:watermark", rep)
-		syncClaudeDesktopMetadata(ctx, st, appSupport, "claude-cowork", "lap://claude-cowork/", "local-agent-mode-sessions", "claude-cowork-meta:watermark", rep)
-		syncClaudeCoworkJSONL(ctx, st, appSupport, maxFiles, rep)
+		syncClaudeDesktopMetadata(ctx, st, appSupport, "claude-code", "lap://claude-code/", "claude-code-sessions", "claude-desktop:watermark", opts, rep)
+		syncClaudeDesktopMetadata(ctx, st, appSupport, "claude-cowork", "lap://claude-cowork/", "local-agent-mode-sessions", "claude-cowork-meta:watermark", opts, rep)
+		syncClaudeCoworkJSONL(ctx, st, appSupport, opts, maxFiles, rep)
 	}
 }
 
-func syncClaudeLiveAgents(ctx context.Context, st *store.Store, rep *SyncReport) {
+func syncClaudeLiveAgents(ctx context.Context, st *store.Store, opts SyncOptions, rep *SyncReport) {
+	const liveWatermarkID = "claude:live:watermark"
+	nowMs := time.Now().UnixMilli()
+	if !opts.FullScan {
+		if src, err := st.GetTranscriptSource(ctx, liveWatermarkID); err == nil && src != nil {
+			if nowMs-src.MtimeMs < 30_000 {
+				return
+			}
+		}
+	}
+	// Record watermark before/after probe so a slow/missing `claude` binary is throttled for 30s.
+	defer func() {
+		_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+			SourceID:    liveWatermarkID,
+			Driver:      "claude-code",
+			SessionURI:  "lap://claude-code/_live_watermark",
+			SourceKind:  "watermark",
+			Locator:     "claude agents",
+			CursorToken: strconv.FormatInt(nowMs, 10),
+			MtimeMs:     nowMs,
+		})
+	}()
+
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
@@ -114,14 +136,27 @@ type fileWithMtime struct {
 }
 
 func walkFilesWithMtime(root, suffix string, skipFile func(name string) bool) []fileWithMtime {
+	return walkFilesWithMtimePruned(root, suffix, skipFile, 0)
+}
+
+func walkFilesWithMtimePruned(root, suffix string, skipFile func(name string) bool, dirWatermarkMs int64) []fileWithMtime {
 	info, err := os.Stat(root)
 	if err != nil || !info.IsDir() {
 		return nil
 	}
 	lowerSuffix := strings.ToLower(suffix)
+	cutoffDir := dirWatermarkMs - 2000
 	var out []fileWithMtime
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != root && dirWatermarkMs > 0 {
+				if fi, err := d.Info(); err == nil && fi.ModTime().UnixMilli() < cutoffDir {
+					return filepath.SkipDir
+				}
+			}
 			return nil
 		}
 		name := d.Name()
@@ -235,16 +270,29 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func syncClaudeProjectJSONL(ctx context.Context, st *store.Store, claudeHome string, maxBodyFiles int, rep *SyncReport) {
-	allFiles := walkFilesWithMtime(filepath.Join(claudeHome, "projects"), ".jsonl", nil)
-	if len(allFiles) == 0 {
-		return
-	}
-
-	// 1. Uncapped metadata discovery pass (watermark-accelerated + parallel workers).
+func syncClaudeProjectJSONL(ctx context.Context, st *store.Store, claudeHome string, opts SyncOptions, maxBodyFiles int, rep *SyncReport) {
+	scanStartMs := time.Now().UnixMilli()
+	// 1. Uncapped metadata discovery pass (watermark-accelerated + dir-mtime pruned + parallel workers).
 	watermark := int64(0)
-	if src, err := st.GetTranscriptSource(ctx, "claude-projects:watermark"); err == nil && src != nil {
-		watermark = src.MtimeMs
+	if !opts.FullScan {
+		if src, err := st.GetTranscriptSource(ctx, "claude-projects:watermark"); err == nil && src != nil {
+			watermark = src.MtimeMs
+		}
+	}
+	allFiles := walkFilesWithMtimePruned(filepath.Join(claudeHome, "projects"), ".jsonl", nil, watermark)
+	if len(allFiles) == 0 {
+		if scanStartMs > watermark {
+			_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+				SourceID:    "claude-projects:watermark",
+				Driver:      "claude-code",
+				SessionURI:  "lap://claude-code/_watermark",
+				SourceKind:  "watermark",
+				Locator:     filepath.Join(claudeHome, "projects"),
+				CursorToken: strconv.FormatInt(scanStartMs, 10),
+				MtimeMs:     scanStartMs,
+			})
+		}
+		return
 	}
 	var changed []fileWithMtime
 	maxMtime := watermark
@@ -303,6 +351,11 @@ func syncClaudeProjectJSONL(ctx context.Context, st *store.Store, claudeHome str
 				rep.SessionsUpserted += len(batch)
 			}
 		}
+	}
+	if scanStartMs > maxMtime {
+		maxMtime = scanStartMs
+	}
+	if maxMtime > watermark {
 		_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
 			SourceID:    "claude-projects:watermark",
 			Driver:      "claude-code",
@@ -315,13 +368,23 @@ func syncClaudeProjectJSONL(ctx context.Context, st *store.Store, claudeHome str
 	}
 
 	// 2. Eager full-text FTS5 body indexing on newest root/recent files (bounded unless --full).
-	sort.Slice(allFiles, func(i, j int) bool {
-		if allFiles[i].mtimeMs != allFiles[j].mtimeMs {
-			return allFiles[i].mtimeMs > allFiles[j].mtimeMs
+	var bodyFiles []fileWithMtime
+	if !opts.FullScan && watermark > 0 {
+		cutoff := watermark - 2000
+		for _, f := range allFiles {
+			if f.mtimeMs >= cutoff {
+				bodyFiles = append(bodyFiles, f)
+			}
 		}
-		return allFiles[i].path < allFiles[j].path
+	} else {
+		bodyFiles = allFiles
+	}
+	sort.Slice(bodyFiles, func(i, j int) bool {
+		if bodyFiles[i].mtimeMs != bodyFiles[j].mtimeMs {
+			return bodyFiles[i].mtimeMs > bodyFiles[j].mtimeMs
+		}
+		return bodyFiles[i].path < bodyFiles[j].path
 	})
-	bodyFiles := allFiles
 	if maxBodyFiles > 0 && len(bodyFiles) > maxBodyFiles {
 		bodyFiles = bodyFiles[:maxBodyFiles]
 	}
@@ -333,13 +396,62 @@ func syncClaudeProjectJSONL(ctx context.Context, st *store.Store, claudeHome str
 	}
 }
 
-func syncClaudeCoworkJSONL(ctx context.Context, st *store.Store, appSupport string, maxFiles int, rep *SyncReport) {
-	files := collectFiles(filepath.Join(appSupport, "local-agent-mode-sessions"), ".jsonl", maxFiles)
-	for _, filePath := range files {
+func syncClaudeCoworkJSONL(ctx context.Context, st *store.Store, appSupport string, opts SyncOptions, maxFiles int, rep *SyncReport) {
+	scanStartMs := time.Now().UnixMilli()
+	const wmID = "claude-cowork-jsonl:watermark"
+	var watermark int64
+	if !opts.FullScan {
+		if src, err := st.GetTranscriptSource(ctx, wmID); err == nil && src != nil {
+			watermark = src.MtimeMs
+		}
+	}
+	allFiles := walkFilesWithMtimePruned(filepath.Join(appSupport, "local-agent-mode-sessions"), ".jsonl", nil, watermark)
+	if len(allFiles) == 0 {
+		if scanStartMs > watermark {
+			_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+				SourceID:    wmID,
+				Driver:      "claude-cowork",
+				SessionURI:  "lap://claude-cowork/_jsonl_watermark",
+				SourceKind:  "watermark",
+				Locator:     filepath.Join(appSupport, "local-agent-mode-sessions"),
+				CursorToken: strconv.FormatInt(scanStartMs, 10),
+				MtimeMs:     scanStartMs,
+			})
+		}
+		return
+	}
+	sort.Slice(allFiles, func(i, j int) bool {
+		if allFiles[i].mtimeMs != allFiles[j].mtimeMs {
+			return allFiles[i].mtimeMs > allFiles[j].mtimeMs
+		}
+		return allFiles[i].path < allFiles[j].path
+	})
+	maxMtime := allFiles[0].mtimeMs
+	if maxFiles > 0 && len(allFiles) > maxFiles {
+		allFiles = allFiles[:maxFiles]
+	}
+	for _, f := range allFiles {
 		if ctx.Err() != nil {
 			return
 		}
-		syncClaudeJSONLFile(ctx, st, filePath, "claude-cowork", "lap://claude-cowork/", rep)
+		if !opts.FullScan && watermark > 0 && f.mtimeMs < watermark-2000 {
+			continue
+		}
+		syncClaudeJSONLFile(ctx, st, f.path, "claude-cowork", "lap://claude-cowork/", rep)
+	}
+	if scanStartMs > maxMtime {
+		maxMtime = scanStartMs
+	}
+	if maxMtime > watermark {
+		_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+			SourceID:    wmID,
+			Driver:      "claude-cowork",
+			SessionURI:  "lap://claude-cowork/_jsonl_watermark",
+			SourceKind:  "watermark",
+			Locator:     filepath.Join(appSupport, "local-agent-mode-sessions"),
+			CursorToken: strconv.FormatInt(maxMtime, 10),
+			MtimeMs:     maxMtime,
+		})
 	}
 }
 
@@ -702,16 +814,29 @@ type claudeDesktopMeta struct {
 	SpawnedFrom      json.RawMessage `json:"spawnedFrom"`
 }
 
-func syncClaudeDesktopMetadata(ctx context.Context, st *store.Store, appSupport, driver, uriPrefix, subDir, watermarkID string, rep *SyncReport) {
-	// Strictly scan only .json session files (never touch any .key or non-session config files).
-	allFiles := walkFilesWithMtime(filepath.Join(appSupport, subDir), ".json", isClaudeNonSessionJSON)
-	if len(allFiles) == 0 {
-		return
-	}
-
+func syncClaudeDesktopMetadata(ctx context.Context, st *store.Store, appSupport, driver, uriPrefix, subDir, watermarkID string, opts SyncOptions, rep *SyncReport) {
+	scanStartMs := time.Now().UnixMilli()
 	watermark := int64(0)
-	if src, err := st.GetTranscriptSource(ctx, watermarkID); err == nil && src != nil {
-		watermark = src.MtimeMs
+	if !opts.FullScan {
+		if src, err := st.GetTranscriptSource(ctx, watermarkID); err == nil && src != nil {
+			watermark = src.MtimeMs
+		}
+	}
+	// Strictly scan only .json session files (never touch any .key or non-session config files).
+	allFiles := walkFilesWithMtimePruned(filepath.Join(appSupport, subDir), ".json", isClaudeNonSessionJSON, watermark)
+	if len(allFiles) == 0 {
+		if scanStartMs > watermark {
+			_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+				SourceID:    watermarkID,
+				Driver:      driver,
+				SessionURI:  uriPrefix + "_watermark",
+				SourceKind:  "watermark",
+				Locator:     filepath.Join(appSupport, subDir),
+				CursorToken: strconv.FormatInt(scanStartMs, 10),
+				MtimeMs:     scanStartMs,
+			})
+		}
+		return
 	}
 
 	var changed []fileWithMtime
@@ -725,6 +850,17 @@ func syncClaudeDesktopMetadata(ctx context.Context, st *store.Store, appSupport,
 		}
 	}
 	if len(changed) == 0 {
+		if scanStartMs > watermark {
+			_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+				SourceID:    watermarkID,
+				Driver:      driver,
+				SessionURI:  uriPrefix + "_watermark",
+				SourceKind:  "watermark",
+				Locator:     filepath.Join(appSupport, subDir),
+				CursorToken: strconv.FormatInt(scanStartMs, 10),
+				MtimeMs:     scanStartMs,
+			})
+		}
 		return
 	}
 	rep.SourcesScanned += len(changed)

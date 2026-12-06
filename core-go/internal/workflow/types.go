@@ -19,6 +19,12 @@ type Executor interface {
 	RunStep(ctx context.Context, req StepRequest) (*StepResult, error)
 }
 
+// StepFinalizer is optionally implemented by Executors that keep a session/worktree
+// alive across schema/gate repair retries and finalize it once controls complete.
+type StepFinalizer interface {
+	FinalizeStep(ctx context.Context, sessionURI string) (*worktree.Artifact, error)
+}
+
 // StepRequest describes a single step execution request.
 type StepRequest struct {
 	Driver        string         `json:"driver" yaml:"driver"`
@@ -28,6 +34,8 @@ type StepRequest struct {
 	WorkspaceMode string         `json:"workspaceMode,omitempty" yaml:"workspaceMode,omitempty"`
 	OutputSchema  map[string]any `json:"outputSchema,omitempty" yaml:"outputSchema,omitempty"`
 	Gate          *GateSpec      `json:"gate,omitempty" yaml:"gate,omitempty"`
+	SessionURI    string         `json:"sessionUri,omitempty" yaml:"-"`
+	KeepAlive     bool           `json:"-" yaml:"-"`
 }
 
 // StepResult is returned by an Executor for a single step execution.

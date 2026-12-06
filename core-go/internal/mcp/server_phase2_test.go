@@ -1,0 +1,266 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+)
+
+func TestMCPPhase2ZeroConfigListBatchReadSearchSpawnWaitAndWorkflow(t *testing.T) {
+	cs, st, _ := setupMCPTestClient(t)
+	ctx := context.Background()
+
+	now := time.Now()
+	// Seed 1 active running session (older timestamp) + 2 newer stopped sessions.
+	if err := st.UpsertSessionsBatch(ctx, []*store.Session{
+		{
+			SessionURI:       "lap://codex/active-pinned",
+			Driver:           "codex",
+			Ownership:        "attached",
+			Status:           "running",
+			PID:              os.Getpid(),
+			Cwd:              "/work/core",
+			CapabilitiesJSON: `{"title":"Live active work"}`,
+			UpdatedAt:        now.Add(-2 * time.Hour).UnixMilli(),
+		},
+		{
+			SessionURI:       "lap://antigravity/hist-1",
+			Driver:           "antigravity",
+			Ownership:        "observed",
+			Status:           "stopped",
+			Cwd:              "/work/lap",
+			CapabilitiesJSON: `{"title":"Fix lap/agents_list crash"}`,
+			UpdatedAt:        now.Add(-10 * time.Minute).UnixMilli(),
+		},
+		{
+			SessionURI:       "lap://claude-code/hist-2",
+			Driver:           "claude-code",
+			Ownership:        "observed",
+			Status:           "stopped",
+			Cwd:              "/work/auth",
+			CapabilitiesJSON: `{"title":"Auth-fix server.go:350"}`,
+			UpdatedAt:        now.Add(-5 * time.Minute).UnixMilli(),
+		},
+	}); err != nil {
+		t.Fatalf("seed sessions: %v", err)
+	}
+
+	// 1. Zero-arg agents_list({}) pins active session first AND includes recent historical sessions.
+	zeroRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "agents_list",
+		Arguments: map[string]any{"noSync": true, "format": "json"},
+	})
+	if err != nil || zeroRes.IsError {
+		t.Fatalf("zero-arg agents_list failed: err=%v res=%+v", err, zeroRes)
+	}
+	var listParsed struct {
+		Sessions []store.SessionSummary `json:"sessions"`
+	}
+	if err := json.Unmarshal([]byte(firstText(t, zeroRes)), &listParsed); err != nil {
+		t.Fatalf("unmarshal zero-arg list: %v", err)
+	}
+	if len(listParsed.Sessions) != 3 {
+		t.Fatalf("expected 3 sessions (1 active + 2 historical), got %d", len(listParsed.Sessions))
+	}
+	if listParsed.Sessions[0].SessionURI != "lap://codex/active-pinned" {
+		t.Fatalf("expected running session pinned first, got %s", listParsed.Sessions[0].SessionURI)
+	}
+
+	// activeOnly=true returns strictly active session.
+	activeRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "agents_list",
+		Arguments: map[string]any{"activeOnly": true, "noSync": true, "format": "json"},
+	})
+	if err != nil {
+		t.Fatalf("activeOnly list: %v", err)
+	}
+	if err := json.Unmarshal([]byte(firstText(t, activeRes)), &listParsed); err != nil {
+		t.Fatalf("unmarshal activeOnly: %v", err)
+	}
+	if len(listParsed.Sessions) != 1 || listParsed.Sessions[0].SessionURI != "lap://codex/active-pinned" {
+		t.Fatalf("expected only active-pinned, got %+v", listParsed.Sessions)
+	}
+
+	// 2. Seed transcript events for FTS5 special-char search & dedup & turns shorthand.
+	evs := []*store.TranscriptEvent{}
+	for i := 1; i <= 5; i++ {
+		evs = append(evs, &store.TranscriptEvent{
+			SessionURI:  "lap://antigravity/hist-1",
+			Seq:         i,
+			Role:        "assistant",
+			Kind:        "message",
+			TextSnippet: fmt.Sprintf("Turn %d investigated lap/agents_list and server.go:350 auth-fix", i),
+		})
+	}
+	evs = append(evs, &store.TranscriptEvent{
+		SessionURI:  "lap://claude-code/hist-2",
+		Seq:         1,
+		Role:        "assistant",
+		Kind:        "message",
+		TextSnippet: "Confirmed lap/agents_list fix in server.go:350",
+	})
+	if err := st.InsertTranscriptEventsBatch(ctx, evs); err != nil {
+		t.Fatalf("seed events: %v", err)
+	}
+
+	// Search with FTS5-hostile characters ('/', ':', '-') + per-session dedup (maxHitsPerSession=2).
+	for _, q := range []string{"lap/agents_list", "server.go:350", "auth-fix"} {
+		sRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+			Name: "sessions_search",
+			Arguments: map[string]any{
+				"query":             q,
+				"maxHitsPerSession": 2,
+				"noSync":            true,
+				"format":            "json",
+			},
+		})
+		if err != nil || sRes.IsError {
+			t.Fatalf("sessions_search(%q) failed: err=%v text=%s", q, err, firstText(t, sRes))
+		}
+		var sp struct {
+			Hits []struct {
+				SessionURI string `json:"sessionUri"`
+				Driver     string `json:"driver"`
+				Title      string `json:"title"`
+				Cwd        string `json:"cwd"`
+			} `json:"hits"`
+		}
+		if err := json.Unmarshal([]byte(firstText(t, sRes)), &sp); err != nil {
+			t.Fatalf("unmarshal search %q: %v", q, err)
+		}
+		if len(sp.Hits) == 0 {
+			t.Fatalf("expected hits for %q, got 0", q)
+		}
+		// Verify enrichment and per-session cap <= 2.
+		counts := map[string]int{}
+		for _, h := range sp.Hits {
+			counts[h.SessionURI]++
+			if h.Driver == "" || h.Title == "" || h.Cwd == "" {
+				t.Fatalf("expected enriched driver/title/cwd on hit, got %+v", h)
+			}
+		}
+		if counts["lap://antigravity/hist-1"] > 2 {
+			t.Fatalf("expected <= 2 hits per session, got %d", counts["lap://antigravity/hist-1"])
+		}
+	}
+
+	// 3. Batch session_read(sessionUris) + turns shorthand ("2:3").
+	batchRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "session_read",
+		Arguments: map[string]any{
+			"sessionUris": []string{"lap://antigravity/hist-1", "lap://claude-code/hist-2"},
+			"maxChars":    4000,
+		},
+	})
+	if err != nil || batchRes.IsError {
+		t.Fatalf("batch session_read failed: err=%v text=%s", err, firstText(t, batchRes))
+	}
+	bText := firstText(t, batchRes)
+	if !strings.Contains(bText, "lap://antigravity/hist-1") || !strings.Contains(bText, "lap://claude-code/hist-2") {
+		t.Fatalf("batch summary missing URIs:\n%s", bText)
+	}
+
+	turnsRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "session_read",
+		Arguments: map[string]any{
+			"sessionUri": "lap://antigravity/hist-1",
+			"view":       "slice",
+			"turns":      "2:3",
+			"format":     "json",
+		},
+	})
+	if err != nil || turnsRes.IsError {
+		t.Fatalf("turns shorthand slice failed: %v", err)
+	}
+	var sliceOut struct {
+		Events []struct {
+			Seq int `json:"seq"`
+		} `json:"events"`
+	}
+	if err := json.Unmarshal([]byte(firstText(t, turnsRes)), &sliceOut); err != nil {
+		t.Fatalf("unmarshal turns slice: %v", err)
+	}
+	if len(sliceOut.Events) != 2 || sliceOut.Events[0].Seq != 2 || sliceOut.Events[1].Seq != 3 {
+		t.Fatalf("expected seq 2..3, got %+v", sliceOut.Events)
+	}
+
+	// 4. agent_spawn bounded waitSec timeout immunity + agent_wait latestOutput.
+	spawnRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "agent_spawn",
+		Arguments: map[string]any{
+			"driver":  "mock",
+			"prompt":  "long work [sleep:1200ms]",
+			"waitSec": 1,
+			"format":  "json",
+		},
+	})
+	if err != nil || spawnRes.IsError {
+		t.Fatalf("agent_spawn failed: err=%v text=%s", err, firstText(t, spawnRes))
+	}
+	var spOut struct {
+		Status     string `json:"status"`
+		SessionURI string `json:"sessionUri"`
+	}
+	if err := json.Unmarshal([]byte(firstText(t, spawnRes)), &spOut); err != nil {
+		t.Fatalf("unmarshal spawn: %v", err)
+	}
+	if spOut.Status != "running" || spOut.SessionURI == "" {
+		t.Fatalf("expected status=running after 1s waitSec on 1.2s turn, got %+v", spOut)
+	}
+	waitRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "agent_wait",
+		Arguments: map[string]any{
+			"sessionUri": spOut.SessionURI,
+			"timeoutMs":  5000,
+			"format":     "json",
+		},
+	})
+	if err != nil || waitRes.IsError {
+		t.Fatalf("agent_wait failed: err=%v text=%s", err, firstText(t, waitRes))
+	}
+	var wOut struct {
+		TimedOut     bool   `json:"timedOut"`
+		LatestOutput string `json:"latestOutput"`
+	}
+	if err := json.Unmarshal([]byte(firstText(t, waitRes)), &wOut); err != nil {
+		t.Fatalf("unmarshal wait: %v", err)
+	}
+	if wOut.TimedOut || !strings.Contains(wOut.LatestOutput, "long work") {
+		t.Fatalf("expected completed wait with latestOutput, got %+v", wOut)
+	}
+
+	// 5. workflow_run MCP tool with `workspace:` alias and `{{steps.a.output}}` mustache interpolation.
+	specYAML := `
+name: phase2-demo
+steps:
+  - id: a
+    driver: mock
+    workspace: shared
+    prompt: "alpha-result"
+  - id: b
+    dependsOn: [a]
+    driver: mock
+    prompt: "got={{steps.a.output}}"
+`
+	wfRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "workflow_run",
+		Arguments: map[string]any{
+			"specYaml": specYAML,
+			"format":   "json",
+		},
+	})
+	if err != nil || wfRes.IsError {
+		t.Fatalf("workflow_run failed: err=%v text=%s", err, firstText(t, wfRes))
+	}
+	if !strings.Contains(firstText(t, wfRes), "got=mock:alpha-result") {
+		t.Fatalf("expected mustache interpolated step output, got:\n%s", firstText(t, wfRes))
+	}
+}

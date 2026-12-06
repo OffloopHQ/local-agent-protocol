@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/paths"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
@@ -14,6 +16,8 @@ import (
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/workflow"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/worktree"
 )
+
+var worktreeCounter atomic.Uint64
 
 // WorktreeMeta is stored inside session.capabilities_json so `agents stop` can finalize worktrees cleanly.
 type WorktreeMeta struct {
@@ -39,6 +43,24 @@ func (e *StepExecutor) RunStep(ctx context.Context, req workflow.StepRequest) (*
 		}
 	}
 
+	// Reuse existing session & worktree across schema/gate repair retries.
+	if strings.TrimSpace(req.SessionURI) != "" {
+		turnRes, err := e.Manager.SendTurn(ctx, runtime.TurnRequest{
+			SessionURI:   req.SessionURI,
+			Prompt:       req.Prompt,
+			OutputSchema: req.OutputSchema,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &workflow.StepResult{
+			SessionURI:       req.SessionURI,
+			Output:           turnRes.Output,
+			StructuredOutput: turnRes.StructuredOutput,
+			WorkspaceDir:     cwd,
+		}, nil
+	}
+
 	var wtHandle *worktree.Handle
 	if req.WorkspaceMode == "git_worktree" || req.WorkspaceMode == "worktree" {
 		home, err := paths.HomeDir()
@@ -46,7 +68,8 @@ func (e *StepExecutor) RunStep(ctx context.Context, req workflow.StepRequest) (*
 			return nil, err
 		}
 		wtRoot := filepath.Join(home, "worktrees")
-		wtID := fmt.Sprintf("step-%d", os.Getpid())
+		seq := worktreeCounter.Add(1)
+		wtID := fmt.Sprintf("step-%d-%d", time.Now().UnixNano(), seq)
 		if req.Role != "" {
 			wtID = req.Role + "-" + wtID
 		}
@@ -72,6 +95,19 @@ func (e *StepExecutor) RunStep(ctx context.Context, req workflow.StepRequest) (*
 		return nil, err
 	}
 
+	if wtHandle != nil && e.Store != nil {
+		_ = AttachWorktreeMeta(ctx, e.Store, spawnRes.SessionURI, wtHandle)
+	}
+
+	if req.KeepAlive {
+		return &workflow.StepResult{
+			SessionURI:       spawnRes.SessionURI,
+			Output:           spawnRes.Output,
+			StructuredOutput: spawnRes.StructuredOutput,
+			WorkspaceDir:     cwd,
+		}, nil
+	}
+
 	_ = e.Manager.Stop(ctx, spawnRes.SessionURI)
 
 	var wtArtifact *worktree.Artifact
@@ -90,6 +126,23 @@ func (e *StepExecutor) RunStep(ctx context.Context, req workflow.StepRequest) (*
 		WorkspaceDir:     cwd,
 		WorktreeArtifact: wtArtifact,
 	}, nil
+}
+
+// FinalizeStep implements workflow.StepFinalizer, stopping the kept-alive session
+// and finalizing its attached worktree once schema/gate controls finish.
+func (e *StepExecutor) FinalizeStep(ctx context.Context, sessionURI string) (*worktree.Artifact, error) {
+	var wt *worktree.Handle
+	if e.Store != nil {
+		if sess, err := e.Store.GetSession(ctx, sessionURI); err == nil {
+			wt = ExtractWorktreeMeta(sess)
+		}
+	}
+	_ = e.Manager.Stop(ctx, sessionURI)
+	if wt == nil {
+		return nil, nil
+	}
+	art, _, err := worktree.Finalize(ctx, wt, "auto")
+	return art, err
 }
 
 // AttachWorktreeMeta persists worktree metadata inside the session's capabilities_json.

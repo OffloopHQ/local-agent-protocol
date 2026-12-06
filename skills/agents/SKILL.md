@@ -1,45 +1,52 @@
 ---
 name: agents
-description: Coordinate local coding agents across Claude Code, Codex (CLI & Desktop), Claude Desktop/Cowork, OpenCode, Google Antigravity (`agy`), and Gemini/ACP via the Local Agent Protocol (LAP) CLI (`agents`). Use to discover and search all local sessions, progressively inspect transcripts, hand off context across harnesses, spawn worktree-isolated subagents, steer running turns over `.sock` UDS, or run single-pass Python/YAML multi-agent workflows. ALWAYS load this skill before running `agents` commands.
+description: Coordinate local coding agents across Claude Code, Codex (CLI & Desktop), Claude Desktop/Cowork, OpenCode, Google Antigravity (`agy`), and Gemini/ACP via the Local Agent Protocol (LAP) MCP server (`lap`) and CLI (`agents`). Use to discover and search all local sessions, progressively inspect transcripts and screenshots/artifacts, hand off context across harnesses, spawn worktree-isolated subagents, steer running turns over `.sock` UDS, or manage the shared task board. ALWAYS load this skill before coordinating local sessions.
 metadata:
-  lap-stub: "2"
+  lap-stub: "3"
 ---
 
-## Read Full Documentation (once per session)
+## Prefer `lap` MCP Tools First (CLI Fallback)
 
-**Before your first `agents` command in a session, run:**
+When the `lap` MCP server is connected, **call its MCP tools directly** instead of running shell commands:
+
+- **Discover sessions** (compact Markdown by default; zero-arg `agents_list({})` pins active sessions first + recent history):
+  `agents_list({since: "7d", limit: 25})` or `agents_list({activeOnly: true})` — pass `noSync: true` on rapid follow-ups or `cursor` to paginate.
+- **Cross-harness FTS5 search** (auto-sanitizes `/`, `-`, `:`, `.`; deduplicates per session):
+  `sessions_search({query: "lap/agents_list", driver, cwd, since: "7d", limit: 15})`
+- **Progressive transcript, batch & multimodal media inspection**:
+  - `session_read({sessionUri, view: "summary", maxChars: 2400})` (or `sessionUris: [...]` to batch-summarize up to 10 sessions)
+  - `session_read({sessionUri, view: "outline", limit: 40})`
+  - `session_read({sessionUri, view: "slice", turns: "1:8", maxChars: 6000})`
+  - `session_read({sessionUri, view: "files", offset: 0, limit: 50})`
+  - `session_read({sessionUri, view: "media", includeImages: true, maxImages: 2})` (returns inline `ImageContent` + `ResourceLink`s)
+- **Cross-harness handoff & adoption**:
+  `session_handoff({sessionUri, targetDriver: "codex", budget: 2500})`
+  `session_adopt({sessionUri, onConflict: "fork", prompt: "..."})`
+- **Subagent orchestration & declarative workflows**:
+  `agent_spawn({driver: "codex", worktree: true, waitSec: 25, prompt: "Fix tests", gateCommand: "go test ./..."})`
+  `agent_steer({sessionUri, expectedTurnId, message, strategy: "inject"})`
+  `agent_interrupt`, `agent_send`, `agent_wait`, `agent_stop`, `workflow_run({filePath | specYaml})`
+- **Peer mailbox & DAG task board**:
+  `inbox_read({sessionUri, ack: true})`
+  `task_board({action: "list" | "create" | "claim" | "update"})`
+
+## CLI Fallback (when `lap` MCP is unavailable)
+
+Before your first `agents` CLI command in a session, read the version-exact guide in full (do NOT pipe through `head` or `tail`):
 
 ```bash
-agents skill # IMPORTANT! do not use | head here. read in full!
+agents skill
 ```
 
-This prints the complete, version-exact playbook directly from the installed `agents` binary — including session discovery filters, progressive transcript inspection (`summary` / `outline` / `slice`), optimistic-locked mid-turn steering (`expectedTurnId`), Git worktree isolation, single-pass code-driven workflows (`lap_workflow.py`), and critical pitfalls.
-
-**Do NOT skip this step** and do NOT pipe through `head` or `tail`.
-
-## Minimal Quickstart (after reading `agents skill`)
-
+Quick CLI equivalents:
 ```bash
-# List live active sessions (add --all for full history across Codex, Claude, OpenCode, Antigravity)
-agents ls --json
-agents ls --all --driver antigravity --limit 20 --json
-agents ls --all --driver codex --limit 20 --json
-
-# Search across all local transcripts (SQLite FTS5 BM25)
+agents ls --all --since 7d --limit 30 --json
 agents search "auth middleware" --json
-
-# Progressive transcript inspection (never cat raw JSONL files)
 agents inspect lap://antigravity/<id> --view summary --json
-agents inspect lap://codex/<id> --view summary --json
 agents inspect lap://codex/<id> --view slice --turns 1:5 --json
-
-# Cross-harness context handoff
-agents handoff lap://claude-code/<id> --to codex --budget 2000 --json
-
-# Spawn worktree-isolated subagent or detached .sock peer
+agents handoff lap://claude-code/<id> --to codex --budget 2500 --json
 agents spawn --driver codex --worktree --prompt "Fix tests" --json
-agents spawn --driver codex --bg --prompt "Audit auth" --json
 agents steer lap://codex/<id> "Focus on OAuth refresh" --turn <turnId> --json
 ```
 
-If `agents` is not in `PATH`, install it from the `local-agent-protocol` repo with `make install` (installs to `~/.local/bin/agents`) and wire MCP/Skills with `agents setup --all`.
+If `agents` is not in `PATH`, install it from `local-agent-protocol` with `make install` (installs to `~/.local/bin/agents`) and wire MCP + Skills with `agents setup --all`.

@@ -10,7 +10,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -280,8 +279,11 @@ func (s *Store) UpsertSessionsBatch(ctx context.Context, sessions []*Session) er
 type SessionFilter struct {
 	IncludeAll       bool
 	IncludeSubagents bool
+	PinActiveFirst   bool
 	Driver           string
 	CwdSubstring     string
+	UpdatedAfterMs   int64
+	Offset           int
 	Limit            int
 }
 
@@ -319,6 +321,9 @@ func (s *Store) ListSessionsFiltered(ctx context.Context, f SessionFilter) ([]Se
 		if c := strings.TrimSpace(f.CwdSubstring); c != "" {
 			q = q.Where("cwd LIKE ?", "%"+c+"%")
 		}
+		if f.UpdatedAfterMs > 0 {
+			q = q.Where("updated_at >= ?", f.UpdatedAfterMs)
+		}
 		return q
 	}
 
@@ -341,9 +346,17 @@ func (s *Store) ListSessionsFiltered(ctx context.Context, f SessionFilter) ([]Se
 
 	// 4. Fetch ordered page.
 	var out []Session
-	q := applyWhere(s.db.NewSelect().Model(&out)).Order("updated_at DESC")
+	q := applyWhere(s.db.NewSelect().Model(&out))
+	if f.PinActiveFirst {
+		q = q.OrderExpr("CASE WHEN status IN ('running', 'starting') THEN 0 ELSE 1 END ASC, updated_at DESC")
+	} else {
+		q = q.Order("updated_at DESC")
+	}
 	if f.Limit > 0 {
 		q = q.Limit(int64(f.Limit))
+	}
+	if f.Offset > 0 {
+		q = q.Offset(int64(f.Offset))
 	}
 	if err := q.Scan(ctx); err != nil {
 		return nil, 0, nil, err
@@ -528,23 +541,185 @@ func (s *Store) InsertTranscriptEventsBatch(ctx context.Context, events []*Trans
 	})
 }
 
+// SearchOpts configures cross-harness FTS5 search with filtering and per-session deduplication.
+type SearchOpts struct {
+	Query             string
+	Driver            string
+	CwdSubstring      string
+	SessionURI        string
+	UpdatedAfterMs    int64
+	Limit             int
+	MaxHitsPerSession int // default 3; ignored when SessionURI is set
+}
+
+// SearchHit enriches a matched TranscriptEvent with session metadata (driver, title, cwd).
+type SearchHit struct {
+	TranscriptEvent
+	Driver string `json:"driver,omitempty"`
+	Title  string `json:"title,omitempty"`
+	Cwd    string `json:"cwd,omitempty"`
+}
+
 func (s *Store) SearchTranscripts(ctx context.Context, query string, limit int) ([]TranscriptEvent, error) {
+	return s.SearchTranscriptsFiltered(ctx, query, "", "", 0, limit)
+}
+
+// SearchTranscriptsFiltered runs FTS5 search with optional driver, cwd substring, and updatedAfterMs filters.
+func (s *Store) SearchTranscriptsFiltered(ctx context.Context, query, driver, cwdSubstr string, updatedAfterMs int64, limit int) ([]TranscriptEvent, error) {
+	hits, err := s.SearchTranscriptsRich(ctx, SearchOpts{
+		Query:             query,
+		Driver:            driver,
+		CwdSubstring:      cwdSubstr,
+		UpdatedAfterMs:    updatedAfterMs,
+		Limit:             limit,
+		MaxHitsPerSession: 0, // preserve unfiltered event listing for direct callers
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]TranscriptEvent, len(hits))
+	for i, h := range hits {
+		out[i] = h.TranscriptEvent
+	}
+	return out, nil
+}
+
+// SearchTranscriptsRich executes FTS5 search with automatic syntax-error sanitization retry,
+// session metadata enrichment (driver, title, cwd), and per-session hit deduplication.
+func (s *Store) SearchTranscriptsRich(ctx context.Context, opts SearchOpts) ([]SearchHit, error) {
+	limit := opts.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-	var hits []TranscriptEvent
-	err := s.db.NewRaw(`
-		SELECT te.*
-		FROM transcript_events te
-		JOIN transcript_fts fts ON fts.rowid = te.id
-		WHERE transcript_fts MATCH ?
-		ORDER BY bm25(transcript_fts), te.created_at DESC
-		LIMIT ?
-	`, query, limit).Scan(ctx, &hits)
-	if hits == nil {
-		hits = []TranscriptEvent{}
+	maxPerSession := opts.MaxHitsPerSession
+	if opts.SessionURI != "" {
+		maxPerSession = 0
+	}
+
+	fetchLimit := limit
+	if maxPerSession > 0 {
+		fetchLimit = limit * 4
+		if fetchLimit < 60 {
+			fetchLimit = 60
+		}
+	}
+
+	runQuery := func(ftsQuery string) ([]SearchHit, error) {
+		var b strings.Builder
+		args := []any{ftsQuery}
+		b.WriteString(`
+			SELECT
+				te.id, te.session_uri, te.turn_id, te.seq, te.role, te.kind,
+				te.tool_name, te.files_touched, te.text_snippet, te.raw_file,
+				te.raw_offset, te.raw_len, te.created_at,
+				COALESCE(s.driver, '') AS s_driver,
+				COALESCE(s.cwd, '') AS s_cwd,
+				COALESCE(s.capabilities_json, '{}') AS s_caps
+			FROM transcript_events te
+			JOIN transcript_fts fts ON fts.rowid = te.id
+			LEFT JOIN sessions s ON s.session_uri = te.session_uri
+			WHERE transcript_fts MATCH ?`)
+		if d := strings.TrimSpace(opts.Driver); d != "" {
+			b.WriteString(` AND s.driver = ?`)
+			args = append(args, d)
+		}
+		if c := strings.TrimSpace(opts.CwdSubstring); c != "" {
+			b.WriteString(` AND s.cwd LIKE ?`)
+			args = append(args, "%"+c+"%")
+		}
+		if u := strings.TrimSpace(opts.SessionURI); u != "" {
+			b.WriteString(` AND te.session_uri = ?`)
+			args = append(args, u)
+		}
+		if opts.UpdatedAfterMs > 0 {
+			b.WriteString(` AND s.updated_at >= ?`)
+			args = append(args, opts.UpdatedAfterMs)
+		}
+		b.WriteString(` ORDER BY bm25(transcript_fts), te.created_at DESC LIMIT ?`)
+		args = append(args, fetchLimit)
+
+		rows, err := s.sqldb.QueryContext(ctx, b.String(), args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+
+		var out []SearchHit
+		perSession := map[string]int{}
+		for rows.Next() {
+			var h SearchHit
+			var capsJSON string
+			if err := rows.Scan(
+				&h.ID, &h.SessionURI, &h.TurnID, &h.Seq, &h.Role, &h.Kind,
+				&h.ToolName, &h.FilesTouched, &h.TextSnippet, &h.RawFile,
+				&h.RawOffset, &h.RawLen, &h.CreatedAt,
+				&h.Driver, &h.Cwd, &capsJSON,
+			); err != nil {
+				return nil, err
+			}
+			if maxPerSession > 0 {
+				if perSession[h.SessionURI] >= maxPerSession {
+					continue
+				}
+				perSession[h.SessionURI]++
+			}
+			if capsJSON != "" && capsJSON != "{}" {
+				var caps map[string]any
+				if json.Unmarshal([]byte(capsJSON), &caps) == nil {
+					h.Title = singleLineTruncate(capString(caps, "title"), 100)
+				}
+			}
+			out = append(out, h)
+			if len(out) >= limit {
+				break
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		if out == nil {
+			out = []SearchHit{}
+		}
+		return out, nil
+	}
+
+	hits, err := runQuery(opts.Query)
+	if err != nil && isFTS5SyntaxError(err) {
+		if sanitized := sanitizeFTS5Query(opts.Query); sanitized != "" && sanitized != opts.Query {
+			return runQuery(sanitized)
+		}
 	}
 	return hits, err
+}
+
+func isFTS5SyntaxError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "fts5") ||
+		strings.Contains(msg, "syntax error") ||
+		strings.Contains(msg, "no such column") ||
+		strings.Contains(msg, "unterminated string")
+}
+
+// sanitizeFTS5Query turns arbitrary user queries containing '/', '-', '.', ':', or quotes
+// into safe double-quoted FTS5 tokens so queries like "lap/agents_list" or "server.go:350" never fail.
+func sanitizeFTS5Query(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return ""
+	}
+	quoted := make([]string, 0, len(fields))
+	for _, f := range fields {
+		cleaned := strings.ReplaceAll(f, `"`, "")
+		cleaned = strings.TrimSpace(cleaned)
+		if cleaned == "" {
+			continue
+		}
+		quoted = append(quoted, `"`+cleaned+`"`)
+	}
+	return strings.Join(quoted, " ")
 }
 
 // GetSession resolves a session by exact session_uri or unambiguous suffix match (%/<id>).
@@ -621,129 +796,16 @@ func (s *Store) NextTranscriptSeq(ctx context.Context, sessionURI string) (int, 
 	return int(maxSeq.Int64) + 1, nil
 }
 
-// InspectTranscript progressively discloses a session transcript at summary, outline, or raw byte-range slice granularity.
+// InspectTranscript progressively discloses a session transcript at summary, outline, slice, files, or media granularity.
 func (s *Store) InspectTranscript(ctx context.Context, sessionURI, view string, turnStart, turnEnd, maxChars int) (map[string]any, error) {
-	if view == "" {
-		view = "summary"
-	}
-	if maxChars <= 0 {
-		maxChars = 16384
-	}
-	sess, err := s.GetSession(ctx, sessionURI)
-	if err != nil {
-		return nil, err
-	}
-	events, err := s.ListTranscriptEvents(ctx, sess.SessionURI)
-	if err != nil {
-		return nil, err
-	}
-
-	switch view {
-	case "summary":
-		fileSet := map[string]struct{}{}
-		toolCalls := 0
-		errCount := 0
-		var firstUser, lastAssistant string
-		for _, ev := range events {
-			if ev.Kind == "tool_call" {
-				toolCalls++
-			}
-			if ev.Kind == "error" {
-				errCount++
-			}
-			if ev.Role == "user" && firstUser == "" && strings.TrimSpace(ev.TextSnippet) != "" {
-				firstUser = truncateStr(ev.TextSnippet, 280)
-			}
-			if ev.Role == "assistant" && strings.TrimSpace(ev.TextSnippet) != "" {
-				lastAssistant = truncateStr(ev.TextSnippet, 400)
-			}
-			if ev.FilesTouched != "" && ev.FilesTouched != "[]" {
-				var fs []string
-				if json.Unmarshal([]byte(ev.FilesTouched), &fs) == nil {
-					for _, f := range fs {
-						if f != "" {
-							fileSet[f] = struct{}{}
-						}
-					}
-				}
-			}
-		}
-		files := make([]string, 0, len(fileSet))
-		for f := range fileSet {
-			files = append(files, f)
-		}
-		sort.Strings(files)
-		return map[string]any{
-			"view":          "summary",
-			"session":       sess,
-			"eventCount":    len(events),
-			"toolCalls":     toolCalls,
-			"errors":        errCount,
-			"filesTouched":  files,
-			"firstUser":     firstUser,
-			"lastAssistant": lastAssistant,
-		}, nil
-
-	case "outline":
-		items := make([]map[string]any, 0, len(events))
-		for _, ev := range events {
-			items = append(items, map[string]any{
-				"seq":      ev.Seq,
-				"turnId":   ev.TurnID,
-				"role":     ev.Role,
-				"kind":     ev.Kind,
-				"toolName": ev.ToolName,
-				"preview":  truncateStr(ev.TextSnippet, 160),
-			})
-		}
-		return map[string]any{
-			"view":       "outline",
-			"sessionUri": sess.SessionURI,
-			"items":      items,
-		}, nil
-
-	case "slice":
-		var out []map[string]any
-		budget := maxChars
-		for _, ev := range events {
-			if turnStart > 0 && ev.Seq < turnStart {
-				continue
-			}
-			if turnEnd > 0 && ev.Seq > turnEnd {
-				continue
-			}
-			raw := readRawSlice(ev.RawFile, ev.RawOffset, ev.RawLen, budget)
-			if raw == "" {
-				raw = truncateStr(ev.TextSnippet, budget)
-			}
-			budget -= len(raw)
-			out = append(out, map[string]any{
-				"seq":       ev.Seq,
-				"turnId":    ev.TurnID,
-				"role":      ev.Role,
-				"kind":      ev.Kind,
-				"toolName":  ev.ToolName,
-				"rawFile":   ev.RawFile,
-				"rawOffset": ev.RawOffset,
-				"rawLen":    ev.RawLen,
-				"content":   raw,
-			})
-			if budget <= 0 {
-				break
-			}
-		}
-		if out == nil {
-			out = []map[string]any{}
-		}
-		return map[string]any{
-			"view":       "slice",
-			"sessionUri": sess.SessionURI,
-			"events":     out,
-		}, nil
-
-	default:
-		return nil, fmt.Errorf("unsupported inspect view %q (expected summary|outline|slice)", view)
-	}
+	return s.InspectTranscriptWithOpts(ctx, InspectTranscriptOpts{
+		SessionURI: sessionURI,
+		View:       view,
+		TurnStart:  turnStart,
+		TurnEnd:    turnEnd,
+		MaxChars:   maxChars,
+		Raw:        strings.EqualFold(strings.TrimSpace(view), "slice"),
+	})
 }
 
 func readRawSlice(path string, offset, length int64, maxBytes int) string {

@@ -16,7 +16,7 @@ import (
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 )
 
-func syncOpenCode(ctx context.Context, st *store.Store, _ SyncOptions, rep *SyncReport) {
+func syncOpenCode(ctx context.Context, st *store.Store, opts SyncOptions, rep *SyncReport) {
 	dataDir := OpenCodeDataDir()
 	if dataDir == "" {
 		return
@@ -25,13 +25,20 @@ func syncOpenCode(ctx context.Context, st *store.Store, _ SyncOptions, rep *Sync
 		return
 	}
 
-	syncOpenCodeSQLite(ctx, st, filepath.Join(dataDir, "opencode.db"), rep)
-	syncOpenCodeStorageJSON(ctx, st, filepath.Join(dataDir, "storage", "session"), rep)
+	syncOpenCodeSQLite(ctx, st, filepath.Join(dataDir, "opencode.db"), opts, rep)
+	syncOpenCodeStorageJSON(ctx, st, filepath.Join(dataDir, "storage", "session"), opts, rep)
 }
 
-func syncOpenCodeSQLite(ctx context.Context, st *store.Store, dbPath string, rep *SyncReport) {
+func syncOpenCodeSQLite(ctx context.Context, st *store.Store, dbPath string, opts SyncOptions, rep *SyncReport) {
 	if _, err := os.Stat(dbPath); err != nil {
 		return
+	}
+	const sigSourceID = "opencode:sqlite:sessions:sig"
+	sig := sqliteDBSignature(dbPath)
+	if !opts.FullScan {
+		if prev, err := st.GetTranscriptSource(ctx, sigSourceID); err == nil && prev != nil && prev.CursorToken == sig && prev.Locator == dbPath {
+			return
+		}
 	}
 	rep.SourcesScanned++
 
@@ -204,6 +211,15 @@ func syncOpenCodeSQLite(ctx context.Context, st *store.Store, dbPath string, rep
 			MtimeMs:     maxTS,
 		})
 	}
+	_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+		SourceID:    sigSourceID,
+		Driver:      "opencode",
+		SessionURI:  "lap://opencode/_sqlite_sig",
+		SourceKind:  "sqlite_sig",
+		Locator:     dbPath,
+		CursorToken: sig,
+		MtimeMs:     time.Now().UnixMilli(),
+	})
 }
 
 func extractOpenCodeMessageText(raw string) string {
@@ -234,15 +250,35 @@ func extractOpenCodeMessageText(raw string) string {
 	return ""
 }
 
-func syncOpenCodeStorageJSON(ctx context.Context, st *store.Store, root string, rep *SyncReport) {
-	files := walkFilesWithMtime(root, ".json", nil)
+func syncOpenCodeStorageJSON(ctx context.Context, st *store.Store, root string, opts SyncOptions, rep *SyncReport) {
+	const wmID = "opencode:storage:watermark"
+	var watermark int64
+	if !opts.FullScan {
+		if src, err := st.GetTranscriptSource(ctx, wmID); err == nil && src != nil {
+			watermark = src.MtimeMs
+		}
+	}
+	files := walkFilesWithMtimePruned(root, ".json", nil, watermark)
 	if len(files) == 0 {
 		return
 	}
-	rep.SourcesScanned += len(files)
+	var changed []fileWithMtime
+	maxMtime := watermark
+	for _, f := range files {
+		if f.mtimeMs > maxMtime {
+			maxMtime = f.mtimeMs
+		}
+		if opts.FullScan || f.mtimeMs > watermark {
+			changed = append(changed, f)
+		}
+	}
+	if len(changed) == 0 {
+		return
+	}
+	rep.SourcesScanned += len(changed)
 
 	var batch []*store.Session
-	for _, f := range files {
+	for _, f := range changed {
 		if ctx.Err() != nil {
 			return
 		}
@@ -302,5 +338,16 @@ func syncOpenCodeStorageJSON(ctx context.Context, st *store.Store, root string, 
 		} else {
 			rep.SessionsUpserted += len(batch)
 		}
+	}
+	if maxMtime > watermark {
+		_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+			SourceID:    wmID,
+			Driver:      "opencode",
+			SessionURI:  "lap://opencode/_storage_watermark",
+			SourceKind:  "watermark",
+			Locator:     root,
+			CursorToken: strconv.FormatInt(maxMtime, 10),
+			MtimeMs:     maxMtime,
+		})
 	}
 }

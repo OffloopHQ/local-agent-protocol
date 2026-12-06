@@ -77,18 +77,44 @@ func RunGate(ctx context.Context, cwd string, gate GateSpec) (bool, string, erro
 }
 
 // ExecuteWithControls executes a step through exec, enforcing OutputSchema (with 1 auto-retry)
-// and Gate (with up to gate.MaxRetries repair turns).
+// and Gate (with up to gate.MaxRetries repair turns). When exec implements StepFinalizer,
+// the same session and worktree are preserved across all schema/gate retries and finalized once.
 func ExecuteWithControls(ctx context.Context, exec Executor, req StepRequest) (*StepResult, error) {
 	if exec == nil {
 		return nil, errors.New("workflow: executor is nil")
 	}
 
+	finalizer, hasFinalizer := exec.(StepFinalizer)
+	needsControls := (req.Gate != nil && strings.TrimSpace(req.Gate.Command) != "") || len(req.OutputSchema) > 0
+	if hasFinalizer && needsControls {
+		req.KeepAlive = true
+	}
+
+	var activeSessionURI string
+	finalize := func(res *StepResult) {
+		if !hasFinalizer || !req.KeepAlive || activeSessionURI == "" {
+			return
+		}
+		art, _ := finalizer.FinalizeStep(context.Background(), activeSessionURI)
+		activeSessionURI = ""
+		if res != nil && art != nil {
+			res.WorktreeArtifact = art
+		}
+	}
+	defer func() {
+		finalize(nil)
+	}()
+
 	res, err := runWithSchema(ctx, exec, req)
 	if err != nil {
 		return nil, err
 	}
+	if res.SessionURI != "" {
+		activeSessionURI = res.SessionURI
+	}
 
 	if req.Gate == nil || strings.TrimSpace(req.Gate.Command) == "" {
+		finalize(res)
 		return res, nil
 	}
 
@@ -107,6 +133,7 @@ func ExecuteWithControls(ctx context.Context, exec Executor, req StepRequest) (*
 			return nil, err
 		}
 		if allowed {
+			finalize(res)
 			return res, nil
 		}
 		if attempt >= maxRetries {
@@ -119,6 +146,13 @@ func ExecuteWithControls(ctx context.Context, exec Executor, req StepRequest) (*
 		}
 
 		repairReq := req
+		if activeSessionURI != "" {
+			repairReq.SessionURI = activeSessionURI
+		}
+		if res.WorkspaceDir != "" {
+			repairReq.Cwd = res.WorkspaceDir
+			repairReq.WorkspaceMode = "shared"
+		}
 		repairReq.Prompt = fmt.Sprintf(
 			"%s\n\n[Gate Repair Attempt %d/%d]\nThe verification gate blocked completion with reason:\n%s\nPlease fix the issue and try again.",
 			req.Prompt,
@@ -129,6 +163,9 @@ func ExecuteWithControls(ctx context.Context, exec Executor, req StepRequest) (*
 		res, err = runWithSchema(ctx, exec, repairReq)
 		if err != nil {
 			return nil, err
+		}
+		if res.SessionURI != "" {
+			activeSessionURI = res.SessionURI
 		}
 	}
 }
@@ -148,8 +185,15 @@ func runWithSchema(ctx context.Context, exec Executor, req StepRequest) (*StepRe
 		return res, nil
 	}
 
-	// Single auto-retry with schema validation feedback.
+	// Single auto-retry with schema validation feedback on the same session/worktree.
 	retryReq := req
+	if res.SessionURI != "" {
+		retryReq.SessionURI = res.SessionURI
+	}
+	if res.WorkspaceDir != "" {
+		retryReq.Cwd = res.WorkspaceDir
+		retryReq.WorkspaceMode = "shared"
+	}
 	retryReq.Prompt = fmt.Sprintf(
 		"%s\n\n[Schema Validation Retry]\nYour previous output did not satisfy the required JSON schema: %v\nRespond with ONLY valid JSON matching the required schema.",
 		req.Prompt,

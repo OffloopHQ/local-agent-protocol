@@ -31,9 +31,17 @@ type DAGStep struct {
 	Cwd           string         `json:"cwd,omitempty" yaml:"cwd,omitempty"`
 	Prompt        string         `json:"prompt,omitempty" yaml:"prompt,omitempty"`
 	WorkspaceMode string         `json:"workspaceMode,omitempty" yaml:"workspaceMode,omitempty"`
+	Workspace     string         `json:"workspace,omitempty" yaml:"workspace,omitempty"`
 	OutputSchema  map[string]any `json:"outputSchema,omitempty" yaml:"outputSchema,omitempty"`
 	Gate          *GateSpec      `json:"gate,omitempty" yaml:"gate,omitempty"`
 	Fanout        *FanoutSpec    `json:"fanout,omitempty" yaml:"fanout,omitempty"`
+}
+
+func (s DAGStep) effectiveWorkspaceMode() string {
+	if strings.TrimSpace(s.WorkspaceMode) != "" {
+		return s.WorkspaceMode
+	}
+	return s.Workspace
 }
 
 // DAGStepResult captures the completed output of a single DAG step.
@@ -50,7 +58,10 @@ type DAGResult struct {
 	Steps map[string]*DAGStepResult `json:"steps"`
 }
 
-var interpolationPattern = regexp.MustCompile(`\$\{(steps|args)\.([a-zA-Z0-9_.-]+)\}`)
+var (
+	interpolationPattern      = regexp.MustCompile(`\$\{(steps|args)\.([a-zA-Z0-9_.-]+)\}`)
+	mustacheInterpolationExpr = regexp.MustCompile(`\{\{\s*(steps|args)\.([a-zA-Z0-9_.-]+)\s*\}\}`)
+)
 
 // RunYAML parses a YAML workflow document and executes its DAG.
 func RunYAML(ctx context.Context, exec Executor, raw []byte, args map[string]any) (*DAGResult, error) {
@@ -188,7 +199,7 @@ func executeDAGStep(
 			fSpec.Cwd = step.Cwd
 		}
 		if fSpec.WorkspaceMode == "" {
-			fSpec.WorkspaceMode = step.WorkspaceMode
+			fSpec.WorkspaceMode = step.effectiveWorkspaceMode()
 		}
 		if len(fSpec.OutputSchema) == 0 && len(step.OutputSchema) > 0 {
 			fSpec.OutputSchema = step.OutputSchema
@@ -217,7 +228,7 @@ func executeDAGStep(
 		Role:          step.Role,
 		Cwd:           interpolate(step.Cwd, completed, args),
 		Prompt:        interpolate(step.Prompt, completed, args),
-		WorkspaceMode: step.WorkspaceMode,
+		WorkspaceMode: step.effectiveWorkspaceMode(),
 		OutputSchema:  step.OutputSchema,
 		Gate:          step.Gate,
 	}
@@ -236,30 +247,33 @@ func interpolate(input string, completed map[string]*DAGStepResult, args map[str
 	if input == "" {
 		return ""
 	}
-	return interpolationPattern.ReplaceAllStringFunc(input, func(match string) string {
-		parts := interpolationPattern.FindStringSubmatch(match)
-		if len(parts) != 3 {
+	replace := func(re *regexp.Regexp, s string) string {
+		return re.ReplaceAllStringFunc(s, func(match string) string {
+			parts := re.FindStringSubmatch(match)
+			if len(parts) != 3 {
+				return match
+			}
+			scope, path := parts[1], parts[2]
+			switch scope {
+			case "steps":
+				if strings.HasSuffix(path, ".output") {
+					stepID := strings.TrimSuffix(path, ".output")
+					if st, ok := completed[stepID]; ok && st != nil {
+						return st.Output
+					}
+				}
+			case "args":
+				if args != nil {
+					if val, ok := args[path]; ok {
+						return fmt.Sprint(val)
+					}
+				}
+			}
 			return match
-		}
-		scope, path := parts[1], parts[2]
-		switch scope {
-		case "steps":
-			// Support ${steps.<id>.output}
-			if strings.HasSuffix(path, ".output") {
-				stepID := strings.TrimSuffix(path, ".output")
-				if st, ok := completed[stepID]; ok && st != nil {
-					return st.Output
-				}
-			}
-		case "args":
-			if args != nil {
-				if val, ok := args[path]; ok {
-					return fmt.Sprint(val)
-				}
-			}
-		}
-		return match
-	})
+		})
+	}
+	out := replace(interpolationPattern, input)
+	return replace(mustacheInterpolationExpr, out)
 }
 
 // RunFile dispatches a workflow file by extension:

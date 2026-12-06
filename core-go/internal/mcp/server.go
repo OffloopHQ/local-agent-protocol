@@ -2,10 +2,17 @@ package mcpserver
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -20,67 +27,289 @@ import (
 	"github.com/OffloopHQ/local-agent-protocol/spec"
 )
 
+const (
+	maxMarkdownChars = 24000
+	syncTTL          = 15 * time.Second
+	syncTimeout      = 2 * time.Second
+)
+
+const serverInstructions = `Local Agent Protocol (LAP) coordinates local coding agent sessions across Codex, Claude Code/Desktop/Cowork, OpenCode, Google Antigravity, and Gemini CLI.
+Workflow guidelines:
+1. Start with agents_list (use since="7d", driver, cwd, limit<=30) or sessions_search to find relevant sessionUri values. Pass noSync=true on rapid follow-up reads.
+2. Inspect transcripts progressively with session_read: start with view="summary" (default), then drill into view="outline", view="slice" (turnStart..turnEnd), view="files", or view="media" (includeImages=true for screenshots/artifacts).
+3. Use session_handoff to build a bounded cross-harness handoff packet, or agent_spawn (worktree=true for concurrent edits) + agent_steer / agent_wait / agent_stop to orchestrate subagents.
+4. All read tools default to compact token-efficient Markdown (format="markdown"); pass format="json" for flattened structured JSON.`
+
+func boolPtr(v bool) *bool { return &v }
+
+func readOnlyAnnotations(title string) *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{
+		Title:          title,
+		ReadOnlyHint:   true,
+		IdempotentHint: true,
+		OpenWorldHint:  boolPtr(false),
+	}
+}
+
+func writeAnnotations(title string, destructive, idempotent bool) *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{
+		Title:           title,
+		ReadOnlyHint:    false,
+		DestructiveHint: boolPtr(destructive),
+		IdempotentHint:  idempotent,
+		OpenWorldHint:   boolPtr(false),
+	}
+}
+
+// syncCoordinator deduplicates and bounds foreground SyncAll calls inside the MCP server.
+type syncCoordinator struct {
+	mu         sync.Mutex
+	lastSynced time.Time
+	ttl        time.Duration
+	timeout    time.Duration
+}
+
+func newSyncCoordinator() *syncCoordinator {
+	return &syncCoordinator{
+		ttl:     syncTTL,
+		timeout: syncTimeout,
+	}
+}
+
+func (sc *syncCoordinator) maybeSync(ctx context.Context, req *mcp.CallToolRequest, st *store.Store, noSync, includeCloud bool) (timedOut bool) {
+	if noSync {
+		return false
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
+	if !includeCloud && !sc.lastSynced.IsZero() && time.Since(sc.lastSynced) < sc.ttl {
+		return false
+	}
+
+	var progToken any
+	if req != nil && req.Params != nil {
+		progToken = req.Params.GetProgressToken()
+	}
+
+	syncCtx, cancel := context.WithTimeout(ctx, sc.timeout)
+	defer cancel()
+
+	opts := indexer.SyncOptions{
+		IncludeCloud: includeCloud,
+	}
+	if progToken != nil && req != nil && req.Session != nil {
+		opts.OnProgress = func(driver, message string, current, total int) {
+			_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+				ProgressToken: progToken,
+				Progress:      float64(current),
+				Total:         float64(total),
+				Message:       message,
+			})
+		}
+	}
+
+	_, err := indexer.SyncAll(syncCtx, st, opts)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if err == nil {
+		sc.lastSynced = time.Now()
+	}
+	return false
+}
+
+// --- Tool Input Schemas ---
+
 type listInput struct {
-	IncludeArchived bool `json:"includeArchived,omitempty"`
-	NoSync          bool `json:"noSync,omitempty"`
-	IncludeCloud    bool `json:"includeCloud,omitempty"`
+	IncludeArchived  *bool  `json:"includeArchived,omitempty" jsonschema:"Include stopped/archived sessions (default: true with active sessions pinned first; set false for active-only)"`
+	IncludeAll       bool   `json:"includeAll,omitempty" jsonschema:"Alias for includeArchived=true"`
+	ActiveOnly       bool   `json:"activeOnly,omitempty" jsonschema:"Only return currently running/idle/blocked sessions"`
+	IncludeSubagents bool   `json:"includeSubagents,omitempty" jsonschema:"Include child/subagent sessions when listing archived sessions"`
+	Driver           string `json:"driver,omitempty" jsonschema:"Filter by driver: codex|claude-code|claude-cowork|opencode|antigravity|gemini-cli"`
+	Cwd              string `json:"cwd,omitempty" jsonschema:"Filter sessions whose working directory contains this substring"`
+	Since            string `json:"since,omitempty" jsonschema:"Only sessions updated since (e.g. '7d', '24h', '168h', '2026-11-30', RFC3339)"`
+	SinceHours       int    `json:"sinceHours,omitempty" jsonschema:"Only sessions updated within the last N hours"`
+	Limit            int    `json:"limit,omitempty" jsonschema:"Max sessions to return (default 25, max 100)"`
+	Offset           int    `json:"offset,omitempty" jsonschema:"Pagination offset"`
+	Cursor           string `json:"cursor,omitempty" jsonschema:"Pagination cursor from previous response"`
+	NoSync           bool   `json:"noSync,omitempty" jsonschema:"Skip host sync for faster follow-up calls"`
+	IncludeCloud     bool   `json:"includeCloud,omitempty" jsonschema:"Also query Codex Cloud tasks"`
+	Format           string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
 }
 
 type searchInput struct {
-	Query  string `json:"query"`
-	Limit  int    `json:"limit,omitempty"`
-	NoSync bool   `json:"noSync,omitempty"`
-}
-
-type describeInput struct {
-	Method string `json:"method"`
-}
-
-type spawnInput struct {
-	Driver       string         `json:"driver"`
-	Role         string         `json:"role,omitempty"`
-	Cwd          string         `json:"cwd,omitempty"`
-	Model        string         `json:"model,omitempty"`
-	Prompt       string         `json:"prompt,omitempty"`
-	Workspace    string         `json:"workspace,omitempty"`
-	OutputSchema map[string]any `json:"outputSchema,omitempty"`
-	GateCommand  string         `json:"gateCommand,omitempty"`
-}
-
-type sendInput struct {
-	SessionURI string `json:"sessionUri"`
-	FromURI    string `json:"fromUri,omitempty"`
-	Message    string `json:"message"`
-	Mode       string `json:"mode,omitempty"` // "turn" | "message"
-	Delivery   string `json:"delivery,omitempty"`
-}
-
-type steerInput struct {
-	SessionURI     string `json:"sessionUri"`
-	ExpectedTurnID string `json:"expectedTurnId,omitempty"`
-	Message        string `json:"message"`
-	Strategy       string `json:"strategy,omitempty"`
-}
-
-type waitInput struct {
-	SessionURI string `json:"sessionUri"`
-	TimeoutMs  int    `json:"timeoutMs,omitempty"`
-}
-
-type stopInput struct {
-	SessionURI      string `json:"sessionUri"`
-	CleanupWorktree string `json:"cleanupWorktree,omitempty"`
+	Query             string `json:"query" jsonschema:"FTS5 search query across cross-harness transcripts (special chars like '/', '-', ':', '.' are auto-sanitized)"`
+	Driver            string `json:"driver,omitempty" jsonschema:"Optional driver filter"`
+	Cwd               string `json:"cwd,omitempty" jsonschema:"Optional working directory substring filter"`
+	SessionURI        string `json:"sessionUri,omitempty" jsonschema:"Optional single session URI filter (disables per-session hit cap)"`
+	Since             string `json:"since,omitempty" jsonschema:"Optional time filter (e.g. '7d', '24h', '2026-11-30')"`
+	Limit             int    `json:"limit,omitempty" jsonschema:"Max hits to return (default 15, max 50)"`
+	MaxHitsPerSession int    `json:"maxHitsPerSession,omitempty" jsonschema:"Max hits per session for deduplication (default 3; ignored when sessionUri is set)"`
+	NoSync            bool   `json:"noSync,omitempty" jsonschema:"Skip host sync for faster follow-up calls"`
+	Format            string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
 }
 
 type readInput struct {
-	SessionURI string `json:"sessionUri"`
-	View       string `json:"view,omitempty"` // summary | outline | slice
-	TurnStart  int    `json:"turnStart,omitempty"`
-	TurnEnd    int    `json:"turnEnd,omitempty"`
-	MaxChars   int    `json:"maxChars,omitempty"`
+	SessionURI    string   `json:"sessionUri,omitempty" jsonschema:"Session URI (e.g. lap://antigravity/<id>) or unique ID suffix"`
+	SessionURIs   []string `json:"sessionUris,omitempty" jsonschema:"Batch summarize up to 10 session URIs in a single call"`
+	View          string   `json:"view,omitempty" jsonschema:"Granularity: summary (default) | outline | slice | files | media"`
+	Turns         string   `json:"turns,omitempty" jsonschema:"Shorthand turn range 'start:end' or single seq 'N' (e.g. '10:25' or '15')"`
+	TurnStart     int      `json:"turnStart,omitempty" jsonschema:"Starting event seq for outline/slice"`
+	TurnEnd       int      `json:"turnEnd,omitempty" jsonschema:"Ending event seq for outline/slice"`
+	MaxChars      int      `json:"maxChars,omitempty" jsonschema:"Character budget cap (default 2400 for summary, 8000 for outline/slice, <=12000 for batch)"`
+	Offset        int      `json:"offset,omitempty" jsonschema:"Pagination offset for files/outline/media"`
+	Cursor        string   `json:"cursor,omitempty" jsonschema:"Pagination cursor from previous response"`
+	Limit         int      `json:"limit,omitempty" jsonschema:"Page size for files (default 50), outline (default 40), or media (default 20)"`
+	IncludeImages bool     `json:"includeImages,omitempty" jsonschema:"Attach inline ImageContent blocks for session screenshots/uploaded images"`
+	MaxImages     int      `json:"maxImages,omitempty" jsonschema:"Max inline images to attach (default 2, max 4)"`
+	Raw           bool     `json:"raw,omitempty" jsonschema:"Return raw JSONL lines in slice view instead of extracted readable text"`
+	Format        string   `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
 }
 
-// ServeStdio runs the compact LAP MCP server over stdio using the official Go MCP SDK.
+type handoffInput struct {
+	SessionURI   string `json:"sessionUri" jsonschema:"Source session URI to summarize and hand off"`
+	TargetDriver string `json:"targetDriver,omitempty" jsonschema:"Target agent driver (e.g. codex, claude-code, antigravity)"`
+	Budget       int    `json:"budget,omitempty" jsonschema:"Approximate token budget (default 2500)"`
+	Format       string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+}
+
+type adoptInput struct {
+	SessionURI string `json:"sessionUri" jsonschema:"Session URI to adopt"`
+	OnConflict string `json:"onConflict,omitempty" jsonschema:"Conflict policy if active writer exists: fork (default) | queue | error"`
+	Prompt     string `json:"prompt,omitempty" jsonschema:"Optional prompt to send upon adoption"`
+	Desktop    bool   `json:"desktop,omitempty" jsonschema:"Open Claude session in Claude Desktop App"`
+	Background bool   `json:"background,omitempty" jsonschema:"Resume session in background"`
+	Format     string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+}
+
+type spawnInput struct {
+	Driver       string         `json:"driver" jsonschema:"Target driver: codex|claude-code|opencode|antigravity|acp-generic|mock"`
+	Prompt       string         `json:"prompt,omitempty" jsonschema:"Initial turn prompt"`
+	Role         string         `json:"role,omitempty" jsonschema:"Optional logical role name"`
+	Cwd          string         `json:"cwd,omitempty" jsonschema:"Working directory (defaults to current directory)"`
+	Model        string         `json:"model,omitempty" jsonschema:"Optional model override"`
+	Workspace    string         `json:"workspace,omitempty" jsonschema:"Workspace mode: shared | git_worktree | readonly"`
+	Worktree     bool           `json:"worktree,omitempty" jsonschema:"Isolate session in a dedicated Git worktree"`
+	Background   bool           `json:"background,omitempty" jsonschema:"Run initial prompt asynchronously without waiting"`
+	WaitSec      int            `json:"waitSec,omitempty" jsonschema:"Max seconds to wait for initial prompt before returning running handle (default 25, max 50; 0 when background=true)"`
+	OutputSchema map[string]any `json:"outputSchema,omitempty" jsonschema:"Optional JSON Schema for structured output validation"`
+	GateCommand  string         `json:"gateCommand,omitempty" jsonschema:"Optional deterministic shell gate command"`
+	Format       string         `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+}
+
+type sendInput struct {
+	SessionURI string `json:"sessionUri" jsonschema:"Target session URI"`
+	FromURI    string `json:"fromUri,omitempty" jsonschema:"Sender session URI"`
+	Message    string `json:"message" jsonschema:"Message body or turn prompt"`
+	Mode       string `json:"mode,omitempty" jsonschema:"Delivery mode: message (default) | turn"`
+	Delivery   string `json:"delivery,omitempty" jsonschema:"Mailbox routing: auto (default) | push | queue"`
+	Format     string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+}
+
+type steerInput struct {
+	SessionURI     string `json:"sessionUri" jsonschema:"Target running session URI"`
+	ExpectedTurnID string `json:"expectedTurnId,omitempty" jsonschema:"Optimistic concurrency lock on active turnId"`
+	Message        string `json:"message" jsonschema:"Steering instruction to inject"`
+	Strategy       string `json:"strategy,omitempty" jsonschema:"Steering strategy: inject (default) | queue_next | interrupt_and_replace"`
+	Format         string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+}
+
+type interruptInput struct {
+	SessionURI string `json:"sessionUri" jsonschema:"Target running session URI"`
+	TurnID     string `json:"turnId,omitempty" jsonschema:"Optional specific turnId to interrupt"`
+}
+
+type waitInput struct {
+	SessionURI string `json:"sessionUri" jsonschema:"Target session URI to wait on"`
+	TimeoutMs  int    `json:"timeoutMs,omitempty" jsonschema:"Timeout in milliseconds (default 25000, max 50000)"`
+	Format     string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+}
+
+type stopInput struct {
+	SessionURI      string `json:"sessionUri" jsonschema:"Target managed session URI"`
+	CleanupWorktree string `json:"cleanupWorktree,omitempty" jsonschema:"Worktree cleanup policy: auto (default) | force | keep"`
+	Format          string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+}
+
+type workflowRunInput struct {
+	FilePath string         `json:"filePath,omitempty" jsonschema:"Path to a .yaml/.yml/.py/.mjs/.js workflow file"`
+	SpecYAML string         `json:"specYaml,omitempty" jsonschema:"Inline declarative YAML workflow spec"`
+	Args     map[string]any `json:"args,omitempty" jsonschema:"Optional workflow input arguments"`
+	WaitSec  int            `json:"waitSec,omitempty" jsonschema:"Max seconds to wait before returning running status (default 25, max 50)"`
+	Format   string         `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+}
+
+type inboxInput struct {
+	SessionURI string `json:"sessionUri" jsonschema:"Recipient session URI"`
+	Limit      int    `json:"limit,omitempty" jsonschema:"Max messages to fetch (default 20)"`
+	Ack        bool   `json:"ack,omitempty" jsonschema:"Mark fetched messages as acknowledged"`
+	Format     string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+}
+
+type taskBoardInput struct {
+	Action      string   `json:"action" jsonschema:"Action: list | create | claim | update"`
+	Team        string   `json:"team,omitempty" jsonschema:"Team ID (default 'default' for create)"`
+	TaskID      string   `json:"taskId,omitempty" jsonschema:"Task ID (required for claim/update)"`
+	Subject     string   `json:"subject,omitempty" jsonschema:"Task subject (required for create)"`
+	Description string   `json:"description,omitempty" jsonschema:"Task description"`
+	BlockedBy   []string `json:"blockedBy,omitempty" jsonschema:"Prerequisite task IDs for create"`
+	OwnerURI    string   `json:"ownerUri,omitempty" jsonschema:"Claiming session URI for claim"`
+	Status      string   `json:"status,omitempty" jsonschema:"Task status filter (list) or new status (update: pending|claimed|in_progress|completed|failed)"`
+	Result      string   `json:"result,omitempty" jsonschema:"Optional JSON or text result for update"`
+	Format      string   `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+}
+
+type describeInput struct {
+	Method string `json:"method" jsonschema:"LAP v0.1 JSON-RPC method name (e.g. turn.steer, session.spawn)"`
+}
+
+// --- Response & Error Helpers ---
+
+func toolError(msg string, retryable bool, nextStep string) (*mcp.CallToolResult, any, error) {
+	text := fmt.Sprintf("Error: %s\nRetryable: %t\nNext step: %s", msg, retryable, nextStep)
+	return &mcp.CallToolResult{
+		IsError: true,
+		Content: []mcp.Content{&mcp.TextContent{Text: text}},
+	}, nil, nil
+}
+
+func textResult(text string) (*mcp.CallToolResult, any, error) {
+	if len(text) > maxMarkdownChars {
+		text = text[:maxMarkdownChars-36] + "\n\n...[truncated to 24,000 char cap]"
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: text}},
+	}, nil, nil
+}
+
+func jsonResult(v any) (*mcp.CallToolResult, any, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return toolError(fmt.Sprintf("marshal response: %v", err), false, "Retry with format='markdown'.")
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+	}, nil, nil
+}
+
+func wantsJSONFormat(format string) bool {
+	return strings.EqualFold(strings.TrimSpace(format), "json")
+}
+
+func resolveOffset(offset int, cursor string) int {
+	if strings.TrimSpace(cursor) != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(cursor)); err == nil && n >= 0 {
+			return n
+		}
+	}
+	if offset < 0 {
+		return 0
+	}
+	return offset
+}
+
+// ServeStdio runs the LAP MCP server over stdio using the official Go MCP SDK.
 func ServeStdio(ctx context.Context, version string) error {
 	dbPath, err := paths.StateDBPath()
 	if err != nil {
@@ -95,163 +324,742 @@ func ServeStdio(ctx context.Context, version string) error {
 	mgr := runtime.NewManager(st)
 	defer mgr.CloseAll(context.Background())
 
+	srv := NewServer(st, mgr, version)
+	return srv.Run(ctx, &mcp.StdioTransport{})
+}
+
+// NewServer constructs a fully configured LAP MCP server backed by st and mgr.
+func NewServer(st *store.Store, mgr *runtime.Manager, version string) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{
-		Name:    "agents",
+		Name:    "lap",
+		Title:   "Local Agent Protocol",
 		Version: version,
-	}, nil)
+	}, &mcp.ServerOptions{
+		Instructions: serverInstructions,
+	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	// Panic-recovery middleware so no unexpected panic can ever crash the stdio server.
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (res mcp.Result, err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Fprintf(os.Stderr, "lap mcp panic in %s: %v\n%s\n", method, r, debug.Stack())
+					if method == "tools/call" {
+						res = &mcp.CallToolResult{
+							IsError: true,
+							Content: []mcp.Content{&mcp.TextContent{
+								Text: fmt.Sprintf("Error: internal panic recovered (%v)\nRetryable: true\nNext step: Retry with narrower parameters or check `agents doctor`.", r),
+							}},
+						}
+						err = nil
+					} else {
+						res = nil
+						err = fmt.Errorf("internal server error (recovered from panic)")
+					}
+				}
+			}()
+			return next(ctx, method, req)
+		}
+	})
+
+	sc := newSyncCoordinator()
+
+	registerTools(srv, st, mgr, sc)
+	registerResources(srv, st)
+	registerPrompts(srv)
+
+	return srv
+}
+
+func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *syncCoordinator) {
+	// 1. agents_list
+	mcp.AddTool[listInput, any](srv, &mcp.Tool{
 		Name:        "agents_list",
-		Description: "List active (and optionally archived) local agent sessions across harnesses.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listInput) (*mcp.CallToolResult, map[string]any, error) {
-		if !in.NoSync {
-			_, _ = indexer.SyncAll(ctx, st, indexer.SyncOptions{IncludeCloud: in.IncludeCloud})
-		}
-		sessions, err := st.ListSessions(ctx, in.IncludeArchived)
+		Description: "List active and recent local agent sessions across harnesses (active sessions pinned first by default; set activeOnly=true for active-only).",
+		Annotations: readOnlyAnnotations("List Local Agent Sessions"),
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in listInput) (*mcp.CallToolResult, any, error) {
+		updatedAfterMs, err := store.ParseSinceStrict(in.Since, in.SinceHours)
 		if err != nil {
-			return nil, nil, err
+			return toolError(err.Error(), false, "Pass since like '7d', '24h', '2026-11-30', or an RFC3339 timestamp.")
 		}
-		return nil, map[string]any{"sessions": sessions}, nil
+		timedOut := sc.maybeSync(ctx, req, st, in.NoSync, in.IncludeCloud)
+
+		limit := in.Limit
+		if limit <= 0 {
+			limit = 25
+		}
+		if limit > 100 {
+			limit = 100
+		}
+		offset := resolveOffset(in.Offset, in.Cursor)
+
+		includeAll := true
+		pinActiveFirst := true
+		if in.ActiveOnly || (in.IncludeArchived != nil && !*in.IncludeArchived && !in.IncludeAll) {
+			includeAll = false
+			pinActiveFirst = false
+		}
+
+		sessions, totalMatched, byDriver, err := st.ListSessionsFiltered(ctx, store.SessionFilter{
+			IncludeAll:       includeAll,
+			IncludeSubagents: in.IncludeSubagents,
+			PinActiveFirst:   pinActiveFirst,
+			Driver:           in.Driver,
+			CwdSubstring:     in.Cwd,
+			UpdatedAfterMs:   updatedAfterMs,
+			Offset:           offset,
+			Limit:            limit,
+		})
+		if err != nil {
+			return toolError(fmt.Sprintf("list sessions: %v", err), true, "Retry with noSync=true or run `agents doctor`.")
+		}
+		summaries := store.SummarizeSessions(sessions)
+		hasMore := offset+len(summaries) < totalMatched
+		nextCursor := ""
+		if hasMore {
+			nextCursor = strconv.Itoa(offset + len(summaries))
+		}
+
+		if wantsJSONFormat(in.Format) {
+			payload := map[string]any{
+				"sessions":       summaries,
+				"returned":       len(summaries),
+				"totalMatched":   totalMatched,
+				"offset":         offset,
+				"hasMore":        hasMore,
+				"countsByDriver": byDriver,
+			}
+			if nextCursor != "" {
+				payload["nextCursor"] = nextCursor
+			}
+			if timedOut {
+				payload["syncNote"] = "foreground sync exceeded 2s budget; showing cached index"
+			}
+			return jsonResult(payload)
+		}
+
+		var b strings.Builder
+		fmt.Fprintf(&b, "## Local Agent Sessions (%d of %d", len(summaries), totalMatched)
+		if offset > 0 {
+			fmt.Fprintf(&b, ", offset %d", offset)
+		}
+		b.WriteString(")\n")
+		if len(byDriver) > 0 {
+			parts := make([]string, 0, len(byDriver))
+			for d, c := range byDriver {
+				parts = append(parts, fmt.Sprintf("%s: %d", d, c))
+			}
+			fmt.Fprintf(&b, "Drivers: %s\n", strings.Join(parts, ", "))
+		}
+		if timedOut {
+			b.WriteString("_Note: foreground sync hit 2s timeout; showing cached index._\n")
+		}
+		b.WriteString("\n")
+		if len(summaries) == 0 {
+			if !includeAll {
+				b.WriteString("No active sessions found. Pass `includeArchived: true` (e.g. with `since: \"7d\"`) to list historical sessions.\n")
+			} else {
+				b.WriteString("No sessions matched the current filters.\n")
+			}
+			return textResult(b.String())
+		}
+
+		for _, s := range summaries {
+			title := s.Title
+			if title == "" {
+				title = s.Preview
+			}
+			if title == "" {
+				title = "(untitled)"
+			}
+			meta := s.Driver
+			if s.Surface != "" {
+				meta += "/" + s.Surface
+			}
+			fmt.Fprintf(&b, "- `%s` [%s | %s | %s]", s.SessionURI, meta, s.Status, s.UpdatedAtISO)
+			if s.Cwd != "" {
+				fmt.Fprintf(&b, " `%s`", filepath.Base(s.Cwd))
+			}
+			if s.GitBranch != "" {
+				fmt.Fprintf(&b, " (%s)", s.GitBranch)
+			}
+			fmt.Fprintf(&b, " — %s\n", title)
+		}
+		if hasMore {
+			fmt.Fprintf(&b, "\n_More results available: pass `cursor: %q` (or `offset: %d`) with `noSync: true`._\n", nextCursor, offset+len(summaries))
+		}
+		return textResult(b.String())
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	// 2. sessions_search
+	mcp.AddTool[searchInput, any](srv, &mcp.Tool{
 		Name:        "sessions_search",
-		Description: "Search normalized cross-harness transcripts using SQLite FTS5.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, map[string]any, error) {
-		if !in.NoSync {
-			_, _ = indexer.SyncAll(ctx, st, indexer.SyncOptions{})
+		Description: "Full-text search (SQLite FTS5 BM25) across normalized local agent transcripts with auto-sanitized syntax, per-session dedup, and driver/cwd/since/sessionUri filters.",
+		Annotations: readOnlyAnnotations("Search Local Agent Transcripts"),
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
+		q := strings.TrimSpace(in.Query)
+		if q == "" {
+			return toolError("query is required", false, "Provide a non-empty search query, e.g. `sessions_search({query: \"oauth refresh\"})`.")
 		}
-		hits, err := st.SearchTranscripts(ctx, in.Query, in.Limit)
+		updatedAfterMs, err := store.ParseSinceStrict(in.Since, 0)
 		if err != nil {
-			return nil, nil, err
+			return toolError(err.Error(), false, "Pass since like '7d', '24h', or '2026-11-30'.")
 		}
-		return nil, map[string]any{"hits": hits}, nil
-	})
+		sc.maybeSync(ctx, req, st, in.NoSync, false)
 
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "session_read",
-		Description: "Inspect a session transcript at summary, outline, or byte-range slice granularity.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in readInput) (*mcp.CallToolResult, map[string]any, error) {
-		_ = indexer.EnsureSessionIndexed(ctx, st, in.SessionURI)
-		out, err := st.InspectTranscript(ctx, in.SessionURI, in.View, in.TurnStart, in.TurnEnd, in.MaxChars)
+		limit := in.Limit
+		if limit <= 0 {
+			limit = 15
+		}
+		if limit > 50 {
+			limit = 50
+		}
+		maxPerSession := in.MaxHitsPerSession
+		if maxPerSession <= 0 && strings.TrimSpace(in.SessionURI) == "" {
+			maxPerSession = 3
+		}
+
+		hits, err := st.SearchTranscriptsRich(ctx, store.SearchOpts{
+			Query:             q,
+			Driver:            in.Driver,
+			CwdSubstring:      in.Cwd,
+			SessionURI:        in.SessionURI,
+			UpdatedAfterMs:    updatedAfterMs,
+			Limit:             limit,
+			MaxHitsPerSession: maxPerSession,
+		})
 		if err != nil {
-			return nil, nil, err
+			return toolError(fmt.Sprintf("search transcripts: %v", err), false, "Try simpler keywords or check the query.")
 		}
-		return nil, out, nil
-	})
 
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "lap_api_describe",
-		Description: "Inspect the exact LAP v0.1 RPC schema for any method (e.g. turn.steer, session.spawn, session.adopt).",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in describeInput) (*mcp.CallToolResult, map[string]any, error) {
-		var catalog struct {
-			Methods []map[string]any `json:"methods"`
+		if wantsJSONFormat(in.Format) {
+			type compactHit struct {
+				SessionURI string `json:"sessionUri"`
+				Driver     string `json:"driver,omitempty"`
+				Title      string `json:"title,omitempty"`
+				Cwd        string `json:"cwd,omitempty"`
+				Seq        int    `json:"seq"`
+				Role       string `json:"role"`
+				Kind       string `json:"kind"`
+				ToolName   string `json:"toolName,omitempty"`
+				Snippet    string `json:"snippet"`
+			}
+			out := make([]compactHit, len(hits))
+			for i, h := range hits {
+				snip := strings.Join(strings.Fields(h.TextSnippet), " ")
+				if len(snip) > 280 {
+					snip = snip[:277] + "..."
+				}
+				out[i] = compactHit{
+					SessionURI: h.SessionURI,
+					Driver:     h.Driver,
+					Title:      h.Title,
+					Cwd:        h.Cwd,
+					Seq:        h.Seq,
+					Role:       h.Role,
+					Kind:       h.Kind,
+					ToolName:   h.ToolName,
+					Snippet:    snip,
+				}
+			}
+			return jsonResult(map[string]any{"query": q, "count": len(out), "hits": out})
 		}
-		if err := json.Unmarshal(spec.MethodsV01JSON, &catalog); err != nil {
-			return nil, nil, err
+
+		var b strings.Builder
+		fmt.Fprintf(&b, "## Search Results for %q (%d hits)\n\n", q, len(hits))
+		if len(hits) == 0 {
+			b.WriteString("No matching transcript events found. Try broader keywords or run `agents sync --full` to backfill older transcripts.\n")
+			return textResult(b.String())
 		}
-		for _, m := range catalog.Methods {
-			if m["method"] == in.Method {
-				return nil, m, nil
+		for _, h := range hits {
+			snip := strings.Join(strings.Fields(h.TextSnippet), " ")
+			if len(snip) > 240 {
+				snip = snip[:237] + "..."
+			}
+			label := h.Role + "/" + h.Kind
+			if h.ToolName != "" {
+				label += ":" + h.ToolName
+			}
+			meta := ""
+			if h.Driver != "" {
+				meta = h.Driver
+			}
+			if h.Cwd != "" {
+				if meta != "" {
+					meta += " | "
+				}
+				meta += filepath.Base(h.Cwd)
+			}
+			if h.Title != "" {
+				if meta != "" {
+					meta += " | "
+				}
+				meta += h.Title
+			}
+			if meta != "" {
+				fmt.Fprintf(&b, "- **`%s` #%d** (%s) [%s]: %s\n", h.SessionURI, h.Seq, meta, label, snip)
+			} else {
+				fmt.Fprintf(&b, "- **`%s` #%d** [%s]: %s\n", h.SessionURI, h.Seq, label, snip)
 			}
 		}
-		return nil, nil, fmt.Errorf("unknown LAP method: %s", in.Method)
+		b.WriteString("\n_Use `session_read({sessionUri, view: \"slice\", turns: \"N:M\"})` to inspect surrounding turns._\n")
+		return textResult(b.String())
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	// 3. session_read
+	mcp.AddTool[readInput, any](srv, &mcp.Tool{
+		Name:        "session_read",
+		Description: "Progressively inspect one session (summary|outline|slice|files|media with inline ImageContent) or batch-summarize up to 10 sessionUris.",
+		Annotations: readOnlyAnnotations("Read Session Transcript & Media"),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in readInput) (*mcp.CallToolResult, any, error) {
+		// Batch summary mode when sessionUris is provided.
+		if len(in.SessionURIs) > 0 {
+			if len(in.SessionURIs) > 10 {
+				return toolError(fmt.Sprintf("batch sessionUris limit is 10 (got %d)", len(in.SessionURIs)), false, "Pass at most 10 URIs per session_read call.")
+			}
+			totalCap := in.MaxChars
+			if totalCap <= 0 || totalCap > 12000 {
+				totalCap = 12000
+			}
+			perCap := totalCap / len(in.SessionURIs)
+			if perCap < 300 {
+				perCap = 300
+			}
+
+			results := make([]map[string]any, 0, len(in.SessionURIs))
+			var md strings.Builder
+			fmt.Fprintf(&md, "## Batch Session Summaries (%d sessions)\n\n", len(in.SessionURIs))
+			for _, u := range in.SessionURIs {
+				u = strings.TrimSpace(u)
+				if u == "" {
+					continue
+				}
+				_ = indexer.EnsureSessionIndexed(ctx, st, u)
+				out, err := st.InspectTranscriptWithOpts(ctx, store.InspectTranscriptOpts{
+					SessionURI: u,
+					View:       "summary",
+					MaxChars:   perCap,
+				})
+				if err != nil {
+					results = append(results, map[string]any{"sessionUri": u, "error": err.Error()})
+					fmt.Fprintf(&md, "### `%s`\n- Error: %v\n\n", u, err)
+					continue
+				}
+				results = append(results, out)
+				md.WriteString(formatInspectMarkdown("summary", out, perCap))
+				md.WriteString("\n\n")
+			}
+			if wantsJSONFormat(in.Format) {
+				return jsonResult(map[string]any{"count": len(results), "sessions": results})
+			}
+			text := md.String()
+			if len(text) > totalCap {
+				text = text[:totalCap-28] + "\n...[truncated to maxChars]"
+			}
+			return textResult(text)
+		}
+
+		if strings.TrimSpace(in.SessionURI) == "" {
+			return toolError("sessionUri (or sessionUris) is required", false, "Call agents_list first to obtain a valid sessionUri.")
+		}
+		_ = indexer.EnsureSessionIndexed(ctx, st, in.SessionURI)
+
+		turnStart, turnEnd := in.TurnStart, in.TurnEnd
+		if strings.TrimSpace(in.Turns) != "" {
+			ts, te, parseErr := parseTurnsShorthand(in.Turns)
+			if parseErr != nil {
+				return toolError(parseErr.Error(), false, "Use turns like '10:25' or '15'.")
+			}
+			if turnStart == 0 {
+				turnStart = ts
+			}
+			if turnEnd == 0 {
+				turnEnd = te
+			}
+		}
+
+		view := strings.ToLower(strings.TrimSpace(in.View))
+		if view == "" {
+			view = "summary"
+		}
+		offset := resolveOffset(in.Offset, in.Cursor)
+		out, err := st.InspectTranscriptWithOpts(ctx, store.InspectTranscriptOpts{
+			SessionURI: in.SessionURI,
+			View:       view,
+			TurnStart:  turnStart,
+			TurnEnd:    turnEnd,
+			MaxChars:   in.MaxChars,
+			Offset:     offset,
+			Limit:      in.Limit,
+			Raw:        in.Raw,
+		})
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return toolError(fmt.Sprintf("session %q not found", in.SessionURI), false, "Call agents_list({includeArchived: true}) or sessions_search to find valid session URIs.")
+			}
+			return toolError(err.Error(), false, "Verify sessionUri and view (summary|outline|slice|files|media).")
+		}
+
+		// Format primary text block.
+		var textBlock string
+		if wantsJSONFormat(in.Format) {
+			b, err := json.Marshal(out)
+			if err != nil {
+				return toolError(fmt.Sprintf("marshal inspect output: %v", err), false, "Retry with format='markdown'.")
+			}
+			textBlock = string(b)
+		} else {
+			textBlock = formatInspectMarkdown(view, out, in.MaxChars)
+		}
+		if len(textBlock) > maxMarkdownChars {
+			textBlock = textBlock[:maxMarkdownChars-36] + "\n\n...[truncated to 24,000 char cap]"
+		}
+
+		contents := []mcp.Content{&mcp.TextContent{Text: textBlock}}
+
+		// Attach multimodal ImageContent & ResourceLink blocks when view=="media" or includeImages==true.
+		if view == "media" || in.IncludeImages {
+			sess, _ := st.GetSession(ctx, in.SessionURI)
+			if sess != nil {
+				events, _ := st.ListTranscriptEvents(ctx, sess.SessionURI)
+				mediaItems := store.DiscoverSessionMedia(ctx, sess, events)
+				maxImgs := in.MaxImages
+				if maxImgs <= 0 {
+					maxImgs = 2
+				}
+				if maxImgs > 4 {
+					maxImgs = 4
+				}
+				attachedImgs := 0
+				for _, item := range mediaItems {
+					sz := item.SizeBytes
+					if item.Kind == "image" && in.IncludeImages && attachedImgs < maxImgs {
+						rawBytes, readErr := store.ReadMediaBytes(item, store.MaxInlineImageBytes)
+						if readErr == nil && len(rawBytes) > 0 {
+							contents = append(contents,
+								&mcp.TextContent{Text: fmt.Sprintf("Image: %s (%s, %d bytes)", item.Name, item.MIMEType, len(rawBytes))},
+								&mcp.ImageContent{Data: rawBytes, MIMEType: item.MIMEType},
+								&mcp.ResourceLink{
+									URI:      item.ResourceURI,
+									Name:     item.Name,
+									MIMEType: item.MIMEType,
+									Size:     &sz,
+								},
+							)
+							attachedImgs++
+							continue
+						}
+					}
+					contents = append(contents, &mcp.ResourceLink{
+						URI:      item.ResourceURI,
+						Name:     item.Name,
+						MIMEType: item.MIMEType,
+						Size:     &sz,
+					})
+				}
+			}
+		}
+
+		return &mcp.CallToolResult{Content: contents}, nil, nil
+	})
+
+	// 4. session_handoff
+	mcp.AddTool[handoffInput, any](srv, &mcp.Tool{
+		Name:        "session_handoff",
+		Description: "Build a token-budgeted cross-harness handoff packet (summary, touched files, git diff stat, recent turns).",
+		Annotations: readOnlyAnnotations("Build Session Handoff Packet"),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in handoffInput) (*mcp.CallToolResult, any, error) {
+		if strings.TrimSpace(in.SessionURI) == "" {
+			return toolError("sessionUri is required", false, "Call agents_list first to select a source sessionUri.")
+		}
+		budget := in.Budget
+		if budget <= 0 {
+			budget = 2500
+		}
+		_ = indexer.EnsureSessionIndexed(ctx, st, in.SessionURI)
+		pkt, err := indexer.BuildHandoff(ctx, st, in.SessionURI, in.TargetDriver, budget)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return toolError(fmt.Sprintf("session %q not found", in.SessionURI), false, "Call agents_list({includeArchived: true}) to locate the session URI.")
+			}
+			return toolError(err.Error(), false, "Verify sessionUri and retry.")
+		}
+		if wantsJSONFormat(in.Format) {
+			return jsonResult(pkt)
+		}
+		return textResult(pkt.MarkdownPrompt)
+	})
+
+	// 5. session_adopt
+	mcp.AddTool[adoptInput, any](srv, &mcp.Tool{
+		Name:        "session_adopt",
+		Description: "Adopt an observed or desktop session (fork, queue, resume, or hand off to desktop).",
+		Annotations: writeAnnotations("Adopt Local Agent Session", false, false),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in adoptInput) (*mcp.CallToolResult, any, error) {
+		if strings.TrimSpace(in.SessionURI) == "" {
+			return toolError("sessionUri is required", false, "Call agents_list() to pick a session to adopt.")
+		}
+		onConflict := strings.TrimSpace(in.OnConflict)
+		if onConflict == "" {
+			onConflict = "fork"
+		}
+		res, err := mgr.Adopt(ctx, runtime.AdoptRequest{
+			SessionURI: in.SessionURI,
+			OnConflict: onConflict,
+			Prompt:     in.Prompt,
+			Desktop:    in.Desktop,
+			Background: in.Background,
+		})
+		if err != nil {
+			return toolError(fmt.Sprintf("adopt session: %v", err), false, "Check onConflict ('fork'|'queue'|'error') or verify the session driver supports adoption.")
+		}
+		if wantsJSONFormat(in.Format) {
+			return jsonResult(res)
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "## Adopted `%s` (mode: %s)\n", res.SessionURI, res.Mode)
+		if strings.TrimSpace(res.Output) != "" {
+			fmt.Fprintf(&b, "\n%s\n", res.Output)
+		}
+		return textResult(b.String())
+	})
+
+	// 6. agent_spawn
+	mcp.AddTool[spawnInput, any](srv, &mcp.Tool{
 		Name:        "agent_spawn",
-		Description: "Spawn a managed subagent or peer session with optional git worktree isolation, schema validation, and deterministic gate.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in spawnInput) (*mcp.CallToolResult, map[string]any, error) {
+		Description: "Spawn a managed subagent session with optional Git worktree isolation, schema/gate controls, and bounded waitSec timeout immunity.",
+		Annotations: writeAnnotations("Spawn Managed Subagent", false, false),
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in spawnInput) (*mcp.CallToolResult, any, error) {
+		if strings.TrimSpace(in.Driver) == "" {
+			return toolError("driver is required", false, "Specify driver: 'codex', 'claude-code', 'opencode', 'antigravity', 'acp-generic', or 'mock'.")
+		}
 		cwd := in.Cwd
 		if cwd == "" {
 			cwd, _ = os.Getwd()
 		}
+		wsMode := in.Workspace
+		if in.Worktree && wsMode == "" {
+			wsMode = "git_worktree"
+		}
+		waitSec := in.WaitSec
+		if in.Background {
+			waitSec = 0
+		} else if waitSec <= 0 {
+			waitSec = 25
+		} else if waitSec > 50 {
+			waitSec = 50
+		}
+
 		if in.GateCommand != "" || in.OutputSchema != nil {
 			exec := &engine.StepExecutor{Store: st, Manager: mgr}
 			var gate *workflow.GateSpec
 			if in.GateCommand != "" {
 				gate = &workflow.GateSpec{Command: in.GateCommand, MaxRetries: 2}
 			}
-			res, err := workflow.ExecuteWithControls(ctx, exec, workflow.StepRequest{
-				Driver:        in.Driver,
-				Role:          in.Role,
-				Cwd:           cwd,
-				Prompt:        in.Prompt,
-				WorkspaceMode: in.Workspace,
-				OutputSchema:  in.OutputSchema,
-				Gate:          gate,
-			})
-			if err != nil {
-				return nil, nil, err
+			type ctrlOut struct {
+				res *workflow.StepResult
+				err error
 			}
-			return nil, map[string]any{
-				"sessionUri":       res.SessionURI,
-				"output":           res.Output,
-				"structuredOutput": res.StructuredOutput,
-				"workspaceDir":     res.WorkspaceDir,
-				"worktreeArtifact": res.WorktreeArtifact,
-			}, nil
+			doneCh := make(chan ctrlOut, 1)
+			go func() {
+				res, err := workflow.ExecuteWithControls(context.Background(), exec, workflow.StepRequest{
+					Driver:        in.Driver,
+					Role:          in.Role,
+					Cwd:           cwd,
+					Prompt:        in.Prompt,
+					WorkspaceMode: wsMode,
+					OutputSchema:  in.OutputSchema,
+					Gate:          gate,
+				})
+				doneCh <- ctrlOut{res: res, err: err}
+			}()
+
+			if waitSec > 0 {
+				res, completed := waitWithHeartbeats(ctx, req, time.Duration(waitSec)*time.Second, "Running gated subagent", doneCh)
+				if completed {
+					if res.err != nil {
+						return toolError(fmt.Sprintf("spawn with controls: %v", res.err), true, "Inspect gateCommand/outputSchema or retry with simpler prompt.")
+					}
+					payload := map[string]any{
+						"status":           "completed",
+						"sessionUri":       res.res.SessionURI,
+						"output":           res.res.Output,
+						"structuredOutput": res.res.StructuredOutput,
+						"workspaceDir":     res.res.WorkspaceDir,
+						"worktreeArtifact": res.res.WorktreeArtifact,
+					}
+					if wantsJSONFormat(in.Format) {
+						return jsonResult(payload)
+					}
+					var b strings.Builder
+					fmt.Fprintf(&b, "## Subagent Completed (`%s`)\n- **Workspace:** `%s`\n", res.res.SessionURI, res.res.WorkspaceDir)
+					if res.res.WorktreeArtifact != nil {
+						fmt.Fprintf(&b, "- **Worktree Branch:** `%s` (%d changed files)\n", res.res.WorktreeArtifact.Branch, len(res.res.WorktreeArtifact.ChangedFiles))
+					}
+					if strings.TrimSpace(res.res.Output) != "" {
+						fmt.Fprintf(&b, "\n%s\n", res.res.Output)
+					}
+					return textResult(b.String())
+				}
+			}
+
+			payload := map[string]any{
+				"status":       "running",
+				"driver":       in.Driver,
+				"workspaceDir": cwd,
+				"nextStep":     "Gated subagent is still running asynchronously. Call agents_list({activeOnly: true}) then agent_wait({sessionUri}) to check completion.",
+			}
+			if wantsJSONFormat(in.Format) {
+				return jsonResult(payload)
+			}
+			return textResult(fmt.Sprintf("## Subagent Running (%s)\nStill running after %ds wait budget.\nNext step: call `agents_list({activeOnly: true})` and `agent_wait({sessionUri})`.\n", in.Driver, waitSec))
 		}
 
 		var wtHandle *worktree.Handle
-		if in.Workspace == "git_worktree" || in.Workspace == "worktree" {
+		if wsMode == "git_worktree" || wsMode == "worktree" {
 			home, err := paths.HomeDir()
 			if err != nil {
-				return nil, nil, err
+				return toolError(err.Error(), false, "Verify LAP_HOME permissions.")
 			}
 			h, err := worktree.Create(ctx, cwd, filepath.Join(home, "worktrees"), fmt.Sprintf("mcp-%d", time.Now().UnixNano()), "lap/")
 			if err != nil {
-				return nil, nil, err
+				return toolError(fmt.Sprintf("create worktree: %v", err), false, "Ensure cwd is inside a Git repository with at least one commit.")
 			}
 			wtHandle = h
 			cwd = h.Path
 		}
 
-		res, err := mgr.StartHostedSession(ctx, runtime.SpawnRequest{
+		// Start hosted session first so we immediately have a durable sessionUri & socketPath.
+		res, err := mgr.StartHostedSession(context.Background(), runtime.SpawnRequest{
 			Driver: in.Driver,
 			Role:   in.Role,
 			Cwd:    cwd,
 			Model:  in.Model,
-			Prompt: in.Prompt,
 		})
 		if err != nil {
 			if wtHandle != nil {
-				_, _, _ = worktree.Finalize(ctx, wtHandle, "auto")
+				_, _, _ = worktree.Finalize(context.Background(), wtHandle, "auto")
 			}
-			return nil, nil, err
+			return toolError(fmt.Sprintf("spawn session: %v", err), true, "Verify the driver binary is installed with `agents doctor`.")
 		}
 		if wtHandle != nil {
-			_ = engine.AttachWorktreeMeta(ctx, st, res.SessionURI, wtHandle)
+			_ = engine.AttachWorktreeMeta(context.Background(), st, res.SessionURI, wtHandle)
 		}
-		return nil, map[string]any{
+
+		status := "idle"
+		var turnID, output string
+		var structured any
+
+		if strings.TrimSpace(in.Prompt) != "" {
+			type turnOut struct {
+				tr  *runtime.TurnResult
+				err error
+			}
+			doneCh := make(chan turnOut, 1)
+			go func(uri, prompt string) {
+				tr, tErr := mgr.SendTurn(context.Background(), runtime.TurnRequest{
+					SessionURI: uri,
+					Prompt:     prompt,
+				})
+				doneCh <- turnOut{tr: tr, err: tErr}
+			}(res.SessionURI, in.Prompt)
+
+			if waitSec == 0 {
+				status = "running"
+				// Give the goroutine a brief moment to register activeTurnId.
+				time.Sleep(25 * time.Millisecond)
+				turnID = mgr.ActiveTurnID(res.SessionURI)
+			} else {
+				tRes, completed := waitWithHeartbeats(ctx, req, time.Duration(waitSec)*time.Second, "Waiting for subagent "+res.SessionURI, doneCh)
+				if completed {
+					if tRes.err != nil {
+						return toolError(fmt.Sprintf("subagent turn failed: %v", tRes.err), true, fmt.Sprintf("Inspect session %s or retry with agent_send.", res.SessionURI))
+					}
+					status = "completed"
+					if tRes.tr != nil {
+						turnID = tRes.tr.TurnID
+						output = tRes.tr.Output
+						structured = tRes.tr.StructuredOutput
+					}
+				} else {
+					status = "running"
+					turnID = mgr.ActiveTurnID(res.SessionURI)
+				}
+			}
+		}
+
+		var wtInspect *worktree.InspectSummary
+		if wtHandle != nil && status == "completed" {
+			wtInspect, _ = worktree.Inspect(ctx, wtHandle)
+		}
+
+		payload := map[string]any{
+			"status":       status,
 			"sessionUri":   res.SessionURI,
 			"driver":       res.Driver,
 			"ownership":    res.Ownership,
 			"workspaceDir": res.WorkspaceDir,
 			"socketPath":   res.SocketPath,
-			"turnId":       res.TurnID,
-			"output":       res.Output,
-		}, nil
+			"turnId":       turnID,
+			"background":   in.Background,
+			"output":       output,
+		}
+		if structured != nil {
+			payload["structuredOutput"] = structured
+		}
+		if wtInspect != nil {
+			payload["worktree"] = wtInspect
+		}
+		if status == "running" {
+			payload["nextStep"] = fmt.Sprintf("Subagent is running asynchronously. Call agent_wait({sessionUri: %q}) to wait for completion or agent_steer({sessionUri: %q, expectedTurnId: %q, message: \"...\"}) to steer.", res.SessionURI, res.SessionURI, turnID)
+		}
+		if wantsJSONFormat(in.Format) {
+			return jsonResult(payload)
+		}
+
+		var b strings.Builder
+		fmt.Fprintf(&b, "## Subagent `%s` (%s)\n", res.SessionURI, status)
+		fmt.Fprintf(&b, "- **Driver:** %s | **Workspace:** `%s`\n", res.Driver, res.WorkspaceDir)
+		if turnID != "" {
+			fmt.Fprintf(&b, "- **Turn ID:** `%s`\n", turnID)
+		}
+		if wtInspect != nil {
+			fmt.Fprintf(&b, "- **Worktree:** `%s` (dirty=%t, commitsAhead=%d, changedFiles=%d)\n", wtInspect.Branch, wtInspect.Dirty, wtInspect.CommitsAhead, len(wtInspect.ChangedFiles))
+		}
+		if status == "running" {
+			fmt.Fprintf(&b, "\n_Running asynchronously (exceeded %ds waitSec or background=true). Call `agent_wait({sessionUri: %q})` or `agent_steer({sessionUri: %q, expectedTurnId: %q, message: \"...\"})`._\n", waitSec, res.SessionURI, res.SessionURI, turnID)
+		} else if strings.TrimSpace(output) != "" {
+			fmt.Fprintf(&b, "\n%s\n", output)
+		}
+		return textResult(b.String())
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	// 7. agent_send
+	mcp.AddTool[sendInput, any](srv, &mcp.Tool{
 		Name:        "agent_send",
-		Description: "Send an asynchronous peer message or run a turn on a target session over Peer UDS / mailbox.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sendInput) (*mcp.CallToolResult, map[string]any, error) {
+		Description: "Send an asynchronous peer message (via .sock UDS or SQLite mailbox) or execute a turn on a target session.",
+		Annotations: writeAnnotations("Send Peer Message or Turn", false, false),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sendInput) (*mcp.CallToolResult, any, error) {
+		if strings.TrimSpace(in.SessionURI) == "" || strings.TrimSpace(in.Message) == "" {
+			return toolError("sessionUri and message are required", false, "Provide both sessionUri and message.")
+		}
 		if in.Mode == "turn" {
 			res, err := mgr.SendTurn(ctx, runtime.TurnRequest{
 				SessionURI: in.SessionURI,
 				Prompt:     in.Message,
 			})
 			if err != nil {
-				return nil, nil, err
+				return toolError(fmt.Sprintf("send turn: %v", err), true, "Verify session is alive via agents_list or adopt it first.")
 			}
-			return nil, map[string]any{
-				"turnId":           res.TurnID,
-				"status":           res.Status,
-				"output":           res.Output,
-				"structuredOutput": res.StructuredOutput,
-			}, nil
+			if wantsJSONFormat(in.Format) {
+				return jsonResult(map[string]any{
+					"turnId":           res.TurnID,
+					"status":           res.Status,
+					"output":           res.Output,
+					"structuredOutput": res.StructuredOutput,
+				})
+			}
+			return textResult(fmt.Sprintf("## Turn `%s` (%s)\n\n%s\n", res.TurnID, res.Status, res.Output))
 		}
 		from := in.FromURI
 		if from == "" {
@@ -264,18 +1072,26 @@ func ServeStdio(ctx context.Context, version string) error {
 			Delivery: in.Delivery,
 		})
 		if err != nil {
-			return nil, nil, err
+			return toolError(fmt.Sprintf("route message: %v", err), true, "Verify target sessionUri or retry with delivery='queue'.")
 		}
-		return nil, map[string]any{
-			"messageId":      res.MessageID,
-			"deliveryActual": res.DeliveryActual,
-		}, nil
+		if wantsJSONFormat(in.Format) {
+			return jsonResult(map[string]any{
+				"messageId":      res.MessageID,
+				"deliveryActual": res.DeliveryActual,
+			})
+		}
+		return textResult(fmt.Sprintf("Sent message `%s` to `%s` (%s).", res.MessageID, in.SessionURI, res.DeliveryActual))
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	// 8. agent_steer
+	mcp.AddTool[steerInput, any](srv, &mcp.Tool{
 		Name:        "agent_steer",
-		Description: "Steer a running turn mid-flight with expectedTurnId optimistic locking over Peer UDS.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in steerInput) (*mcp.CallToolResult, map[string]any, error) {
+		Description: "Steer a running turn mid-flight with expectedTurnId optimistic locking over Peer UDS (auto-degrades inject->queue_next on CLI drivers).",
+		Annotations: writeAnnotations("Steer Running Agent Turn", false, false),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in steerInput) (*mcp.CallToolResult, any, error) {
+		if strings.TrimSpace(in.SessionURI) == "" || strings.TrimSpace(in.Message) == "" {
+			return toolError("sessionUri and message are required", false, "Provide sessionUri, message, and ideally expectedTurnId.")
+		}
 		receipt, err := mgr.Steer(ctx, runtime.SteerRequest{
 			SessionURI:     in.SessionURI,
 			ExpectedTurnID: in.ExpectedTurnID,
@@ -283,52 +1099,121 @@ func ServeStdio(ctx context.Context, version string) error {
 			Strategy:       in.Strategy,
 		})
 		if err != nil {
-			return nil, nil, err
+			return toolError(fmt.Sprintf("steer failed: %v", err), true, "If the turn already finished or turnId mismatched, check agents_list or send a new turn with agent_send(mode='turn').")
 		}
-		return nil, map[string]any{
-			"turnId":            receipt.TurnID,
-			"deliveryStatus":    receipt.DeliveryStatus,
-			"effectiveStrategy": receipt.EffectiveStrategy,
-			"messageId":         receipt.MessageID,
-		}, nil
+		if wantsJSONFormat(in.Format) {
+			return jsonResult(map[string]any{
+				"turnId":            receipt.TurnID,
+				"deliveryStatus":    receipt.DeliveryStatus,
+				"effectiveStrategy": receipt.EffectiveStrategy,
+				"messageId":         receipt.MessageID,
+			})
+		}
+		return textResult(fmt.Sprintf("Steer `%s`: **%s** (effectiveStrategy: `%s`, turnId: `%s`).", in.SessionURI, receipt.DeliveryStatus, receipt.EffectiveStrategy, receipt.TurnID))
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "agent_wait",
-		Description: "Wait for a session to reach idle, stopped, or crashed state.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in waitInput) (*mcp.CallToolResult, map[string]any, error) {
-		timeout := 30 * time.Second
-		if in.TimeoutMs > 0 {
-			timeout = time.Duration(in.TimeoutMs) * time.Millisecond
+	// 9. agent_interrupt
+	mcp.AddTool[interruptInput, any](srv, &mcp.Tool{
+		Name:        "agent_interrupt",
+		Description: "Interrupt the active turn of a hosted session over its Peer UDS.",
+		Annotations: writeAnnotations("Interrupt Active Agent Turn", false, true),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in interruptInput) (*mcp.CallToolResult, any, error) {
+		if strings.TrimSpace(in.SessionURI) == "" {
+			return toolError("sessionUri is required", false, "Provide the sessionUri of the running hosted session.")
 		}
-		deadline := time.Now().Add(timeout)
+		if err := mgr.Interrupt(ctx, in.SessionURI, in.TurnID); err != nil {
+			return toolError(fmt.Sprintf("interrupt session: %v", err), true, "Verify the session is currently running via agents_list.")
+		}
+		return jsonResult(map[string]any{"interrupted": true, "sessionUri": in.SessionURI})
+	})
+
+	// 10. agent_wait
+	mcp.AddTool[waitInput, any](srv, &mcp.Tool{
+		Name:        "agent_wait",
+		Description: "Wait (up to 50s cap) for a session to reach idle/stopped/crashed, returning latest output and worktree inspection summary.",
+		Annotations: readOnlyAnnotations("Wait for Session State"),
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in waitInput) (*mcp.CallToolResult, any, error) {
+		if strings.TrimSpace(in.SessionURI) == "" {
+			return toolError("sessionUri is required", false, "Provide the sessionUri returned by agent_spawn.")
+		}
+		timeoutMs := in.TimeoutMs
+		if timeoutMs <= 0 {
+			timeoutMs = 25000
+		}
+		if timeoutMs > 50000 {
+			timeoutMs = 50000
+		}
+		deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+		lastBeat := time.Now()
+		beatCount := 0
 		for {
 			sess, err := st.GetSession(ctx, in.SessionURI)
 			if err != nil {
-				return nil, nil, err
+				if errors.Is(err, sql.ErrNoRows) {
+					return toolError(fmt.Sprintf("session %q not found", in.SessionURI), false, "Verify sessionUri with agents_list.")
+				}
+				return toolError(err.Error(), true, "Retry agent_wait.")
 			}
-			if sess.Status != "running" && sess.Status != "starting" {
-				return nil, map[string]any{"session": sess, "timedOut": false}, nil
+			timedOut := time.Now().After(deadline)
+			if (sess.Status != "running" && sess.Status != "starting") || timedOut {
+				summary := store.SummarizeSession(*sess)
+				latestOut := latestSessionOutput(ctx, st, mgr, sess.SessionURI)
+				var wtSummary *worktree.InspectSummary
+				if wt := engine.ExtractWorktreeMeta(sess); wt != nil {
+					wtSummary, _ = worktree.Inspect(ctx, wt)
+				}
+				payload := map[string]any{
+					"session":  summary,
+					"timedOut": timedOut && (sess.Status == "running" || sess.Status == "starting"),
+				}
+				if latestOut != "" {
+					payload["latestOutput"] = latestOut
+				}
+				if wtSummary != nil {
+					payload["worktree"] = wtSummary
+				}
+				if wantsJSONFormat(in.Format) {
+					return jsonResult(payload)
+				}
+				var b strings.Builder
+				fmt.Fprintf(&b, "## Wait Result for `%s`\n- **Status:** %s | **Timed Out:** %t\n", sess.SessionURI, sess.Status, payload["timedOut"])
+				if wtSummary != nil {
+					fmt.Fprintf(&b, "- **Worktree:** `%s` (dirty=%t, commitsAhead=%d, changedFiles=%d)\n", wtSummary.Branch, wtSummary.Dirty, wtSummary.CommitsAhead, len(wtSummary.ChangedFiles))
+					if len(wtSummary.ChangedFiles) > 0 {
+						fmt.Fprintf(&b, "  - Files: `%s`\n", strings.Join(wtSummary.ChangedFiles, "`, `"))
+					}
+				}
+				if latestOut != "" {
+					fmt.Fprintf(&b, "\n### Latest Output\n%s\n", latestOut)
+				}
+				return textResult(b.String())
 			}
-			if time.Now().After(deadline) {
-				return nil, map[string]any{"session": sess, "timedOut": true}, nil
+			if time.Since(lastBeat) >= 3*time.Second {
+				beatCount++
+				lastBeat = time.Now()
+				sendProgressHeartbeat(ctx, req, beatCount, "Waiting for "+sess.SessionURI)
 			}
 			select {
 			case <-ctx.Done():
-				return nil, nil, ctx.Err()
+				return toolError("wait cancelled", true, "Retry agent_wait if you still want to monitor this session.")
 			case <-time.After(100 * time.Millisecond):
 			}
 		}
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	// 11. agent_stop
+	mcp.AddTool[stopInput, any](srv, &mcp.Tool{
 		Name:        "agent_stop",
-		Description: "Stop a managed session and finalize its git worktree (auto prunes clean, preserves dirty).",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in stopInput) (*mcp.CallToolResult, map[string]any, error) {
+		Description: "Stop a managed session and finalize its git worktree (auto prunes clean worktrees, preserves dirty ones).",
+		Annotations: writeAnnotations("Stop Managed Session", true, true),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in stopInput) (*mcp.CallToolResult, any, error) {
+		if strings.TrimSpace(in.SessionURI) == "" {
+			return toolError("sessionUri is required", false, "Provide the sessionUri of the managed session to stop.")
+		}
 		sess, _ := st.GetSession(ctx, in.SessionURI)
 		wt := engine.ExtractWorktreeMeta(sess)
 		if err := mgr.Stop(ctx, in.SessionURI); err != nil {
-			return nil, nil, err
+			return toolError(fmt.Sprintf("stop session: %v", err), true, "Verify the session is managed via agents_list.")
 		}
 		var art *worktree.Artifact
 		var pruned bool
@@ -336,15 +1221,656 @@ func ServeStdio(ctx context.Context, version string) error {
 			var err error
 			art, pruned, err = worktree.Finalize(ctx, wt, in.CleanupWorktree)
 			if err != nil {
-				return nil, nil, err
+				return toolError(fmt.Sprintf("finalize worktree: %v", err), false, "Inspect git worktree state manually or retry with cleanupWorktree='keep'.")
 			}
 		}
-		return nil, map[string]any{
-			"stopped":          true,
-			"pruned":           pruned,
-			"worktreeArtifact": art,
+		if wantsJSONFormat(in.Format) {
+			return jsonResult(map[string]any{
+				"stopped":          true,
+				"sessionUri":       in.SessionURI,
+				"pruned":           pruned,
+				"worktreeArtifact": art,
+			})
+		}
+		if art != nil {
+			return textResult(fmt.Sprintf("Stopped `%s` (preserved dirty worktree `%s` on branch `%s`, %d changed files).", in.SessionURI, art.Path, art.Branch, len(art.ChangedFiles)))
+		}
+		if pruned {
+			return textResult(fmt.Sprintf("Stopped `%s` (pruned clean worktree).", in.SessionURI))
+		}
+		return textResult(fmt.Sprintf("Stopped `%s`.", in.SessionURI))
+	})
+
+	// 15. workflow_run
+	mcp.AddTool[workflowRunInput, any](srv, &mcp.Tool{
+		Name:        "workflow_run",
+		Description: "Run a declarative YAML DAG workflow (from filePath or inline specYaml) or script workflow (.py/.mjs/.js) with bounded waitSec timeout immunity.",
+		Annotations: writeAnnotations("Run Declarative Workflow", false, false),
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflowRunInput) (*mcp.CallToolResult, any, error) {
+		if strings.TrimSpace(in.FilePath) == "" && strings.TrimSpace(in.SpecYAML) == "" {
+			return toolError("either filePath or specYaml is required", false, "Pass filePath (e.g. 'pipeline.yaml') or inline specYaml.")
+		}
+		waitSec := in.WaitSec
+		if waitSec <= 0 {
+			waitSec = 25
+		} else if waitSec > 50 {
+			waitSec = 50
+		}
+
+		exec := &engine.StepExecutor{Store: st, Manager: mgr}
+		exe, _ := os.Executable()
+		type wfOut struct {
+			res any
+			err error
+		}
+		doneCh := make(chan wfOut, 1)
+		go func() {
+			if strings.TrimSpace(in.SpecYAML) != "" {
+				r, err := workflow.RunYAML(context.Background(), exec, []byte(in.SpecYAML), in.Args)
+				doneCh <- wfOut{res: r, err: err}
+				return
+			}
+			r, err := workflow.RunFile(context.Background(), exec, in.FilePath, in.Args, exe)
+			doneCh <- wfOut{res: r, err: err}
+		}()
+
+		out, completed := waitWithHeartbeats(ctx, req, time.Duration(waitSec)*time.Second, "Running workflow", doneCh)
+		if !completed {
+			payload := map[string]any{
+				"status":   "running",
+				"nextStep": "Workflow is still running asynchronously. Monitor spawned sessions via agents_list({activeOnly: true}).",
+			}
+			if wantsJSONFormat(in.Format) {
+				return jsonResult(payload)
+			}
+			return textResult(fmt.Sprintf("## Workflow Running\nStill executing after %ds wait budget. Use `agents_list({activeOnly: true})` to monitor active step sessions.\n", waitSec))
+		}
+		if out.err != nil {
+			return toolError(fmt.Sprintf("workflow failed: %v", out.err), false, "Inspect the failing step error and YAML/script inputs.")
+		}
+		if wantsJSONFormat(in.Format) {
+			return jsonResult(out.res)
+		}
+		if dagRes, ok := out.res.(*workflow.DAGResult); ok && dagRes != nil {
+			var b strings.Builder
+			fmt.Fprintf(&b, "## Workflow `%s` Completed (%d steps)\n\n", dagRes.Name, len(dagRes.Steps))
+			for id, stRes := range dagRes.Steps {
+				outPreview := strings.Join(strings.Fields(stRes.Output), " ")
+				if len(outPreview) > 240 {
+					outPreview = outPreview[:237] + "..."
+				}
+				fmt.Fprintf(&b, "- **`%s`**: %s\n", id, outPreview)
+			}
+			return textResult(b.String())
+		}
+		return jsonResult(out.res)
+	})
+
+	// 12. inbox_read
+	mcp.AddTool[inboxInput, any](srv, &mcp.Tool{
+		Name:        "inbox_read",
+		Description: "Read unread peer mailbox messages for a session (optionally acknowledging them).",
+		Annotations: writeAnnotations("Read Peer Inbox", false, true),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in inboxInput) (*mcp.CallToolResult, any, error) {
+		if strings.TrimSpace(in.SessionURI) == "" {
+			return toolError("sessionUri is required", false, "Provide the recipient sessionUri.")
+		}
+		limit := in.Limit
+		if limit <= 0 {
+			limit = 20
+		}
+		msgs, err := st.InboxMessages(ctx, in.SessionURI, limit)
+		if err != nil {
+			return toolError(fmt.Sprintf("read inbox: %v", err), true, "Retry inbox_read.")
+		}
+		var acked int64
+		if in.Ack && len(msgs) > 0 {
+			ids := make([]string, len(msgs))
+			for i, m := range msgs {
+				ids[i] = m.ID
+			}
+			acked, _ = st.AckMessages(ctx, ids)
+		}
+		if wantsJSONFormat(in.Format) {
+			return jsonResult(map[string]any{"sessionUri": in.SessionURI, "count": len(msgs), "acked": acked, "messages": msgs})
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "## Inbox for `%s` (%d messages", in.SessionURI, len(msgs))
+		if acked > 0 {
+			fmt.Fprintf(&b, ", %d acked", acked)
+		}
+		b.WriteString(")\n\n")
+		if len(msgs) == 0 {
+			b.WriteString("No unread messages.\n")
+			return textResult(b.String())
+		}
+		for _, m := range msgs {
+			fmt.Fprintf(&b, "- **[%s]** from `%s`: %s\n", m.ID, m.FromURI, m.Body)
+		}
+		return textResult(b.String())
+	})
+
+	// 13. task_board
+	mcp.AddTool[taskBoardInput, any](srv, &mcp.Tool{
+		Name:        "task_board",
+		Description: "Interact with the shared SQLite DAG task board (action: list | create | claim | update).",
+		Annotations: writeAnnotations("Manage Shared Task Board", false, false),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in taskBoardInput) (*mcp.CallToolResult, any, error) {
+		action := strings.ToLower(strings.TrimSpace(in.Action))
+		switch action {
+		case "list", "":
+			tasks, err := st.ListTasks(ctx, in.Team, in.Status)
+			if err != nil {
+				return toolError(fmt.Sprintf("list tasks: %v", err), true, "Retry task_board(action='list').")
+			}
+			if wantsJSONFormat(in.Format) {
+				return jsonResult(map[string]any{"count": len(tasks), "tasks": tasks})
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "## Task Board (%d tasks)\n\n", len(tasks))
+			if len(tasks) == 0 {
+				b.WriteString("No tasks found.\n")
+				return textResult(b.String())
+			}
+			for _, t := range tasks {
+				owner := t.OwnerURI
+				if owner == "" {
+					owner = "unassigned"
+				}
+				fmt.Fprintf(&b, "- `%s` [%s | team:%s | owner:%s] **%s**", t.ID, t.Status, t.TeamID, owner, t.Subject)
+				if t.BlockedByJSON != "" && t.BlockedByJSON != "[]" {
+					fmt.Fprintf(&b, " (blockedBy: %s)", t.BlockedByJSON)
+				}
+				b.WriteString("\n")
+			}
+			return textResult(b.String())
+
+		case "create":
+			if strings.TrimSpace(in.Subject) == "" {
+				return toolError("subject is required for action='create'", false, "Provide subject and optional team/description/blockedBy.")
+			}
+			team := strings.TrimSpace(in.Team)
+			if team == "" {
+				team = "default"
+			}
+			blockedJSON := "[]"
+			if len(in.BlockedBy) > 0 {
+				if b, err := json.Marshal(in.BlockedBy); err == nil {
+					blockedJSON = string(b)
+				}
+			}
+			task := &store.Task{
+				ID:            fmt.Sprintf("task-%d", time.Now().UnixNano()),
+				TeamID:        team,
+				Subject:       in.Subject,
+				Description:   in.Description,
+				Status:        "pending",
+				BlockedByJSON: blockedJSON,
+			}
+			if err := st.CreateTask(ctx, task); err != nil {
+				return toolError(fmt.Sprintf("create task: %v", err), true, "Retry task_board(action='create').")
+			}
+			return jsonResult(task)
+
+		case "claim":
+			if strings.TrimSpace(in.TaskID) == "" {
+				return toolError("taskId is required for action='claim'", false, "Call task_board(action='list') to see pending task IDs.")
+			}
+			owner := strings.TrimSpace(in.OwnerURI)
+			if owner == "" {
+				owner = "lap://mcp/client"
+			}
+			claimed, err := st.ClaimTask(ctx, in.TaskID, owner)
+			if err != nil {
+				return toolError(fmt.Sprintf("claim task: %v", err), false, "Verify taskId exists via task_board(action='list').")
+			}
+			return jsonResult(map[string]any{"taskId": in.TaskID, "claimed": claimed, "ownerUri": owner})
+
+		case "update":
+			if strings.TrimSpace(in.TaskID) == "" || strings.TrimSpace(in.Status) == "" {
+				return toolError("taskId and status are required for action='update'", false, "Provide taskId and status ('pending'|'claimed'|'in_progress'|'completed'|'failed').")
+			}
+			if err := st.UpdateTask(ctx, in.TaskID, in.Status, in.Result); err != nil {
+				return toolError(fmt.Sprintf("update task: %v", err), false, "Verify taskId exists via task_board(action='list').")
+			}
+			return jsonResult(map[string]any{"taskId": in.TaskID, "status": in.Status, "updated": true})
+
+		default:
+			return toolError(fmt.Sprintf("unknown action %q", in.Action), false, "Use action: 'list', 'create', 'claim', or 'update'.")
+		}
+	})
+
+	// 14. lap_api_describe
+	mcp.AddTool[describeInput, any](srv, &mcp.Tool{
+		Name:        "lap_api_describe",
+		Description: "Inspect the exact LAP v0.1 JSON-RPC schema for any method (e.g. turn.steer, session.spawn, session.adopt).",
+		Annotations: readOnlyAnnotations("Describe LAP RPC Method"),
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in describeInput) (*mcp.CallToolResult, any, error) {
+		var catalog struct {
+			Methods []map[string]any `json:"methods"`
+		}
+		if err := json.Unmarshal(spec.MethodsV01JSON, &catalog); err != nil {
+			return toolError(fmt.Sprintf("parse LAP spec: %v", err), false, "Report bug in embedded spec.")
+		}
+		for _, m := range catalog.Methods {
+			if m["method"] == in.Method {
+				return jsonResult(m)
+			}
+		}
+		names := make([]string, 0, len(catalog.Methods))
+		for _, m := range catalog.Methods {
+			if name, ok := m["method"].(string); ok {
+				names = append(names, name)
+			}
+		}
+		return toolError(fmt.Sprintf("unknown LAP method %q", in.Method), false, "Available methods: "+strings.Join(names, ", "))
+	})
+}
+
+func registerResources(srv *mcp.Server, st *store.Store) {
+	// 1. lap://{driver}/{id} — compact Markdown summary
+	srv.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: "lap://{driver}/{id}",
+		Name:        "session-summary",
+		Title:       "LAP Session Summary",
+		Description: "Compact Markdown summary of a local agent session.",
+		MIMEType:    "text/markdown",
+	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		uri := req.Params.URI
+		_ = indexer.EnsureSessionIndexed(ctx, st, uri)
+		out, err := st.InspectTranscriptWithOpts(ctx, store.InspectTranscriptOpts{
+			SessionURI: uri,
+			View:       "summary",
+			MaxChars:   2400,
+		})
+		if err != nil {
+			return nil, mcp.ResourceNotFoundError(uri)
+		}
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{
+				URI:      uri,
+				MIMEType: "text/markdown",
+				Text:     formatInspectMarkdown("summary", out, 2400),
+			}},
 		}, nil
 	})
 
-	return srv.Run(ctx, &mcp.StdioTransport{})
+	// 2. lap://{driver}/{id}/files — touched files list
+	srv.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: "lap://{driver}/{id}/files",
+		Name:        "session-files",
+		Title:       "LAP Session Touched Files",
+		Description: "Files touched during a local agent session.",
+		MIMEType:    "text/markdown",
+	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		uri := req.Params.URI
+		sessionURI := strings.TrimSuffix(uri, "/files")
+		_ = indexer.EnsureSessionIndexed(ctx, st, sessionURI)
+		out, err := st.InspectTranscriptWithOpts(ctx, store.InspectTranscriptOpts{
+			SessionURI: sessionURI,
+			View:       "files",
+			Limit:      200,
+			MaxChars:   16000,
+		})
+		if err != nil {
+			return nil, mcp.ResourceNotFoundError(uri)
+		}
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{
+				URI:      uri,
+				MIMEType: "text/markdown",
+				Text:     formatInspectMarkdown("files", out, 16000),
+			}},
+		}, nil
+	})
+
+	// 3. lap://{driver}/{id}/media/{name} — binary Blob for images or Text for markdown artifacts
+	srv.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: "lap://{driver}/{id}/media/{name}",
+		Name:        "session-media",
+		Title:       "LAP Session Media & Artifacts",
+		Description: "Binary image blob or Markdown artifact attached to a local agent session.",
+	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		uri := req.Params.URI
+		idx := strings.Index(uri, "/media/")
+		if idx < 0 {
+			return nil, mcp.ResourceNotFoundError(uri)
+		}
+		sessionURI := uri[:idx]
+		rawName := uri[idx+len("/media/"):]
+		name, err := url.PathUnescape(rawName)
+		if err != nil || name == "" {
+			return nil, mcp.ResourceNotFoundError(uri)
+		}
+
+		sess, err := st.GetSession(ctx, sessionURI)
+		if err != nil {
+			return nil, mcp.ResourceNotFoundError(uri)
+		}
+		events, _ := st.ListTranscriptEvents(ctx, sess.SessionURI)
+		items := store.DiscoverSessionMedia(ctx, sess, events)
+		for _, item := range items {
+			if item.Name == name {
+				data, readErr := store.ReadMediaBytes(item, store.MaxInlineImageBytes)
+				if readErr != nil {
+					return nil, readErr
+				}
+				rc := &mcp.ResourceContents{
+					URI:      uri,
+					MIMEType: item.MIMEType,
+				}
+				if item.Kind == "image" {
+					rc.Blob = data
+				} else {
+					rc.Text = string(data)
+				}
+				return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{rc}}, nil
+			}
+		}
+		return nil, mcp.ResourceNotFoundError(uri)
+	})
+}
+
+func registerPrompts(srv *mcp.Server) {
+	// 1. weekly_recap
+	srv.AddPrompt(&mcp.Prompt{
+		Name:        "weekly_recap",
+		Title:       "Weekly Local Agent Recap",
+		Description: "Summarize your recent coding agent sessions across Codex, Claude, OpenCode, and Antigravity.",
+		Arguments: []*mcp.PromptArgument{
+			{Name: "days", Description: "Number of days to look back (default '7')", Required: false},
+		},
+	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		days := "7"
+		if req.Params != nil && req.Params.Arguments != nil {
+			if v := strings.TrimSpace(req.Params.Arguments["days"]); v != "" {
+				days = v
+			}
+		}
+		return &mcp.GetPromptResult{
+			Description: fmt.Sprintf("Recap local coding sessions from the last %s days", days),
+			Messages: []*mcp.PromptMessage{{
+				Role: "user",
+				Content: &mcp.TextContent{
+					Text: fmt.Sprintf(
+						"Use `agents_list({includeArchived: true, since: \"%sd\", limit: 50})` to list my coding sessions from the last %s days across all harnesses. "+
+							"Group them by project/repository, inspect the most significant sessions with `session_read({sessionUri, view: \"summary\"})`, "+
+							"and produce a concise weekly recap highlighting completed work, open threads, and key files touched.",
+						days, days,
+					),
+				},
+			}},
+		}, nil
+	})
+
+	// 2. cross_agent_handoff
+	srv.AddPrompt(&mcp.Prompt{
+		Name:        "cross_agent_handoff",
+		Title:       "Cross-Agent Session Handoff",
+		Description: "Generate a bounded handoff packet from one local agent session to continue in another harness.",
+		Arguments: []*mcp.PromptArgument{
+			{Name: "sessionUri", Description: "Source session URI (e.g. lap://claude-code/<id>)", Required: true},
+			{Name: "targetDriver", Description: "Target harness driver (e.g. codex, antigravity)", Required: false},
+		},
+	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		var sessionURI, targetDriver string
+		if req.Params != nil && req.Params.Arguments != nil {
+			sessionURI = strings.TrimSpace(req.Params.Arguments["sessionUri"])
+			targetDriver = strings.TrimSpace(req.Params.Arguments["targetDriver"])
+		}
+		if targetDriver == "" {
+			targetDriver = "codex"
+		}
+		return &mcp.GetPromptResult{
+			Description: "Cross-harness context handoff",
+			Messages: []*mcp.PromptMessage{{
+				Role: "user",
+				Content: &mcp.TextContent{
+					Text: fmt.Sprintf(
+						"Call `session_handoff({sessionUri: %q, targetDriver: %q, budget: 2500})` to extract a structured handoff packet. "+
+							"Review the summary, touched files, and git diff stat, then continue the task cleanly without repeating already-finished work.",
+						sessionURI, targetDriver,
+					),
+				},
+			}},
+		}, nil
+	})
+
+	// 3. parallel_worktree_fix
+	srv.AddPrompt(&mcp.Prompt{
+		Name:        "parallel_worktree_fix",
+		Title:       "Parallel Worktree Subagent Fix",
+		Description: "Spawn an isolated Git worktree subagent with an optional verification gate command.",
+		Arguments: []*mcp.PromptArgument{
+			{Name: "driver", Description: "Subagent driver (e.g. codex, claude-code)", Required: false},
+			{Name: "task", Description: "Concrete fix or implementation task", Required: true},
+			{Name: "gateCommand", Description: "Verification shell command (e.g. 'go test ./...')", Required: false},
+		},
+	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		driver := "codex"
+		var task, gate string
+		if req.Params != nil && req.Params.Arguments != nil {
+			if v := strings.TrimSpace(req.Params.Arguments["driver"]); v != "" {
+				driver = v
+			}
+			task = strings.TrimSpace(req.Params.Arguments["task"])
+			gate = strings.TrimSpace(req.Params.Arguments["gateCommand"])
+		}
+		return &mcp.GetPromptResult{
+			Description: "Run an isolated worktree subagent fix",
+			Messages: []*mcp.PromptMessage{{
+				Role: "user",
+				Content: &mcp.TextContent{
+					Text: fmt.Sprintf(
+						"Spawn an isolated worktree subagent using `agent_spawn({driver: %q, worktree: true, prompt: %q, gateCommand: %q})`. "+
+							"After completion, inspect the returned worktreeArtifact and stop the session with `agent_stop({sessionUri, cleanupWorktree: \"auto\"})`.",
+						driver, task, gate,
+					),
+				},
+			}},
+		}, nil
+	})
+}
+
+// --- Compact Markdown Formatters ---
+
+func formatInspectMarkdown(view string, data map[string]any, maxChars int) string {
+	var b strings.Builder
+	switch view {
+	case "summary":
+		sess, _ := data["session"].(store.SessionSummary)
+		fmt.Fprintf(&b, "## Session `%s`\n", sess.SessionURI)
+		meta := sess.Driver
+		if sess.Surface != "" {
+			meta += "/" + sess.Surface
+		}
+		fmt.Fprintf(&b, "- **Driver:** %s | **Status:** %s (%s) | **Updated:** %s\n", meta, sess.Status, sess.Ownership, sess.UpdatedAtISO)
+		if sess.Title != "" {
+			fmt.Fprintf(&b, "- **Title:** %s\n", sess.Title)
+		}
+		if sess.Cwd != "" {
+			fmt.Fprintf(&b, "- **Cwd:** `%s`", sess.Cwd)
+			if sess.GitBranch != "" {
+				fmt.Fprintf(&b, " (branch: `%s`)", sess.GitBranch)
+			}
+			b.WriteString("\n")
+		}
+		fmt.Fprintf(&b, "- **Events:** %v | **Tool Calls:** %v | **Errors:** %v | **Files:** %v | **Media:** %v\n",
+			data["eventCount"], data["toolCalls"], data["errors"], data["totalFiles"], data["mediaCount"])
+		if fu, _ := data["firstUser"].(string); fu != "" {
+			fmt.Fprintf(&b, "\n**First user:** %s\n", fu)
+		}
+		if la, _ := data["lastAssistant"].(string); la != "" {
+			fmt.Fprintf(&b, "\n**Last assistant:** %s\n", la)
+		}
+		if files, ok := data["filesSample"].([]string); ok && len(files) > 0 {
+			b.WriteString("\n### Touched Files (sample)\n")
+			for _, f := range files {
+				fmt.Fprintf(&b, "- `%s`\n", f)
+			}
+			if rem, _ := data["remainingFiles"].(int); rem > 0 {
+				fmt.Fprintf(&b, "_...and %d more files. Call `session_read({sessionUri: %q, view: \"files\"})` to paginate all files._\n", rem, sess.SessionURI)
+			}
+		}
+		if media, ok := data["mediaSample"].([]store.SessionMediaItem); ok && len(media) > 0 {
+			b.WriteString("\n### Media & Artifacts (sample)\n")
+			for _, m := range media {
+				fmt.Fprintf(&b, "- `%s` (%s, %s, %d bytes) -> `%s`\n", m.Name, m.Kind, m.MIMEType, m.SizeBytes, m.ResourceURI)
+			}
+			fmt.Fprintf(&b, "_Call `session_read({sessionUri: %q, view: \"media\", includeImages: true})` to view inline images._\n", sess.SessionURI)
+		}
+
+	case "files":
+		uri, _ := data["sessionUri"].(string)
+		total, _ := data["totalFiles"].(int)
+		offset, _ := data["offset"].(int)
+		files, _ := data["files"].([]string)
+		fmt.Fprintf(&b, "## Touched Files for `%s` (%d-%d of %d)\n\n", uri, offset+1, offset+len(files), total)
+		for _, f := range files {
+			fmt.Fprintf(&b, "- `%s`\n", f)
+		}
+		if hasMore, _ := data["hasMore"].(bool); hasMore {
+			fmt.Fprintf(&b, "\n_More files available: pass `offset: %v`._\n", data["nextOffset"])
+		}
+
+	case "outline":
+		uri, _ := data["sessionUri"].(string)
+		items, _ := data["items"].([]map[string]any)
+		fmt.Fprintf(&b, "## Outline for `%s` (%d shown of %v total events)\n\n", uri, len(items), data["totalEvents"])
+		for _, it := range items {
+			label := fmt.Sprintf("%v/%v", it["role"], it["kind"])
+			if tn, _ := it["toolName"].(string); tn != "" {
+				label += ":" + tn
+			}
+			fmt.Fprintf(&b, "- `#%v` [%s] %v\n", it["seq"], label, it["preview"])
+		}
+		if hasMore, _ := data["hasMore"].(bool); hasMore {
+			fmt.Fprintf(&b, "\n_More events available: pass `turnStart: %v`._\n", data["nextTurnStart"])
+		}
+
+	case "slice":
+		uri, _ := data["sessionUri"].(string)
+		events, _ := data["events"].([]map[string]any)
+		fmt.Fprintf(&b, "## Slice for `%s` (%d events)\n\n", uri, len(events))
+		for _, ev := range events {
+			label := fmt.Sprintf("%v/%v", ev["role"], ev["kind"])
+			if tn, _ := ev["toolName"].(string); tn != "" {
+				label += ":" + tn
+			}
+			fmt.Fprintf(&b, "### #%v [%s]\n%v\n\n", ev["seq"], label, ev["content"])
+		}
+		if hasMore, _ := data["hasMore"].(bool); hasMore {
+			fmt.Fprintf(&b, "_More events available: pass `turnStart: %v`._\n", data["nextTurnStart"])
+		}
+
+	case "media":
+		uri, _ := data["sessionUri"].(string)
+		items, _ := data["items"].([]store.SessionMediaItem)
+		fmt.Fprintf(&b, "## Media & Artifacts for `%s` (%d of %v)\n\n", uri, len(items), data["totalMedia"])
+		if len(items) == 0 {
+			b.WriteString("No images or markdown artifacts discovered for this session.\n")
+		}
+		for _, m := range items {
+			fmt.Fprintf(&b, "- `%s` (%s, %s, %d bytes) -> `%s`\n", m.Name, m.Kind, m.MIMEType, m.SizeBytes, m.ResourceURI)
+		}
+		if hasMore, _ := data["hasMore"].(bool); hasMore {
+			fmt.Fprintf(&b, "\n_More media available: pass `offset: %v`._\n", data["nextOffset"])
+		}
+	}
+
+	out := b.String()
+	capChars := maxMarkdownChars
+	if maxChars > 0 && maxChars < capChars {
+		capChars = maxChars
+	}
+	if len(out) > capChars {
+		if capChars > 40 {
+			out = out[:capChars-28] + "\n...[truncated to maxChars]"
+		} else {
+			out = out[:capChars]
+		}
+	}
+	return out
+}
+
+func parseTurnsShorthand(raw string) (int, int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, 0, nil
+	}
+	if a, b, ok := strings.Cut(raw, ":"); ok {
+		start, err1 := strconv.Atoi(strings.TrimSpace(a))
+		end, err2 := strconv.Atoi(strings.TrimSpace(b))
+		if err1 != nil || err2 != nil || start < 0 || end < 0 {
+			return 0, 0, fmt.Errorf("invalid turns range %q", raw)
+		}
+		return start, end, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, 0, fmt.Errorf("invalid turns value %q", raw)
+	}
+	return n, n, nil
+}
+
+func sendProgressHeartbeat(ctx context.Context, req *mcp.CallToolRequest, tick int, message string) {
+	if req == nil || req.Session == nil || req.Params == nil {
+		return
+	}
+	tok := req.Params.GetProgressToken()
+	if tok == nil {
+		return
+	}
+	_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+		ProgressToken: tok,
+		Progress:      float64(tick),
+		Message:       message,
+	})
+}
+
+func waitWithHeartbeats[T any](ctx context.Context, req *mcp.CallToolRequest, waitDur time.Duration, message string, doneCh <-chan T) (T, bool) {
+	var zero T
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	beat := 0
+	for {
+		select {
+		case res := <-doneCh:
+			return res, true
+		case <-timer.C:
+			return zero, false
+		case <-ctx.Done():
+			return zero, false
+		case <-ticker.C:
+			beat++
+			sendProgressHeartbeat(ctx, req, beat, message)
+		}
+	}
+}
+
+func latestSessionOutput(ctx context.Context, st *store.Store, mgr *runtime.Manager, sessionURI string) string {
+	if mgr != nil {
+		if out := strings.TrimSpace(mgr.LatestOutput(sessionURI)); out != "" {
+			if len(out) > 1200 {
+				return out[:1197] + "..."
+			}
+			return out
+		}
+	}
+	events, err := st.ListTranscriptEvents(ctx, sessionURI)
+	if err != nil {
+		return ""
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Role == "assistant" && strings.TrimSpace(events[i].TextSnippet) != "" {
+			out := strings.TrimSpace(events[i].TextSnippet)
+			if len(out) > 1200 {
+				return out[:1197] + "..."
+			}
+			return out
+		}
+	}
+	return ""
 }

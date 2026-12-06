@@ -29,8 +29,27 @@ func (c CodexBackend) bin() string {
 	return "codex"
 }
 
+func codexNativeThreadID(session *store.Session) string {
+	if session == nil || strings.TrimSpace(session.CapabilitiesJSON) == "" {
+		return ""
+	}
+	var caps struct {
+		NativeThreadID string `json:"nativeThreadId"`
+	}
+	if json.Unmarshal([]byte(session.CapabilitiesJSON), &caps) == nil {
+		return strings.TrimSpace(caps.NativeThreadID)
+	}
+	return ""
+}
+
 func (c CodexBackend) RunTurn(ctx context.Context, session *store.Session, prompt string, outputSchema map[string]any, _ <-chan string) (*TurnResult, error) {
-	args := []string{"exec", "--json", "--skip-git-repo-check", "-s", "workspace-write"}
+	var args []string
+	if nativeID := codexNativeThreadID(session); nativeID != "" {
+		// Turn 2+: resume the existing native Codex thread so prior turn context is preserved.
+		args = []string{"exec", "resume", nativeID, "--json", "--full-auto", "--skip-git-repo-check"}
+	} else {
+		args = []string{"exec", "--json", "--skip-git-repo-check", "-s", "workspace-write"}
+	}
 	if session != nil && strings.TrimSpace(session.Cwd) != "" {
 		args = append(args, "-C", session.Cwd)
 	}
@@ -227,35 +246,41 @@ func CodexAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
 		}, nil
 
 	case "fork":
-		args := []string{"exec", "fork", threadID}
+		args := []string{"exec", "fork", threadID, "--json", "--skip-git-repo-check"}
 		if strings.TrimSpace(req.Prompt) != "" {
 			args = append(args, req.Prompt)
 		}
 		cmd := exec.CommandContext(ctx, "codex", args...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			return nil, fmt.Errorf("codex exec fork failed: %w: %s", err, strings.TrimSpace(string(out)))
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("codex exec fork failed: %w: %s", err, strings.TrimSpace(stderr.String()))
 		}
+		msg, _ := parseCodexExecJSONL(stdout.Bytes())
 		return &AdoptResult{
 			SessionURI: req.SessionURI,
 			Mode:       "fork",
-			Output:     strings.TrimSpace(string(out)),
+			Output:     msg,
 		}, nil
 
 	default:
-		args := []string{"exec", "resume", threadID}
+		args := []string{"exec", "resume", threadID, "--json", "--skip-git-repo-check"}
 		if strings.TrimSpace(req.Prompt) != "" {
 			args = append(args, req.Prompt)
 		}
 		cmd := exec.CommandContext(ctx, "codex", args...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			return nil, fmt.Errorf("codex exec resume failed: %w: %s", err, strings.TrimSpace(string(out)))
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("codex exec resume failed: %w: %s", err, strings.TrimSpace(stderr.String()))
 		}
+		msg, _ := parseCodexExecJSONL(stdout.Bytes())
 		return &AdoptResult{
 			SessionURI: req.SessionURI,
 			Mode:       "resume",
-			Output:     strings.TrimSpace(string(out)),
+			Output:     msg,
 		}, nil
 	}
 }

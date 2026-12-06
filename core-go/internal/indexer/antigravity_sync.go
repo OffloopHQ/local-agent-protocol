@@ -68,25 +68,44 @@ func syncAntigravity(ctx context.Context, st *store.Store, opts SyncOptions, rep
 		}
 
 		dbPath := filepath.Join(root.Dir, "conversation_summaries.db")
+		dbSkipped := false
 		if _, err := os.Stat(dbPath); err == nil {
-			syncAntigravitySQLite(ctx, st, root, dbPath, seenSessions, seenTranscripts, &candidates, rep)
+			dbSkipped = syncAntigravitySQLite(ctx, st, root, dbPath, opts, seenSessions, seenTranscripts, &candidates, rep)
 		}
 
 		// Fallback scan of <root>/brain/*/.system_generated/logs/transcript.jsonl
-		// for conversations not yet present in conversation_summaries.db.
-		pattern := filepath.Join(root.Dir, "brain", "*", ".system_generated", "logs", "transcript.jsonl")
-		matches, _ := filepath.Glob(pattern)
+		// Watermark-accelerated on warm sync so old unchanged conversations are skipped quickly.
+		brainWMID := "antigravity:brain:" + root.Surface + ":watermark"
+		var brainWM int64
+		if !opts.FullScan {
+			if src, err := st.GetTranscriptSource(ctx, brainWMID); err == nil && src != nil {
+				brainWM = src.MtimeMs
+			}
+		}
+		cutoffBrain := brainWM - 2000
+		maxBrainMtime := brainWM
+
+		brainDir := filepath.Join(root.Dir, "brain")
+		brainEntries, _ := os.ReadDir(brainDir)
 		var fallbackBatch []*store.Session
-		for _, p := range matches {
+		for _, entry := range brainEntries {
 			if ctx.Err() != nil {
 				return
 			}
+			if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			convID := entry.Name()
+			p := filepath.Join(brainDir, convID, ".system_generated", "logs", "transcript.jsonl")
 			fi, err := os.Stat(p)
 			if err != nil || fi.IsDir() {
 				continue
 			}
-			convID := antigravityConvIDFromTranscriptPath(p)
-			if convID == "" {
+			mtimeMs := fi.ModTime().UnixMilli()
+			if mtimeMs > maxBrainMtime {
+				maxBrainMtime = mtimeMs
+			}
+			if !opts.FullScan && brainWM > 0 && mtimeMs < cutoffBrain {
 				continue
 			}
 			uri := "lap://antigravity/" + convID
@@ -100,6 +119,13 @@ func syncAntigravity(ctx context.Context, st *store.Store, opts SyncOptions, rep
 			}
 			if _, ok := seenSessions[uri]; ok {
 				continue
+			}
+			// If SQLite was skipped on warm sync and this conversation is already in store, skip fallback upsert.
+			if dbSkipped {
+				if existing, err := st.GetSession(ctx, uri); err == nil && existing != nil {
+					seenSessions[uri] = struct{}{}
+					continue
+				}
 			}
 			seenSessions[uri] = struct{}{}
 			caps := map[string]any{
@@ -116,7 +142,7 @@ func syncAntigravity(ctx context.Context, st *store.Store, opts SyncOptions, rep
 				Ownership:        "observed",
 				Status:           "stopped",
 				CapabilitiesJSON: capsJSON,
-				UpdatedAt:        fi.ModTime().UnixMilli(),
+				UpdatedAt:        mtimeMs,
 			})
 		}
 		if len(fallbackBatch) > 0 {
@@ -125,6 +151,17 @@ func syncAntigravity(ctx context.Context, st *store.Store, opts SyncOptions, rep
 			} else {
 				rep.SessionsUpserted += len(fallbackBatch)
 			}
+		}
+		if maxBrainMtime > brainWM {
+			_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+				SourceID:    brainWMID,
+				Driver:      "antigravity",
+				SessionURI:  "lap://antigravity/_brain_" + root.Surface,
+				SourceKind:  "watermark",
+				Locator:     brainDir,
+				CursorToken: strconv.FormatInt(maxBrainMtime, 10),
+				MtimeMs:     maxBrainMtime,
+			})
 		}
 	}
 
@@ -153,18 +190,26 @@ func syncAntigravitySQLite(
 	st *store.Store,
 	root AntigravityRoot,
 	dbPath string,
+	opts SyncOptions,
 	seenSessions map[string]struct{},
 	seenTranscripts map[string]struct{},
 	candidates *[]antigravityTranscriptCandidate,
 	rep *SyncReport,
-) {
+) bool {
+	sigSourceID := "antigravity:sqlite:" + root.Surface + ":sig"
+	sig := sqliteDBSignature(dbPath)
+	if !opts.FullScan {
+		if prev, err := st.GetTranscriptSource(ctx, sigSourceID); err == nil && prev != nil && prev.CursorToken == sig && prev.Locator == dbPath {
+			return true
+		}
+	}
 	rep.SourcesScanned++
 
 	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity sqlite open %s: %v", dbPath, err))
-		return
+		return false
 	}
 	defer db.Close()
 
@@ -174,10 +219,10 @@ func syncAntigravitySQLite(
 	colSet, err := sqliteTableColumns(ctx, db, "conversation_summaries")
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity sqlite inspect conversation_summaries: %v", err))
-		return
+		return false
 	}
 	if len(colSet) == 0 || !colSet["conversation_id"] {
-		return
+		return false
 	}
 
 	desiredCols := []string{
@@ -209,14 +254,14 @@ func syncAntigravitySQLite(
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity sqlite query conversation_summaries: %v", err))
-		return
+		return false
 	}
 	defer rows.Close()
 
 	batch := make([]*store.Session, 0, 256)
 	for rows.Next() {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		rawVals := make([]any, len(selectCols))
 		ptrs := make([]any, len(selectCols))
@@ -317,6 +362,16 @@ func syncAntigravitySQLite(
 			rep.SessionsUpserted += len(batch)
 		}
 	}
+	_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+		SourceID:    sigSourceID,
+		Driver:      "antigravity",
+		SessionURI:  "lap://antigravity/_sqlite_" + root.Surface,
+		SourceKind:  "sqlite_sig",
+		Locator:     dbPath,
+		CursorToken: sig,
+		MtimeMs:     time.Now().UnixMilli(),
+	})
+	return false
 }
 
 func loadAntigravityParents(ctx context.Context, db *sql.DB) map[string]string {

@@ -26,14 +26,17 @@ type PeerHost struct {
 	emitOSC7501 bool
 	stderr      io.Writer
 
-	mu           sync.Mutex
-	session      store.Session
-	listener     net.Listener
-	socketPath   string
-	activeTurnID string
-	steerCh      chan string
-	cancelTurn   context.CancelFunc
-	stopped      bool
+	mu            sync.Mutex
+	session       store.Session
+	listener      net.Listener
+	socketPath    string
+	activeTurnID  string
+	steerCh       chan string
+	cancelTurn    context.CancelFunc
+	queuedTurns   []string
+	replacePrompt string
+	lastOutput    string
+	stopped       bool
 }
 
 // NewPeerHost creates and starts a PeerHost listening on paths.SocketPath(sessionID).
@@ -119,6 +122,13 @@ func (h *PeerHost) ActiveTurnID() string {
 	return h.activeTurnID
 }
 
+// LastOutput returns the output of the most recently completed turn on this PeerHost.
+func (h *PeerHost) LastOutput() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lastOutput
+}
+
 func (h *PeerHost) emitStatus(state, msg string) {
 	if !h.emitOSC7501 {
 		return
@@ -156,8 +166,11 @@ func (h *PeerHost) SendTurn(ctx context.Context, req TurnRequest) (*TurnResult, 
 		h.mu.Unlock()
 		return nil, &rpc.Error{Code: rpc.ErrActiveWriterConflict, Message: "session already has an active turn"}
 	}
-
 	turnID := newID("turn")
+	return h.runTurnLocked(ctx, turnID, req)
+}
+
+func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnRequest) (*TurnResult, error) {
 	steerCh := make(chan string, 16)
 	var turnCtx context.Context
 	var cancel context.CancelFunc
@@ -175,31 +188,12 @@ func (h *PeerHost) SendTurn(ctx context.Context, req TurnRequest) (*TurnResult, 
 	sessCopy := h.session
 	h.mu.Unlock()
 
-	_ = h.st.UpsertSession(ctx, &sessCopy)
+	_ = h.st.UpsertSession(context.Background(), &sessCopy)
 	h.emitStatus("working", "turn "+turnID)
 
-	defer func() {
-		cancel()
-		h.mu.Lock()
-		h.activeTurnID = ""
-		h.steerCh = nil
-		h.cancelTurn = nil
-		if sessCopy.CapabilitiesJSON != "" && sessCopy.CapabilitiesJSON != h.session.CapabilitiesJSON {
-			h.session.CapabilitiesJSON = sessCopy.CapabilitiesJSON
-		}
-		if !h.stopped {
-			h.session.Status = "idle"
-			h.session.UpdatedAt = time.Now().UnixMilli()
-			idleCopy := h.session
-			h.mu.Unlock()
-			_ = h.st.UpsertSession(context.Background(), &idleCopy)
-			h.emitStatus("idle", "turn finished")
-		} else {
-			h.mu.Unlock()
-		}
-	}()
-
 	res, err := h.backend.RunTurn(turnCtx, &sessCopy, req.Prompt, req.OutputSchema, steerCh)
+	cancel()
+
 	if res == nil {
 		res = &TurnResult{}
 	}
@@ -214,55 +208,170 @@ func (h *PeerHost) SendTurn(ctx context.Context, req TurnRequest) (*TurnResult, 
 				res.Status = "failed"
 			}
 		}
-		return res, err
-	}
-	if res.Status == "" {
+	} else if res.Status == "" {
 		res.Status = "completed"
 	}
-	return res, nil
+
+	// Record assistant output in transcript_events so session_read & agent_wait can inspect it.
+	if strings.TrimSpace(res.Output) != "" {
+		if nextSeq, seqErr := h.st.NextTranscriptSeq(context.Background(), sessCopy.SessionURI); seqErr == nil {
+			_ = h.st.InsertTranscriptEvent(context.Background(), &store.TranscriptEvent{
+				SessionURI:  sessCopy.SessionURI,
+				TurnID:      res.TurnID,
+				Seq:         nextSeq,
+				Role:        "assistant",
+				Kind:        "message",
+				TextSnippet: res.Output,
+				CreatedAt:   time.Now().UnixMilli(),
+			})
+		}
+	}
+
+	h.mu.Lock()
+	if sessCopy.CapabilitiesJSON != "" && sessCopy.CapabilitiesJSON != h.session.CapabilitiesJSON {
+		h.session.CapabilitiesJSON = sessCopy.CapabilitiesJSON
+	}
+	if strings.TrimSpace(res.Output) != "" {
+		h.lastOutput = res.Output
+	}
+
+	// Check if a replacement (interrupt_and_replace) or queued (queue_next) turn is waiting.
+	var nextPrompt string
+	if !h.stopped {
+		if h.replacePrompt != "" {
+			nextPrompt = h.replacePrompt
+			h.replacePrompt = ""
+		} else if len(h.queuedTurns) > 0 {
+			nextPrompt = h.queuedTurns[0]
+			h.queuedTurns = h.queuedTurns[1:]
+		}
+	}
+
+	if nextPrompt != "" {
+		nextTurnID := newID("turn")
+		h.activeTurnID = nextTurnID
+		h.steerCh = nil
+		h.cancelTurn = nil
+		// Keep session status "running" seamlessly across the transition to the follow-up turn.
+		go func(tid, prompt string) {
+			h.mu.Lock()
+			if h.stopped {
+				h.activeTurnID = ""
+				h.mu.Unlock()
+				return
+			}
+			_, _ = h.runTurnLocked(context.Background(), tid, TurnRequest{
+				SessionURI: sessCopy.SessionURI,
+				Prompt:     prompt,
+			})
+		}(nextTurnID, nextPrompt)
+		h.mu.Unlock()
+		return res, err
+	}
+
+	h.activeTurnID = ""
+	h.steerCh = nil
+	h.cancelTurn = nil
+	if !h.stopped {
+		h.session.Status = "idle"
+		h.session.UpdatedAt = time.Now().UnixMilli()
+		idleCopy := h.session
+		h.mu.Unlock()
+		_ = h.st.UpsertSession(context.Background(), &idleCopy)
+		h.emitStatus("idle", "turn finished")
+	} else {
+		h.mu.Unlock()
+	}
+
+	return res, err
 }
 
 // Steer performs optimistic-locked mid-turn steering against expectedTurnId.
+// Supports in_turn/inject (auto-degrading to queue_next on one-shot CLI backends),
+// queue_next, and interrupt_and_replace.
 func (h *PeerHost) Steer(_ context.Context, req SteerRequest) (*SteerReceipt, error) {
-	strategy := req.Strategy
-	if strategy == "" {
+	strategy := strings.ToLower(strings.TrimSpace(req.Strategy))
+	if strategy == "" || strategy == "inject" {
 		strategy = "in_turn"
 	}
 
 	h.mu.Lock()
 	active := h.activeTurnID
 	ch := h.steerCh
-	h.mu.Unlock()
+	cancel := h.cancelTurn
 
-	if active == "" || (req.ExpectedTurnID != "" && req.ExpectedTurnID != active) {
+	if active == "" {
+		h.mu.Unlock()
 		return &SteerReceipt{
 			TurnID:            req.ExpectedTurnID,
 			DeliveryStatus:    "rejected_turn_ended",
 			EffectiveStrategy: strategy,
 		}, nil
 	}
-
-	if !supportsInTurnSteer(h.backend) || ch == nil {
-		return &SteerReceipt{
-			TurnID:            active,
-			DeliveryStatus:    "unsupported",
-			EffectiveStrategy: strategy,
-		}, &rpc.Error{Code: rpc.ErrCapabilityUnsupported, Message: fmt.Sprintf("driver %s does not support in-turn steering", h.backend.Name())}
-	}
-
-	select {
-	case ch <- req.Message:
-		return &SteerReceipt{
-			TurnID:            active,
-			DeliveryStatus:    "accepted_in_turn",
-			EffectiveStrategy: "in_turn",
-		}, nil
-	case <-time.After(200 * time.Millisecond):
+	if req.ExpectedTurnID != "" && req.ExpectedTurnID != active {
+		h.mu.Unlock()
 		return &SteerReceipt{
 			TurnID:            active,
 			DeliveryStatus:    "rejected_turn_ended",
 			EffectiveStrategy: strategy,
+		}, &rpc.Error{Code: rpc.ErrTurnMismatchOrEnded, Message: fmt.Sprintf("expected turn %q does not match active turn %q", req.ExpectedTurnID, active)}
+	}
+
+	switch strategy {
+	case "interrupt_and_replace":
+		h.replacePrompt = req.Message
+		h.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return &SteerReceipt{
+			TurnID:            active,
+			DeliveryStatus:    "accepted_interrupt_and_replace",
+			EffectiveStrategy: "interrupt_and_replace",
 		}, nil
+
+	case "queue_next":
+		h.queuedTurns = append(h.queuedTurns, req.Message)
+		h.mu.Unlock()
+		return &SteerReceipt{
+			TurnID:            active,
+			DeliveryStatus:    "queued_next_turn",
+			EffectiveStrategy: "queue_next",
+		}, nil
+
+	case "in_turn":
+		// Auto-degrade in_turn/inject -> queue_next for one-shot CLI backends that cannot inject mid-turn.
+		if !supportsInTurnSteer(h.backend) || ch == nil {
+			h.queuedTurns = append(h.queuedTurns, req.Message)
+			h.mu.Unlock()
+			return &SteerReceipt{
+				TurnID:            active,
+				DeliveryStatus:    "queued_next_turn",
+				EffectiveStrategy: "queue_next",
+			}, nil
+		}
+		h.mu.Unlock()
+		select {
+		case ch <- req.Message:
+			return &SteerReceipt{
+				TurnID:            active,
+				DeliveryStatus:    "accepted_in_turn",
+				EffectiveStrategy: "in_turn",
+			}, nil
+		case <-time.After(200 * time.Millisecond):
+			return &SteerReceipt{
+				TurnID:            active,
+				DeliveryStatus:    "rejected_turn_ended",
+				EffectiveStrategy: strategy,
+			}, nil
+		}
+
+	default:
+		h.mu.Unlock()
+		return nil, &rpc.Error{
+			Code:    rpc.ErrCapabilityUnsupported,
+			Message: fmt.Sprintf("unsupported steer strategy %q (expected in_turn|inject|queue_next|interrupt_and_replace)", req.Strategy),
+		}
 	}
 }
 

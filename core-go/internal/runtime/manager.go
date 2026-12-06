@@ -420,15 +420,50 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 	}, nil
 }
 
+// LatestOutput returns the last assistant output captured by an in-process PeerHost if present.
+func (m *Manager) LatestOutput(sessionURI string) string {
+	if host, ok := m.getHost(sessionURI); ok {
+		return host.LastOutput()
+	}
+	return ""
+}
+
+// ActiveTurnID returns the active turn ID for an in-process PeerHost if running.
+func (m *Manager) ActiveTurnID(sessionURI string) string {
+	if host, ok := m.getHost(sessionURI); ok {
+		return host.ActiveTurnID()
+	}
+	return ""
+}
+
 // Adopt dispatches session adoption to the driver owning req.SessionURI.
 func (m *Manager) Adopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
 	driverName, _ := ParseSessionURI(req.SessionURI)
-	if driverName == "" {
-		if sess, err := m.st.GetSession(ctx, req.SessionURI); err == nil && sess != nil {
+	var sess *store.Session
+	if found, err := m.st.GetSession(ctx, req.SessionURI); err == nil && found != nil {
+		sess = found
+		if driverName == "" {
 			driverName = sess.Driver
-			req.SessionURI = sess.SessionURI
+		}
+		req.SessionURI = sess.SessionURI
+	}
+
+	// Honor onConflict == "error" when the target session is currently active.
+	if strings.EqualFold(strings.TrimSpace(req.OnConflict), "error") {
+		if host, ok := m.getHost(req.SessionURI); ok && host.ActiveTurnID() != "" {
+			return nil, &rpc.Error{
+				Code:    rpc.ErrActiveWriterConflict,
+				Message: fmt.Sprintf("session %q has an active writer (onConflict=error)", req.SessionURI),
+			}
+		}
+		if sess != nil && (sess.Status == "running" || sess.Status == "starting") {
+			return nil, &rpc.Error{
+				Code:    rpc.ErrActiveWriterConflict,
+				Message: fmt.Sprintf("session %q is currently %s (onConflict=error)", req.SessionURI, sess.Status),
+			}
 		}
 	}
+
 	switch strings.ToLower(driverName) {
 	case "codex":
 		return CodexAdopt(ctx, req)

@@ -30,6 +30,71 @@ type Artifact struct {
 	DiffStat     string   `json:"diffStat"`
 }
 
+// InspectSummary reports non-destructive live worktree status (branch, dirty/commit counts, changed files).
+type InspectSummary struct {
+	Path         string   `json:"path"`
+	Branch       string   `json:"branch"`
+	BaseCommit   string   `json:"baseCommit"`
+	Dirty        bool     `json:"dirty"`
+	CommitsAhead int      `json:"commitsAhead"`
+	ChangedFiles []string `json:"changedFiles,omitempty"`
+	DiffStat     string   `json:"diffStat,omitempty"`
+}
+
+// Inspect reads the live git status of a worktree without modifying or pruning it.
+func Inspect(ctx context.Context, h *Handle) (*InspectSummary, error) {
+	if h == nil {
+		return nil, errors.New("worktree: handle is nil")
+	}
+	statusOut, err := gitOutput(ctx, h.Path, "status", "--porcelain")
+	if err != nil {
+		return nil, fmt.Errorf("worktree: git status: %w", err)
+	}
+	dirty := strings.TrimSpace(statusOut) != ""
+
+	commitsAhead := 0
+	if h.BaseCommit != "" {
+		if revCountOut, err := gitOutput(ctx, h.Path, "rev-list", "--count", fmt.Sprintf("%s..HEAD", h.BaseCommit)); err == nil {
+			commitsAhead, _ = strconv.Atoi(strings.TrimSpace(revCountOut))
+		}
+	}
+
+	fileSet := make(map[string]struct{})
+	for _, f := range parsePorcelainFiles(statusOut) {
+		fileSet[f] = struct{}{}
+	}
+	if h.BaseCommit != "" {
+		if diffNamesOut, err := gitOutput(ctx, h.Path, "diff", "--name-only", h.BaseCommit); err == nil {
+			for _, line := range strings.Split(diffNamesOut, "\n") {
+				if f := strings.TrimSpace(line); f != "" {
+					fileSet[f] = struct{}{}
+				}
+			}
+		}
+	}
+	changedFiles := make([]string, 0, len(fileSet))
+	for f := range fileSet {
+		changedFiles = append(changedFiles, f)
+	}
+	sort.Strings(changedFiles)
+
+	diffStat := ""
+	if h.BaseCommit != "" {
+		if out, err := gitOutput(ctx, h.Path, "diff", "--stat", h.BaseCommit); err == nil {
+			diffStat = strings.TrimSpace(out)
+		}
+	}
+	return &InspectSummary{
+		Path:         h.Path,
+		Branch:       h.Branch,
+		BaseCommit:   h.BaseCommit,
+		Dirty:        dirty,
+		CommitsAhead: commitsAhead,
+		ChangedFiles: changedFiles,
+		DiffStat:     diffStat,
+	}, nil
+}
+
 // Create provisions a new git worktree and branch for sessionID rooted under worktreeRoot.
 func Create(ctx context.Context, repoDir, worktreeRoot, sessionID, branchPrefix string) (*Handle, error) {
 	if repoDir == "" {
