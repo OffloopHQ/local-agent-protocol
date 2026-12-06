@@ -282,7 +282,9 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             }
 
         if component == "oracle.verify_lap_worktree":
-            candidate = inp.get("candidate") if isinstance(inp.get("candidate"), dict) else inp
+            candidate: dict[str, Any] = inp
+            while isinstance(candidate.get("candidate"), dict):
+                candidate = candidate["candidate"]
             return {"type": "call_result", "value": verify_lap_worktree(candidate)}
 
     return {
