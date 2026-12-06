@@ -1,0 +1,77 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+var inProcessMigrateLocks sync.Map // map[string]*sync.Mutex
+
+func getInProcessMigrateMutex(key string) *sync.Mutex {
+	if existing, ok := inProcessMigrateLocks.Load(key); ok {
+		return existing.(*sync.Mutex)
+	}
+	mu := &sync.Mutex{}
+	actual, _ := inProcessMigrateLocks.LoadOrStore(key, mu)
+	return actual.(*sync.Mutex)
+}
+
+func isInMemoryDBPath(dbPath string) bool {
+	p := strings.TrimSpace(dbPath)
+	return p == "" || p == ":memory:" || strings.HasPrefix(p, "file::memory:") || strings.Contains(p, "mode=memory")
+}
+
+// withMigrationLock serializes SQLite schema version checks and Goose migrations
+// across both concurrent goroutines in the same process and separate OS processes
+// opening the same state.db concurrently (cold start or v1/v2 -> v3 upgrades).
+//
+// The lock file is placed at <dbPath>-migrate.lock (e.g. state.db-migrate.lock),
+// colocated with state.db alongside SQLite's own state.db-wal / state.db-shm files.
+func withMigrationLock(ctx context.Context, dbPath string, fn func() error) error {
+	cleanKey := filepath.Clean(dbPath)
+	mu := getInProcessMigrateMutex(cleanKey)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if isInMemoryDBPath(dbPath) {
+		return fn()
+	}
+
+	lockPath := dbPath + "-migrate.lock"
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return fmt.Errorf("create migration lock dir: %w", err)
+	}
+
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open migration lock %s: %w", lockPath, err)
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	for {
+		acquired, lockErr := tryLockFile(f)
+		if lockErr != nil {
+			return fmt.Errorf("acquire migration lock %s: %w", lockPath, lockErr)
+		}
+		if acquired {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wait for migration lock %s: %w", lockPath, ctx.Err())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	defer func() {
+		_ = unlockFile(f)
+	}()
+
+	return fn()
+}

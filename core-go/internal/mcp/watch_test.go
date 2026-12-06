@@ -157,7 +157,16 @@ func TestMCPAgentWait_ExternalObservedCompletionAndZeroURICallerPushback(t *test
 	}
 
 	// Verify the notification was also recorded in SQLite messages with delivered_at set.
-	msgs, err := st.ListMessages(ctx, callerA, true, "", 10)
+	// Wait briefly because the mock codex script writes codexLog just before SendMessageIdempotent commits.
+	var msgs []store.Message
+	msgDeadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(msgDeadline) {
+		msgs, err = st.ListMessages(ctx, callerA, true, "", 10)
+		if err == nil && len(msgs) > 0 && msgs[0].DeliveredAt != nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	if err != nil || len(msgs) == 0 || msgs[0].DeliveredAt == nil {
 		t.Fatalf("expected delivered watch message in SQLite for %s, got msgs=%+v err=%v", callerA, msgs, err)
 	}

@@ -121,27 +121,14 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		_ = sqldb.Close()
 		return nil, fmt.Errorf("load embedded migrations: %w", err)
 	}
-	provider, err := goose.NewProvider(goose.DialectSQLite3, sqldb, migFS)
-	if err != nil {
-		_ = sqldb.Close()
-		return nil, fmt.Errorf("init goose provider: %w", err)
-	}
-	var migErr error
-	for attempt := 0; attempt < 15; attempt++ {
-		if _, migErr = provider.Up(ctx); migErr == nil {
-			break
+	migErr := withMigrationLock(ctx, dbPath, func() error {
+		provider, err := goose.NewProvider(goose.DialectSQLite3, sqldb, migFS)
+		if err != nil {
+			return fmt.Errorf("init goose provider: %w", err)
 		}
-		msg := migErr.Error()
-		if !strings.Contains(msg, "SQLITE_BUSY") && !strings.Contains(msg, "database is locked") {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			migErr = ctx.Err()
-			attempt = 15
-		case <-time.After(time.Duration(30*(attempt+1)) * time.Millisecond):
-		}
-	}
+		_, err = provider.Up(ctx)
+		return err
+	})
 	if migErr != nil {
 		_ = sqldb.Close()
 		return nil, fmt.Errorf("apply migrations: %w", migErr)
