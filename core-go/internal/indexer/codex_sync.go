@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -134,6 +135,7 @@ func loadCodexLoadedThreads(codexHome string) map[string]struct{} {
 func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, opts SyncOptions, rep *SyncReport) {
 	dbPath := findNewestCodexStateDB(codexHome)
 	if dbPath == "" {
+		reconcileCodexLiveSessions(ctx, st, codexHome, rep)
 		return
 	}
 
@@ -141,8 +143,8 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, opt
 	sig := sqliteDBSignature(dbPath)
 	if !opts.FullScan {
 		if prev, err := st.GetTranscriptSource(ctx, sigSourceID); err == nil && prev != nil && prev.CursorToken == sig && prev.Locator == dbPath {
-			// DB unchanged: skip full SQLite scan/upsert, but quickly check loaded-threads.json if its mtime changed.
-			syncCodexLoadedThreadsFast(ctx, st, codexHome, rep)
+			// DB unchanged: skip full SQLite scan/upsert, but always reconcile OS writer locks and loaded threads.
+			reconcileCodexLiveSessions(ctx, st, codexHome, rep)
 			return
 		}
 	}
@@ -203,6 +205,7 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, opt
 	}
 	defer rows.Close()
 
+	writerLocks, _ := probeCodexWriterLocks(codexHome)
 	loaded := loadCodexLoadedThreads(codexHome)
 	batch := make([]*store.Session, 0, 256)
 
@@ -230,12 +233,8 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, opt
 			continue
 		}
 
-		ownership := "observed"
-		status := "stopped"
-		if _, ok := loaded[id]; ok {
-			ownership = "attached"
-			status = "idle"
-		}
+		rolloutPath := sqliteAnyToString(rowMap["rollout_path"])
+		status, ownership, lifecycleState, statusSource := resolveCodexLiveState(id, rolloutPath, writerLocks, loaded)
 
 		updatedAt := sqliteAnyToInt64(rowMap["updated_at_ms"])
 		if updatedAt == 0 {
@@ -247,12 +246,15 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, opt
 			updatedAt = time.Now().UnixMilli()
 		}
 
-		caps := map[string]any{}
+		caps := map[string]any{
+			"lifecycleState": lifecycleState,
+			"statusSource":   statusSource,
+		}
 		if v := sqliteAnyToString(rowMap["title"]); v != "" {
 			caps["title"] = v
 		}
-		if v := sqliteAnyToString(rowMap["rollout_path"]); v != "" {
-			caps["rolloutPath"] = v
+		if rolloutPath != "" {
+			caps["rolloutPath"] = rolloutPath
 		}
 		if v := sqliteAnyToString(rowMap["preview"]); v != "" {
 			caps["preview"] = truncateSnippet(v, 512)
@@ -322,62 +324,225 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, opt
 		CursorToken: sig,
 		MtimeMs:     time.Now().UnixMilli(),
 	})
-	recordCodexLoadedThreadsSig(ctx, st, codexHome)
 }
 
-func codexLoadedThreadsSig(codexHome string) (string, string) {
-	p := filepath.Join(codexHome, "app-server-daemon", "loaded-threads.json")
-	fi, err := os.Stat(p)
-	if err != nil {
-		return p, "missing"
+func parseCapsMap(raw string) map[string]any {
+	caps := map[string]any{}
+	if raw != "" && raw != "{}" {
+		_ = json.Unmarshal([]byte(raw), &caps)
 	}
-	return p, fmt.Sprintf("%d:%d", fi.Size(), fi.ModTime().UnixMilli())
+	return caps
 }
 
-func recordCodexLoadedThreadsSig(ctx context.Context, st *store.Store, codexHome string) {
-	p, sig := codexLoadedThreadsSig(codexHome)
-	_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
-		SourceID:    "codex:loaded-threads:sig",
-		Driver:      "codex",
-		SessionURI:  "lap://codex/_loaded_threads",
-		SourceKind:  "file_sig",
-		Locator:     p,
-		CursorToken: sig,
-		MtimeMs:     time.Now().UnixMilli(),
+func marshalCapsMap(caps map[string]any) string {
+	if len(caps) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(caps)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+func mergeLifecycleCaps(raw, lifecycleState, statusSource string) string {
+	caps := parseCapsMap(raw)
+	if lifecycleState != "" {
+		caps["lifecycleState"] = lifecycleState
+	}
+	if statusSource != "" {
+		caps["statusSource"] = statusSource
+	}
+	return marshalCapsMap(caps)
+}
+
+// inspectCodexRolloutTail reads the last 16 KiB of rolloutPath and walks backwards
+// over JSONL lines, skipping accounting/metadata entries, to determine whether the
+// latest turn is actively running or idle.
+func inspectCodexRolloutTail(rolloutPath string) (turnState string, ok bool) {
+	if strings.TrimSpace(rolloutPath) == "" {
+		return "unknown", false
+	}
+	f, err := os.Open(rolloutPath)
+	if err != nil {
+		return "unknown", false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() || fi.Size() == 0 {
+		return "unknown", false
+	}
+
+	const tailBytes int64 = 16384
+	start := int64(0)
+	if fi.Size() > tailBytes {
+		start = fi.Size() - tailBytes
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return "unknown", false
+	}
+	buf, err := io.ReadAll(f)
+	if err != nil || len(buf) == 0 {
+		return "unknown", false
+	}
+
+	lines := strings.Split(strings.TrimSpace(string(buf)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) != nil {
+			continue
+		}
+		evType := strings.ToLower(stringFromMap(obj, "type"))
+		switch evType {
+		case "", "token_usage_record", "session_meta", "turn_context":
+			continue
+		}
+
+		payload, _ := obj["payload"].(map[string]any)
+		payloadType := strings.ToLower(stringFromMap(payload, "type"))
+		payloadRole := strings.ToLower(stringFromMap(payload, "role"))
+
+		switch evType {
+		case "event_msg":
+			if payloadType == "token_count" || payloadType == "item_completed" {
+				continue
+			}
+			switch payloadType {
+			case "task_complete", "turn_complete", "turn_aborted", "turn_cancelled", "thread_closed":
+				return "idle", true
+			case "task_started", "turn_started", "user_message", "agent_reasoning":
+				return "running", true
+			default:
+				return "unknown", false
+			}
+
+		case "response_item":
+			switch payloadType {
+			case "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "reasoning":
+				return "running", true
+			}
+			if payloadRole == "user" {
+				return "running", true
+			}
+			return "unknown", false
+
+		default:
+			return "unknown", false
+		}
+	}
+	return "unknown", false
+}
+
+func resolveCodexLiveState(threadID, rolloutPath string, writerLocks map[string]struct{}, loadedThreads map[string]struct{}) (status, ownership, lifecycleState, statusSource string) {
+	_, hasLock := writerLocks[threadID]
+	_, hasLoaded := loadedThreads[threadID]
+	if hasLock || hasLoaded {
+		ownership = "attached"
+		base := "codex_loaded_threads"
+		if hasLock {
+			base = "codex_writer_lock"
+		}
+		turnState, ok := inspectCodexRolloutTail(rolloutPath)
+		if ok && turnState == "running" {
+			return "running", ownership, "running", base + "+rollout_tail"
+		}
+		if ok && turnState == "idle" {
+			return "idle", ownership, "idle", base + "+rollout_tail"
+		}
+		return "idle", ownership, "unknown", base
+	}
+	return "stopped", "observed", "terminal", "codex_sqlite_historical"
+}
+
+func reconcileCodexLiveSessions(ctx context.Context, st *store.Store, codexHome string, rep *SyncReport) {
+	writerLocks, _ := probeCodexWriterLocks(codexHome)
+	loaded := loadCodexLoadedThreads(codexHome)
+
+	liveIDs := make(map[string]struct{}, len(writerLocks)+len(loaded))
+	for id := range writerLocks {
+		liveIDs[id] = struct{}{}
+	}
+	for id := range loaded {
+		liveIDs[id] = struct{}{}
+	}
+
+	now := time.Now().UnixMilli()
+	for id := range liveIDs {
+		if ctx.Err() != nil {
+			return
+		}
+		uri := "lap://codex/" + id
+		existing, err := st.GetSession(ctx, uri)
+		if err == nil && existing != nil {
+			if existing.Ownership == "managed" || strings.TrimSpace(existing.SocketPath) != "" {
+				continue
+			}
+			caps := parseCapsMap(existing.CapabilitiesJSON)
+			rolloutPath := stringFromMap(caps, "rolloutPath")
+			prevLifecycle := stringFromMap(caps, "lifecycleState")
+			prevSource := stringFromMap(caps, "statusSource")
+
+			status, ownership, lifecycleState, statusSource := resolveCodexLiveState(id, rolloutPath, writerLocks, loaded)
+			if existing.Status != status || existing.Ownership != ownership || prevLifecycle != lifecycleState || prevSource != statusSource {
+				caps["lifecycleState"] = lifecycleState
+				caps["statusSource"] = statusSource
+				existing.Status = status
+				existing.Ownership = ownership
+				existing.CapabilitiesJSON = marshalCapsMap(caps)
+				existing.UpdatedAt = now
+				if st.UpsertSession(ctx, existing) == nil {
+					rep.SessionsUpserted++
+				}
+			}
+			continue
+		}
+
+		status, ownership, lifecycleState, statusSource := resolveCodexLiveState(id, "", writerLocks, loaded)
+		sess := &store.Session{
+			SessionURI:       uri,
+			Driver:           "codex",
+			Ownership:        ownership,
+			Status:           status,
+			CapabilitiesJSON: mergeLifecycleCaps("", lifecycleState, statusSource),
+			UpdatedAt:        now,
+		}
+		if st.UpsertSession(ctx, sess) == nil {
+			rep.SessionsUpserted++
+		}
+	}
+
+	activeRows, _, _, err := st.ListSessionsFiltered(ctx, store.SessionFilter{
+		IncludeAll:       false,
+		IncludeSubagents: true,
+		Driver:           "codex",
 	})
-}
-
-func syncCodexLoadedThreadsFast(ctx context.Context, st *store.Store, codexHome string, rep *SyncReport) {
-	p, sig := codexLoadedThreadsSig(codexHome)
-	if prev, err := st.GetTranscriptSource(ctx, "codex:loaded-threads:sig"); err == nil && prev != nil && prev.CursorToken == sig {
+	if err != nil {
 		return
 	}
-	loaded := loadCodexLoadedThreads(codexHome)
-	if len(loaded) > 0 {
-		batch := make([]*store.Session, 0, len(loaded))
-		now := time.Now().UnixMilli()
-		for id := range loaded {
-			batch = append(batch, &store.Session{
-				SessionURI: "lap://codex/" + id,
-				Driver:     "codex",
-				Ownership:  "attached",
-				Status:     "idle",
-				UpdatedAt:  now,
-			})
+	for i := range activeRows {
+		if ctx.Err() != nil {
+			return
 		}
-		if err := st.UpsertSessionsBatch(ctx, batch); err == nil {
-			rep.SessionsUpserted += len(batch)
+		row := &activeRows[i]
+		if row.Ownership == "managed" || strings.TrimSpace(row.SocketPath) != "" {
+			continue
+		}
+		id := strings.TrimPrefix(row.SessionURI, "lap://codex/")
+		if _, isLive := liveIDs[id]; isLive {
+			continue
+		}
+		row.Ownership = "observed"
+		row.Status = "stopped"
+		row.CapabilitiesJSON = mergeLifecycleCaps(row.CapabilitiesJSON, "terminal", "codex_lock_released")
+		row.UpdatedAt = now
+		if st.UpsertSession(ctx, row) == nil {
+			rep.SessionsUpserted++
 		}
 	}
-	_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
-		SourceID:    "codex:loaded-threads:sig",
-		Driver:      "codex",
-		SessionURI:  "lap://codex/_loaded_threads",
-		SourceKind:  "file_sig",
-		Locator:     p,
-		CursorToken: sig,
-		MtimeMs:     time.Now().UnixMilli(),
-	})
 }
 
 func sqliteTableColumns(ctx context.Context, db *sql.DB, table string) (map[string]bool, error) {

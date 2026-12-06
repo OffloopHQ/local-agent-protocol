@@ -160,6 +160,55 @@ func newSyncCmd() *cobra.Command {
 	return cmd
 }
 
+func buildCLISyncSnapshot(noSync, usedFallback, externalLock bool, rep *indexer.SyncReport, syncErr error, syncedAt time.Time) indexer.SyncSnapshot {
+	switch {
+	case usedFallback:
+		return indexer.SyncSnapshot{
+			State:            "syncing_in_background",
+			Freshness:        "direct_fallback",
+			Coverage:         "partial",
+			InFlight:         true,
+			ExternalSyncLock: externalLock,
+		}
+	case noSync:
+		return indexer.SyncSnapshot{
+			State:            "skipped_no_sync",
+			Freshness:        "unknown",
+			Coverage:         "unknown",
+			ExternalSyncLock: externalLock,
+		}
+	case syncErr != nil:
+		return indexer.SyncSnapshot{
+			State:     "degraded",
+			Freshness: "stale_cached",
+			Coverage:  "partial",
+			Warnings:  []string{syncErr.Error()},
+		}
+	default:
+		if syncedAt.IsZero() {
+			syncedAt = time.Now()
+		}
+		ageZero := int64(0)
+		snap := indexer.SyncSnapshot{
+			State:           "fresh",
+			Freshness:       "fresh",
+			Coverage:        "complete",
+			LastSyncedAtMs:  syncedAt.UnixMilli(),
+			LastSyncedAtISO: syncedAt.UTC().Format(time.RFC3339),
+			CacheAgeSec:     &ageZero,
+			DriversSynced:   indexer.CanonicalSyncDrivers(),
+		}
+		if rep != nil && len(rep.Warnings) > 0 {
+			w := rep.Warnings
+			if len(w) > 10 {
+				w = w[:10]
+			}
+			snap.Warnings = append([]string(nil), w...)
+		}
+		return snap
+	}
+}
+
 func newListCmd() *cobra.Command {
 	var asJSON, includeAll, includeSubagents, noSync, includeCloud bool
 	var driverFilter, cwdFilter, sinceFilter string
@@ -181,8 +230,12 @@ func newListCmd() *cobra.Command {
 			}
 			defer st.Close()
 			coldFallback := false
+			syncLocked := false
+			var syncRep *indexer.SyncReport
+			var syncErr error
+			var syncedAt time.Time
 			if !noSync {
-				syncLocked := indexer.IsSyncLockHeld(storeDir(st))
+				syncLocked = indexer.IsSyncLockHeld(storeDir(st))
 				if !st.HasSessions(cmd.Context()) || syncLocked {
 					// Cold start or background sync already in flight: serve instantly via direct-source fallback.
 					if !syncLocked {
@@ -190,9 +243,15 @@ func newListCmd() *cobra.Command {
 					}
 					coldFallback = true
 				} else {
-					_, _ = runSyncWithStderrProgress(cmd.Context(), st, indexer.SyncOptions{IncludeCloud: includeCloud})
+					syncRep, syncErr = runSyncWithStderrProgress(cmd.Context(), st, indexer.SyncOptions{IncludeCloud: includeCloud})
+					if syncErr == nil {
+						syncedAt = time.Now()
+					}
 				}
+			} else {
+				syncLocked = indexer.IsSyncLockHeld(storeDir(st))
 			}
+			syncStatus := buildCLISyncSnapshot(noSync, coldFallback, syncLocked, syncRep, syncErr, syncedAt)
 			jsonMode := wantsJSON(cmd, asJSON)
 			effectiveLimit := limit
 			if !jsonMode && includeAll && effectiveLimit < 0 {
@@ -214,7 +273,7 @@ func newListCmd() *cobra.Command {
 			if coldFallback {
 				sessions, totalMatched, byDriver, err = indexer.FastDiscoverRecentSessions(cmd.Context(), filter)
 				if !jsonMode {
-					fmt.Fprintln(os.Stderr, "ℹ Full SQLite index building in background; served instantly via native direct-source fallback.")
+					fmt.Fprintln(os.Stderr, "ℹ Full SQLite index building in background (freshness=direct_fallback, coverage=partial); served instantly via native direct-source fallback.")
 				}
 			} else {
 				sessions, totalMatched, byDriver, err = st.ListSessionsFiltered(cmd.Context(), filter)
@@ -227,6 +286,7 @@ func newListCmd() *cobra.Command {
 					"sessions":       store.SummarizeSessions(sessions),
 					"totalMatched":   totalMatched,
 					"countsByDriver": byDriver,
+					"syncStatus":     syncStatus,
 				})
 			}
 			ui := newTerminalUI(os.Stdout)
@@ -285,16 +345,27 @@ func newSearchCmd() *cobra.Command {
 			}
 			defer st.Close()
 			coldSearch := false
+			syncLocked := false
+			usedFallback := false
+			var syncRep *indexer.SyncReport
+			var syncErr error
+			var syncedAt time.Time
 			if !noSync {
-				syncLocked := indexer.IsSyncLockHeld(storeDir(st))
+				syncLocked = indexer.IsSyncLockHeld(storeDir(st))
 				if !st.HasTranscriptEvents(cmd.Context()) || syncLocked {
 					if !syncLocked {
 						_ = spawnDetachedBackgroundSync()
 					}
 					coldSearch = true
+					usedFallback = true
 				} else {
-					_, _ = runSyncWithStderrProgress(cmd.Context(), st, indexer.SyncOptions{})
+					syncRep, syncErr = runSyncWithStderrProgress(cmd.Context(), st, indexer.SyncOptions{})
+					if syncErr == nil {
+						syncedAt = time.Now()
+					}
 				}
+			} else {
+				syncLocked = indexer.IsSyncLockHeld(storeDir(st))
 			}
 			var hits []store.TranscriptEvent
 			if coldSearch {
@@ -310,7 +381,7 @@ func newSearchCmd() *cobra.Command {
 					hits[i] = h.TranscriptEvent
 				}
 				if !wantsJSON(cmd, asJSON) {
-					fmt.Fprintf(os.Stderr, "ℹ Full FTS5 index building in background; served instantly via %s.\n", fbMode)
+					fmt.Fprintf(os.Stderr, "ℹ Full FTS5 index building in background (freshness=direct_fallback, coverage=partial); served instantly via %s.\n", fbMode)
 				}
 			} else {
 				hits, err = st.SearchTranscripts(cmd.Context(), args[0], limit)
@@ -318,22 +389,25 @@ func newSearchCmd() *cobra.Command {
 					return err
 				}
 				if len(hits) == 0 && indexer.IsSyncLockHeld(storeDir(st)) {
+					syncLocked = true
 					if fbHits, fbMode, fbErr := indexer.FallbackSearchTranscripts(cmd.Context(), store.SearchOpts{
 						Query: args[0],
 						Limit: limit,
 					}); fbErr == nil && len(fbHits) > 0 {
+						usedFallback = true
 						hits = make([]store.TranscriptEvent, len(fbHits))
 						for i, h := range fbHits {
 							hits[i] = h.TranscriptEvent
 						}
 						if !wantsJSON(cmd, asJSON) {
-							fmt.Fprintf(os.Stderr, "ℹ Full FTS5 index building in background; served instantly via %s.\n", fbMode)
+							fmt.Fprintf(os.Stderr, "ℹ Full FTS5 index building in background (freshness=direct_fallback, coverage=partial); served instantly via %s.\n", fbMode)
 						}
 					}
 				}
 			}
+			syncStatus := buildCLISyncSnapshot(noSync, usedFallback, syncLocked, syncRep, syncErr, syncedAt)
 			if wantsJSON(cmd, asJSON) {
-				return printJSON(map[string]any{"hits": hits})
+				return printJSON(map[string]any{"hits": hits, "syncStatus": syncStatus})
 			}
 			ui := newTerminalUI(os.Stdout)
 			if len(hits) == 0 {

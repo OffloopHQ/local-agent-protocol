@@ -9,16 +9,42 @@ import (
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 )
 
+// SyncSnapshot reports the honest freshness, coverage, and background state of the local index.
+type SyncSnapshot struct {
+	State            string   `json:"state"`     // "fresh" | "syncing_in_background" | "skipped_no_sync" | "degraded" | "unknown"
+	Freshness        string   `json:"freshness"` // "fresh" | "stale_cached" | "direct_fallback" | "unknown"
+	Coverage         string   `json:"coverage"`  // "complete" | "partial" | "unknown"
+	InFlight         bool     `json:"inFlight"`
+	ExternalSyncLock bool     `json:"externalSyncLock,omitempty"`
+	LastSyncedAtMs   int64    `json:"lastSyncedAtMs,omitempty"`
+	LastSyncedAtISO  string   `json:"lastSyncedAtIso,omitempty"`
+	CacheAgeSec      *int64   `json:"cacheAgeSec,omitempty"`
+	DriversSynced    []string `json:"driversSynced,omitempty"`
+	DriversPending   []string `json:"driversPending,omitempty"`
+	Warnings         []string `json:"warnings,omitempty"`
+}
+
+var canonicalSyncDrivers = []string{"codex", "claude", "gemini", "opencode", "antigravity"}
+
+// CanonicalSyncDrivers returns a copy of the canonical driver sync order used by SyncAll.
+func CanonicalSyncDrivers() []string {
+	return append([]string(nil), canonicalSyncDrivers...)
+}
+
 // BackgroundSyncManager deduplicates and runs SyncAll in a detached background goroutine
 // using its own SQLite WAL connection + cross-process flock so foreground MCP/CLI reads
 // NEVER block on cold indexing and never abort an in-flight index pass.
 type BackgroundSyncManager struct {
-	mu         sync.Mutex
-	inFlight   bool
-	doneCh     chan struct{}
-	lastSynced time.Time
-	lastErr    error
-	ttl        time.Duration
+	mu              sync.Mutex
+	inFlight        bool
+	doneCh          chan struct{}
+	lastSynced      time.Time
+	lastErr         error
+	ttl             time.Duration
+	driversSynced   []string
+	driversPending  []string
+	lastWarnings    []string
+	lastSkippedLock bool
 }
 
 // NewBackgroundSyncManager constructs a manager with the given warm-sync TTL.
@@ -63,6 +89,9 @@ func (m *BackgroundSyncManager) TriggerOrJoin(ctx context.Context, st *store.Sto
 		ch = m.doneCh
 	} else {
 		m.inFlight = true
+		m.driversSynced = nil
+		m.driversPending = append([]string(nil), canonicalSyncDrivers...)
+		m.lastSkippedLock = false
 		ch = make(chan struct{})
 		m.doneCh = ch
 		dbPath := st.DBPath()
@@ -99,12 +128,23 @@ func (m *BackgroundSyncManager) runDetached(dbPath string, fallbackStore *store.
 		m.mu.Unlock()
 	}()
 
+	m.mu.Lock()
+	m.driversSynced = nil
+	m.driversPending = append([]string(nil), canonicalSyncDrivers...)
+	m.lastSkippedLock = false
+	m.mu.Unlock()
+
 	var lock *syncFileLock
 	if dbPath != "" && dbPath != ":memory:" {
 		var acquired bool
 		lock, acquired = TryAcquireSyncLock(filepath.Dir(dbPath))
 		if !acquired {
-			// Another process is actively indexing state.db; avoid contention.
+			// Another process is actively indexing state.db; avoid contention and never pretend sync succeeded.
+			m.mu.Lock()
+			m.lastSkippedLock = true
+			m.driversSynced = nil
+			m.driversPending = nil
+			m.mu.Unlock()
 			return
 		}
 		defer lock.Release()
@@ -123,11 +163,168 @@ func (m *BackgroundSyncManager) runDetached(dbPath string, fallbackStore *store.
 		}
 	}
 
-	_, err := SyncAll(bgCtx, syncStore, opts)
+	origProgress := opts.OnProgress
+	opts.OnProgress = func(driver, message string, current, total int) {
+		m.mu.Lock()
+		idx := -1
+		for i, d := range canonicalSyncDrivers {
+			if d == driver {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			if idx > 0 {
+				m.driversSynced = append([]string(nil), canonicalSyncDrivers[:idx]...)
+			} else {
+				m.driversSynced = nil
+			}
+			m.driversPending = append([]string(nil), canonicalSyncDrivers[idx:]...)
+		} else if current > 0 && current <= len(canonicalSyncDrivers) {
+			if current > 1 {
+				m.driversSynced = append([]string(nil), canonicalSyncDrivers[:current-1]...)
+			} else {
+				m.driversSynced = nil
+			}
+			m.driversPending = append([]string(nil), canonicalSyncDrivers[current-1:]...)
+		}
+		m.mu.Unlock()
+		if origProgress != nil {
+			origProgress(driver, message, current, total)
+		}
+	}
+
+	rep, err := SyncAll(bgCtx, syncStore, opts)
 	m.mu.Lock()
 	m.lastErr = err
 	if err == nil {
 		m.lastSynced = time.Now()
+		m.lastSkippedLock = false
+		m.driversSynced = append([]string(nil), canonicalSyncDrivers...)
+		m.driversPending = nil
+		if rep != nil && len(rep.Warnings) > 0 {
+			w := rep.Warnings
+			if len(w) > 10 {
+				w = w[:10]
+			}
+			m.lastWarnings = append([]string(nil), w...)
+		} else {
+			m.lastWarnings = nil
+		}
 	}
 	m.mu.Unlock()
+}
+
+// Snapshot returns a structured, brutally honest view of the index freshness,
+// coverage, and in-flight / external-lock status.
+func (m *BackgroundSyncManager) Snapshot(_ context.Context, st *store.Store, noSync bool, usedDirectFallback bool) SyncSnapshot {
+	m.mu.Lock()
+	inFlight := m.inFlight
+	lastSynced := m.lastSynced
+	lastErr := m.lastErr
+	lastSkippedLock := m.lastSkippedLock
+	ttl := m.ttl
+	driversSynced := append([]string(nil), m.driversSynced...)
+	driversPending := append([]string(nil), m.driversPending...)
+	warnings := append([]string(nil), m.lastWarnings...)
+	m.mu.Unlock()
+
+	dbPath := ""
+	if st != nil {
+		dbPath = st.DBPath()
+	}
+	externalLock := false
+	if !inFlight && dbPath != "" && dbPath != ":memory:" {
+		externalLock = IsSyncLockHeld(filepath.Dir(dbPath))
+	}
+
+	var lastSyncedAtMs int64
+	var lastSyncedAtISO string
+	var ageSec int64
+	if !lastSynced.IsZero() {
+		lastSyncedAtMs = lastSynced.UnixMilli()
+		lastSyncedAtISO = lastSynced.UTC().Format(time.RFC3339)
+		ageSec = int64(time.Since(lastSynced).Seconds())
+		if ageSec < 0 {
+			ageSec = 0
+		}
+	}
+
+	snap := SyncSnapshot{
+		InFlight:        inFlight,
+		LastSyncedAtMs:  lastSyncedAtMs,
+		LastSyncedAtISO: lastSyncedAtISO,
+		DriversSynced:   driversSynced,
+		DriversPending:  driversPending,
+		Warnings:        warnings,
+	}
+
+	switch {
+	case usedDirectFallback:
+		if inFlight || externalLock || lastSkippedLock {
+			snap.State = "syncing_in_background"
+		} else {
+			snap.State = "degraded"
+		}
+		snap.Freshness = "direct_fallback"
+		snap.Coverage = "partial"
+		snap.ExternalSyncLock = externalLock || lastSkippedLock
+		if lastSyncedAtMs > 0 {
+			age := ageSec
+			snap.CacheAgeSec = &age
+		}
+	case inFlight || externalLock || lastSkippedLock:
+		snap.State = "syncing_in_background"
+		snap.ExternalSyncLock = externalLock || lastSkippedLock
+		if !inFlight && (externalLock || lastSkippedLock) {
+			snap.Coverage = "unknown"
+		} else {
+			snap.Coverage = "partial"
+		}
+		if lastSyncedAtMs > 0 {
+			snap.Freshness = "stale_cached"
+			age := ageSec
+			snap.CacheAgeSec = &age
+		} else {
+			snap.Freshness = "unknown"
+		}
+	case noSync:
+		snap.State = "skipped_no_sync"
+		if lastSyncedAtMs > 0 {
+			age := ageSec
+			snap.CacheAgeSec = &age
+			if time.Since(lastSynced) < ttl {
+				snap.Freshness = "fresh"
+				snap.Coverage = "complete"
+			} else {
+				snap.Freshness = "stale_cached"
+				snap.Coverage = "partial"
+			}
+		} else {
+			snap.Freshness = "unknown"
+			snap.Coverage = "unknown"
+		}
+	case lastErr != nil:
+		snap.State = "degraded"
+		snap.Coverage = "partial"
+		if lastSyncedAtMs > 0 {
+			snap.Freshness = "stale_cached"
+			age := ageSec
+			snap.CacheAgeSec = &age
+		} else {
+			snap.Freshness = "unknown"
+		}
+	case lastSyncedAtMs > 0:
+		snap.State = "fresh"
+		snap.Freshness = "fresh"
+		snap.Coverage = "complete"
+		age := ageSec
+		snap.CacheAgeSec = &age
+	default:
+		snap.State = "unknown"
+		snap.Freshness = "unknown"
+		snap.Coverage = "unknown"
+	}
+
+	return snap
 }

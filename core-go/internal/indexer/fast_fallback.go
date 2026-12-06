@@ -151,6 +151,7 @@ func fastDiscoverCodex(ctx context.Context, limit int) []store.Session {
 	if dbPath == "" {
 		return fastDiscoverCodexJSONL(home, limit)
 	}
+	writerLocks, _ := probeCodexWriterLocks(home)
 	loaded := loadCodexLoadedThreads(home)
 
 	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(1500)", dbPath)
@@ -202,22 +203,21 @@ func fastDiscoverCodex(ctx context.Context, limit int) []store.Session {
 		if id == "" {
 			continue
 		}
-		status := "stopped"
-		ownership := "observed"
-		if _, ok := loaded[id]; ok {
-			status = "idle"
-			ownership = "attached"
-		}
+		rolloutPath := sqliteAnyToString(m["rollout_path"])
+		status, ownership, lifecycleState, statusSource := resolveCodexLiveState(id, rolloutPath, writerLocks, loaded)
 		updatedAt := parseTimestampMs(m["updated_at_ms"], parseTimestampMs(m["updated_at"], parseTimestampMs(m["created_at"], time.Now().UnixMilli())))
-		caps := map[string]any{}
+		caps := map[string]any{
+			"lifecycleState": lifecycleState,
+			"statusSource":   statusSource,
+		}
 		if v := sqliteAnyToString(m["title"]); v != "" {
 			caps["title"] = v
 		}
 		if v := sqliteAnyToString(m["first_user_message"]); v != "" {
 			caps["preview"] = truncateSnippet(v, 300)
 		}
-		if v := sqliteAnyToString(m["rollout_path"]); v != "" {
-			caps["rolloutPath"] = v
+		if rolloutPath != "" {
+			caps["rolloutPath"] = rolloutPath
 		}
 		if v := sqliteAnyToString(m["originator"]); v != "" {
 			caps["surface"] = v
@@ -290,6 +290,8 @@ func fastDiscoverCodexJSONL(codexHome string, limit int) []store.Session {
 	if len(files) == 0 {
 		return nil
 	}
+	writerLocks, _ := probeCodexWriterLocks(codexHome)
+	loaded := loadCodexLoadedThreads(codexHome)
 	var out []store.Session
 	seen := map[string]struct{}{}
 	for _, fp := range files {
@@ -306,15 +308,20 @@ func fastDiscoverCodexJSONL(codexHome string, limit int) []store.Session {
 			continue
 		}
 		seen[uri] = struct{}{}
+		status, ownership, lifecycleState, statusSource := resolveCodexLiveState(id, fp, writerLocks, loaded)
 		capsJSON := "{}"
-		if b, err := json.Marshal(map[string]any{"rolloutPath": fp}); err == nil {
+		if b, err := json.Marshal(map[string]any{
+			"rolloutPath":    fp,
+			"lifecycleState": lifecycleState,
+			"statusSource":   statusSource,
+		}); err == nil {
 			capsJSON = string(b)
 		}
 		out = append(out, store.Session{
 			SessionURI:       uri,
 			Driver:           "codex",
-			Ownership:        "observed",
-			Status:           "stopped",
+			Ownership:        ownership,
+			Status:           status,
 			Cwd:              cwd,
 			CapabilitiesJSON: capsJSON,
 			UpdatedAt:        fi.ModTime().UnixMilli(),
@@ -345,6 +352,7 @@ func fastDiscoverAntigravity(ctx context.Context, limit int) []store.Session {
 			_ = db.Close()
 			continue
 		}
+		parentMap := loadAntigravityParents(ctx, db)
 		desired := []string{"conversation_id", "title", "preview", "last_modified_time", "workspace_uris", "status", "parent_conversation_id", "not_fully_idle", "killed"}
 		var cols []string
 		for _, c := range desired {
@@ -381,18 +389,23 @@ func fastDiscoverAntigravity(ctx context.Context, limit int) []store.Session {
 			}
 			updatedAt := parseAntigravityTime(m["last_modified_time"], nowMs)
 			transcriptPath := filepath.Join(root.Dir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
-			status, ownership := resolveAntigravityStatusAndOwnership(
+			pid := sqliteAnyToString(m["parent_conversation_id"])
+			if pid == "" {
+				pid = parentMap[convID]
+			}
+			status, ownership, lifecycleState, statusSource := resolveAntigravityLifecycle(
 				root.Surface,
 				strings.ToUpper(strings.TrimSpace(sqliteAnyToString(m["status"]))),
 				sqliteAnyToBool(m["killed"]),
 				sqliteAnyToBool(m["not_fully_idle"]),
-				updatedAt,
+				pid != "",
 				transcriptPath,
-				nowMs,
 			)
 			caps := map[string]any{
 				"surface":        root.Surface,
 				"transcriptPath": transcriptPath,
+				"lifecycleState": lifecycleState,
+				"statusSource":   statusSource,
 			}
 			if v := sqliteAnyToString(m["title"]); v != "" {
 				caps["title"] = v
@@ -400,7 +413,7 @@ func fastDiscoverAntigravity(ctx context.Context, limit int) []store.Session {
 			if v := sqliteAnyToString(m["preview"]); v != "" {
 				caps["preview"] = truncateSnippet(v, 300)
 			}
-			if pid := sqliteAnyToString(m["parent_conversation_id"]); pid != "" {
+			if pid != "" {
 				caps["isSubagent"] = true
 				caps["parentUri"] = "lap://antigravity/" + pid
 			}

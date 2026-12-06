@@ -73,11 +73,15 @@ func syncClaudeLiveAgents(ctx context.Context, st *store.Store, opts SyncOptions
 	rep.SourcesScanned++
 
 	items := extractJSONObjectList(out, "agents", "sessions", "items", "data")
+	liveURIs := make(map[string]struct{}, len(items))
 	for _, item := range items {
 		id := stringFromMap(item, "sessionId", "session_id", "id")
 		if id == "" {
 			continue
 		}
+		uri := "lap://claude-code/" + id
+		liveURIs[uri] = struct{}{}
+
 		rawStatus := stringFromMap(item, "status", "state")
 		status := "stopped"
 		ownership := "observed"
@@ -87,6 +91,13 @@ func syncClaudeLiveAgents(ctx context.Context, st *store.Store, opts SyncOptions
 				ownership = "attached"
 			}
 		}
+		lifecycleState := "terminal"
+		switch status {
+		case "running", "starting", "blocked":
+			lifecycleState = "running"
+		case "idle":
+			lifecycleState = "idle"
+		}
 		pid := int(sqliteAnyToInt64(item["pid"]))
 		agentPath := stringFromMap(item, "path")
 		if agentPath == "" {
@@ -94,12 +105,16 @@ func syncClaudeLiveAgents(ctx context.Context, st *store.Store, opts SyncOptions
 				agentPath = "/root/" + name
 			}
 		}
-		capsJSON := "{}"
-		if kind := stringFromMap(item, "kind"); kind != "" {
-			if b, err := json.Marshal(map[string]any{"kind": kind}); err == nil {
-				capsJSON = string(b)
-			}
+		caps := map[string]any{}
+		if existing, getErr := st.GetSession(ctx, uri); getErr == nil && existing != nil {
+			caps = parseCapsMap(existing.CapabilitiesJSON)
 		}
+		caps["lifecycleState"] = lifecycleState
+		caps["statusSource"] = "claude_live_probe"
+		if kind := stringFromMap(item, "kind"); kind != "" {
+			caps["kind"] = kind
+		}
+		capsJSON := marshalCapsMap(caps)
 		updatedAt := parseTimestampMs(
 			item["updatedAt"],
 			parseTimestampMs(
@@ -111,7 +126,7 @@ func syncClaudeLiveAgents(ctx context.Context, st *store.Store, opts SyncOptions
 			),
 		)
 		sess := &store.Session{
-			SessionURI:       "lap://claude-code/" + id,
+			SessionURI:       uri,
 			Driver:           "claude-code",
 			Path:             agentPath,
 			Ownership:        ownership,
@@ -126,6 +141,32 @@ func syncClaudeLiveAgents(ctx context.Context, st *store.Store, opts SyncOptions
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("claude live upsert %s: %v", sess.SessionURI, err))
 		} else if upserted {
 			rep.SessionsUpserted++
+		}
+	}
+
+	// Reconcile previously attached non-managed Claude sessions absent from the live probe snapshot.
+	activeRows, _, _, listErr := st.ListSessionsFiltered(ctx, store.SessionFilter{
+		IncludeAll:       false,
+		IncludeSubagents: true,
+		Driver:           "claude-code",
+	})
+	if listErr == nil {
+		reconcileNow := time.Now().UnixMilli()
+		for i := range activeRows {
+			row := &activeRows[i]
+			if row.Ownership != "attached" || strings.TrimSpace(row.SocketPath) != "" {
+				continue
+			}
+			if _, ok := liveURIs[row.SessionURI]; ok {
+				continue
+			}
+			row.Ownership = "observed"
+			row.Status = "stopped"
+			row.CapabilitiesJSON = mergeLifecycleCaps(row.CapabilitiesJSON, "terminal", "claude_live_probe_absent")
+			row.UpdatedAt = reconcileNow
+			if st.UpsertSession(ctx, row) == nil {
+				rep.SessionsUpserted++
+			}
 		}
 	}
 }
@@ -239,6 +280,8 @@ func readClaudeJSONLHeaderMeta(filePath string, mtimeMs int64) *store.Session {
 
 	caps := map[string]any{
 		"transcriptPath": filePath,
+		"lifecycleState": "terminal",
+		"statusSource":   "claude_jsonl_historical",
 	}
 	if isSubagent {
 		caps["isSubagent"] = true

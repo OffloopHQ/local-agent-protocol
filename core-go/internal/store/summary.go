@@ -18,6 +18,8 @@ type SessionSummary struct {
 	Surface         string `json:"surface,omitempty"`
 	Ownership       string `json:"ownership"`
 	Status          string `json:"status"`
+	LifecycleState  string `json:"lifecycleState,omitempty"`
+	StatusSource    string `json:"statusSource,omitempty"`
 	CanSteer        bool   `json:"canSteer"`
 	CanSendTurn     bool   `json:"canSendTurn"`
 	MessageDelivery string `json:"messageDelivery"`
@@ -52,6 +54,8 @@ func SummarizeSession(s Session) SessionSummary {
 		var caps map[string]any
 		if json.Unmarshal([]byte(s.CapabilitiesJSON), &caps) == nil {
 			out.Surface = capString(caps, "surface")
+			out.LifecycleState = capString(caps, "lifecycleState")
+			out.StatusSource = capString(caps, "statusSource")
 			out.Title = singleLineTruncate(capString(caps, "title"), 120)
 			out.Preview = singleLineTruncate(capString(caps, "preview"), 160)
 			out.ParentURI = capString(caps, "parentUri", "parentSessionUri")
@@ -70,6 +74,19 @@ func SummarizeSession(s Session) SessionSummary {
 	if hasLiveSocket {
 		out.CanSendTurn = true
 		out.MessageDelivery = "live_push"
+		if out.StatusSource == "" {
+			out.StatusSource = "peer_socket"
+		}
+		if out.LifecycleState == "" {
+			switch s.Status {
+			case "running", "starting":
+				out.LifecycleState = "running"
+			case "idle":
+				out.LifecycleState = "idle"
+			case "stopped", "crashed":
+				out.LifecycleState = "terminal"
+			}
+		}
 	} else {
 		out.MessageDelivery = "mailbox_queue"
 		switch drv {

@@ -90,6 +90,29 @@ func (sc *syncCoordinator) maybeSync(ctx context.Context, _ *mcp.CallToolRequest
 	return sc.bg.TriggerOrJoin(ctx, st, opts, grace)
 }
 
+func (sc *syncCoordinator) snapshot(ctx context.Context, st *store.Store, noSync, usedDirectFallback bool) indexer.SyncSnapshot {
+	return sc.bg.Snapshot(ctx, st, noSync, usedDirectFallback)
+}
+
+func formatSyncStatusBanner(s indexer.SyncSnapshot) string {
+	if s.Freshness == "fresh" && s.Coverage == "complete" {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "_Index status: freshness=%s | coverage=%s | state=%s", s.Freshness, s.Coverage, s.State)
+	if s.CacheAgeSec != nil {
+		fmt.Fprintf(&b, " | cacheAge=%ds", *s.CacheAgeSec)
+	}
+	if len(s.DriversPending) > 0 {
+		fmt.Fprintf(&b, " | pending=%s", strings.Join(s.DriversPending, ","))
+	}
+	if s.ExternalSyncLock {
+		b.WriteString(" | externalSyncLock=true")
+	}
+	b.WriteString(" — results may be incomplete; absence of a session here does not prove non-existence._\n")
+	return b.String()
+}
+
 // --- Tool Input Schemas ---
 
 type listInput struct {
@@ -465,6 +488,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		if hasMore {
 			nextCursor = strconv.Itoa(offset + len(summaries))
 		}
+		syncStatus := sc.snapshot(ctx, st, in.NoSync, degradedMode != "")
 
 		if wantsJSONFormat(in.Format) {
 			payload := map[string]any{
@@ -474,6 +498,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 				"offset":         offset,
 				"hasMore":        hasMore,
 				"countsByDriver": byDriver,
+				"syncStatus":     syncStatus,
 			}
 			if nextCursor != "" {
 				payload["nextCursor"] = nextCursor
@@ -500,6 +525,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 				parts = append(parts, fmt.Sprintf("%s: %d", d, c))
 			}
 			fmt.Fprintf(&b, "Drivers: %s\n", strings.Join(parts, ", "))
+		}
+		if banner := formatSyncStatusBanner(syncStatus); banner != "" {
+			b.WriteString(banner)
 		}
 		if degradedMode != "" {
 			b.WriteString("_Index note: full SQLite index is building in background; served instantly from native stores._\n")
@@ -531,7 +559,11 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			if s.Surface != "" {
 				meta += "/" + s.Surface
 			}
-			fmt.Fprintf(&b, "- `%s` [%s | %s | %s]", s.SessionURI, meta, s.Status, s.UpdatedAtISO)
+			statusLabel := s.Status
+			if s.LifecycleState == "unknown" {
+				statusLabel = fmt.Sprintf("%s (lifecycle:unknown)", s.Status)
+			}
+			fmt.Fprintf(&b, "- `%s` [%s | %s | %s]", s.SessionURI, meta, statusLabel, s.UpdatedAtISO)
 			if s.Cwd != "" {
 				fmt.Fprintf(&b, " `%s`", filepath.Base(s.Cwd))
 			}
@@ -633,6 +665,8 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			}
 		}
 
+		syncStatus := sc.snapshot(ctx, st, in.NoSync, searchMode != "fts5")
+
 		if wantsJSONFormat(in.Format) {
 			type compactHit struct {
 				SessionURI string `json:"sessionUri"`
@@ -663,7 +697,13 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 					Snippet:    snip,
 				}
 			}
-			payload := map[string]any{"query": q, "count": len(out), "searchMode": searchMode, "hits": out}
+			payload := map[string]any{
+				"query":      q,
+				"count":      len(out),
+				"searchMode": searchMode,
+				"syncStatus": syncStatus,
+				"hits":       out,
+			}
 			if bgSyncing {
 				payload["syncNote"] = "full FTS5 index is building in background; results include instant live fallback"
 			}
@@ -672,6 +712,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 
 		var b strings.Builder
 		fmt.Fprintf(&b, "## Search Results for %q (%d hits)\n", q, len(hits))
+		if banner := formatSyncStatusBanner(syncStatus); banner != "" {
+			b.WriteString(banner)
+		}
 		if searchMode != "fts5" {
 			fmt.Fprintf(&b, "_Search mode: `%s` (full FTS5 index building in background)._\n", searchMode)
 		}
@@ -1744,8 +1787,8 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			}
 		}
 
-			return formatInboxResult(targetURI, msgs, acked, in.Format)
-		})
+		return formatInboxResult(targetURI, msgs, acked, in.Format)
+	})
 
 	// 13. task_board
 	mcp.AddTool[taskBoardInput, any](srv, &mcp.Tool{

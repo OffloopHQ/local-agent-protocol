@@ -201,6 +201,7 @@ func syncAntigravitySQLite(
 	sig := sqliteDBSignature(dbPath)
 	if !opts.FullScan {
 		if prev, err := st.GetTranscriptSource(ctx, sigSourceID); err == nil && prev != nil && prev.CursorToken == sig && prev.Locator == dbPath {
+			reconcileActiveAntigravitySessions(ctx, st, root, dbPath, rep)
 			return true
 		}
 	}
@@ -293,12 +294,12 @@ func syncAntigravitySQLite(
 		updatedAt := parseAntigravityTime(rowMap["last_modified_time"], time.Now().UnixMilli())
 		transcriptPath := filepath.Join(root.Dir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
 
-		status, ownership := resolveAntigravityStatusAndOwnership(root.Surface, rawStatus, killed, notFullyIdle, updatedAt, transcriptPath, time.Now().UnixMilli())
-
 		parentID := sqliteAnyToString(rowMap["parent_conversation_id"])
 		if parentID == "" {
 			parentID = parentMap[convID]
 		}
+
+		status, ownership, lifecycleState, statusSource := resolveAntigravityLifecycle(root.Surface, rawStatus, killed, notFullyIdle, parentID != "", transcriptPath)
 
 		if fi, err := os.Stat(transcriptPath); err == nil && !fi.IsDir() {
 			if _, ok := seenTranscripts[transcriptPath]; !ok {
@@ -314,6 +315,8 @@ func syncAntigravitySQLite(
 		caps := map[string]any{
 			"surface":        root.Surface,
 			"transcriptPath": transcriptPath,
+			"lifecycleState": lifecycleState,
+			"statusSource":   statusSource,
 		}
 		if v := sqliteAnyToString(rowMap["title"]); v != "" {
 			caps["title"] = v
@@ -740,73 +743,213 @@ func parseAntigravityTime(v any, fallback int64) int64 {
 	}
 }
 
-// resolveAntigravityStatusAndOwnership derives accurate status and ownership for Antigravity
-// App/IDE/CLI sessions. Desktop App/IDE conversations live in isolated GUI stores (not resumable
-// by headless `agy` CLI) so their ownership is always "observed". Furthermore, Antigravity App's
-// SQLite `not_fully_idle=1` / `CASCADE_RUN_STATUS_RUNNING` can remain set after a turn completes
-// (e.g. while idle subagents remain loaded), so we inspect the last 16 KiB of transcript.jsonl
-// and recency to distinguish genuinely running turns from idle open App conversations.
-func resolveAntigravityStatusAndOwnership(surface, rawStatus string, killed, notFullyIdle bool, updatedAtMs int64, transcriptPath string, nowMs int64) (status, ownership string) {
+// resolveAntigravityLifecycle derives authoritative lifecycle truth for Antigravity
+// App/IDE/CLI sessions from conversation_summaries.db combined with the transcript.jsonl tail.
+func resolveAntigravityLifecycle(surface, rawStatus string, killed, notFullyIdle, isSubagent bool, transcriptPath string) (status, ownership, lifecycleState, statusSource string) {
 	ownership = "observed"
 	if killed {
-		return "stopped", ownership
+		return "stopped", "observed", "terminal", "antigravity_db_killed"
 	}
-	isReportedActive := notFullyIdle || strings.Contains(rawStatus, "RUNNING")
+	isReportedActive := notFullyIdle || strings.Contains(strings.ToUpper(rawStatus), "RUNNING")
 	if !isReportedActive {
-		return "stopped", ownership
+		return "stopped", "observed", "terminal", "antigravity_db_idle"
 	}
 	if strings.EqualFold(strings.TrimSpace(surface), "cli") {
 		ownership = "attached"
 	}
 
-	evType, hasToolCalls, mtimeMs, ok := inspectAntigravityTranscriptTail(transcriptPath)
-	latestActivity := updatedAtMs
-	if ok && mtimeMs > latestActivity {
-		latestActivity = mtimeMs
+	lastType, lastStatus, hasToolCalls, _, ok := inspectAntigravityTranscriptTail(transcriptPath)
+	if ok && lastType == "PLANNER_RESPONSE" && !hasToolCalls && (lastStatus == "DONE" || lastStatus == "") {
+		if isSubagent {
+			return "stopped", "observed", "terminal", "antigravity_transcript_tail"
+		}
+		return "idle", ownership, "idle", "antigravity_transcript_tail"
 	}
-	ageMs := nowMs - latestActivity
-	if ageMs < 0 {
-		ageMs = 0
+	if ok && (lastType == "USER_INPUT" || (lastType == "PLANNER_RESPONSE" && hasToolCalls) || lastType == "GENERIC" || lastStatus == "RUNNING" || lastStatus == "PENDING") {
+		return "running", ownership, "running", "antigravity_db+transcript_tail"
 	}
-
-	// If the final transcript entry is a terminal assistant reply with no pending tool calls
-	// and it has been quiet for > 3s, the conversation is idle waiting for user input.
-	if ok && evType == "PLANNER_RESPONSE" && !hasToolCalls && (nowMs-mtimeMs) > 3000 {
-		return "idle", ownership
-	}
-	// If no SQLite or transcript activity has occurred for > 90s, treat as idle rather than running.
-	if latestActivity > 0 && ageMs > 90_000 {
-		return "idle", ownership
-	}
-	return "running", ownership
+	return "idle", ownership, "unknown", "antigravity_db_unverified"
 }
 
-func inspectAntigravityTranscriptTail(filePath string) (lastType string, hasToolCalls bool, mtimeMs int64, ok bool) {
+// resolveAntigravityStatusAndOwnership is a compatibility wrapper around resolveAntigravityLifecycle.
+func resolveAntigravityStatusAndOwnership(surface, rawStatus string, killed, notFullyIdle bool, _ int64, transcriptPath string, _ int64) (status, ownership string) {
+	status, ownership, _, _ = resolveAntigravityLifecycle(surface, rawStatus, killed, notFullyIdle, false, transcriptPath)
+	return status, ownership
+}
+
+type antigravityRowState struct {
+	rawStatus    string
+	killed       bool
+	notFullyIdle bool
+	parentID     string
+	found        bool
+}
+
+func queryAntigravityRowState(ctx context.Context, db *sql.DB, colSet map[string]bool, parentMap map[string]string, convID string) antigravityRowState {
+	if !colSet["conversation_id"] || convID == "" {
+		return antigravityRowState{}
+	}
+	desired := []string{"status", "not_fully_idle", "killed", "parent_conversation_id"}
+	var selectCols []string
+	for _, c := range desired {
+		if colSet[c] {
+			selectCols = append(selectCols, c)
+		}
+	}
+	if len(selectCols) == 0 {
+		return antigravityRowState{}
+	}
+	q := "SELECT " + strings.Join(selectCols, ", ") + " FROM conversation_summaries WHERE conversation_id = ? LIMIT 1"
+	rawVals := make([]any, len(selectCols))
+	ptrs := make([]any, len(selectCols))
+	for i := range rawVals {
+		ptrs[i] = &rawVals[i]
+	}
+	if err := db.QueryRowContext(ctx, q, convID).Scan(ptrs...); err != nil {
+		return antigravityRowState{}
+	}
+	rowMap := make(map[string]any, len(selectCols))
+	for i, c := range selectCols {
+		rowMap[c] = rawVals[i]
+	}
+	parentID := sqliteAnyToString(rowMap["parent_conversation_id"])
+	if parentID == "" && parentMap != nil {
+		parentID = parentMap[convID]
+	}
+	return antigravityRowState{
+		rawStatus:    strings.ToUpper(strings.TrimSpace(sqliteAnyToString(rowMap["status"]))),
+		killed:       sqliteAnyToBool(rowMap["killed"]),
+		notFullyIdle: sqliteAnyToBool(rowMap["not_fully_idle"]),
+		parentID:     parentID,
+		found:        true,
+	}
+}
+
+func reconcileActiveAntigravitySessions(ctx context.Context, st *store.Store, root AntigravityRoot, dbPath string, rep *SyncReport) {
+	activeRows, _, _, err := st.ListSessionsFiltered(ctx, store.SessionFilter{
+		IncludeAll:       false,
+		IncludeSubagents: true,
+		Driver:           "antigravity",
+	})
+	if err != nil || len(activeRows) == 0 {
+		return
+	}
+
+	type candidate struct {
+		sess *store.Session
+		caps map[string]any
+	}
+	var cands []candidate
+	for i := range activeRows {
+		row := &activeRows[i]
+		if row.Ownership == "managed" || strings.TrimSpace(row.SocketPath) != "" {
+			continue
+		}
+		if row.Status != "running" && row.Status != "starting" {
+			continue
+		}
+		caps := parseCapsMap(row.CapabilitiesJSON)
+		surf := stringFromMap(caps, "surface")
+		if surf != "" && !strings.EqualFold(surf, root.Surface) {
+			continue
+		}
+		cands = append(cands, candidate{sess: row, caps: caps})
+	}
+	if len(cands) == 0 {
+		return
+	}
+
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return
+	}
+	defer db.Close()
+
+	colSet, err := sqliteTableColumns(ctx, db, "conversation_summaries")
+	if err != nil || !colSet["conversation_id"] {
+		return
+	}
+	parentMap := loadAntigravityParents(ctx, db)
+
+	now := time.Now().UnixMilli()
+	for _, cand := range cands {
+		if ctx.Err() != nil {
+			return
+		}
+		convID := strings.TrimPrefix(cand.sess.SessionURI, "lap://antigravity/")
+		rowState := queryAntigravityRowState(ctx, db, colSet, parentMap, convID)
+		if !rowState.found {
+			continue
+		}
+
+		isSubagent := rowState.parentID != ""
+		if !isSubagent {
+			if b, ok := cand.caps["isSubagent"].(bool); ok && b {
+				isSubagent = true
+			}
+		}
+		transcriptPath := stringFromMap(cand.caps, "transcriptPath")
+		if transcriptPath == "" {
+			transcriptPath = filepath.Join(root.Dir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+		}
+
+		status, ownership, lifecycleState, statusSource := resolveAntigravityLifecycle(
+			root.Surface,
+			rowState.rawStatus,
+			rowState.killed,
+			rowState.notFullyIdle,
+			isSubagent,
+			transcriptPath,
+		)
+		prevLifecycle := stringFromMap(cand.caps, "lifecycleState")
+		prevSource := stringFromMap(cand.caps, "statusSource")
+		if cand.sess.Status != status || cand.sess.Ownership != ownership || prevLifecycle != lifecycleState || prevSource != statusSource {
+			cand.caps["lifecycleState"] = lifecycleState
+			cand.caps["statusSource"] = statusSource
+			if isSubagent {
+				cand.caps["isSubagent"] = true
+				if rowState.parentID != "" {
+					cand.caps["parentUri"] = "lap://antigravity/" + rowState.parentID
+				}
+			}
+			cand.sess.Status = status
+			cand.sess.Ownership = ownership
+			cand.sess.CapabilitiesJSON = marshalCapsMap(cand.caps)
+			cand.sess.UpdatedAt = now
+			if st.UpsertSession(ctx, cand.sess) == nil {
+				rep.SessionsUpserted++
+			}
+		}
+	}
+}
+
+func inspectAntigravityTranscriptTail(filePath string) (lastType, lastStatus string, hasToolCalls bool, mtimeMs int64, ok bool) {
 	if strings.TrimSpace(filePath) == "" {
-		return "", false, 0, false
+		return "", "", false, 0, false
 	}
 	f, err := os.Open(filePath)
 	if err != nil {
-		return "", false, 0, false
+		return "", "", false, 0, false
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil || fi.IsDir() || fi.Size() == 0 {
-		return "", false, 0, false
+		return "", "", false, 0, false
 	}
 	mtimeMs = fi.ModTime().UnixMilli()
 
-	const tailBytes int64 = 16384
+	const tailBytes int64 = 65536
 	start := int64(0)
 	if fi.Size() > tailBytes {
 		start = fi.Size() - tailBytes
 	}
 	if _, err := f.Seek(start, io.SeekStart); err != nil {
-		return "", false, mtimeMs, false
+		return "", "", false, mtimeMs, false
 	}
 	buf, err := io.ReadAll(f)
 	if err != nil || len(buf) == 0 {
-		return "", false, mtimeMs, false
+		return "", "", false, mtimeMs, false
 	}
 	lines := strings.Split(strings.TrimSpace(string(buf)), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -822,8 +965,9 @@ func inspectAntigravityTranscriptTail(filePath string) (lastType string, hasTool
 		if t == "" {
 			continue
 		}
+		st := strings.ToUpper(strings.TrimSpace(stringFromMap(obj, "status")))
 		tcs, _ := obj["tool_calls"].([]any)
-		return t, len(tcs) > 0, mtimeMs, true
+		return t, st, len(tcs) > 0, mtimeMs, true
 	}
-	return "", false, mtimeMs, false
+	return "", "", false, mtimeMs, false
 }
