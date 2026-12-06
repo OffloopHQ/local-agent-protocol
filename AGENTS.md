@@ -11,7 +11,8 @@ This repository hosts the **Local Agent Protocol (LAP)** specification (`spec/v0
 | `core-go/` | Pure-Go reference implementation (`uptrace/bun` + `modernc.org/sqlite` zero-CGO + `pressly/goose/v3` + `spf13/cobra` + `modelcontextprotocol/go-sdk`) producing `bin/agents`. |
 | `drivers/manifests/` | Level 1 declarative YAML manifests for ACP-compatible harnesses (`gemini-cli.yaml`, `opencode.yaml`). |
 | `sdk/` | Zero-dependency code-driven Workflow SDKs (`sdk/python/lap_workflow.py`, `sdk/typescript/index.ts`). |
-| `conformance/` | Black-box 16-check protocol conformance suite (`conformance/run.py`) that validates any `agents` binary (Go today, Rust drop-in later). |
+| `conformance/` | Black-box 25-check protocol conformance suite (`conformance/run.py`) that validates any `agents` binary (Go today, Rust drop-in later). |
+| `verification/telic/` | LAP-owned Telic behavioral verification (`telic.yaml`, `lap_followup_oracle.py`, `lap_followup_candidate.py`, `run.py`, `test_telic_verification.py`) probing candidate `agents` binaries in isolated `LAP_HOME`. |
 | `docs/` | Persistent cross-harness research (`research-and-architecture.md`) and chronological engineering log & pitfalls (`engineering-log.md`). |
 | `website/` | Fumadocs (`Next.js 15` + `fumadocs-core` + `fumadocs-mdx`) documentation site. |
 

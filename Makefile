@@ -8,7 +8,7 @@ LDFLAGS := -s -w \
 	-X github.com/OffloopHQ/local-agent-protocol/core-go/internal/buildinfo.commit=$(COMMIT) \
 	-X github.com/OffloopHQ/local-agent-protocol/core-go/internal/buildinfo.date=$(DATE)
 
-.PHONY: build vet test conformance verify-contracts test-sdks cross-build dogfood docs-dev docs-build install release-snapshot clean check
+.PHONY: build vet test conformance verify-contracts verify-telic test-sdks cross-build dogfood docs-dev docs-build install release-snapshot clean check
 
 build:
 	@mkdir -p bin
@@ -25,6 +25,10 @@ conformance: build
 
 verify-contracts: build
 	python3 scripts/verify-docs-and-contracts.py ./$(BINARY)
+
+verify-telic: build
+	LAP_AGENTS_BIN=$(CURDIR)/$(BINARY) python3 verification/telic/run.py --agents-bin ./$(BINARY)
+	LAP_AGENTS_BIN=$(CURDIR)/$(BINARY) python3 -m unittest discover -s verification/telic -p 'test_*.py' -v
 
 test-sdks: build
 	LAP_AGENTS_BIN=$(CURDIR)/$(BINARY) python3 -m unittest discover -s sdk/python -p 'test_*.py' -v
@@ -67,7 +71,7 @@ release-snapshot:
 	goreleaser check
 	goreleaser release --snapshot --clean
 
-check: vet test conformance verify-contracts test-sdks
+check: vet test conformance verify-contracts verify-telic test-sdks
 	python3 -m json.tool spec/v0.1/schema.json > /dev/null
 	python3 -m json.tool spec/v0.1/methods.json > /dev/null
 	bash -n scripts/install.sh

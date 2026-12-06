@@ -34,6 +34,8 @@ jobs:
         run: make conformance
       - name: Verify docs & contracts
         run: make verify-contracts
+      - name: Verify LAP behavioral laws (Telic contract)
+        run: make verify-telic
       - name: Test SDKs
         run: make test-sdks
 

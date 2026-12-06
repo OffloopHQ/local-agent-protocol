@@ -1,0 +1,117 @@
+manifest_version: "telic.manifest/1"
+name: lap.followup-verification
+imports: []
+flow:
+  entry: verify_lap_active_followup
+  components:
+    - id: lap_followup.propose_policy
+      input_schema: { type: object }
+      output_schema: { type: object }
+      output_artifact_kind: telic.component-output/1
+      requirements: {}
+    - id: oracle.verify_lap_followup
+      input_schema: { type: object }
+      output_schema: { type: object }
+      output_artifact_kind: telic.component-output/1
+      requirements: {}
+    - id: oracle.calibrate
+      input_schema: { type: object }
+      output_schema: { type: object }
+      output_artifact_kind: telic.component-output/1
+      requirements: {}
+  effects:
+    - id: lap_followup.certify_behavior
+      input_schema: { type: object }
+      output_schema: { type: object }
+      profile:
+        mutation: mutating
+        dispatch: on_scope_commit
+        reconciliation: queryable
+        keyed_idempotency: true
+        irreversible: false
+      requirements: {}
+  definitions:
+    - id: verify_lap_active_followup
+      input_schema: { type: object }
+      output_schema: { type: object }
+      body:
+        steps:
+          - id: lap_followup_scope
+            op: scope
+            convergence:
+              max_attempts: 4
+              context_bind: attempt_ctx
+            body:
+              steps:
+                - id: propose_followup_policy
+                  op: call
+                  component: lap_followup.propose_policy
+                  input:
+                    kind: object
+                    fields:
+                      attempt_ctx: { kind: binding, name: attempt_ctx }
+                  bind: candidate_policy
+                - id: stage_certification
+                  op: effect
+                  effect: lap_followup.certify_behavior
+                  occurrence: "certify-lap-followup-once"
+                  input: { kind: binding, name: candidate_policy }
+              result: { kind: binding, name: candidate_policy }
+            criterion:
+              independent_binding: true
+              steps:
+                - id: grade_followup_laws
+                  op: call
+                  component: oracle.verify_lap_followup
+                  input: { kind: input }
+                  bind: verdict
+              result: { kind: binding, name: verdict }
+            bind: certified_policy
+        result: { kind: binding, name: certified_policy }
+bindings:
+  providers:
+    - provider_id: lap-followup-candidate
+      implementation_id: telic.plugin.lap-followup-candidate
+      revision: lap-followup-candidate-v1
+      command: ["python3", "lap_followup_candidate.py"]
+      cwd: "."
+      components:
+        - lap_followup.propose_policy
+      effects:
+        - lap_followup.certify_behavior
+      can_reconcile: true
+      properties: {}
+    - provider_id: lap-followup-oracle
+      implementation_id: telic.plugin.lap-followup-oracle
+      revision: lap-followup-oracle-v1
+      command: ["python3", "lap_followup_oracle.py"]
+      cwd: "."
+      components:
+        - oracle.calibrate
+        - oracle.verify_lap_followup
+      effects: []
+      can_reconcile: true
+      properties: {}
+policy:
+  mode: embedded
+  oracle_driver: oracle.lap_followup
+  seed: 42
+  cases: 48
+  max_steps: 14
+  min_reach:
+    - followup.delegation_subscribed
+    - followup.progress_throttled
+    - followup.blocked_handled
+    - followup.delivery_vs_read_checked
+    - followup.repair_resubscribed
+    - followup.dedup_coalesced
+    - followup.cancelled_cleanly
+    - followup.real_agents_probed
+  calibration_mutants:
+    - mutant.skip_auto_subscribe_on_delegation
+    - mutant.conflate_delivered_with_read_acked
+    - mutant.drop_blocked_event
+    - mutant.close_without_verification_resubscribe
+    - mutant.duplicate_subscription_leak
+    - mutant.unbounded_watch_no_expiry
+    - mutant.skip_cancel_on_close
