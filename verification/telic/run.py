@@ -38,6 +38,11 @@ EXPECTED_MIN_REACH = [
     "followup.dedup_coalesced",
     "followup.cancelled_cleanly",
     "followup.real_agents_probed",
+    "followup.mcp_watch_coalesced_and_hinted",
+    "followup.mcp_live_lifecycle_and_cancel",
+    "followup.mcp_mailbox_and_turn_guard",
+    "followup.sock_steer_optimistic_lock_and_worktree_stop",
+    "followup.vendor_readonly_non_intrusion",
 ]
 
 EXPECTED_MUTANTS = [
@@ -48,6 +53,11 @@ EXPECTED_MUTANTS = [
     "mutant.duplicate_subscription_leak",
     "mutant.unbounded_watch_no_expiry",
     "mutant.skip_cancel_on_close",
+    "mutant.bin_dishonest_offline_delivery",
+    "mutant.bin_premature_inbox_read_ack",
+    "mutant.bin_ignore_stale_turn_steer",
+    "mutant.bin_corrupt_worktree_stop_cleanup",
+    "mutant.bin_vendor_dir_intrusion",
 ]
 
 
@@ -153,7 +163,7 @@ def invoke_plugin(script: Path, payload: dict[str, Any], env: dict[str, str]) ->
         text=True,
         cwd=str(script.parent),
         env=env,
-        timeout=30,
+        timeout=120,
         check=False,
     )
     if proc.returncode != 0:
@@ -376,7 +386,7 @@ def run_stage_b_telic_cli(
             capture_output=True,
             text=True,
             env=env,
-            timeout=60,
+            timeout=180,
             check=False,
         )
         if proc.returncode != 0:
@@ -386,7 +396,7 @@ def run_stage_b_telic_cli(
         report = json.loads(proc.stdout)
         assert report.get("outcome") == "completed", f"unexpected telic apply outcome: {report}"
         assert report.get("attempts") == 2, f"expected 2 attempts, got {report.get('attempts')}"
-        assert len(report.get("calibration_mutants_killed") or []) == 7
+        assert len(report.get("calibration_mutants_killed") or []) == len(EXPECTED_MUTANTS)
         assert not (report.get("calibration_mutants_survived") or [])
         witness = report.get("witness") or {}
         assert witness.get("independent_binding") is True, f"expected independent_binding=true: {witness}"
@@ -478,12 +488,13 @@ def main() -> int:
         print(json.dumps(summary, indent=2))
     else:
         b_note = (
-            f"external telic apply PASSED ({stage_b['attempts']} attempts, 7/7 mutants)"
+            f"external telic apply PASSED ({stage_b['attempts']} attempts, {stage_b['mutantsKilled']}/{len(EXPECTED_MUTANTS)} mutants)"
             if stage_b["status"] == "passed"
             else "external telic apply skipped (no TELIC_BIN)"
         )
         print(
-            f"LAP Telic verification PASSED: 7/7 mutants killed, 8/8 min_reach states verified against "
+            f"LAP Telic verification PASSED: {stage_a['mutantsKilled']}/{len(EXPECTED_MUTANTS)} mutants killed, "
+            f"{len(EXPECTED_MIN_REACH)}/{len(EXPECTED_MIN_REACH)} min_reach states verified against "
             f"{agents_bin}; {b_note}"
         )
     return 0

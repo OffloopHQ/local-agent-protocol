@@ -4,7 +4,7 @@ This directory is the canonical home of **LAP-specific** behavioral verification
 
 ## Repository Ownership Boundary
 
-- **`local-agent-protocol` (this repo, `verification/telic/`)**: owns LAP protocol behavioral laws, the external Telic Oracle plugin (`lap_followup_oracle.py`), the bounded-convergence Candidate/Certification plugin (`lap_followup_candidate.py`), the `telic.manifest/1` contract (`telic.yaml`), project-level regression tests (`test_telic_verification.py`), and the thin reproducible gate entrypoint (`run.py`).
+- **`local-agent-protocol` (this repo, `verification/telic/`)**: owns LAP protocol behavioral laws, the external Telic Oracle plugins (`lap_followup_oracle.py`, `lap_repo_oracle.py`), the bounded-convergence Candidate/Certification plugin (`lap_followup_candidate.py`), the `telic.manifest/1` contracts (`telic.yaml` for follow-up behavioral verification and `maintain.telic.yaml` for worktree patch convergence), project-level regression tests (`test_telic_verification.py`), and the thin reproducible gate entrypoint (`run.py`).
 - **`telic`**: owns the generic `telic.manifest/1` compiler, external subprocess `oracle.calibrate` engine, deferred `on_scope_commit` effect runtime, and durable SQLite `CulminationWitness` store (no LAP-specific domain laws).
 - **`lap-maintenance`**: owns external maintenance orchestration, pinned repository/tool revisions, worktree lifecycle, and release/delivery coordination; it invokes this manifest/entrypoint as a black-box gate against candidate `agents` binaries without copying LAP laws or Telic engine code.
 
@@ -19,7 +19,7 @@ This directory is the canonical home of **LAP-specific** behavioral verification
 
 ## Calibration Mutants (Pre-Run Fail-Closed Gate)
 
-All 7 mutants must be killed (`survived == []`) before any candidate policy can be certified:
+All 12 mutants (7 policy mutants + 5 real binary protocol fault-injection shims) must be killed (`survived == []`) before any candidate policy or repository patch can be certified:
 
 - `mutant.skip_auto_subscribe_on_delegation`
 - `mutant.conflate_delivered_with_read_acked`
@@ -28,6 +28,22 @@ All 7 mutants must be killed (`survived == []`) before any candidate policy can 
 - `mutant.duplicate_subscription_leak`
 - `mutant.unbounded_watch_no_expiry`
 - `mutant.skip_cancel_on_close`
+- `mutant.bin_dishonest_offline_delivery`
+- `mutant.bin_premature_inbox_read_ack`
+- `mutant.bin_ignore_stale_turn_steer`
+- `mutant.bin_corrupt_worktree_stop_cleanup`
+- `mutant.bin_vendor_dir_intrusion`
+
+## Worktree Maintenance Contract (`maintain.telic.yaml` + `lap_repo_oracle.py`)
+
+`maintain.telic.yaml` pairs Telic's `worktree-agent` (`telic plugin-serve worktree-agent`, `coding_agent.propose_patch` -> deferred `on_scope_commit` `workspace.apply_patch`) with LAP's independent `lap_repo_oracle.py` (`oracle.verify_lap_worktree`). Every candidate worktree must pass:
+
+1. Protected-path anti-tamper guard (`verification/telic/`, `conformance/`, `spec/`, `scripts/verify-docs-and-contracts.py`)
+2. Candidate Go build (`go build ./core-go/cmd/agents`)
+3. Full live Go CLI + `agents mcp` JSON-RPC 2.0 state-machine verification (`13` reach states, `12/12` calibration mutants)
+4. Hermetic `go test -race`
+5. Immutable baseline 25-check black-box conformance (`conformance/run.py`)
+6. Docs and contracts verification (`scripts/verify-docs-and-contracts.py`)
 
 ## Reproducible Verification Entrypoints
 

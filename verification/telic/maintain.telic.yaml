@@ -1,0 +1,131 @@
+manifest_version: "telic.manifest/1"
+name: lap.repo-maintenance
+imports: []
+flow:
+  entry: converge_lap_maintenance
+  components:
+    - id: coding_agent.propose_patch
+      input_schema: { type: object }
+      output_schema: { type: object }
+      output_artifact_kind: telic.component-output/1
+      requirements: {}
+    - id: oracle.calibrate
+      input_schema: { type: object }
+      output_schema: { type: object }
+      output_artifact_kind: telic.component-output/1
+      requirements: {}
+    - id: oracle.verify_lap_worktree
+      input_schema: { type: object }
+      output_schema: { type: object }
+      output_artifact_kind: telic.component-output/1
+      requirements: {}
+  effects:
+    - id: workspace.apply_patch
+      input_schema: { type: object }
+      output_schema: { type: object }
+      profile:
+        mutation: mutating
+        dispatch: on_scope_commit
+        reconciliation: queryable
+        keyed_idempotency: true
+        irreversible: false
+      requirements: {}
+  definitions:
+    - id: converge_lap_maintenance
+      input_schema: { type: object }
+      output_schema: { type: object }
+      body:
+        steps:
+          - id: lap_maintenance_scope
+            op: scope
+            convergence:
+              max_attempts: 3
+              context_bind: attempt_ctx
+            body:
+              steps:
+                - id: propose_lap_patch
+                  op: call
+                  component: coding_agent.propose_patch
+                  input:
+                    kind: object
+                    fields:
+                      task: { kind: input }
+                      attempt_ctx: { kind: binding, name: attempt_ctx }
+                  bind: proposed
+                - id: stage_apply_patch
+                  op: effect
+                  effect: workspace.apply_patch
+                  occurrence: "apply-verified-lap-patch"
+                  input: { kind: binding, name: proposed }
+              result: { kind: binding, name: proposed }
+            criterion:
+              independent_binding: true
+              steps:
+                - id: verify_lap_worktree
+                  op: call
+                  component: oracle.verify_lap_worktree
+                  input:
+                    kind: object
+                    fields:
+                      candidate: { kind: input }
+                  bind: verdict
+              result: { kind: binding, name: verdict }
+            bind: applied_patch
+        result: { kind: binding, name: applied_patch }
+bindings:
+  providers:
+    - provider_id: worktree-agent
+      implementation_id: telic.plugin.worktree-coding-agent
+      revision: worktree-coding-agent-v1
+      command:
+        - telic
+        - plugin-serve
+        - worktree-agent
+        - --implementation-id
+        - telic.plugin.worktree-coding-agent
+        - --revision
+        - worktree-coding-agent-v1
+      timeout_ms: 600000
+      components:
+        - coding_agent.propose_patch
+      effects:
+        - workspace.apply_patch
+      can_reconcile: true
+      properties: {}
+    - provider_id: lap-repo-oracle
+      implementation_id: telic.plugin.lap-repo-oracle
+      revision: lap-repo-oracle-v1
+      command: ["python3", "lap_repo_oracle.py"]
+      cwd: "."
+      timeout_ms: 600000
+      components:
+        - oracle.calibrate
+        - oracle.verify_lap_worktree
+      effects: []
+      can_reconcile: false
+      properties: {}
+policy:
+  mode: embedded
+  seed: 42
+  cases: 48
+  max_steps: 14
+  min_reach:
+    - repo.patch_guard_checked
+    - repo.go_built
+    - repo.state_machine_verified
+    - repo.go_tests_passed
+    - repo.conformance_passed
+    - repo.contracts_verified
+  calibration_mutants:
+    - mutant.skip_auto_subscribe_on_delegation
+    - mutant.conflate_delivered_with_read_acked
+    - mutant.drop_blocked_event
+    - mutant.close_without_verification_resubscribe
+    - mutant.duplicate_subscription_leak
+    - mutant.unbounded_watch_no_expiry
+    - mutant.skip_cancel_on_close
+    - mutant.bin_dishonest_offline_delivery
+    - mutant.bin_premature_inbox_read_ack
+    - mutant.bin_ignore_stale_turn_steer
+    - mutant.bin_corrupt_worktree_stop_cleanup
+    - mutant.bin_vendor_dir_intrusion

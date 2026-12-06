@@ -86,6 +86,7 @@ bindings:
       revision: lap-followup-oracle-v1
       command: ["python3", "lap_followup_oracle.py"]
       cwd: "."
+      timeout_ms: 120000
       components:
         - oracle.calibrate
         - oracle.verify_lap_followup
@@ -107,6 +108,11 @@ policy:
     - followup.dedup_coalesced
     - followup.cancelled_cleanly
     - followup.real_agents_probed
+    - followup.mcp_watch_coalesced_and_hinted
+    - followup.mcp_live_lifecycle_and_cancel
+    - followup.mcp_mailbox_and_turn_guard
+    - followup.sock_steer_optimistic_lock_and_worktree_stop
+    - followup.vendor_readonly_non_intrusion
   calibration_mutants:
     - mutant.skip_auto_subscribe_on_delegation
     - mutant.conflate_delivered_with_read_acked
@@ -115,3 +121,8 @@ policy:
     - mutant.duplicate_subscription_leak
     - mutant.unbounded_watch_no_expiry
     - mutant.skip_cancel_on_close
+    - mutant.bin_dishonest_offline_delivery
+    - mutant.bin_premature_inbox_read_ack
+    - mutant.bin_ignore_stale_turn_steer
+    - mutant.bin_corrupt_worktree_stop_cleanup
+    - mutant.bin_vendor_dir_intrusion

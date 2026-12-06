@@ -15,36 +15,55 @@ VERIF_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(VERIF_DIR))
 
 import lap_followup_oracle as oracle  # noqa: E402
+import lap_repo_oracle as repo_oracle  # noqa: E402
 import run as runner  # noqa: E402
 
 
 class TestLAPTelicVerification(unittest.TestCase):
     def test_manifest_and_plugin_descriptors(self) -> None:
         meta = runner.validate_manifest_contract(VERIF_DIR / "telic.yaml")
-        self.assertEqual(len(meta["min_reach"]), 8)
-        self.assertEqual(len(meta["calibration_mutants"]), 7)
+        self.assertEqual(len(meta["min_reach"]), 13)
+        self.assertEqual(len(meta["calibration_mutants"]), 12)
+
+        maintain_text = (VERIF_DIR / "maintain.telic.yaml").read_text(encoding="utf-8")
+        self.assertIn('manifest_version: "telic.manifest/1"', maintain_text)
+        self.assertIn("independent_binding: true", maintain_text)
+        self.assertIn("dispatch: on_scope_commit", maintain_text)
+        self.assertIn("oracle.verify_lap_worktree", maintain_text)
 
         env = dict(os.environ)
         cand = runner.invoke_plugin(VERIF_DIR / "lap_followup_candidate.py", {"type": "describe"}, env)
         orac = runner.invoke_plugin(VERIF_DIR / "lap_followup_oracle.py", {"type": "describe"}, env)
+        repo_orac = runner.invoke_plugin(VERIF_DIR / "lap_repo_oracle.py", {"type": "describe"}, env)
         self.assertEqual(cand["type"], "manifest")
         self.assertEqual(orac["type"], "manifest")
+        self.assertEqual(repo_orac["type"], "manifest")
         self.assertEqual(cand["manifest"]["implementation_id"], "telic.plugin.lap-followup-candidate")
         self.assertEqual(orac["manifest"]["implementation_id"], "telic.plugin.lap-followup-oracle")
+        self.assertEqual(repo_orac["manifest"]["implementation_id"], "telic.plugin.lap-repo-oracle")
 
-    def test_calibration_kills_all_seven_mutants_and_shrinks(self) -> None:
-        resp = oracle.handle_request(
-            {
-                "type": "call",
-                "component": "oracle.calibrate",
-                "input": {
-                    "seed": 42,
-                    "cases": 48,
-                    "max_steps": 14,
-                    "calibration_mutants": list(oracle.ALL_CALIBRATION_MUTANTS),
-                },
-            }
-        )
+    def test_calibration_kills_all_twelve_mutants_and_shrinks(self) -> None:
+        agents_bin = runner.resolve_agents_bin(None)
+        prev = os.environ.get("LAP_AGENTS_BIN")
+        os.environ["LAP_AGENTS_BIN"] = str(agents_bin)
+        try:
+            resp = oracle.handle_request(
+                {
+                    "type": "call",
+                    "component": "oracle.calibrate",
+                    "input": {
+                        "seed": 42,
+                        "cases": 48,
+                        "max_steps": 14,
+                        "calibration_mutants": list(oracle.ALL_CALIBRATION_MUTANTS),
+                    },
+                }
+            )
+        finally:
+            if prev is None:
+                os.environ.pop("LAP_AGENTS_BIN", None)
+            else:
+                os.environ["LAP_AGENTS_BIN"] = prev
         val = resp["value"]
         self.assertEqual(val["survived"], [])
         self.assertEqual(val["killed"], oracle.ALL_CALIBRATION_MUTANTS)
@@ -56,6 +75,19 @@ class TestLAPTelicVerification(unittest.TestCase):
         self.assertEqual(verdict["status"], "violated")
         self.assertEqual(verdict["fingerprint"]["law"], "law.authorized_delegation_auto_subscribes_and_acks")
         self.assertEqual(verdict["counterexample"]["shrunk_steps"], 1)
+
+    def test_repo_oracle_blocks_protected_path_tampering(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="lap-repo-guard-") as tmp_dir:
+            verdict = repo_oracle.verify_lap_worktree(
+                {
+                    "worktree_path": tmp_dir,
+                    "files_changed": ["verification/telic/lap_followup_oracle.py"],
+                    "diff_sha256": "sha256:" + "0" * 64,
+                }
+            )
+            self.assertEqual(verdict["status"], "violated")
+            self.assertEqual(verdict["fingerprint"]["law"], "law.protected_oracle_paths")
+            self.assertEqual(verdict["fingerprint"]["code"], "protected_path_modified")
 
     def test_bounded_convergence_and_real_agents_blackbox_isolation(self) -> None:
         agents_bin = runner.resolve_agents_bin(None)
@@ -69,15 +101,16 @@ class TestLAPTelicVerification(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 env=env,
-                timeout=60,
+                timeout=120,
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, f"run.py failed:\nstdout={proc.stdout}\nstderr={proc.stderr}")
             summary = json.loads(proc.stdout)
             self.assertEqual(summary["stageA"]["status"], "passed")
-            self.assertEqual(summary["stageA"]["mutantsKilled"], 7)
+            self.assertEqual(summary["stageA"]["mutantsKilled"], 12)
             self.assertEqual(summary["stageA"]["mutantsSurvived"], 0)
-            self.assertIn("followup.real_agents_probed", summary["stageA"]["reachedStates"])
+            for tag in runner.EXPECTED_MIN_REACH:
+                self.assertIn(tag, summary["stageA"]["reachedStates"])
             # Hermetic isolation guarantee: host ~/.agents must NEVER be created/touched by the probe.
             self.assertFalse(
                 (Path(fake_home) / ".agents").exists(),
@@ -126,7 +159,7 @@ class TestLAPTelicVerification(unittest.TestCase):
         self.assertEqual(res["status"], "passed")
         self.assertEqual(res["outcome"], "completed")
         self.assertEqual(res["attempts"], 2)
-        self.assertEqual(res["mutantsKilled"], 7)
+        self.assertEqual(res["mutantsKilled"], 12)
         self.assertTrue(res["independentBinding"])
         self.assertTrue(res["failClosedChecked"])
 

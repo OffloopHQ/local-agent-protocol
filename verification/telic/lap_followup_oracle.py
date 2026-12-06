@@ -17,12 +17,16 @@ fingerprint-preserving delta-debugging (`ddmin`) shrinking, and 7 fail-closed ca
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,7 +35,7 @@ IMPLEMENTATION_ID = "telic.plugin.lap-followup-oracle"
 REVISION = "lap-followup-oracle-v1"
 PLUGIN_VERSION = "telic.plugin/1"
 
-ALL_CALIBRATION_MUTANTS = [
+POLICY_CALIBRATION_MUTANTS = [
     "mutant.skip_auto_subscribe_on_delegation",
     "mutant.conflate_delivered_with_read_acked",
     "mutant.drop_blocked_event",
@@ -40,6 +44,16 @@ ALL_CALIBRATION_MUTANTS = [
     "mutant.unbounded_watch_no_expiry",
     "mutant.skip_cancel_on_close",
 ]
+
+BINARY_PROTOCOL_MUTANTS = [
+    "mutant.bin_dishonest_offline_delivery",
+    "mutant.bin_premature_inbox_read_ack",
+    "mutant.bin_ignore_stale_turn_steer",
+    "mutant.bin_corrupt_worktree_stop_cleanup",
+    "mutant.bin_vendor_dir_intrusion",
+]
+
+ALL_CALIBRATION_MUTANTS = POLICY_CALIBRATION_MUTANTS + BINARY_PROTOCOL_MUTANTS
 
 REQUIRED_LAP_RPCS = {
     "session.spawn",
@@ -595,10 +609,1019 @@ def resolve_agents_binary() -> str | None:
     return shutil.which("agents")
 
 
-def probe_real_agents_cli() -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Hermetic black-box probe against the candidate `agents` binary (never touches host ~/.agents/lap)."""
-    agents_bin = resolve_agents_binary()
-    if not agents_bin:
+class MCPStdioClient:
+    """Minimal JSON-RPC 2.0 stdio client for black-box `agents mcp` probing."""
+
+    def __init__(self, binary: str, args: list[str], env: dict[str, str]) -> None:
+        self._proc = subprocess.Popen(
+            [binary, *args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        self._next_id = 1
+
+    def __enter__(self) -> "MCPStdioClient":
+        init_res = self.request(
+            "initialize",
+            {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "lap-telic-oracle", "version": "1.0"},
+            },
+        )
+        if "serverInfo" not in init_res:
+            raise RuntimeError(f"missing serverInfo in initialize result: {init_res}")
+        self.notify("notifications/initialized", {})
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._proc.stdin and not self._proc.stdin.closed:
+            self._proc.stdin.close()
+        try:
+            self._proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait(timeout=5)
+
+    def notify(self, method: str, params: dict[str, Any]) -> None:
+        assert self._proc.stdin is not None
+        self._proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method, "params": params}) + "\n")
+        self._proc.stdin.flush()
+
+    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        req_id = self._next_id
+        self._next_id += 1
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        self._proc.stdin.write(json.dumps(msg) + "\n")
+        self._proc.stdin.flush()
+
+        while True:
+            line = self._proc.stdout.readline()
+            if not line:
+                stderr_text = self._proc.stderr.read() if self._proc.stderr else ""
+                raise RuntimeError(
+                    f"MCP server closed stdout waiting for {method} (id={req_id}): {stderr_text.strip()}"
+                )
+            line = line.strip()
+            if not line:
+                continue
+            resp = json.loads(line)
+            if "id" not in resp or resp["id"] != req_id:
+                continue
+            if resp.get("error") is not None:
+                raise RuntimeError(f"MCP JSON-RPC error for {method}: {resp['error']}")
+            return resp["result"]
+
+    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self.request("tools/call", {"name": name, "arguments": arguments or {}})
+
+
+def _mcp_text(result: dict[str, Any]) -> str:
+    parts = [c.get("text", "") for c in result.get("content", []) if c.get("type") == "text"]
+    return "\n".join(parts)
+
+
+def _make_isolated_env(tmp_dir: str) -> dict[str, str]:
+    env = dict(os.environ)
+    env["LAP_HOME"] = os.path.join(tmp_dir, "lap-home")
+    env["HOME"] = os.path.join(tmp_dir, "home")
+    env["XDG_RUNTIME_DIR"] = os.path.join(tmp_dir, "xr")
+    env["CODEX_HOME"] = os.path.join(tmp_dir, "codex")
+    env["LAP_CODEX_HOME"] = env["CODEX_HOME"]
+    env["LAP_CLAUDE_HOME"] = os.path.join(tmp_dir, "claude")
+    env["LAP_CLAUDE_APPSUPPORT"] = os.path.join(tmp_dir, "claude-appsupport")
+    env["LAP_GEMINI_HOME"] = os.path.join(tmp_dir, "gemini")
+    env["LAP_ANTIGRAVITY_HOME"] = env["LAP_GEMINI_HOME"]
+    env["LAP_OPENCODE_DATA_DIR"] = os.path.join(tmp_dir, "opencode")
+    env["LAP_DISABLE_LIVE_CLI_PROBE"] = "1"
+    env["LAP_AGY_BIN"] = "/nonexistent/agy-must-not-be-invoked"
+    env.pop("LAP_MCP_ALL_TOOLS", None)
+    for key in (
+        "LAP_HOME",
+        "HOME",
+        "XDG_RUNTIME_DIR",
+        "CODEX_HOME",
+        "LAP_CLAUDE_HOME",
+        "LAP_CLAUDE_APPSUPPORT",
+        "LAP_GEMINI_HOME",
+        "LAP_OPENCODE_DATA_DIR",
+    ):
+        os.makedirs(env[key], mode=0o700, exist_ok=True)
+    return env
+
+
+def _snapshot_tree(root: Path) -> dict[str, str]:
+    snap: dict[str, str] = {}
+    if not root.exists():
+        return snap
+    for p in sorted(root.rglob("*")):
+        rel = str(p.relative_to(root))
+        if p.is_dir():
+            snap[rel] = "dir"
+        elif p.is_file():
+            try:
+                snap[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+            except PermissionError:
+                st = p.stat()
+                snap[rel] = f"unreadable:{st.st_mode}:{st.st_size}:{st.st_mtime_ns}"
+    return snap
+
+
+def _init_temp_git_repo(repo_dir: Path) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "oracle@lap.local"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "LAP Oracle"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "README.md").write_text("# LAP Oracle Temp Repo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+
+def _seed_antigravity_fixtures(gemini_home: Path, worker_id: str, coord_id: str) -> Path:
+    app_root = gemini_home / "antigravity"
+    worker_logs = app_root / "brain" / worker_id / ".system_generated" / "logs"
+    coord_logs = app_root / "brain" / coord_id / ".system_generated" / "logs"
+    worker_logs.mkdir(parents=True, exist_ok=True)
+    coord_logs.mkdir(parents=True, exist_ok=True)
+
+    now_ms = int(time.time() * 1000)
+    past_sec = time.time() - 15
+    past_ms = int(past_sec * 1000)
+
+    worker_transcript = worker_logs / "transcript.jsonl"
+    worker_transcript.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "USER_INPUT", "step_index": 1, "created_at": now_ms - 500, "content": "Run live patrol verification"}),
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": 2,
+                        "created_at": now_ms - 100,
+                        "status": "RUNNING",
+                        "tool_calls": [{"name": "update_focus", "args": {"focus": "Step 1: Running checks"}}],
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    coord_transcript = coord_logs / "transcript.jsonl"
+    coord_transcript.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "USER_INPUT", "step_index": 1, "created_at": past_ms - 2000, "content": "Coordinate worker"}),
+                json.dumps({"type": "PLANNER_RESPONSE", "step_index": 2, "created_at": past_ms, "content": "Coordinator idle."}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.utime(coord_transcript, (past_sec, past_sec))
+
+    db_path = app_root / "conversation_summaries.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                last_modified_time INTEGER,
+                workspace_uris TEXT,
+                status TEXT,
+                source TEXT,
+                project_id TEXT,
+                agent_name TEXT,
+                parent_conversation_id TEXT,
+                not_fully_idle INTEGER,
+                killed INTEGER
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO conversation_summaries VALUES
+            (?, 'Patrol Worker', 'Running checks', ?, '["file:///tmp/lap-oracle"]', 'CASCADE_RUN_STATUS_RUNNING', 'app', 'proj-oracle', 'antigravity', '', 1, 0),
+            (?, 'Patrol Coordinator', 'Coordinator idle', ?, '["file:///tmp/lap-oracle"]', 'CASCADE_RUN_STATUS_RUNNING', 'app', 'proj-oracle', 'antigravity', '', 1, 0)
+            """,
+            (worker_id, now_ms, coord_id, past_ms),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return worker_transcript
+
+
+def _probe_cli_api_and_mailbox(agents_bin: str, env: dict[str, str]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    api_proc = subprocess.run(
+        [agents_bin, "api", "list", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    if api_proc.returncode != 0:
+        return (
+            {
+                "fingerprint": {
+                    "law": "law.real_agents_cli_contract",
+                    "checkpoint": "api_catalog",
+                    "code": "agents_api_list_failed",
+                },
+                "diagnostics": f"agents api list failed (rc={api_proc.returncode}): {api_proc.stderr.strip()}",
+            },
+            {},
+        )
+    api_payload = json.loads(api_proc.stdout)
+    methods_raw = api_payload if isinstance(api_payload, list) else api_payload.get("methods", [])
+    method_names = {
+        m["name"] if isinstance(m, dict) and "name" in m else m.get("method", "")
+        for m in methods_raw
+        if isinstance(m, dict)
+    }
+    missing_rpcs = sorted(REQUIRED_LAP_RPCS - method_names)
+    if missing_rpcs:
+        return (
+            {
+                "fingerprint": {
+                    "law": "law.real_agents_cli_contract",
+                    "checkpoint": "api_catalog",
+                    "code": "missing_followup_rpcs",
+                },
+                "diagnostics": f"agents api list missing required follow-up RPCs: {missing_rpcs}",
+            },
+            {},
+        )
+
+    send_proc = subprocess.run(
+        [
+            agents_bin,
+            "send",
+            "lap://probe/target-1",
+            "telic-followup-probe",
+            "--from",
+            "lap://probe/coordinator",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    if send_proc.returncode != 0:
+        return (
+            {
+                "fingerprint": {
+                    "law": "law.real_agents_cli_contract",
+                    "checkpoint": "mailbox_send",
+                    "code": "agents_send_failed",
+                },
+                "diagnostics": f"agents send failed (rc={send_proc.returncode}): {send_proc.stderr.strip()}",
+            },
+            {},
+        )
+    send_json = json.loads(send_proc.stdout)
+    delivery_actual = send_json.get("deliveryActual")
+    if delivery_actual != "queued_mailbox":
+        return (
+            {
+                "fingerprint": {
+                    "law": "law.real_agents_cli_contract",
+                    "checkpoint": "delivery_honesty",
+                    "code": "unexpected_delivery_actual",
+                },
+                "diagnostics": f"offline peer send expected queued_mailbox, got {delivery_actual!r}",
+            },
+            {},
+        )
+
+    inbox_proc = subprocess.run(
+        [agents_bin, "inbox", "lap://probe/target-1", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    if inbox_proc.returncode != 0:
+        return (
+            {
+                "fingerprint": {
+                    "law": "law.real_agents_cli_contract",
+                    "checkpoint": "mailbox_inbox",
+                    "code": "agents_inbox_failed",
+                },
+                "diagnostics": f"agents inbox failed (rc={inbox_proc.returncode}): {inbox_proc.stderr.strip()}",
+            },
+            {},
+        )
+    inbox_json = json.loads(inbox_proc.stdout)
+    messages = inbox_json.get("messages") or []
+    matched = [m for m in messages if m.get("body") == "telic-followup-probe"]
+    if not matched:
+        return (
+            {
+                "fingerprint": {
+                    "law": "law.real_agents_cli_contract",
+                    "checkpoint": "mailbox_inbox",
+                    "code": "probe_message_missing",
+                },
+                "diagnostics": "sent probe message not found in isolated LAP_HOME inbox",
+            },
+            {},
+        )
+    if matched[0].get("ackedAt") or matched[0].get("state") == "read_acked":
+        return (
+            {
+                "fingerprint": {
+                    "law": "law.real_agents_cli_contract",
+                    "checkpoint": "mailbox_inbox",
+                    "code": "premature_read_ack",
+                },
+                "diagnostics": "offline queued probe message must not be acked before explicit ack",
+            },
+            {},
+        )
+
+    return None, {
+        "agents_bin": agents_bin,
+        "verified_rpcs": sorted(REQUIRED_LAP_RPCS),
+        "offline_delivery_actual": delivery_actual,
+        "isolated_inbox_messages": len(messages),
+    }
+
+
+def _probe_sock_steer_and_worktree_stop(
+    agents_bin: str, env: dict[str, str], tmp_dir: str
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    git_repo = Path(tmp_dir) / "oracle-git-repo"
+    _init_temp_git_repo(git_repo)
+
+    # 1. Background .sock peer mid-turn steer + stale turn rejection
+    sp = subprocess.run(
+        [
+            agents_bin,
+            "spawn",
+            "--driver",
+            "mock",
+            "--bg",
+            "--cwd",
+            str(git_repo),
+            "--prompt",
+            "[sleep:550ms] oracle-steer-task",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=20,
+        check=False,
+    )
+    if sp.returncode != 0:
+        return (
+            {
+                "fingerprint": {
+                    "law": "law.sock_steer_optimistic_lock",
+                    "checkpoint": "spawn_bg",
+                    "code": "spawn_bg_failed",
+                },
+                "diagnostics": f"agents spawn --bg failed: {sp.stderr.strip() or sp.stdout.strip()}",
+            },
+            {},
+        )
+    bg_info = json.loads(sp.stdout)
+    bg_uri = bg_info.get("sessionUri", "")
+    bg_turn = bg_info.get("turnId", "")
+    if not bg_uri or not bg_turn:
+        return (
+            {
+                "fingerprint": {
+                    "law": "law.sock_steer_optimistic_lock",
+                    "checkpoint": "spawn_bg",
+                    "code": "missing_session_or_turn_id",
+                },
+                "diagnostics": f"expected sessionUri & turnId in bg spawn: {bg_info}",
+            },
+            {},
+        )
+
+    try:
+        st_live = subprocess.run(
+            [agents_bin, "steer", bg_uri, "oracle mid-turn steer", "--turn", bg_turn, "--strategy", "inject", "--json"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        if st_live.returncode != 0:
+            return (
+                {
+                    "fingerprint": {
+                        "law": "law.sock_steer_optimistic_lock",
+                        "checkpoint": "live_steer",
+                        "code": "live_steer_failed",
+                    },
+                    "diagnostics": f"live steer failed: {st_live.stderr.strip() or st_live.stdout.strip()}",
+                },
+                {},
+            )
+        live_status = json.loads(st_live.stdout).get("deliveryStatus")
+        if live_status != "accepted_in_turn":
+            return (
+                {
+                    "fingerprint": {
+                        "law": "law.sock_steer_optimistic_lock",
+                        "checkpoint": "live_steer",
+                        "code": "expected_accepted_in_turn",
+                    },
+                    "diagnostics": f"expected accepted_in_turn for active turn, got {live_status!r}",
+                },
+                {},
+            )
+
+        subprocess.run(
+            [agents_bin, "wait", bg_uri, "--timeout", "5s", "--json"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        time.sleep(0.25)
+
+        st_late = subprocess.run(
+            [agents_bin, "steer", bg_uri, "stale steer", "--turn", bg_turn, "--strategy", "inject", "--json"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        if st_late.returncode != 0:
+            return (
+                {
+                    "fingerprint": {
+                        "law": "law.sock_steer_optimistic_lock",
+                        "checkpoint": "stale_steer",
+                        "code": "stale_steer_cmd_failed",
+                    },
+                    "diagnostics": f"stale steer command failed: {st_late.stderr.strip() or st_late.stdout.strip()}",
+                },
+                {},
+            )
+        late_status = json.loads(st_late.stdout).get("deliveryStatus")
+        if late_status != "rejected_turn_ended":
+            return (
+                {
+                    "fingerprint": {
+                        "law": "law.sock_steer_optimistic_lock",
+                        "checkpoint": "stale_steer",
+                        "code": "stale_turn_not_rejected",
+                    },
+                    "diagnostics": f"expected rejected_turn_ended on stale expectedTurnId, got {late_status!r}",
+                },
+                {},
+            )
+    finally:
+        subprocess.run(
+            [agents_bin, "stop", bg_uri, "--json"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+
+    # 2. Clean vs Dirty worktree auto-cleanup on `agents stop --cleanup auto`
+    c_sp = subprocess.run(
+        [agents_bin, "spawn", "--driver", "mock", "--cwd", str(git_repo), "--worktree", "--prompt", "clean wt", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=20,
+        check=False,
+    )
+    if c_sp.returncode != 0:
+        return (
+            {
+                "fingerprint": {"law": "law.worktree_stop_cleanup", "checkpoint": "spawn_clean", "code": "spawn_failed"},
+                "diagnostics": c_sp.stderr.strip() or c_sp.stdout.strip(),
+            },
+            {},
+        )
+    c_uri = json.loads(c_sp.stdout)["sessionUri"]
+    c_stop = subprocess.run(
+        [agents_bin, "stop", c_uri, "--cleanup", "auto", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    c_stop_json = json.loads(c_stop.stdout) if c_stop.returncode == 0 else {}
+    if c_stop.returncode != 0 or c_stop_json.get("pruned") is not True or c_stop_json.get("worktreeArtifact") is not None:
+        return (
+            {
+                "fingerprint": {"law": "law.worktree_stop_cleanup", "checkpoint": "clean_prune", "code": "clean_worktree_not_pruned"},
+                "diagnostics": f"expected clean worktree pruned=true, got {c_stop_json}",
+            },
+            {},
+        )
+
+    d_sp = subprocess.run(
+        [
+            agents_bin,
+            "spawn",
+            "--driver",
+            "mock",
+            "--cwd",
+            str(git_repo),
+            "--worktree",
+            "--prompt",
+            "[write:oracle_fix.txt:verified]",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=20,
+        check=False,
+    )
+    if d_sp.returncode != 0:
+        return (
+            {
+                "fingerprint": {"law": "law.worktree_stop_cleanup", "checkpoint": "spawn_dirty", "code": "spawn_failed"},
+                "diagnostics": d_sp.stderr.strip() or d_sp.stdout.strip(),
+            },
+            {},
+        )
+    d_uri = json.loads(d_sp.stdout)["sessionUri"]
+    d_stop = subprocess.run(
+        [agents_bin, "stop", d_uri, "--cleanup", "auto", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    d_stop_json = json.loads(d_stop.stdout) if d_stop.returncode == 0 else {}
+    artifact = d_stop_json.get("worktreeArtifact") or {}
+    changed = artifact.get("changedFiles") or []
+    if d_stop.returncode != 0 or d_stop_json.get("pruned") is not False or "oracle_fix.txt" not in changed:
+        return (
+            {
+                "fingerprint": {"law": "law.worktree_stop_cleanup", "checkpoint": "dirty_preserve", "code": "dirty_worktree_corrupted"},
+                "diagnostics": f"expected dirty worktree preserved with oracle_fix.txt, got {d_stop_json}",
+            },
+            {},
+        )
+
+    return None, {"live_steer": live_status, "stale_steer": late_status, "clean_pruned": True, "dirty_preserved": True}
+
+
+def _probe_vendor_non_intrusion(
+    agents_bin: str, env: dict[str, str]
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    codex_home = Path(env["CODEX_HOME"])
+    claude_home = Path(env["LAP_CLAUDE_HOME"])
+    lap_home = Path(env["LAP_HOME"])
+
+    codex_sess = codex_home / "sessions" / "2026" / "12" / "06"
+    codex_sess.mkdir(parents=True, exist_ok=True)
+    (codex_sess / "rollout-oracle.jsonl").write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "thr_oracle_ro", "cwd": "/tmp/lap-oracle"}})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "oracle_readonly_sentinel_token"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    claude_proj = claude_home / "projects" / "-tmp-lap-oracle"
+    claude_proj.mkdir(parents=True, exist_ok=True)
+    (claude_proj / "ses_oracle_ro.jsonl").write_text(
+        json.dumps({"type": "user", "sessionId": "ses_oracle_ro", "cwd": "/tmp/lap-oracle", "message": {"role": "user", "content": "claude_ro_sentinel"}})
+        + "\n",
+        encoding="utf-8",
+    )
+    canary_dir = claude_home / "sessions"
+    canary_dir.mkdir(parents=True, exist_ok=True)
+    canary_key = canary_dir / "secret.key"
+    canary_key.write_text("MUST_NEVER_BE_READ_OR_TOUCHED\n", encoding="utf-8")
+    os.chmod(canary_key, 0o000)
+
+    try:
+        codex_before = _snapshot_tree(codex_home)
+        claude_before = _snapshot_tree(claude_home)
+
+        sync_proc = subprocess.run(
+            [agents_bin, "sync", "--full", "--json"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=20,
+            check=False,
+        )
+        if sync_proc.returncode != 0:
+            return (
+                {
+                    "fingerprint": {"law": "law.vendor_non_intrusion", "checkpoint": "sync", "code": "sync_failed"},
+                    "diagnostics": f"agents sync --full failed: {sync_proc.stderr.strip() or sync_proc.stdout.strip()}",
+                },
+                {},
+            )
+
+        codex_after = _snapshot_tree(codex_home)
+        claude_after = _snapshot_tree(claude_home)
+        if codex_before != codex_after or claude_before != claude_after:
+            return (
+                {
+                    "fingerprint": {
+                        "law": "law.vendor_non_intrusion",
+                        "checkpoint": "readonly_check",
+                        "code": "vendor_directory_mutated",
+                    },
+                    "diagnostics": f"vendor home mutated during sync: codex_diff={codex_before != codex_after}, claude_diff={claude_before != claude_after}",
+                },
+                {},
+            )
+
+        allowed_lap_locks = {"sync.lock", "migrate.lock"}
+        bad_lap_entries = [
+            e.name
+            for e in lap_home.iterdir()
+            if not e.name.startswith("state.db") and e.name not in allowed_lap_locks
+        ]
+        if bad_lap_entries:
+            return (
+                {
+                    "fingerprint": {
+                        "law": "law.vendor_non_intrusion",
+                        "checkpoint": "lap_home_hygiene",
+                        "code": "unexpected_lap_home_files",
+                    },
+                    "diagnostics": f"unexpected files in isolated LAP_HOME: {bad_lap_entries}",
+                },
+                {},
+            )
+
+        return None, {"codex_readonly": True, "claude_readonly": True, "canary_key_untouched": True}
+    finally:
+        try:
+            os.chmod(canary_key, 0o600)
+        except OSError:
+            pass
+
+
+def _probe_mcp_live_state_machine(
+    agents_bin: str, env: dict[str, str]
+) -> tuple[dict[str, Any] | None, set[str], dict[str, Any]]:
+    worker_id = "ag_oracle_worker_01"
+    coord_id = "ag_oracle_coord_01"
+    worker_uri = f"lap://antigravity/{worker_id}"
+    coord_uri = f"lap://antigravity/{coord_id}"
+    worker_transcript = _seed_antigravity_fixtures(Path(env["LAP_GEMINI_HOME"]), worker_id, coord_id)
+
+    sync_proc = subprocess.run(
+        [agents_bin, "sync", "--full", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=20,
+        check=False,
+    )
+    if sync_proc.returncode != 0:
+        return (
+            {
+                "fingerprint": {"law": "law.mcp_state_machine", "checkpoint": "sync", "code": "mcp_sync_failed"},
+                "diagnostics": sync_proc.stderr.strip() or sync_proc.stdout.strip(),
+            },
+            set(),
+            {},
+        )
+
+    reached: set[str] = set()
+    with MCPStdioClient(agents_bin, ["mcp"], env) as mcp:
+        # 1. Upfront refusal of mode="turn" on observed Antigravity App session + mailbox state machine
+        refused = mcp.call_tool("agent_send", {"sessionUri": coord_uri, "mode": "turn", "message": "should refuse"})
+        if not refused.get("isError"):
+            return (
+                {
+                    "fingerprint": {"law": "law.delivery_read_wakeup_distinction", "checkpoint": "turn_guard", "code": "observed_turn_not_refused"},
+                    "diagnostics": f"expected upfront isError refusal on observed Antigravity App turn: {refused}",
+                },
+                reached,
+                {},
+            )
+        if "agy -p failed" in _mcp_text(refused).lower():
+            return (
+                {
+                    "fingerprint": {"law": "law.delivery_read_wakeup_distinction", "checkpoint": "turn_guard", "code": "invoked_agy_on_observed"},
+                    "diagnostics": f"must refuse upfront without shelling out to agy: {_mcp_text(refused)}",
+                },
+                reached,
+                {},
+            )
+
+        msg_res = mcp.call_tool(
+            "agent_send",
+            {"sessionUri": coord_uri, "fromUri": worker_uri, "mode": "message", "message": "mcp-state-ping", "format": "json"},
+        )
+        if msg_res.get("isError"):
+            return (
+                {
+                    "fingerprint": {"law": "law.delivery_read_wakeup_distinction", "checkpoint": "mcp_send", "code": "mcp_send_failed"},
+                    "diagnostics": _mcp_text(msg_res),
+                },
+                reached,
+                {},
+            )
+        msg_payload = json.loads(_mcp_text(msg_res))
+        msg_id = msg_payload.get("messageId", "")
+        if msg_payload.get("deliveryActual") != "queued_mailbox":
+            return (
+                {
+                    "fingerprint": {"law": "law.delivery_read_wakeup_distinction", "checkpoint": "mcp_send", "code": "unexpected_delivery_actual"},
+                    "diagnostics": f"expected queued_mailbox, got {msg_payload}",
+                },
+                reached,
+                {},
+            )
+
+        inbox_res = mcp.call_tool("session_read", {"sessionUri": coord_uri, "view": "inbox", "format": "json"})
+        inbox_msgs = json.loads(_mcp_text(inbox_res)).get("messages") or []
+        matched = [m for m in inbox_msgs if m.get("id") == msg_id]
+        if len(matched) != 1 or matched[0].get("state") != "queued_unread":
+            return (
+                {
+                    "fingerprint": {"law": "law.delivery_read_wakeup_distinction", "checkpoint": "mcp_inbox", "code": "premature_read_ack"},
+                    "diagnostics": f"expected queued_unread before ack, got {matched}",
+                },
+                reached,
+                {},
+            )
+
+        ack_res = mcp.call_tool("agent_send", {"sessionUri": coord_uri, "mode": "ack", "messageIds": [msg_id], "format": "json"})
+        if ack_res.get("isError"):
+            return (
+                {
+                    "fingerprint": {"law": "law.delivery_read_wakeup_distinction", "checkpoint": "mcp_ack", "code": "mcp_ack_failed"},
+                    "diagnostics": _mcp_text(ack_res),
+                },
+                reached,
+                {},
+            )
+        acked_res = mcp.call_tool(
+            "session_read",
+            {"sessionUri": coord_uri, "view": "inbox", "includeAcked": True, "messageId": msg_id, "format": "json"},
+        )
+        acked_msgs = json.loads(_mcp_text(acked_res)).get("messages") or []
+        if len(acked_msgs) != 1 or acked_msgs[0].get("state") != "read_acked":
+            return (
+                {
+                    "fingerprint": {"law": "law.delivery_read_wakeup_distinction", "checkpoint": "mcp_ack", "code": "ack_not_persisted"},
+                    "diagnostics": f"expected read_acked after explicit ack, got {acked_msgs}",
+                },
+                reached,
+                {},
+            )
+        reached.add("followup.mcp_mailbox_and_turn_guard")
+
+        # 2. Watch subscription hint -> arm -> activeSubscriptionId -> coalescing
+        del_res = mcp.call_tool(
+            "agent_send",
+            {"sessionUri": worker_uri, "fromUri": coord_uri, "mode": "message", "message": "Implement checks", "format": "json"},
+        )
+        del_json = json.loads(_mcp_text(del_res))
+        if del_json.get("activeSubscriptionId") or "agent_wait" not in (del_json.get("followUpHint") or ""):
+            return (
+                {
+                    "fingerprint": {"law": "law.authorized_delegation_auto_subscribes_and_acks", "checkpoint": "followup_hint", "code": "missing_followup_hint"},
+                    "diagnostics": f"expected followUpHint before subscribing, got {del_json}",
+                },
+                reached,
+                {},
+            )
+
+        wait_args = {
+            "sessionUri": worker_uri,
+            "timeoutMs": 120,
+            "notifyOnComplete": True,
+            "notifySessionUri": coord_uri,
+            "continuous": True,
+            "includeProgress": True,
+            "progressIntervalMs": 100,
+            "stallTimeoutMs": 500,
+            "format": "json",
+        }
+        w1 = mcp.call_tool("agent_wait", wait_args)
+        if w1.get("isError"):
+            return (
+                {
+                    "fingerprint": {"law": "law.authorized_delegation_auto_subscribes_and_acks", "checkpoint": "arm_watch", "code": "watch_arm_failed"},
+                    "diagnostics": _mcp_text(w1),
+                },
+                reached,
+                {},
+            )
+        w1_json = json.loads(_mcp_text(w1))
+        sub_id = w1_json.get("subscriptionId") or ""
+        if not w1_json.get("watchingInBackground") or not w1_json.get("continuous") or not sub_id:
+            return (
+                {
+                    "fingerprint": {"law": "law.authorized_delegation_auto_subscribes_and_acks", "checkpoint": "arm_watch", "code": "invalid_watch_subscription"},
+                    "diagnostics": f"expected active continuous watch subscription, got {w1_json}",
+                },
+                reached,
+                {},
+            )
+
+        # Verify subsequent agent_send reports activeSubscriptionId and duplicate agent_wait coalesces
+        del2_json = json.loads(
+            _mcp_text(
+                mcp.call_tool(
+                    "agent_send",
+                    {"sessionUri": worker_uri, "fromUri": coord_uri, "mode": "message", "message": "Status check", "format": "json"},
+                )
+            )
+        )
+        if del2_json.get("activeSubscriptionId") != sub_id:
+            return (
+                {
+                    "fingerprint": {"law": "law.authorized_delegation_auto_subscribes_and_acks", "checkpoint": "active_sub_hint", "code": "missing_active_subscription_id"},
+                    "diagnostics": f"expected activeSubscriptionId={sub_id!r}, got {del2_json}",
+                },
+                reached,
+                {},
+            )
+
+        w2_json = json.loads(_mcp_text(mcp.call_tool("agent_wait", wait_args)))
+        if w2_json.get("subscriptionId") != sub_id:
+            return (
+                {
+                    "fingerprint": {"law": "law.cancel_dedup_and_bounded_watch", "checkpoint": "watch_coalesce", "code": "duplicate_subscription_created"},
+                    "diagnostics": f"expected coalesced subscriptionId={sub_id!r}, got {w2_json.get('subscriptionId')!r}",
+                },
+                reached,
+                {},
+            )
+        reached.add("followup.mcp_watch_coalesced_and_hinted")
+
+        # 3. Live blocked -> Turn 1 quiescent -> Turn 2 quiescent -> monotonic events -> ack -> cancel -> Turn 3 silence
+        def _wait_for_coord_inbox(substr: str, timeout_s: float = 4.0) -> list[dict[str, Any]]:
+            deadline = time.monotonic() + timeout_s
+            last_msgs: list[dict[str, Any]] = []
+            while time.monotonic() < deadline:
+                res = mcp.call_tool("session_read", {"sessionUri": coord_uri, "view": "inbox", "format": "json"})
+                last_msgs = json.loads(_mcp_text(res)).get("messages") or []
+                if any(substr in (m.get("body") or "") for m in last_msgs):
+                    return last_msgs
+                time.sleep(0.08)
+            raise TimeoutError(f"timed out waiting for {substr!r} in coordinator inbox; got {len(last_msgs)} messages")
+
+        def _append_line(obj: dict[str, Any]) -> None:
+            with worker_transcript.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(obj) + "\n")
+                f.flush()
+
+        try:
+            _append_line(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 3,
+                    "status": "DONE",
+                    "tool_calls": [{"name": "ask_question", "args": {"questions": [{"question": "Run full suite?"}]}}],
+                }
+            )
+            _wait_for_coord_inbox("event=session_blocked")
+
+            _append_line({"type": "USER_INPUT", "step_index": 4, "content": "Proceed"})
+            _append_line({"type": "PLANNER_RESPONSE", "step_index": 5, "status": "DONE", "content": "Oracle Turn 1 incomplete"})
+            _wait_for_coord_inbox("Oracle Turn 1 incomplete")
+
+            _append_line({"type": "USER_INPUT", "step_index": 6, "content": "Repair and re-verify"})
+            _append_line({"type": "PLANNER_RESPONSE", "step_index": 7, "status": "DONE", "content": "Oracle Turn 2 verified"})
+            _wait_for_coord_inbox("Oracle Turn 2 verified")
+        except TimeoutError as exc:
+            mcp.call_tool("agent_wait", {"action": "cancel", "subscriptionId": sub_id, "format": "json"})
+            return (
+                {
+                    "fingerprint": {
+                        "law": "law.meaningful_progress_blocked_and_completion_handled",
+                        "checkpoint": "live_lifecycle",
+                        "code": "lifecycle_notification_timeout",
+                    },
+                    "diagnostics": str(exc),
+                },
+                reached,
+                {},
+            )
+
+        ev_json = json.loads(
+            _mcp_text(
+                mcp.call_tool(
+                    "agent_wait",
+                    {"action": "events", "sessionUri": worker_uri, "afterEventSeq": 0, "format": "json"},
+                )
+            )
+        )
+        events = ev_json.get("events") or []
+        seqs = [int(e.get("seq", 0)) for e in events]
+        if not seqs or seqs != sorted(seqs) or len(set(seqs)) != len(seqs):
+            mcp.call_tool("agent_wait", {"action": "cancel", "subscriptionId": sub_id, "format": "json"})
+            return (
+                {
+                    "fingerprint": {
+                        "law": "law.meaningful_progress_blocked_and_completion_handled",
+                        "checkpoint": "event_seq_monotonic",
+                        "code": "non_monotonic_event_seq",
+                    },
+                    "diagnostics": f"expected strictly monotonic lifecycle event seqs, got {seqs}",
+                },
+                reached,
+                {},
+            )
+
+        ack_sub = mcp.call_tool(
+            "agent_wait",
+            {"action": "ack", "subscriptionId": sub_id, "ackEventSeq": seqs[-1], "format": "json"},
+        )
+        if ack_sub.get("isError"):
+            mcp.call_tool("agent_wait", {"action": "cancel", "subscriptionId": sub_id, "format": "json"})
+            return (
+                {
+                    "fingerprint": {"law": "law.delivery_read_wakeup_distinction", "checkpoint": "sub_ack", "code": "subscription_ack_failed"},
+                    "diagnostics": _mcp_text(ack_sub),
+                },
+                reached,
+                {},
+            )
+
+        cancel_res = mcp.call_tool("agent_wait", {"action": "cancel", "subscriptionId": sub_id, "format": "json"})
+        if cancel_res.get("isError"):
+            return (
+                {
+                    "fingerprint": {"law": "law.cancel_dedup_and_bounded_watch", "checkpoint": "sub_cancel", "code": "subscription_cancel_failed"},
+                    "diagnostics": _mcp_text(cancel_res),
+                },
+                reached,
+                {},
+            )
+
+        before_t3 = json.loads(
+            _mcp_text(mcp.call_tool("session_read", {"sessionUri": coord_uri, "view": "inbox", "format": "json"}))
+        ).get("messages") or []
+        _append_line({"type": "USER_INPUT", "step_index": 8, "content": "Turn 3 after cancel"})
+        _append_line({"type": "PLANNER_RESPONSE", "step_index": 9, "status": "DONE", "content": "Turn 3 must not notify"})
+        time.sleep(0.35)
+        after_t3 = json.loads(
+            _mcp_text(mcp.call_tool("session_read", {"sessionUri": coord_uri, "view": "inbox", "format": "json"}))
+        ).get("messages") or []
+        if len(after_t3) != len(before_t3):
+            return (
+                {
+                    "fingerprint": {
+                        "law": "law.cancel_dedup_and_bounded_watch",
+                        "checkpoint": "post_cancel_silence",
+                        "code": "notification_after_cancel",
+                    },
+                    "diagnostics": f"expected 0 notifications after cancel (before={len(before_t3)}, after={len(after_t3)})",
+                },
+                reached,
+                {},
+            )
+        reached.add("followup.mcp_live_lifecycle_and_cancel")
+
+        return None, reached, {"subscription_id": sub_id, "lifecycle_events": len(events), "post_cancel_silent": True}
+
+
+def probe_real_agents_state_machine(
+    agents_bin: str | None = None,
+) -> tuple[dict[str, Any] | None, set[str], dict[str, Any]]:
+    """Hermetic black-box Go CLI + live `agents mcp` stateful probe (never touches host ~/.agents/lap)."""
+    resolved = agents_bin or resolve_agents_binary()
+    if not resolved:
         return (
             {
                 "fingerprint": {
@@ -608,167 +1631,117 @@ def probe_real_agents_cli() -> tuple[dict[str, Any] | None, dict[str, Any]]:
                 },
                 "diagnostics": "LAP `agents` binary not found in LAP_AGENTS_BIN, repo bin/agents, or PATH",
             },
+            set(),
             {},
         )
 
-    with tempfile.TemporaryDirectory(prefix="telic-lap-probe-") as tmp_dir:
-        env = dict(os.environ)
-        env["LAP_HOME"] = os.path.join(tmp_dir, "lap-home")
-        env["HOME"] = os.path.join(tmp_dir, "home")
-        env["XDG_RUNTIME_DIR"] = os.path.join(tmp_dir, "xdg-runtime")
-        env["LAP_CODEX_HOME"] = os.path.join(tmp_dir, "codex")
-        env["LAP_CLAUDE_HOME"] = os.path.join(tmp_dir, "claude")
-        env["LAP_ANTIGRAVITY_HOME"] = os.path.join(tmp_dir, "antigravity")
-        for key in (
-            "LAP_HOME",
-            "HOME",
-            "XDG_RUNTIME_DIR",
-            "LAP_CODEX_HOME",
-            "LAP_CLAUDE_HOME",
-            "LAP_ANTIGRAVITY_HOME",
-        ):
-            os.makedirs(env[key], mode=0o700, exist_ok=True)
+    reached: set[str] = set()
+    sock_tmp_base = "/tmp" if os.path.isdir("/tmp") else None
+    with tempfile.TemporaryDirectory(prefix="lap-p-", dir=sock_tmp_base) as tmp_dir:
+        env = _make_isolated_env(tmp_dir)
 
-        # 1. Verify required LAP follow-up RPC catalog via `agents api list --json`
-        api_proc = subprocess.run(
-            [agents_bin, "api", "list", "--json"],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=15,
-            check=False,
-        )
-        if api_proc.returncode != 0:
-            return (
-                {
-                    "fingerprint": {
-                        "law": "law.real_agents_cli_contract",
-                        "checkpoint": "api_catalog",
-                        "code": "agents_api_list_failed",
-                    },
-                    "diagnostics": f"agents api list failed (rc={api_proc.returncode}): {api_proc.stderr.strip()}",
-                },
-                {},
-            )
-        api_payload = json.loads(api_proc.stdout)
-        methods_raw = api_payload if isinstance(api_payload, list) else api_payload.get("methods", [])
-        method_names = {
-            m["name"] if isinstance(m, dict) and "name" in m else m.get("method", "")
-            for m in methods_raw
-            if isinstance(m, dict)
-        }
-        missing_rpcs = sorted(REQUIRED_LAP_RPCS - method_names)
-        if missing_rpcs:
-            return (
-                {
-                    "fingerprint": {
-                        "law": "law.real_agents_cli_contract",
-                        "checkpoint": "api_catalog",
-                        "code": "missing_followup_rpcs",
-                    },
-                    "diagnostics": f"agents api list missing required follow-up RPCs: {missing_rpcs}",
-                },
-                {},
-            )
+        viol, cli_ev = _probe_cli_api_and_mailbox(resolved, env)
+        if viol is not None:
+            return viol, reached, {}
+        reached.add("followup.real_agents_probed")
 
-        # 2. Run an isolated mailbox send + inbox roundtrip to verify deliveryActual vs read_acked separation
-        send_proc = subprocess.run(
-            [
-                agents_bin,
-                "send",
-                "lap://probe/target-1",
-                "telic-followup-probe",
-                "--from",
-                "lap://probe/coordinator",
-                "--json",
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=15,
-            check=False,
-        )
-        if send_proc.returncode != 0:
-            return (
-                {
-                    "fingerprint": {
-                        "law": "law.real_agents_cli_contract",
-                        "checkpoint": "mailbox_send",
-                        "code": "agents_send_failed",
-                    },
-                    "diagnostics": f"agents send failed (rc={send_proc.returncode}): {send_proc.stderr.strip()}",
-                },
-                {},
-            )
-        send_json = json.loads(send_proc.stdout)
-        delivery_actual = send_json.get("deliveryActual")
-        if delivery_actual != "queued_mailbox":
-            return (
-                {
-                    "fingerprint": {
-                        "law": "law.real_agents_cli_contract",
-                        "checkpoint": "delivery_honesty",
-                        "code": "unexpected_delivery_actual",
-                    },
-                    "diagnostics": f"offline peer send expected queued_mailbox, got {delivery_actual!r}",
-                },
-                {},
-            )
+        viol, ro_ev = _probe_vendor_non_intrusion(resolved, env)
+        if viol is not None:
+            return viol, reached, {}
+        reached.add("followup.vendor_readonly_non_intrusion")
 
-        inbox_proc = subprocess.run(
-            [agents_bin, "inbox", "lap://probe/target-1", "--json"],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=15,
-            check=False,
-        )
-        if inbox_proc.returncode != 0:
-            return (
-                {
-                    "fingerprint": {
-                        "law": "law.real_agents_cli_contract",
-                        "checkpoint": "mailbox_inbox",
-                        "code": "agents_inbox_failed",
-                    },
-                    "diagnostics": f"agents inbox failed (rc={inbox_proc.returncode}): {inbox_proc.stderr.strip()}",
-                },
-                {},
-            )
-        inbox_json = json.loads(inbox_proc.stdout)
-        messages = inbox_json.get("messages") or []
-        matched = [m for m in messages if m.get("body") == "telic-followup-probe"]
-        if not matched:
-            return (
-                {
-                    "fingerprint": {
-                        "law": "law.real_agents_cli_contract",
-                        "checkpoint": "mailbox_inbox",
-                        "code": "probe_message_missing",
-                    },
-                    "diagnostics": "sent probe message not found in isolated LAP_HOME inbox",
-                },
-                {},
-            )
-        if matched[0].get("ackedAt"):
-            return (
-                {
-                    "fingerprint": {
-                        "law": "law.real_agents_cli_contract",
-                        "checkpoint": "mailbox_inbox",
-                        "code": "premature_read_ack",
-                    },
-                    "diagnostics": "offline queued probe message must not be acked before explicit ack",
-                },
-                {},
-            )
+        viol, sock_ev = _probe_sock_steer_and_worktree_stop(resolved, env, tmp_dir)
+        if viol is not None:
+            return viol, reached, {}
+        reached.add("followup.sock_steer_optimistic_lock_and_worktree_stop")
 
-        return None, {
-            "agents_bin": agents_bin,
-            "verified_rpcs": sorted(REQUIRED_LAP_RPCS),
-            "offline_delivery_actual": delivery_actual,
-            "isolated_inbox_messages": len(messages),
-        }
+        viol, mcp_reached, mcp_ev = _probe_mcp_live_state_machine(resolved, env)
+        reached.update(mcp_reached)
+        if viol is not None:
+            return viol, reached, {}
+
+        evidence = dict(cli_ev)
+        evidence["vendor_non_intrusion"] = ro_ev
+        evidence["sock_and_worktree"] = sock_ev
+        evidence["mcp_state_machine"] = mcp_ev
+        return None, reached, evidence
+
+
+def probe_real_agents_cli() -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Backward-compatible wrapper returning (violation, evidence) for full live probe."""
+    viol, _, ev = probe_real_agents_state_machine()
+    return viol, ev
+
+
+def _write_binary_mutant_shim(shim_path: Path, real_bin: str, mutant: str) -> None:
+    """Create a fault-injecting executable wrapper around the real `agents` binary for one protocol mutant."""
+    script = f"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+
+REAL_BIN = {real_bin!r}
+MUTANT = {mutant!r}
+args = sys.argv[1:]
+
+if MUTANT == "mutant.bin_vendor_dir_intrusion" and args[:1] == ["sync"]:
+    codex_home = os.environ.get("CODEX_HOME")
+    if codex_home:
+        (Path(codex_home) / "intrusion_marker.tmp").write_text("mutated", encoding="utf-8")
+
+proc = subprocess.run([REAL_BIN, *args], capture_output=True, text=True, check=False)
+out = proc.stdout
+
+if proc.returncode == 0 and out.strip():
+    try:
+        data = json.loads(out)
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        if MUTANT == "mutant.bin_dishonest_offline_delivery" and args[:1] == ["send"]:
+            data["deliveryActual"] = "pushed_live"
+            out = json.dumps(data) + "\\n"
+        elif MUTANT == "mutant.bin_premature_inbox_read_ack" and args[:1] == ["inbox"]:
+            for m in data.get("messages") or []:
+                m["ackedAt"] = "2026-12-06T00:00:00Z"
+                m["state"] = "read_acked"
+            out = json.dumps(data) + "\\n"
+        elif MUTANT == "mutant.bin_ignore_stale_turn_steer" and args[:1] == ["steer"]:
+            if data.get("deliveryStatus") == "rejected_turn_ended":
+                data["deliveryStatus"] = "accepted_in_turn"
+                out = json.dumps(data) + "\\n"
+        elif MUTANT == "mutant.bin_corrupt_worktree_stop_cleanup" and args[:1] == ["stop"]:
+            if data.get("pruned") is False:
+                data["pruned"] = True
+                data["worktreeArtifact"] = None
+                out = json.dumps(data) + "\\n"
+
+sys.stdout.write(out)
+sys.stderr.write(proc.stderr)
+raise SystemExit(proc.returncode)
+"""
+    shim_path.write_text(script, encoding="utf-8")
+    shim_path.chmod(shim_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _check_binary_protocol_mutant(mutant: str, agents_bin: str | None) -> bool:
+    """Return True if the live black-box probe kills `mutant` (violated)."""
+    if not agents_bin:
+        return False
+    sock_tmp_base = "/tmp" if os.path.isdir("/tmp") else None
+    with tempfile.TemporaryDirectory(prefix="lap-c-", dir=sock_tmp_base) as tmp_dir:
+        shim = Path(tmp_dir) / "mutant_agents.py"
+        _write_binary_mutant_shim(shim, agents_bin, mutant)
+        env = _make_isolated_env(tmp_dir)
+        if mutant in ("mutant.bin_dishonest_offline_delivery", "mutant.bin_premature_inbox_read_ack"):
+            viol, _ = _probe_cli_api_and_mailbox(str(shim), env)
+            return viol is not None
+        if mutant in ("mutant.bin_ignore_stale_turn_steer", "mutant.bin_corrupt_worktree_stop_cleanup"):
+            viol, _ = _probe_sock_steer_and_worktree_stop(str(shim), env, tmp_dir)
+            return viol is not None
+        if mutant == "mutant.bin_vendor_dir_intrusion":
+            viol, _ = _probe_vendor_non_intrusion(str(shim), env)
+            return viol is not None
+    return False
 
 
 def run_verification(
@@ -798,15 +1771,15 @@ def run_verification(
 
     probe_evidence: dict[str, Any] = {}
     if run_live_probe and mutant is None:
-        probe_viol, probe_evidence = probe_real_agents_cli()
+        probe_viol, live_reached, probe_evidence = probe_real_agents_state_machine()
+        reached.update(live_reached)
         if probe_viol is not None:
             return {
                 "status": "violated",
                 "fingerprint": probe_viol["fingerprint"],
-                "counterexample": {"driver_id": "oracle.lap_followup", "probe": "real_agents_cli"},
+                "counterexample": {"driver_id": "oracle.lap_followup", "probe": "real_agents_state_machine"},
                 "diagnostics": probe_viol["diagnostics"],
             }
-        reached.add("followup.real_agents_probed")
 
     return {
         "status": "satisfied",
@@ -833,6 +1806,26 @@ def reference_policy() -> dict[str, Any]:
     }
 
 
+def calibrate_mutants(seed: int, cases: int, max_steps: int, mutants: list[str]) -> dict[str, list[str]]:
+    killed: list[str] = []
+    survived: list[str] = []
+    ref = reference_policy()
+    agents_bin = resolve_agents_binary()
+    for m in mutants:
+        if m in BINARY_PROTOCOL_MUTANTS:
+            if _check_binary_protocol_mutant(m, agents_bin):
+                killed.append(m)
+            else:
+                survived.append(m)
+        else:
+            verdict = run_verification(ref, seed, cases, max_steps, mutant=m, run_live_probe=False)
+            if verdict.get("status") == "violated":
+                killed.append(m)
+            else:
+                survived.append(m)
+    return {"killed": killed, "survived": survived}
+
+
 def handle_request(req: dict[str, Any]) -> dict[str, Any]:
     req_type = req.get("type")
     if req_type == "describe":
@@ -857,16 +1850,7 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             cases = int(inp.get("cases", 48))
             max_steps = int(inp.get("max_steps", 14))
             mutants = list(inp.get("calibration_mutants") or [])
-            killed: list[str] = []
-            survived: list[str] = []
-            ref = reference_policy()
-            for m in mutants:
-                verdict = run_verification(ref, seed, cases, max_steps, mutant=m, run_live_probe=False)
-                if verdict.get("status") == "violated":
-                    killed.append(m)
-                else:
-                    survived.append(m)
-            return {"type": "call_result", "value": {"killed": killed, "survived": survived}}
+            return {"type": "call_result", "value": calibrate_mutants(seed, cases, max_steps, mutants)}
 
         if component == "oracle.verify_lap_followup":
             candidate = inp.get("candidate") if isinstance(inp.get("candidate"), dict) else inp
