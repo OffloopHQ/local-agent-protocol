@@ -48,7 +48,9 @@ func (a AntigravityBackend) RunTurn(ctx context.Context, session *store.Session,
 	args := []string{
 		"-p", prompt,
 		"--output-format", "json",
-		"--mode", "auto",
+	}
+	if mode := strings.TrimSpace(os.Getenv("LAP_AGY_MODE")); mode != "" {
+		args = append(args, "--mode", mode)
 	}
 	if os.Getenv("LAP_AGY_SKIP_PERMISSIONS") != "0" {
 		args = append(args, "--dangerously-skip-permissions")
@@ -65,7 +67,7 @@ func (a AntigravityBackend) RunTurn(ctx context.Context, session *store.Session,
 	}
 	if session != nil {
 		resumeID := antigravityNativeConversationID(session)
-		if resumeID == "" && session.Ownership == "attached" {
+		if resumeID == "" && session.Ownership == "attached" && antigravitySurface(session) == "cli" {
 			_, resumeID = ParseSessionURI(session.SessionURI)
 		}
 		if resumeID != "" {
@@ -173,7 +175,20 @@ func storeAntigravityNativeConversationID(session *store.Session, id string) {
 	}
 }
 
-// AntigravityAdopt adopts an existing Antigravity conversation via `agy --resume <id> -p <prompt>`.
+func antigravitySurface(session *store.Session) string {
+	if session == nil || strings.TrimSpace(session.CapabilitiesJSON) == "" {
+		return ""
+	}
+	var caps struct {
+		Surface string `json:"surface"`
+	}
+	if json.Unmarshal([]byte(session.CapabilitiesJSON), &caps) == nil {
+		return strings.ToLower(strings.TrimSpace(caps.Surface))
+	}
+	return ""
+}
+
+// AntigravityAdopt adopts an existing Antigravity CLI conversation via `agy --resume <id> -p <prompt>`.
 func AntigravityAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
 	_, convID := ParseSessionURI(req.SessionURI)
 	if convID == "" {
@@ -194,7 +209,9 @@ func AntigravityAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, erro
 		"--resume", convID,
 		"-p", prompt,
 		"--output-format", "json",
-		"--mode", "auto",
+	}
+	if agyMode := strings.TrimSpace(os.Getenv("LAP_AGY_MODE")); agyMode != "" {
+		args = append(args, "--mode", agyMode)
 	}
 	if os.Getenv("LAP_AGY_SKIP_PERMISSIONS") != "0" {
 		args = append(args, "--dangerously-skip-permissions")

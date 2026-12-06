@@ -264,3 +264,200 @@ steps:
 		t.Fatalf("expected mustache interpolated step output, got:\n%s", firstText(t, wfRes))
 	}
 }
+
+func TestMCPCodexRegressions_SelectorAndAntigravityMailbox(t *testing.T) {
+	cs, st, _ := setupMCPTestClient(t)
+	ctx := context.Background()
+
+	now := time.Now().UnixMilli()
+	targetURI := "lap://antigravity/1ce8f80f-42fb-4b0d-a0c4-658db7f1608d"
+	if err := st.UpsertSession(ctx, &store.Session{
+		SessionURI:       targetURI,
+		Driver:           "antigravity",
+		Ownership:        "observed",
+		Status:           "idle",
+		Cwd:              "/Users/dev/polyx",
+		CapabilitiesJSON: `{"surface":"app","title":"Local Agent Communication Protocol Design"}`,
+		UpdatedAt:        now,
+	}); err != nil {
+		t.Fatalf("upsert target session: %v", err)
+	}
+	if err := st.InsertTranscriptEvent(ctx, &store.TranscriptEvent{
+		SessionURI:  targetURI,
+		Seq:         1,
+		Role:        "user",
+		Kind:        "message",
+		TextSnippet: "Investigate LAP MCP dogfooding issues",
+		RawFile:     "memory",
+		CreatedAt:   now,
+	}); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+
+	// 1. All 4 valid selectors must resolve to targetURI.
+	for _, selector := range []string{
+		"658db7f1608d",                         // UUID suffix (Codex report #1)
+		"1ce8f80f",                             // 8-char UUID prefix
+		"1ce8f80f-42fb-4b0d-a0c4-658db7f1608d", // full bare UUID
+		targetURI,                              // full canonical URI
+	} {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+			Name: "session_read",
+			Arguments: map[string]any{
+				"sessionUri": selector,
+				"view":       "summary",
+				"format":     "json",
+			},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("session_read(%q) failed: err=%v text=%s", selector, err, firstText(t, res))
+		}
+		txt := firstText(t, res)
+		if !strings.Contains(txt, targetURI) {
+			t.Fatalf("session_read(%q) missing canonical URI: %s", selector, txt)
+		}
+		if !strings.Contains(txt, `"canSteer":false`) || !strings.Contains(txt, `"canSendTurn":false`) || !strings.Contains(txt, `"messageDelivery":"mailbox_queue"`) {
+			t.Fatalf("session_read(%q) missing truthful capability flags: %s", selector, txt)
+		}
+	}
+
+	// 2. Too-short selector (<4 chars) returns specific guidance.
+	shortRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "session_read",
+		Arguments: map[string]any{"sessionUri": "1ce"},
+	})
+	if err != nil || !shortRes.IsError {
+		t.Fatalf("expected IsError for too-short selector, got err=%v res=%+v", err, shortRes)
+	}
+	if !strings.Contains(firstText(t, shortRes), "minimum 4") {
+		t.Fatalf("expected min-length hint, got: %s", firstText(t, shortRes))
+	}
+
+	// 3. Ambiguous prefix returns candidate URIs.
+	_ = st.UpsertSession(ctx, &store.Session{
+		SessionURI:       "lap://antigravity/1ce8ffff-0000-0000-0000-000000000001",
+		Driver:           "antigravity",
+		Ownership:        "observed",
+		Status:           "stopped",
+		CapabilitiesJSON: `{"surface":"app","title":"Sibling session"}`,
+		UpdatedAt:        now - 1000,
+	})
+	ambRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "session_read",
+		Arguments: map[string]any{"sessionUri": "1ce8"},
+	})
+	if err != nil || !ambRes.IsError {
+		t.Fatalf("expected IsError for ambiguous selector, got err=%v", err)
+	}
+	if !strings.Contains(firstText(t, ambRes), "ambiguous session selector") || !strings.Contains(firstText(t, ambRes), targetURI) {
+		t.Fatalf("expected ambiguous error with candidate URIs, got: %s", firstText(t, ambRes))
+	}
+
+	// 4. Antigravity App GUI session: agent_steer must NOT suggest mode='turn', and agent_send(mode='turn') must refuse upfront.
+	steerRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "agent_steer",
+		Arguments: map[string]any{
+			"sessionUri": targetURI,
+			"message":    "ping",
+			"strategy":   "inject",
+		},
+	})
+	if err != nil || !steerRes.IsError {
+		t.Fatalf("expected steer error on observed App session, got err=%v", err)
+	}
+	steerTxt := firstText(t, steerRes)
+	if !strings.Contains(steerTxt, "canSendTurn=false") || strings.Contains(steerTxt, `mode: "turn"`) {
+		t.Fatalf("agent_steer hint should explain canSendTurn=false and never suggest mode='turn', got:\n%s", steerTxt)
+	}
+
+	turnRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "agent_send",
+		Arguments: map[string]any{
+			"sessionUri": targetURI,
+			"mode":       "turn",
+			"message":    "ping",
+		},
+	})
+	if err != nil || !turnRes.IsError {
+		t.Fatalf("expected upfront refusal for mode='turn' on Antigravity App session, got err=%v", err)
+	}
+	if !strings.Contains(firstText(t, turnRes), "antigravity-cli") {
+		t.Fatalf("expected isolated store explanation in mode='turn' refusal, got:\n%s", firstText(t, turnRes))
+	}
+
+	// 5. 3-state mailbox lifecycle: send -> queued_mailbox -> peek (non-mutating) -> ack -> read_acked.
+	msgRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "agent_send",
+		Arguments: map[string]any{
+			"sessionUri": "658db7f1608d", // shorthand suffix also resolves!
+			"mode":       "message",
+			"message":    "Codex feedback payload",
+			"format":     "json",
+		},
+	})
+	if err != nil || msgRes.IsError {
+		t.Fatalf("agent_send(message) failed: err=%v text=%s", err, firstText(t, msgRes))
+	}
+	var sent struct {
+		MessageID         string `json:"messageId"`
+		SessionURI        string `json:"sessionUri"`
+		DeliveryActual    string `json:"deliveryActual"`
+		LivePushSupported bool   `json:"livePushSupported"`
+		RecipientRead     bool   `json:"recipientRead"`
+	}
+	if err := json.Unmarshal([]byte(firstText(t, msgRes)), &sent); err != nil {
+		t.Fatalf("unmarshal send response: %v", err)
+	}
+	if sent.SessionURI != targetURI || sent.DeliveryActual != "queued_mailbox" || sent.LivePushSupported || sent.RecipientRead {
+		t.Fatalf("unexpected send metadata: %+v", sent)
+	}
+
+	// Peek without ack -> stays queued_unread.
+	peekRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "inbox_read",
+		Arguments: map[string]any{
+			"sessionUri": "1ce8f80f",
+			"ack":        false,
+			"format":     "json",
+		},
+	})
+	if err != nil || peekRes.IsError {
+		t.Fatalf("inbox_read(peek) failed: %v", err)
+	}
+	if !strings.Contains(firstText(t, peekRes), `"state":"queued_unread"`) {
+		t.Fatalf("expected queued_unread on peek, got: %s", firstText(t, peekRes))
+	}
+
+	// Ack -> transitions to read_acked.
+	ackRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "inbox_read",
+		Arguments: map[string]any{
+			"sessionUri": targetURI,
+			"ack":        true,
+			"format":     "json",
+		},
+	})
+	if err != nil || ackRes.IsError {
+		t.Fatalf("inbox_read(ack) failed: %v", err)
+	}
+	if !strings.Contains(firstText(t, ackRes), `"state":"read_acked"`) {
+		t.Fatalf("expected read_acked after ack=true, got: %s", firstText(t, ackRes))
+	}
+
+	// Sender checks delivery/read status by messageId with includeAcked=true.
+	checkRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "inbox_read",
+		Arguments: map[string]any{
+			"sessionUri":   targetURI,
+			"messageId":    sent.MessageID,
+			"includeAcked": true,
+			"format":       "json",
+		},
+	})
+	if err != nil || checkRes.IsError {
+		t.Fatalf("inbox_read(messageId) failed: %v", err)
+	}
+	if !strings.Contains(firstText(t, checkRes), `"state":"read_acked"`) || !strings.Contains(firstText(t, checkRes), `"ackedAtIso"`) {
+		t.Fatalf("expected read_acked with ackedAtIso, got: %s", firstText(t, checkRes))
+	}
+}

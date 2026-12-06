@@ -86,10 +86,13 @@ fi
 	if len(lines) != 2 {
 		t.Fatalf("expected 2 invocations, got %d: %q", len(lines), string(loggedBytes))
 	}
-	for _, flag := range []string{"-p first prompt", "--output-format json", "--mode auto", "--dangerously-skip-permissions", "--model gemini-2.5-pro", "--json-schema"} {
+	for _, flag := range []string{"-p first prompt", "--output-format json", "--dangerously-skip-permissions", "--model gemini-2.5-pro", "--json-schema"} {
 		if !strings.Contains(lines[0], flag) {
 			t.Fatalf("turn 1 missing flag %q in: %s", flag, lines[0])
 		}
+	}
+	if strings.Contains(lines[0], "--mode ") {
+		t.Fatalf("turn 1 should not hardcode --mode unless LAP_AGY_MODE is set, got: %s", lines[0])
 	}
 	if !strings.Contains(lines[1], "--resume conv-agy-42") {
 		t.Fatalf("turn 2 missing --resume conv-agy-42 in: %s", lines[1])

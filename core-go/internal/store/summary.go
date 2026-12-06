@@ -13,22 +13,27 @@ import (
 // SessionSummary is the flattened, token-efficient session representation
 // promoted out of raw Session + CapabilitiesJSON (no nested capabilitiesJson string).
 type SessionSummary struct {
-	SessionURI   string `json:"sessionUri"`
-	Driver       string `json:"driver"`
-	Surface      string `json:"surface,omitempty"`
-	Ownership    string `json:"ownership"`
-	Status       string `json:"status"`
-	Title        string `json:"title,omitempty"`
-	Preview      string `json:"preview,omitempty"`
-	Cwd          string `json:"cwd,omitempty"`
-	GitBranch    string `json:"gitBranch,omitempty"`
-	ParentURI    string `json:"parentUri,omitempty"`
-	IsSubagent   bool   `json:"isSubagent,omitempty"`
-	UpdatedAt    int64  `json:"updatedAt"`
-	UpdatedAtISO string `json:"updatedAtIso"`
+	SessionURI      string `json:"sessionUri"`
+	Driver          string `json:"driver"`
+	Surface         string `json:"surface,omitempty"`
+	Ownership       string `json:"ownership"`
+	Status          string `json:"status"`
+	CanSteer        bool   `json:"canSteer"`
+	CanSendTurn     bool   `json:"canSendTurn"`
+	MessageDelivery string `json:"messageDelivery"`
+	UnreadInbox     int    `json:"unreadInbox,omitempty"`
+	Title           string `json:"title,omitempty"`
+	Preview         string `json:"preview,omitempty"`
+	Cwd             string `json:"cwd,omitempty"`
+	GitBranch       string `json:"gitBranch,omitempty"`
+	ParentURI       string `json:"parentUri,omitempty"`
+	IsSubagent      bool   `json:"isSubagent,omitempty"`
+	UpdatedAt       int64  `json:"updatedAt"`
+	UpdatedAtISO    string `json:"updatedAtIso"`
 }
 
-// SummarizeSession converts a raw Session row into a flattened SessionSummary.
+// SummarizeSession converts a raw Session row into a flattened SessionSummary
+// with truthful delivery/control capability flags.
 func SummarizeSession(s Session) SessionSummary {
 	out := SessionSummary{
 		SessionURI: s.SessionURI,
@@ -42,6 +47,7 @@ func SummarizeSession(s Session) SessionSummary {
 	if s.UpdatedAt > 0 {
 		out.UpdatedAtISO = time.UnixMilli(s.UpdatedAt).UTC().Format(time.RFC3339)
 	}
+	var nativeConvID string
 	if s.CapabilitiesJSON != "" && s.CapabilitiesJSON != "{}" {
 		var caps map[string]any
 		if json.Unmarshal([]byte(s.CapabilitiesJSON), &caps) == nil {
@@ -49,9 +55,30 @@ func SummarizeSession(s Session) SessionSummary {
 			out.Title = singleLineTruncate(capString(caps, "title"), 120)
 			out.Preview = singleLineTruncate(capString(caps, "preview"), 160)
 			out.ParentURI = capString(caps, "parentUri", "parentSessionUri")
+			nativeConvID = capString(caps, "nativeConversationId", "nativeSessionId")
 			if v, ok := caps["isSubagent"].(bool); ok {
 				out.IsSubagent = v
 			}
+		}
+	}
+
+	drv := strings.ToLower(strings.TrimSpace(s.Driver))
+	surf := strings.ToLower(strings.TrimSpace(out.Surface))
+	hasLiveSocket := strings.TrimSpace(s.SocketPath) != ""
+
+	out.CanSteer = hasLiveSocket || (drv == "codex" && s.Ownership == "attached")
+	if hasLiveSocket {
+		out.CanSendTurn = true
+		out.MessageDelivery = "live_push"
+	} else {
+		out.MessageDelivery = "mailbox_queue"
+		switch drv {
+		case "codex", "claude-code", "claude", "opencode", "mock":
+			out.CanSendTurn = true
+		case "antigravity", "agy":
+			out.CanSendTurn = surf == "cli" || nativeConvID != ""
+		default:
+			out.CanSendTurn = false
 		}
 	}
 	return out
@@ -256,6 +283,9 @@ func (s *Store) inspectSummaryView(ctx context.Context, sess *Session, events []
 	}
 
 	summary := SummarizeSession(*sess)
+	if unread, err := s.InboxMessages(ctx, sess.SessionURI, 100); err == nil {
+		summary.UnreadInbox = len(unread)
+	}
 
 	// Enforce maxChars strictly on the resulting summary payload.
 	build := func() map[string]any {

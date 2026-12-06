@@ -151,8 +151,8 @@ type searchInput struct {
 }
 
 type readInput struct {
-	SessionURI    string   `json:"sessionUri,omitempty" jsonschema:"Session URI (e.g. lap://antigravity/<id>) or unique ID suffix"`
-	SessionURIs   []string `json:"sessionUris,omitempty" jsonschema:"Batch summarize up to 10 session URIs in a single call"`
+	SessionURI    string   `json:"sessionUri,omitempty" jsonschema:"Canonical session URI (lap://<driver>/<id>), full session ID, or unambiguous ID prefix/suffix (>=4 chars)"`
+	SessionURIs   []string `json:"sessionUris,omitempty" jsonschema:"Batch summarize up to 10 sessions (canonical URIs, full IDs, or unambiguous >=4-char ID prefixes/suffixes)"`
 	View          string   `json:"view,omitempty" jsonschema:"Granularity: summary (default) | outline | slice | files | media"`
 	Turns         string   `json:"turns,omitempty" jsonschema:"Shorthand turn range 'start:end' or single seq 'N' (e.g. '10:25' or '15')"`
 	TurnStart     int      `json:"turnStart,omitempty" jsonschema:"Starting event seq for outline/slice"`
@@ -199,16 +199,16 @@ type spawnInput struct {
 }
 
 type sendInput struct {
-	SessionURI string `json:"sessionUri" jsonschema:"Target session URI"`
+	SessionURI string `json:"sessionUri" jsonschema:"Target session URI, full ID, or unambiguous >=4-char ID prefix/suffix"`
 	FromURI    string `json:"fromUri,omitempty" jsonschema:"Sender session URI"`
 	Message    string `json:"message" jsonschema:"Message body or turn prompt"`
-	Mode       string `json:"mode,omitempty" jsonschema:"Delivery mode: message (default) | turn"`
+	Mode       string `json:"mode,omitempty" jsonschema:"Delivery mode: message (default, durable mailbox/live push) | turn (headless turn; only when canSendTurn=true)"`
 	Delivery   string `json:"delivery,omitempty" jsonschema:"Mailbox routing: auto (default) | push | queue"`
 	Format     string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
 }
 
 type steerInput struct {
-	SessionURI     string `json:"sessionUri" jsonschema:"Target running session URI"`
+	SessionURI     string `json:"sessionUri" jsonschema:"Target running session URI, full ID, or unambiguous >=4-char ID prefix/suffix (requires canSteer=true)"`
 	ExpectedTurnID string `json:"expectedTurnId,omitempty" jsonschema:"Optimistic concurrency lock on active turnId"`
 	Message        string `json:"message" jsonschema:"Steering instruction to inject"`
 	Strategy       string `json:"strategy,omitempty" jsonschema:"Steering strategy: inject (default) | queue_next | interrupt_and_replace"`
@@ -241,10 +241,12 @@ type workflowRunInput struct {
 }
 
 type inboxInput struct {
-	SessionURI string `json:"sessionUri" jsonschema:"Recipient session URI"`
-	Limit      int    `json:"limit,omitempty" jsonschema:"Max messages to fetch (default 20)"`
-	Ack        bool   `json:"ack,omitempty" jsonschema:"Mark fetched messages as acknowledged"`
-	Format     string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+	SessionURI   string `json:"sessionUri" jsonschema:"Recipient session URI, full ID, or unambiguous >=4-char ID prefix/suffix"`
+	MessageID    string `json:"messageId,omitempty" jsonschema:"Optional specific message ID to inspect delivery/read state (includes acked)"`
+	IncludeAcked bool   `json:"includeAcked,omitempty" jsonschema:"Include already-acknowledged messages to verify read_acked status"`
+	Limit        int    `json:"limit,omitempty" jsonschema:"Max messages to fetch (default 20)"`
+	Ack          bool   `json:"ack,omitempty" jsonschema:"Mark fetched unread messages as acknowledged (false = read-only peek)"`
+	Format       string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
 }
 
 type taskBoardInput struct {
@@ -272,6 +274,25 @@ func toolError(msg string, retryable bool, nextStep string) (*mcp.CallToolResult
 		IsError: true,
 		Content: []mcp.Content{&mcp.TextContent{Text: text}},
 	}, nil, nil
+}
+
+func sessionLookupError(selector string, err error) (*mcp.CallToolResult, any, error) {
+	var ambErr *store.AmbiguousSessionError
+	if errors.As(err, &ambErr) {
+		return toolError(ambErr.Error(), false, "Pass a longer ID prefix/suffix or one of the canonical lap://<driver>/<id> URIs listed above.")
+	}
+	var shortErr *store.SelectorTooShortError
+	if errors.As(err, &shortErr) {
+		return toolError(shortErr.Error(), false, "Pass at least 4 characters of the session ID (prefix or suffix) or the full lap://<driver>/<id> URI.")
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return toolError(
+			fmt.Sprintf("session %q not found (checked canonical URI, full session ID, and >=4-char ID prefix/suffix)", selector),
+			false,
+			"Verify the session ID or pass the full lap://<driver>/<id> URI from agents_list.",
+		)
+	}
+	return toolError(err.Error(), false, "Verify sessionUri and retry.")
 }
 
 func textResult(text string) (*mcp.CallToolResult, any, error) {
@@ -414,6 +435,14 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			return toolError(fmt.Sprintf("list sessions: %v", err), true, "Retry with noSync=true or run `agents doctor`.")
 		}
 		summaries := store.SummarizeSessions(sessions)
+		unreadCounts, _ := st.UnreadInboxCounts(ctx)
+		totalUnreadShown := 0
+		for i := range summaries {
+			if cnt := unreadCounts[summaries[i].SessionURI]; cnt > 0 {
+				summaries[i].UnreadInbox = cnt
+				totalUnreadShown += cnt
+			}
+		}
 		hasMore := offset+len(summaries) < totalMatched
 		nextCursor := ""
 		if hasMore {
@@ -454,6 +483,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		if timedOut {
 			b.WriteString("_Note: foreground sync hit 2s timeout; showing cached index._\n")
 		}
+		if totalUnreadShown > 0 {
+			fmt.Fprintf(&b, "_Inbox notice: %d unread mailbox message(s) waiting across listed sessions — call `inbox_read({sessionUri, ack: true})` to read._\n", totalUnreadShown)
+		}
 		b.WriteString("\n")
 		if len(summaries) == 0 {
 			if !includeAll {
@@ -482,6 +514,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			}
 			if s.GitBranch != "" {
 				fmt.Fprintf(&b, " (%s)", s.GitBranch)
+			}
+			if s.UnreadInbox > 0 {
+				fmt.Fprintf(&b, " [inbox:%d unread]", s.UnreadInbox)
 			}
 			fmt.Fprintf(&b, " — %s\n", title)
 		}
@@ -694,10 +729,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			Raw:        in.Raw,
 		})
 		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return toolError(fmt.Sprintf("session %q not found", in.SessionURI), false, "Call agents_list({includeArchived: true}) or sessions_search to find valid session URIs.")
-			}
-			return toolError(err.Error(), false, "Verify sessionUri and view (summary|outline|slice|files|media).")
+			return sessionLookupError(in.SessionURI, err)
 		}
 
 		// Format primary text block.
@@ -1044,12 +1076,23 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			return toolError("sessionUri and message are required", false, "Provide both sessionUri and message.")
 		}
 		if in.Mode == "turn" {
+			sess, _ := st.GetSession(ctx, in.SessionURI)
 			res, err := mgr.SendTurn(ctx, runtime.TurnRequest{
 				SessionURI: in.SessionURI,
 				Prompt:     in.Message,
 			})
 			if err != nil {
-				return toolError(fmt.Sprintf("send turn: %v", err), true, "Verify session is alive via agents_list or adopt it first.")
+				if sess != nil {
+					sum := store.SummarizeSession(*sess)
+					if !sum.CanSendTurn {
+						return toolError(
+							fmt.Sprintf("send turn: %v", err),
+							false,
+							fmt.Sprintf("Session %s (%s/%s, %s) has canSendTurn=false. Use agent_send({sessionUri: %q, mode: \"message\", message: \"...\"}) to queue a durable mailbox message, or session_handoff + agent_spawn to run a managed headless session.", sum.SessionURI, sum.Driver, sum.Surface, sum.Ownership, sum.SessionURI),
+						)
+					}
+				}
+				return toolError(fmt.Sprintf("send turn: %v", err), true, "Verify the target session supports mode='turn' (canSendTurn=true in session_read) or use agent_send(mode='message').")
 			}
 			if wantsJSONFormat(in.Format) {
 				return jsonResult(map[string]any{
@@ -1065,22 +1108,41 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		if from == "" {
 			from = "lap://mcp/client"
 		}
+		targetURI := in.SessionURI
+		var targetSummary *store.SessionSummary
+		if sess, err := st.GetSession(ctx, in.SessionURI); err == nil && sess != nil {
+			targetURI = sess.SessionURI
+			sum := store.SummarizeSession(*sess)
+			targetSummary = &sum
+		}
 		res, err := mgr.RouteMessage(ctx, runtime.RouteMessageRequest{
 			FromURI:  from,
-			ToURI:    in.SessionURI,
+			ToURI:    targetURI,
 			Body:     in.Message,
 			Delivery: in.Delivery,
 		})
 		if err != nil {
 			return toolError(fmt.Sprintf("route message: %v", err), true, "Verify target sessionUri or retry with delivery='queue'.")
 		}
+		livePushed := res.DeliveryActual == "pushed_live"
+		deliveryNote := "Message pushed live to peer session."
+		if !livePushed {
+			deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox). Recipient has NOT read it yet and is not woken automatically from idle; check read state later via inbox_read({sessionUri, messageId, includeAcked: true})."
+			if targetSummary != nil && targetSummary.Driver == "antigravity" && (targetSummary.Surface == "app" || targetSummary.Surface == "ide") {
+				deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox). Antigravity App/IDE GUI sessions cannot be woken or injected externally; the message remains unread until the recipient calls inbox_read(ack=true) or sees the unread badge in agents_list/session_read."
+			}
+		}
 		if wantsJSONFormat(in.Format) {
 			return jsonResult(map[string]any{
-				"messageId":      res.MessageID,
-				"deliveryActual": res.DeliveryActual,
+				"messageId":         res.MessageID,
+				"sessionUri":        targetURI,
+				"deliveryActual":    res.DeliveryActual,
+				"livePushSupported": livePushed,
+				"recipientRead":     false,
+				"deliveryNote":      deliveryNote,
 			})
 		}
-		return textResult(fmt.Sprintf("Sent message `%s` to `%s` (%s).", res.MessageID, in.SessionURI, res.DeliveryActual))
+		return textResult(fmt.Sprintf("Sent message `%s` to `%s` (**%s**, livePush=%t, recipientRead=false).\n\n_%s_", res.MessageID, targetURI, res.DeliveryActual, livePushed, deliveryNote))
 	})
 
 	// 8. agent_steer
@@ -1099,7 +1161,16 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			Strategy:       in.Strategy,
 		})
 		if err != nil {
-			return toolError(fmt.Sprintf("steer failed: %v", err), true, "If the turn already finished or turnId mismatched, check agents_list or send a new turn with agent_send(mode='turn').")
+			nextStep := "Check session_read for canSteer/canSendTurn capabilities, or queue a durable message with agent_send(mode='message')."
+			if sess, sErr := st.GetSession(ctx, in.SessionURI); sErr == nil && sess != nil {
+				sum := store.SummarizeSession(*sess)
+				if !sum.CanSteer && !sum.CanSendTurn {
+					nextStep = fmt.Sprintf("Session %s (%s/%s, %s) exposes neither a live Peer UDS socket (canSteer=false) nor headless turn control (canSendTurn=false). Use agent_send({sessionUri: %q, mode: \"message\", message: \"...\"}) to queue a mailbox message, or session_handoff + agent_spawn for a managed session.", sum.SessionURI, sum.Driver, sum.Surface, sum.Ownership, sum.SessionURI)
+				} else if sum.CanSendTurn {
+					nextStep = fmt.Sprintf("If the active turn already finished or turnId mismatched, check session_read or send a new turn with agent_send({sessionUri: %q, mode: \"turn\", message: \"...\"}).", sum.SessionURI)
+				}
+			}
+			return toolError(fmt.Sprintf("steer failed: %v", err), false, nextStep)
 		}
 		if wantsJSONFormat(in.Format) {
 			return jsonResult(map[string]any{
@@ -1309,43 +1380,101 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 	// 12. inbox_read
 	mcp.AddTool[inboxInput, any](srv, &mcp.Tool{
 		Name:        "inbox_read",
-		Description: "Read unread peer mailbox messages for a session (optionally acknowledging them).",
+		Description: "Read peer mailbox messages for a session with explicit 3-state delivery status (queued_unread | delivered_unacked | read_acked). Pass ack=true to mark read; ack=false is a read-only peek.",
 		Annotations: writeAnnotations("Read Peer Inbox", false, true),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in inboxInput) (*mcp.CallToolResult, any, error) {
-		if strings.TrimSpace(in.SessionURI) == "" {
-			return toolError("sessionUri is required", false, "Provide the recipient sessionUri.")
+		if strings.TrimSpace(in.SessionURI) == "" && strings.TrimSpace(in.MessageID) == "" {
+			return toolError("sessionUri (or messageId) is required", false, "Provide the recipient sessionUri (or unambiguous ID prefix/suffix) or a specific messageId.")
+		}
+		targetURI := strings.TrimSpace(in.SessionURI)
+		if targetURI != "" {
+			if sess, err := st.GetSession(ctx, targetURI); err == nil && sess != nil {
+				targetURI = sess.SessionURI
+			}
 		}
 		limit := in.Limit
 		if limit <= 0 {
 			limit = 20
 		}
-		msgs, err := st.InboxMessages(ctx, in.SessionURI, limit)
+		msgs, err := st.ListMessages(ctx, targetURI, in.IncludeAcked, in.MessageID, limit)
 		if err != nil {
 			return toolError(fmt.Sprintf("read inbox: %v", err), true, "Retry inbox_read.")
 		}
 		var acked int64
+		nowMs := time.Now().UnixMilli()
 		if in.Ack && len(msgs) > 0 {
-			ids := make([]string, len(msgs))
-			for i, m := range msgs {
-				ids[i] = m.ID
+			ids := make([]string, 0, len(msgs))
+			for _, m := range msgs {
+				if m.AckedAt == nil {
+					ids = append(ids, m.ID)
+				}
 			}
-			acked, _ = st.AckMessages(ctx, ids)
+			if len(ids) > 0 {
+				acked, _ = st.AckMessages(ctx, ids)
+				for i := range msgs {
+					if msgs[i].AckedAt == nil {
+						t := nowMs
+						msgs[i].AckedAt = &t
+					}
+				}
+			}
 		}
+
+		type msgView struct {
+			ID             string `json:"id"`
+			FromURI        string `json:"fromUri"`
+			ToURI          string `json:"toUri"`
+			State          string `json:"state"`
+			Body           string `json:"body"`
+			CreatedAtISO   string `json:"createdAtIso"`
+			DeliveredAtISO string `json:"deliveredAtIso,omitempty"`
+			AckedAtISO     string `json:"ackedAtIso,omitempty"`
+		}
+		views := make([]msgView, len(msgs))
+		for i, m := range msgs {
+			state := "queued_unread"
+			if m.AckedAt != nil {
+				state = "read_acked"
+			} else if m.DeliveredAt != nil {
+				state = "delivered_unacked"
+			}
+			mv := msgView{
+				ID:           m.ID,
+				FromURI:      m.FromURI,
+				ToURI:        m.ToURI,
+				State:        state,
+				Body:         m.Body,
+				CreatedAtISO: time.UnixMilli(m.CreatedAt).UTC().Format(time.RFC3339),
+			}
+			if m.DeliveredAt != nil {
+				mv.DeliveredAtISO = time.UnixMilli(*m.DeliveredAt).UTC().Format(time.RFC3339)
+			}
+			if m.AckedAt != nil {
+				mv.AckedAtISO = time.UnixMilli(*m.AckedAt).UTC().Format(time.RFC3339)
+			}
+			views[i] = mv
+		}
+
 		if wantsJSONFormat(in.Format) {
-			return jsonResult(map[string]any{"sessionUri": in.SessionURI, "count": len(msgs), "acked": acked, "messages": msgs})
+			return jsonResult(map[string]any{
+				"sessionUri": targetURI,
+				"count":      len(views),
+				"ackedNow":   acked,
+				"messages":   views,
+			})
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "## Inbox for `%s` (%d messages", in.SessionURI, len(msgs))
+		fmt.Fprintf(&b, "## Inbox for `%s` (%d messages", targetURI, len(views))
 		if acked > 0 {
-			fmt.Fprintf(&b, ", %d acked", acked)
+			fmt.Fprintf(&b, ", %d newly acked", acked)
 		}
 		b.WriteString(")\n\n")
-		if len(msgs) == 0 {
-			b.WriteString("No unread messages.\n")
+		if len(views) == 0 {
+			b.WriteString("No matching messages.\n")
 			return textResult(b.String())
 		}
-		for _, m := range msgs {
-			fmt.Fprintf(&b, "- **[%s]** from `%s`: %s\n", m.ID, m.FromURI, m.Body)
+		for _, mv := range views {
+			fmt.Fprintf(&b, "- **[%s]** (`%s`) from `%s` @ %s: %s\n", mv.ID, mv.State, mv.FromURI, mv.CreatedAtISO, mv.Body)
 		}
 		return textResult(b.String())
 	})
@@ -1468,6 +1597,36 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 }
 
 func registerResources(srv *mcp.Server, st *store.Store) {
+	// 0. lap://inbox/unread — all unacknowledged peer mailbox messages across local sessions
+	srv.AddResource(&mcp.Resource{
+		URI:         "lap://inbox/unread",
+		Name:        "unread-inbox",
+		Title:       "LAP Unread Mailbox Messages",
+		Description: "All unacknowledged peer mailbox messages waiting across local agent sessions.",
+		MIMEType:    "text/markdown",
+	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		msgs, err := st.ListAllUnreadMessages(ctx, 50)
+		if err != nil {
+			return nil, err
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "## Unread LAP Mailbox Messages (%d)\n\n", len(msgs))
+		if len(msgs) == 0 {
+			b.WriteString("No unread mailbox messages.\n")
+		}
+		for _, m := range msgs {
+			ts := time.UnixMilli(m.CreatedAt).UTC().Format(time.RFC3339)
+			fmt.Fprintf(&b, "- **[%s]** to `%s` from `%s` @ %s: %s\n", m.ID, m.ToURI, m.FromURI, ts, m.Body)
+		}
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{
+				URI:      req.Params.URI,
+				MIMEType: "text/markdown",
+				Text:     b.String(),
+			}},
+		}, nil
+	})
+
 	// 1. lap://{driver}/{id} — compact Markdown summary
 	srv.AddResourceTemplate(&mcp.ResourceTemplate{
 		URITemplate: "lap://{driver}/{id}",
@@ -1685,6 +1844,11 @@ func formatInspectMarkdown(view string, data map[string]any, maxChars int) strin
 			meta += "/" + sess.Surface
 		}
 		fmt.Fprintf(&b, "- **Driver:** %s | **Status:** %s (%s) | **Updated:** %s\n", meta, sess.Status, sess.Ownership, sess.UpdatedAtISO)
+		fmt.Fprintf(&b, "- **Capabilities:** canSteer=%t | canSendTurn=%t | messageDelivery=%s", sess.CanSteer, sess.CanSendTurn, sess.MessageDelivery)
+		if sess.UnreadInbox > 0 {
+			fmt.Fprintf(&b, " | **Unread Inbox:** %d", sess.UnreadInbox)
+		}
+		b.WriteString("\n")
 		if sess.Title != "" {
 			fmt.Fprintf(&b, "- **Title:** %s\n", sess.Title)
 		}

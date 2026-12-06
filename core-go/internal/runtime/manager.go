@@ -209,6 +209,10 @@ func (m *Manager) SendTurn(ctx context.Context, req TurnRequest) (*TurnResult, e
 		return &res, nil
 	}
 
+	if err := validateDirectTurnSupported(sess); err != nil {
+		return nil, err
+	}
+
 	backend, ok := m.getBackend(sess.Driver)
 	if !ok {
 		return nil, &rpc.Error{Code: rpc.ErrCapabilityUnsupported, Message: fmt.Sprintf("unsupported driver %q", sess.Driver)}
@@ -243,6 +247,7 @@ func (m *Manager) Steer(ctx context.Context, req SteerRequest) (*SteerReceipt, e
 	}
 
 	if sess != nil {
+		req.SessionURI = sess.SessionURI
 		if host, ok := m.getHost(sess.SessionURI); ok {
 			return host.Steer(ctx, req)
 		}
@@ -359,6 +364,7 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 	}
 
 	if sess != nil {
+		req.ToURI = sess.SessionURI
 		if host, ok := m.getHost(sess.SessionURI); ok {
 			return host.PushMessage(ctx, req)
 		}
@@ -464,6 +470,12 @@ func (m *Manager) Adopt(ctx context.Context, req AdoptRequest) (*AdoptResult, er
 		}
 	}
 
+	if sess != nil {
+		if err := validateDirectTurnSupported(sess); err != nil {
+			return nil, err
+		}
+	}
+
 	switch strings.ToLower(driverName) {
 	case "codex":
 		return CodexAdopt(ctx, req)
@@ -494,4 +506,28 @@ func (m *Manager) CloseAll(ctx context.Context) {
 	for _, h := range hosts {
 		_ = h.Stop(ctx)
 	}
+}
+
+func validateDirectTurnSupported(sess *store.Session) error {
+	if sess == nil || sess.SocketPath != "" {
+		return nil
+	}
+	driver := strings.ToLower(strings.TrimSpace(sess.Driver))
+	if driver == "claude-cowork" {
+		return &rpc.Error{
+			Code:    rpc.ErrCapabilityUnsupported,
+			Message: fmt.Sprintf("session %q is an observed Claude Cowork desktop session and does not support headless turn execution; use agent_send(mode='message') to queue a mailbox message or session_handoff + agent_spawn", sess.SessionURI),
+		}
+	}
+	if driver == "antigravity" || driver == "agy" {
+		surface := antigravitySurface(sess)
+		nativeID := antigravityNativeConversationID(sess)
+		if (surface == "app" || surface == "ide") && nativeID == "" {
+			return &rpc.Error{
+				Code:    rpc.ErrCapabilityUnsupported,
+				Message: fmt.Sprintf("session %q is a Google Antigravity %s GUI session (~/.gemini/antigravity); headless `agy` CLI uses an isolated store (~/.gemini/antigravity-cli) and cannot execute turns inside an open App/IDE window. Use agent_send(mode='message') to queue a mailbox message, or session_handoff + agent_spawn to continue in a managed session", sess.SessionURI, surface),
+			}
+		}
+	}
+	return nil
 }

@@ -258,14 +258,14 @@ func (s *Store) UpsertSessionsBatch(ctx context.Context, sessions []*Session) er
 			b.WriteString(` ON CONFLICT(session_uri) DO UPDATE SET
 				driver = CASE WHEN excluded.driver != '' THEN excluded.driver ELSE sessions.driver END,
 				path = CASE WHEN excluded.path != '' THEN excluded.path ELSE sessions.path END,
-				ownership = CASE WHEN sessions.ownership IN ('hosted','attached') AND excluded.ownership = 'observed' THEN sessions.ownership ELSE excluded.ownership END,
+				ownership = CASE WHEN (sessions.ownership IN ('hosted','managed') OR sessions.socket_path != '') AND excluded.ownership = 'observed' THEN sessions.ownership ELSE excluded.ownership END,
 				cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE sessions.cwd END,
 				git_repo = CASE WHEN excluded.git_repo != '' THEN excluded.git_repo ELSE sessions.git_repo END,
 				git_branch = CASE WHEN excluded.git_branch != '' THEN excluded.git_branch ELSE sessions.git_branch END,
-				pid = CASE WHEN sessions.ownership IN ('hosted','attached') AND excluded.ownership = 'observed' THEN sessions.pid WHEN excluded.pid > 0 THEN excluded.pid ELSE sessions.pid END,
-				socket_path = CASE WHEN sessions.ownership IN ('hosted','attached') AND excluded.ownership = 'observed' THEN sessions.socket_path WHEN excluded.socket_path != '' THEN excluded.socket_path ELSE sessions.socket_path END,
-				capabilities_json = CASE WHEN sessions.ownership IN ('hosted','attached') AND excluded.ownership = 'observed' AND sessions.capabilities_json != '{}' THEN sessions.capabilities_json WHEN excluded.capabilities_json != '{}' THEN excluded.capabilities_json ELSE sessions.capabilities_json END,
-				status = CASE WHEN sessions.ownership IN ('hosted','attached') AND excluded.ownership = 'observed' THEN sessions.status ELSE excluded.status END,
+				pid = CASE WHEN (sessions.ownership IN ('hosted','managed') OR sessions.socket_path != '') AND excluded.ownership = 'observed' THEN sessions.pid WHEN excluded.pid > 0 THEN excluded.pid ELSE sessions.pid END,
+				socket_path = CASE WHEN (sessions.ownership IN ('hosted','managed') OR sessions.socket_path != '') AND excluded.ownership = 'observed' THEN sessions.socket_path WHEN excluded.socket_path != '' THEN excluded.socket_path ELSE sessions.socket_path END,
+				capabilities_json = CASE WHEN (sessions.ownership IN ('hosted','managed') OR sessions.socket_path != '') AND excluded.ownership = 'observed' AND sessions.capabilities_json != '{}' THEN sessions.capabilities_json WHEN excluded.capabilities_json != '{}' THEN excluded.capabilities_json ELSE sessions.capabilities_json END,
+				status = CASE WHEN (sessions.ownership IN ('hosted','managed') OR sessions.socket_path != '') AND excluded.ownership = 'observed' THEN sessions.status ELSE excluded.status END,
 				updated_at = MAX(sessions.updated_at, excluded.updated_at)`)
 			if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
 				return err
@@ -424,14 +424,73 @@ func (s *Store) SendMessage(ctx context.Context, msg *Message) error {
 }
 
 func (s *Store) InboxMessages(ctx context.Context, recipient string, limit int) ([]Message, error) {
+	return s.ListMessages(ctx, recipient, false, "", limit)
+}
+
+// ListMessages fetches mailbox messages for a recipient (resolving shorthand IDs when possible),
+// optionally including acknowledged messages or filtering to a single messageId.
+func (s *Store) ListMessages(ctx context.Context, recipient string, includeAcked bool, messageID string, limit int) ([]Message, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	recipient = strings.TrimSpace(recipient)
+	if recipient != "" && !strings.HasPrefix(recipient, "lap://") {
+		if sess, err := s.GetSession(ctx, recipient); err == nil && sess != nil {
+			recipient = sess.SessionURI
+		}
+	}
+	var msgs []Message
+	q := s.db.NewSelect().Model(&msgs)
+	if recipient != "" {
+		q = q.Where("to_uri = ?", recipient)
+	}
+	if !includeAcked && strings.TrimSpace(messageID) == "" {
+		q = q.Where("acked_at IS NULL")
+	}
+	if id := strings.TrimSpace(messageID); id != "" {
+		q = q.Where("id = ?", id)
+	}
+	err := q.Order("created_at ASC").Limit(int64(limit)).Scan(ctx)
+	if msgs == nil {
+		msgs = []Message{}
+	}
+	return msgs, err
+}
+
+// UnreadInboxCounts returns a map of to_uri -> unacknowledged message count.
+func (s *Store) UnreadInboxCounts(ctx context.Context) (map[string]int, error) {
+	type row struct {
+		ToURI string `bun:"to_uri"`
+		Cnt   int    `bun:"cnt"`
+	}
+	var rows []row
+	err := s.db.NewSelect().
+		Model((*Message)(nil)).
+		Column("to_uri").
+		ColumnExpr("COUNT(*) AS cnt").
+		Where("acked_at IS NULL AND to_uri != ''").
+		Group("to_uri").
+		Scan(ctx, &rows)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]int, len(rows))
+	for _, r := range rows {
+		out[r.ToURI] = r.Cnt
+	}
+	return out, nil
+}
+
+// ListAllUnreadMessages returns the most recent unacknowledged mailbox messages across all sessions.
+func (s *Store) ListAllUnreadMessages(ctx context.Context, limit int) ([]Message, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	var msgs []Message
 	err := s.db.NewSelect().
 		Model(&msgs).
-		Where("to_uri = ? AND acked_at IS NULL", recipient).
-		Order("created_at ASC").
+		Where("acked_at IS NULL").
+		Order("created_at DESC").
 		Limit(int64(limit)).
 		Scan(ctx)
 	if msgs == nil {
@@ -722,8 +781,52 @@ func sanitizeFTS5Query(raw string) string {
 	return strings.Join(quoted, " ")
 }
 
-// GetSession resolves a session by exact session_uri or unambiguous suffix match (%/<id>).
+// AmbiguousSessionError is returned when a shorthand session selector matches multiple sessions.
+type AmbiguousSessionError struct {
+	Selector   string
+	Candidates []string
+}
+
+func (e *AmbiguousSessionError) Error() string {
+	return fmt.Sprintf("ambiguous session selector %q matches %d sessions: %s", e.Selector, len(e.Candidates), strings.Join(e.Candidates, ", "))
+}
+
+// SelectorTooShortError is returned when a shorthand prefix/suffix selector is shorter than MinLength.
+type SelectorTooShortError struct {
+	Selector  string
+	MinLength int
+}
+
+func (e *SelectorTooShortError) Error() string {
+	return fmt.Sprintf("session selector %q is too short for prefix/suffix matching (minimum %d characters)", e.Selector, e.MinLength)
+}
+
+func escapeSQLiteLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
+func sessionIDSegment(uri string) string {
+	idx := strings.LastIndex(uri, "/")
+	if idx < 0 || idx+1 >= len(uri) {
+		return uri
+	}
+	return uri[idx+1:]
+}
+
+// GetSession resolves a session by:
+//  1. Exact canonical session_uri (e.g. "lap://antigravity/1ce8f80f-..."),
+//  2. Exact full bare session ID after "/" (e.g. "1ce8f80f-42fb-4b0d-a0c4-658db7f1608d"),
+//  3. Unambiguous session ID prefix or suffix of >= 4 characters (e.g. "1ce8f80f" or "658db7f1608d").
 func (s *Store) GetSession(ctx context.Context, uriOrID string) (*Session, error) {
+	uriOrID = strings.TrimSpace(uriOrID)
+	if uriOrID == "" {
+		return nil, sql.ErrNoRows
+	}
+
+	// Tier 1: exact canonical URI match.
 	var sess Session
 	err := s.db.NewSelect().Model(&sess).Where("session_uri = ?", uriOrID).Scan(ctx)
 	if err == nil {
@@ -732,15 +835,64 @@ func (s *Store) GetSession(ctx context.Context, uriOrID string) (*Session, error
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	var matches []Session
-	if err := s.db.NewSelect().Model(&matches).Where("session_uri LIKE ?", "%/"+uriOrID).Limit(2).Scan(ctx); err != nil {
+
+	// Tier 2: exact full bare session ID match (%/<id>).
+	escaped := escapeSQLiteLike(uriOrID)
+	var exactIDMatches []Session
+	if err := s.db.NewSelect().Model(&exactIDMatches).
+		Where(`session_uri LIKE ? ESCAPE '\'`, "%/"+escaped).
+		Limit(6).
+		Scan(ctx); err != nil {
 		return nil, err
 	}
-	if len(matches) == 1 {
-		return &matches[0], nil
+	if len(exactIDMatches) == 1 {
+		return &exactIDMatches[0], nil
 	}
-	if len(matches) > 1 {
-		return nil, fmt.Errorf("ambiguous session id %q matches multiple sessions", uriOrID)
+	if len(exactIDMatches) > 1 {
+		cands := make([]string, 0, len(exactIDMatches))
+		for _, m := range exactIDMatches {
+			cands = append(cands, m.SessionURI)
+		}
+		return nil, &AmbiguousSessionError{Selector: uriOrID, Candidates: cands}
+	}
+
+	// Tier 3: unambiguous session ID prefix or suffix (>= 4 chars, no '/').
+	if strings.Contains(uriOrID, "/") {
+		return nil, sql.ErrNoRows
+	}
+	const minPartialLen = 4
+	if len(uriOrID) < minPartialLen {
+		return nil, &SelectorTooShortError{Selector: uriOrID, MinLength: minPartialLen}
+	}
+
+	var partialMatches []Session
+	if err := s.db.NewSelect().Model(&partialMatches).
+		Where(`session_uri LIKE ? ESCAPE '\' OR session_uri LIKE ? ESCAPE '\'`, "%/"+escaped+"%", "%/%"+escaped).
+		Order("updated_at DESC").
+		Limit(12).
+		Scan(ctx); err != nil {
+		return nil, err
+	}
+	var filtered []Session
+	for _, m := range partialMatches {
+		id := sessionIDSegment(m.SessionURI)
+		if strings.HasPrefix(id, uriOrID) || strings.HasSuffix(id, uriOrID) {
+			filtered = append(filtered, m)
+		}
+	}
+	if len(filtered) == 1 {
+		return &filtered[0], nil
+	}
+	if len(filtered) > 1 {
+		limit := len(filtered)
+		if limit > 5 {
+			limit = 5
+		}
+		cands := make([]string, 0, limit)
+		for i := 0; i < limit; i++ {
+			cands = append(cands, filtered[i].SessionURI)
+		}
+		return nil, &AmbiguousSessionError{Selector: uriOrID, Candidates: cands}
 	}
 	return nil, sql.ErrNoRows
 }

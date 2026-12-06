@@ -117,8 +117,8 @@ INSERT INTO conversation_parents (conversation_id, parent_id) VALUES ('conv-sub-
 	if err != nil {
 		t.Fatalf("get main session: %v", err)
 	}
-	if mainSess.Status != "running" || mainSess.Ownership != "attached" {
-		t.Fatalf("expected running/attached, got %s/%s", mainSess.Status, mainSess.Ownership)
+	if mainSess.Status != "running" || mainSess.Ownership != "observed" {
+		t.Fatalf("expected running/observed for Antigravity App GUI session, got %s/%s", mainSess.Status, mainSess.Ownership)
 	}
 	if mainSess.Cwd != "/Users/demo/my repo" {
 		t.Fatalf("expected unescaped cwd '/Users/demo/my repo', got %q", mainSess.Cwd)

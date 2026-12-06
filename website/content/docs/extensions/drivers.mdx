@@ -84,15 +84,18 @@ The Claude driver **never** reads private credential key files under `~/.claude/
 
 ### Runtime Execution (`antigravity_runtime.go`)
 
+- **App vs CLI Store Isolation**: Antigravity Desktop App (`~/.gemini/antigravity`, `surface: "app"`) and IDE (`surface: "ide"`) use separate trajectory stores from the headless `agy` CLI (`~/.gemini/antigravity-cli`, `surface: "cli"`). LAP marks App/IDE GUI sessions as `ownership: "observed"` with `canSteer: false, canSendTurn: false` and refuses `mode: "turn"` upfront rather than failing inside `agy --resume`. Use `agent_send(mode="message")` to queue a mailbox message or `session_handoff` + `agent_spawn` to continue in a managed headless session.
 - **Turn Execution**:
   ```bash
-  agy -p <prompt> --output-format json --mode auto \
+  agy -p <prompt> --output-format json \
+    [--mode <LAP_AGY_MODE>] \
     [--dangerously-skip-permissions] [--model <model>] \
     [--json-schema <json>] [--resume <nativeConversationId>]
   ```
+  - `--mode` is omitted by default (set `LAP_AGY_MODE` to opt in) so accounts where `--mode auto` is unavailable never emit spurious warnings.
   - `--dangerously-skip-permissions` is enabled for non-interactive headless turns unless `LAP_AGY_SKIP_PERMISSIONS=0`.
   - Captures `conversation_id` / `session_id` into `capabilities_json.nativeConversationId`.
-- **Adoption**: `agy --resume <convId> -p <prompt> --output-format json --mode auto`.
+- **Adoption**: `agy --resume <convId> -p <prompt> --output-format json` (supported for `surface: "cli"` and LAP-managed sessions).
 
 ---
 

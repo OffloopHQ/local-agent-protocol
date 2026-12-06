@@ -67,8 +67,8 @@ Progressively inspect a session transcript, touched files, or multimodal screens
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `sessionUri` | `string` | — | Single session URI (`lap://<driver>/<id>`) or unique ID suffix (required unless `sessionUris` is provided) |
-| `sessionUris` | `string[]` | — | Batch-summarize up to `10` session URIs in a single `summary` call (total output capped at `<= 12,000` chars) |
+| `sessionUri` | `string` | — | Canonical session URI (`lap://<driver>/<id>`), full session ID, or unambiguous ID prefix/suffix (`>= 4` chars) — required unless `sessionUris` is provided |
+| `sessionUris` | `string[]` | — | Batch-summarize up to `10` sessions (canonical URIs, full IDs, or unambiguous `>= 4`-char prefixes/suffixes) in a single `summary` call (total output capped at `<= 12,000` chars) |
 | `view` | `string` | `"summary"` | Granularity: `"summary"`, `"outline"`, `"slice"`, `"files"`, or `"media"` |
 | `turns` | `string` | — | Shorthand turn/seq range (e.g. `"10:25"` or `"15"`) parsed into `turnStart`/`turnEnd` |
 | `turnStart` / `turnEnd` | `integer` | — | Starting and ending event `seq` for `outline` or `slice` |
@@ -191,9 +191,11 @@ Inspect the embedded LAP v0.1 JSON-RPC schema for any PeerHost `.sock` method (f
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `sessionUri` | `string` *(required)* | — | Recipient session URI |
-| `limit` | `integer` | `20` | Maximum unread messages to fetch |
-| `ack` | `boolean` | `false` | Mark fetched messages as acknowledged |
+| `sessionUri` | `string` | — | Recipient session URI, full ID, or unambiguous `>= 4`-char ID prefix/suffix (required unless `messageId` is set) |
+| `messageId` | `string` | — | Optional specific message ID to check delivery/read state (includes already-acknowledged messages) |
+| `includeAcked` | `boolean` | `false` | Include already-acknowledged messages to verify `read_acked` status |
+| `limit` | `integer` | `20` | Maximum messages to fetch |
+| `ack` | `boolean` | `false` | Mark fetched unread messages as `read_acked` (`false` is a strictly non-mutating read-only peek) |
 | `format` | `string` | `"markdown"` | `"markdown"` or `"json"` |
 
 ### 14. `task_board`
@@ -233,7 +235,8 @@ Execute a declarative multi-step YAML workflow DAG (supporting `dependsOn`, `wor
 
 | URI Template | Name | MIME Type | Contents |
 | --- | --- | --- | --- |
-| `lap://{driver}/{id}` | `session-summary` | `text/markdown` | Compact bounded session summary (`maxChars: 2400`) |
+| `lap://inbox/unread` | `unread-inbox` | `text/markdown` | All unacknowledged peer mailbox messages waiting across local sessions |
+| `lap://{driver}/{id}` | `session-summary` | `text/markdown` | Compact bounded session summary (`maxChars: 2400`) including capability flags (`canSteer`, `canSendTurn`, `messageDelivery`) and unread inbox count |
 | `lap://{driver}/{id}/files` | `session-files` | `text/markdown` | Complete list of touched files (`limit: 200`, `maxChars: 16000`) |
 | `lap://{driver}/{id}/media/{name}` | `session-media` | `image/*` or `text/markdown` | Binary `Blob` for session screenshots (`<= 2 MB`) or `Text` for Markdown artifacts |
 

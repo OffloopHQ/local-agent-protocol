@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -288,22 +289,17 @@ func syncAntigravitySQLite(
 		cwd := extractAntigravityCwd(sqliteAnyToString(rowMap["workspace_uris"]))
 		killed := sqliteAnyToBool(rowMap["killed"])
 		notFullyIdle := sqliteAnyToBool(rowMap["not_fully_idle"])
-
-		status := "stopped"
-		ownership := "observed"
-		if !killed && notFullyIdle {
-			status = "running"
-			ownership = "attached"
-		}
-
+		rawStatus := strings.ToUpper(strings.TrimSpace(sqliteAnyToString(rowMap["status"])))
 		updatedAt := parseAntigravityTime(rowMap["last_modified_time"], time.Now().UnixMilli())
+		transcriptPath := filepath.Join(root.Dir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+
+		status, ownership := resolveAntigravityStatusAndOwnership(root.Surface, rawStatus, killed, notFullyIdle, updatedAt, transcriptPath, time.Now().UnixMilli())
 
 		parentID := sqliteAnyToString(rowMap["parent_conversation_id"])
 		if parentID == "" {
 			parentID = parentMap[convID]
 		}
 
-		transcriptPath := filepath.Join(root.Dir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
 		if fi, err := os.Stat(transcriptPath); err == nil && !fi.IsDir() {
 			if _, ok := seenTranscripts[transcriptPath]; !ok {
 				seenTranscripts[transcriptPath] = struct{}{}
@@ -742,4 +738,92 @@ func parseAntigravityTime(v any, fallback int64) int64 {
 	default:
 		return parseTimestampMs(v, fallback)
 	}
+}
+
+// resolveAntigravityStatusAndOwnership derives accurate status and ownership for Antigravity
+// App/IDE/CLI sessions. Desktop App/IDE conversations live in isolated GUI stores (not resumable
+// by headless `agy` CLI) so their ownership is always "observed". Furthermore, Antigravity App's
+// SQLite `not_fully_idle=1` / `CASCADE_RUN_STATUS_RUNNING` can remain set after a turn completes
+// (e.g. while idle subagents remain loaded), so we inspect the last 16 KiB of transcript.jsonl
+// and recency to distinguish genuinely running turns from idle open App conversations.
+func resolveAntigravityStatusAndOwnership(surface, rawStatus string, killed, notFullyIdle bool, updatedAtMs int64, transcriptPath string, nowMs int64) (status, ownership string) {
+	ownership = "observed"
+	if killed {
+		return "stopped", ownership
+	}
+	isReportedActive := notFullyIdle || strings.Contains(rawStatus, "RUNNING")
+	if !isReportedActive {
+		return "stopped", ownership
+	}
+	if strings.EqualFold(strings.TrimSpace(surface), "cli") {
+		ownership = "attached"
+	}
+
+	evType, hasToolCalls, mtimeMs, ok := inspectAntigravityTranscriptTail(transcriptPath)
+	latestActivity := updatedAtMs
+	if ok && mtimeMs > latestActivity {
+		latestActivity = mtimeMs
+	}
+	ageMs := nowMs - latestActivity
+	if ageMs < 0 {
+		ageMs = 0
+	}
+
+	// If the final transcript entry is a terminal assistant reply with no pending tool calls
+	// and it has been quiet for > 3s, the conversation is idle waiting for user input.
+	if ok && evType == "PLANNER_RESPONSE" && !hasToolCalls && (nowMs-mtimeMs) > 3000 {
+		return "idle", ownership
+	}
+	// If no SQLite or transcript activity has occurred for > 90s, treat as idle rather than running.
+	if latestActivity > 0 && ageMs > 90_000 {
+		return "idle", ownership
+	}
+	return "running", ownership
+}
+
+func inspectAntigravityTranscriptTail(filePath string) (lastType string, hasToolCalls bool, mtimeMs int64, ok bool) {
+	if strings.TrimSpace(filePath) == "" {
+		return "", false, 0, false
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", false, 0, false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() || fi.Size() == 0 {
+		return "", false, 0, false
+	}
+	mtimeMs = fi.ModTime().UnixMilli()
+
+	const tailBytes int64 = 16384
+	start := int64(0)
+	if fi.Size() > tailBytes {
+		start = fi.Size() - tailBytes
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return "", false, mtimeMs, false
+	}
+	buf, err := io.ReadAll(f)
+	if err != nil || len(buf) == 0 {
+		return "", false, mtimeMs, false
+	}
+	lines := strings.Split(strings.TrimSpace(string(buf)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) != nil {
+			continue
+		}
+		t := strings.ToUpper(stringFromMap(obj, "type"))
+		if t == "" {
+			continue
+		}
+		tcs, _ := obj["tool_calls"].([]any)
+		return t, len(tcs) > 0, mtimeMs, true
+	}
+	return "", false, mtimeMs, false
 }
