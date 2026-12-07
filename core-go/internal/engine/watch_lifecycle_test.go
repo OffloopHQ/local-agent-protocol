@@ -337,12 +337,15 @@ func TestWatchLifecycle_CodexBackToBackTurnsAndFastNextTurn(t *testing.T) {
 
 	// turnScope="next" catches a fast 20ms turn (T3) that starts and completes between polls!
 	appendLine(t, rolloutPath, `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"T2","last_agent_message":"Turn 2 done"}}`)
+	done2 := make(chan struct{})
 	go func() {
-		time.Sleep(50 * time.Millisecond)
+		defer close(done2)
+		time.Sleep(300 * time.Millisecond)
 		appendLine(t, rolloutPath, `{"type":"event_msg","payload":{"type":"task_started","turn_id":"T3"}}`)
 		time.Sleep(20 * time.Millisecond)
 		appendLine(t, rolloutPath, `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"T3","last_agent_message":"Fast 20ms T3 output"}}`)
 	}()
+	t.Cleanup(func() { <-done2 })
 
 	resNext, err := WaitForCompletion(ctx, st, mgr, WatchOptions{
 		SessionURI:   targetURI,
