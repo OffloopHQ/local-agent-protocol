@@ -6,22 +6,27 @@ import { WindowShell } from '@/offloop/browser-shell';
 import { Button } from '@/offloop/button';
 import { uiMotionSpring } from '@/offloop/motion';
 
-type InstallTab = 'mcp' | 'install' | 'skill';
+type InstallTab = 'brew' | 'mcp' | 'install' | 'skill';
 
 const installOptions: Record<
   InstallTab,
   { label: string; command: string; hint: string }
 > = {
+  brew: {
+    label: 'Homebrew (Recommended)',
+    command: 'brew install OffloopHQ/tap/agents',
+    hint: 'GoReleaser-managed Homebrew Cask for macOS & Linux · includes shell completions',
+  },
   mcp: {
-    label: 'Connect MCP (Recommended)',
+    label: 'Connect MCP',
     command: 'agents setup --all',
     hint: 'Registers the local lap MCP server + Skill in Claude Code, Codex, and Antigravity',
   },
   install: {
-    label: 'Install Binary',
+    label: 'Shell Script',
     command:
-      'curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main/scripts/install.sh | sh',
-    hint: 'SHA-256 verified · atomic install to ~/.local/bin/agents · macOS & Linux',
+      'curl -fsSL https://github.com/OffloopHQ/local-agent-protocol/releases/latest/download/install.sh | sh',
+    hint: 'SHA-256 verified release installer · atomic install to ~/.local/bin/agents',
   },
   skill: {
     label: 'Agent Skill',
@@ -31,7 +36,7 @@ const installOptions: Record<
 };
 
 export function InstallCommandBar() {
-  const [tab, setTab] = useState<InstallTab>('mcp');
+  const [tab, setTab] = useState<InstallTab>('brew');
   const [copied, setCopied] = useState(false);
 
   const active = installOptions[tab];

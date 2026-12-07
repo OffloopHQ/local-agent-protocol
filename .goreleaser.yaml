@@ -72,3 +72,56 @@ release:
   prerelease: auto
   extra_files:
     - glob: scripts/install.sh
+
+nfpms:
+  - id: agents-packages
+    package_name: agents
+    ids:
+      - agents
+    file_name_template: "agents_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    vendor: Offloop
+    homepage: "https://local-agent-protocol.vercel.app"
+    maintainer: "Offloop <opensource@offloop.ai>"
+    description: "Local Agent Protocol (LAP): MCP server and CLI for coordinating local coding agents"
+    license: Apache-2.0
+    formats:
+      - deb
+      - rpm
+      - apk
+    bindir: /usr/bin
+    contents:
+      - src: LICENSE
+        dst: /usr/share/licenses/agents/LICENSE
+      - src: skills/agents/SKILL.md
+        dst: /usr/share/doc/agents/SKILL.md
+
+homebrew_casks:
+  - name: agents
+    ids:
+      - agents
+    binaries:
+      - agents
+    homepage: "https://local-agent-protocol.vercel.app"
+    description: "Local Agent Protocol (LAP): MCP server and CLI for coordinating local coding agents"
+    license: "Apache-2.0"
+    skip_upload: auto
+    generate_completions_from_executable:
+      executable: agents
+      args:
+        - completion
+    hooks:
+      post:
+        install: |
+          if OS.mac?
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/agents"]
+          end
+    repository:
+      owner: OffloopHQ
+      name: homebrew-tap
+      branch: main
+      git:
+        url: "git@github.com:OffloopHQ/homebrew-tap.git"
+        private_key: '{{ if index .Env "HOMEBREW_TAP_DEPLOY_KEY_PATH" }}{{ .Env.HOMEBREW_TAP_DEPLOY_KEY_PATH }}{{ end }}'
+    commit_author:
+      name: goreleaserbot
+      email: bot@goreleaser.com

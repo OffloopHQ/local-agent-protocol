@@ -33,9 +33,11 @@ Without a shared local coordination layer, three structural problems show up imm
 For daily development, install the binary and wire the `lap` MCP server into your installed coding agents in two commands:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main/scripts/install.sh | sh
+brew install OffloopHQ/tap/agents
 agents setup --all
 ```
+
+*(Prefer a shell script or `.deb`/`.rpm`/`.apk` package? See [Installation & Host Setup](/docs/installation).)*
 
 Once connected, open **Claude Code**, **OpenAI Codex**, or **Google Antigravity** and drive everything in natural language:
 

@@ -55,6 +55,19 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Configure Homebrew Tap deploy key
+        if: env.HOMEBREW_TAP_DEPLOY_KEY != ''
+        env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+          KEY_PATH="${RUNNER_TEMP}/homebrew_tap_deploy_key"
+          printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          echo "HOMEBREW_TAP_DEPLOY_KEY_PATH=${KEY_PATH}" >> "$GITHUB_ENV"
+
       - name: Build and publish release with GoReleaser
         uses: goreleaser/goreleaser-action@v6
         with:
@@ -62,3 +75,7 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean up Homebrew Tap deploy key
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/homebrew_tap_deploy_key"

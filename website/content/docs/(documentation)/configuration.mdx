@@ -46,7 +46,7 @@ $XDG_RUNTIME_DIR/lap/               # Linux transient PeerHost sockets (mode 070
 | `LAP_ALLOW_ANTHROPIC_API_KEY` | unset | Set to `1` only if you intentionally want `claude-code` subagents to bill `ANTHROPIC_API_KEY` instead of your Claude subscription |
 | `LAP_AGY_SKIP_PERMISSIONS` | unset (`1`) | Set to `0` if you do not want headless `agy` runs to pass `--dangerously-skip-permissions` |
 | `NO_COLOR` | unset | Set to `1` to disable ANSI color styling in terminal output |
-| `GITHUB_TOKEN` / `GH_TOKEN` | unset | Used by `agents update` when fetching releases from private repositories |
+| `GITHUB_TOKEN` / `GH_TOKEN` | unset | Optional GitHub token to avoid anonymous API rate limits during `agents update` |
 
 ---
 
@@ -63,7 +63,7 @@ $XDG_RUNTIME_DIR/lap/               # Linux transient PeerHost sockets (mode 070
 
 <Accordions>
   <Accordion title="agents: command not found after installing">
-    The installer writes the binary to `~/.local/bin/agents`. Add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` or `~/.bashrc`, reload your shell, and verify with `agents --version`.
+    Homebrew puts `agents` on your `PATH` automatically. If you used the shell installer, it writes the binary to `~/.local/bin/agents` — add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` or `~/.bashrc`, reload your shell, and verify with `agents --version`.
   </Accordion>
 
   <Accordion title="MCP tools do not appear in Claude Desktop, Codex, or Antigravity">

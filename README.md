@@ -11,8 +11,11 @@ Full documentation: **https://local-agent-protocol.vercel.app**
 Install the single binary and register the local `lap` **MCP server** in Claude Code, OpenAI Codex, and Google Antigravity in two commands:
 
 ```bash
-# 1. Install the binary (macOS & Linux, SHA-256 verified, atomic install to ~/.local/bin/agents)
-curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main/scripts/install.sh | sh
+# 1. Install the binary (Homebrew on macOS & Linux)
+brew install OffloopHQ/tap/agents
+
+# Or via checksum-verified release shell script:
+# curl -fsSL https://github.com/OffloopHQ/local-agent-protocol/releases/latest/download/install.sh | sh
 
 # 2. Connect the local `lap` MCP server + Skill into Claude Code, Codex, and Antigravity
 agents setup --all

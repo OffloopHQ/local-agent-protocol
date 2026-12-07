@@ -9,26 +9,44 @@ description: Install the agents binary on macOS, Linux, or Windows, wire the loc
 
 ## 1. Install the `agents` Binary
 
-<Tabs items={['macOS & Linux (curl)', 'Go Install / From Source', 'Windows', 'Upgrade & Uninstall']}>
-  <Tab value="macOS & Linux (curl)">
-    Run the one-line installer. It detects your OS and architecture, verifies the `SHA-256` checksum, and installs atomically to `~/.local/bin/agents`:
+<Tabs items={['Homebrew (macOS & Linux)', 'Linux Packages (.deb / .rpm / .apk)', 'Shell Script (curl)', 'Go Install / From Source', 'Windows', 'Upgrade & Uninstall']}>
+  <Tab value="Homebrew (macOS & Linux)">
+    Install via the official GoReleaser-maintained Homebrew tap (includes automatic `zsh`, `bash`, and `fish` shell completions):
 
     ```bash
-    curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main/scripts/install.sh | sh
+    brew install OffloopHQ/tap/agents
     ```
+  </Tab>
 
-    If your organization mirrors LAP in a private GitHub repository, fetch the installer through the authenticated GitHub CLI:
+  <Tab value="Linux Packages (.deb / .rpm / .apk)">
+    GoReleaser publishes native Linux packages for `amd64` and `arm64` on every [GitHub Release](https://github.com/OffloopHQ/local-agent-protocol/releases):
 
     ```bash
-    gh api repos/OffloopHQ/local-agent-protocol/contents/scripts/install.sh \
-      -H "Accept: application/vnd.github.raw" | sh
+    # Debian / Ubuntu (replace amd64 with arm64 on ARM machines)
+    curl -fsSLO https://github.com/OffloopHQ/local-agent-protocol/releases/download/v0.1.0/agents_0.1.0_linux_amd64.deb
+    sudo dpkg -i agents_0.1.0_linux_amd64.deb
+
+    # Fedora / RHEL
+    sudo rpm -Uvh https://github.com/OffloopHQ/local-agent-protocol/releases/download/v0.1.0/agents_0.1.0_linux_amd64.rpm
+
+    # Alpine Linux
+    curl -fsSLO https://github.com/OffloopHQ/local-agent-protocol/releases/download/v0.1.0/agents_0.1.0_linux_amd64.apk
+    sudo apk add --allow-untrusted agents_0.1.0_linux_amd64.apk
+    ```
+  </Tab>
+
+  <Tab value="Shell Script (curl)">
+    Run the checksum-verified release installer. It detects your OS and architecture, verifies the `SHA-256` checksum from `checksums.txt`, and installs atomically to `~/.local/bin/agents`:
+
+    ```bash
+    curl -fsSL https://github.com/OffloopHQ/local-agent-protocol/releases/latest/download/install.sh | sh
     ```
 
     Optional installer environment variables:
 
     ```bash
     # Pin a specific release or custom install directory
-    LAP_VERSION=v0.1.0-beta.1 LAP_INSTALL_DIR="$HOME/bin" sh install.sh
+    LAP_VERSION=v0.1.0 LAP_INSTALL_DIR="$HOME/bin" sh install.sh
 
     # Skip automatic PATH updates in ~/.zshrc, ~/.bashrc, or fish
     LAP_NO_MODIFY_PATH=1 sh install.sh
@@ -62,9 +80,13 @@ description: Install the agents binary on macOS, Linux, or Windows, wire the loc
   </Tab>
 
   <Tab value="Upgrade & Uninstall">
-    Check for or apply checksum-verified GitHub Releases from the CLI:
+    Upgrade via Homebrew or the built-in checksum-verified self-updater:
 
     ```bash
+    # If installed via Homebrew
+    brew upgrade agents
+
+    # If installed via shell script or manual archive
     agents update --check
     agents update
     ```
@@ -73,7 +95,8 @@ description: Install the agents binary on macOS, Linux, or Windows, wire the loc
 
     ```bash
     agents skill remove
-    rm -f ~/.local/bin/agents
+    brew uninstall agents          # if installed via Homebrew
+    rm -f ~/.local/bin/agents      # if installed via shell script
     rm -rf ~/.agents/lap
     ```
   </Tab>
@@ -132,7 +155,7 @@ agents doctor
 Example output:
 
 ```text
-agents v0.1.0-beta.1 (LAP v0.1)
+agents v0.1.0 (LAP v0.1)
 LAP Home   : /Users/you/.agents/lap (state.db exists: true)
 Runtime Dir: /var/folders/.../T/lap-501
 Substrate  : active=rex available=[rex tmux]

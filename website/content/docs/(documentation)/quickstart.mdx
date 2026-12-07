@@ -10,10 +10,12 @@ The most ergonomic way to use Local Agent Protocol is through its built-in **MCP
     ### Install and connect the `lap` MCP server
 
     ```bash
-    curl -fsSL https://raw.githubusercontent.com/OffloopHQ/local-agent-protocol/main/scripts/install.sh | sh
+    brew install OffloopHQ/tap/agents
     agents setup --all
     agents doctor
     ```
+
+    *(Or install via `curl -fsSL https://github.com/OffloopHQ/local-agent-protocol/releases/latest/download/install.sh | sh`.)*
 
     Restart your coding agent (or reload MCP servers in Desktop/IDE hosts) so the `lap` server tools appear.
   </Step>

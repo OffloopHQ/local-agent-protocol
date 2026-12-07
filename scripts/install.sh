@@ -148,37 +148,44 @@ if [ -n "${LAP_RELEASE_BASE_URL:-}" ]; then
   download_from_base "$LAP_RELEASE_BASE_URL" "checksums.txt" "${tmp_dir}/checksums.txt"
   download_from_base "$LAP_RELEASE_BASE_URL" "$archive" "${tmp_dir}/${archive}"
 else
-  use_gh=0
-  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    use_gh=1
-  fi
   if [ -z "$version" ]; then
-    if [ "$use_gh" = "1" ]; then
+    # Resolve latest stable release via GitHub redirect first (avoids API rate limits)
+    latest_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${repo}/releases/latest" 2>/dev/null || true)"
+    case "$latest_url" in
+      */releases/tag/*)
+        version="${latest_url##*/releases/tag/}"
+        ;;
+    esac
+    if [ -z "$version" ]; then
+      if [ -n "$token" ]; then
+        version="$(curl -fsSL -H "Authorization: Bearer ${token}" "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+        if [ -z "$version" ]; then
+          version="$(curl -fsSL -H "Authorization: Bearer ${token}" "https://api.github.com/repos/${repo}/releases?per_page=1" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+        fi
+      else
+        version="$(curl -fsSL "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+        if [ -z "$version" ]; then
+          version="$(curl -fsSL "https://api.github.com/repos/${repo}/releases?per_page=1" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+        fi
+      fi
+    fi
+    if [ -z "$version" ] && command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
       version="$(gh release view --repo "$repo" --json tagName --jq .tagName 2>/dev/null || true)"
       if [ -z "$version" ]; then
         version="$(gh release list --repo "$repo" --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || true)"
       fi
-    elif [ -n "$token" ]; then
-      version="$(curl -fsSL -H "Authorization: Bearer ${token}" "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-      if [ -z "$version" ]; then
-        version="$(curl -fsSL -H "Authorization: Bearer ${token}" "https://api.github.com/repos/${repo}/releases?per_page=1" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-      fi
-    else
-      version="$(curl -fsSL "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-      if [ -z "$version" ]; then
-        version="$(curl -fsSL "https://api.github.com/repos/${repo}/releases?per_page=1" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-      fi
     fi
   fi
-  [ -n "$version" ] || fail "could not resolve latest release tag for ${repo} (set LAP_VERSION or authenticate with gh / GITHUB_TOKEN)"
+  [ -n "$version" ] || fail "could not resolve latest release tag for ${repo} (set LAP_VERSION=v0.1.0 explicitly)"
   step "Resolved agents ${version}"
 
-  if [ "$use_gh" = "1" ]; then
-    gh release download "$version" --repo "$repo" --pattern "checksums.txt" --pattern "$archive" --dir "$tmp_dir"
-  else
-    base_url="https://github.com/${repo}/releases/download/${version}"
-    download_from_base "$base_url" "checksums.txt" "${tmp_dir}/checksums.txt"
-    download_from_base "$base_url" "$archive" "${tmp_dir}/${archive}"
+  base_url="https://github.com/${repo}/releases/download/${version}"
+  if ! (download_from_base "$base_url" "checksums.txt" "${tmp_dir}/checksums.txt" && download_from_base "$base_url" "$archive" "${tmp_dir}/${archive}"); then
+    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+      gh release download "$version" --repo "$repo" --pattern "checksums.txt" --pattern "$archive" --dir "$tmp_dir"
+    else
+      fail "failed to download ${archive} from ${base_url}"
+    fi
   fi
 fi
 
