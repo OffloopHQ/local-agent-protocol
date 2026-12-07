@@ -28,7 +28,18 @@ func RuntimeDir() string {
 	if v := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); v != "" {
 		return filepath.Join(filepath.Clean(v), "lap")
 	}
-	return filepath.Join(os.TempDir(), fmt.Sprintf("lap-%d", os.Getuid()))
+	if uid := os.Getuid(); uid >= 0 {
+		return filepath.Join(os.TempDir(), fmt.Sprintf("lap-%d", uid))
+	}
+	user := strings.TrimSpace(os.Getenv("USERNAME"))
+	if user == "" {
+		user = strings.TrimSpace(os.Getenv("USER"))
+	}
+	if user == "" {
+		user = "local"
+	}
+	user = strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_").Replace(user)
+	return filepath.Join(os.TempDir(), "lap-"+user)
 }
 
 // StateDBPath returns the path to SQLite state.db inside HomeDir.

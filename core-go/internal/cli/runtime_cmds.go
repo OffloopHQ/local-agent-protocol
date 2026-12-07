@@ -521,7 +521,7 @@ func newSpawnCmd() *cobra.Command {
 }
 
 func newSendCmd() *cobra.Command {
-	var fromURI, delivery, channel, sendMode, notifyURI, eventsCSV string
+	var fromURI, delivery, channel, sendMode, notifyURI, eventsCSV, idempotencyKey string
 	var autoSubscribe, continuous, bg, asJSON bool
 	cmd := &cobra.Command{
 		Use:   "send <target-uri> <message>",
@@ -668,11 +668,12 @@ func newSendCmd() *cobra.Command {
 
 			// Ordinary mode="message": delivery/read tracking only — NEVER auto-subscribes.
 			res, err := mgr.RouteMessage(cmd.Context(), runtime.RouteMessageRequest{
-				FromURI:  fromURI,
-				ToURI:    args[0],
-				Body:     args[1],
-				Delivery: delivery,
-				Channel:  channel,
+				FromURI:        fromURI,
+				ToURI:          args[0],
+				Body:           args[1],
+				Delivery:       delivery,
+				Channel:        channel,
+				IdempotencyKey: idempotencyKey,
 			})
 			if err != nil {
 				return err
@@ -687,6 +688,7 @@ func newSendCmd() *cobra.Command {
 	cmd.Flags().StringVar(&fromURI, "from", "lap://cli/user", "Sender session URI")
 	cmd.Flags().StringVar(&sendMode, "mode", "message", "Send mode: message (default, delivery/read tracking only) | turn (delegated turn, auto-subscribes by default)")
 	cmd.Flags().StringVar(&delivery, "delivery", "auto", "Delivery mode for --mode message: auto | push | queue")
+	cmd.Flags().StringVar(&idempotencyKey, "idempotency-key", "", "Optional idempotency key for --mode message to guarantee retry-safe deduplication")
 	cmd.Flags().StringVar(&channel, "channel", "direct", "Logical message channel for --mode message")
 	cmd.Flags().BoolVar(&autoSubscribe, "auto-subscribe", true, "For --mode turn: automatically subscribe caller session to delegated task final results (default events=final,blocker, task-bound; pass --auto-subscribe=false to opt out)")
 	cmd.Flags().BoolVar(&continuous, "continuous", false, "For --mode turn: keep auto-subscribe active across subsequent turns after this task converges")

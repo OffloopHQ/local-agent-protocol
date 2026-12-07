@@ -30,8 +30,9 @@ func RefreshSession(ctx context.Context, st *store.Store, uriOrID string) (*stor
 	}
 
 	// Managed .sock sessions update state.db directly via PeerHost,
-	// but if bound to a native transcript, still run incremental transcript sync.
+	// but if bound to (or eligible for) a native transcript, reconcile binding & run incremental sync.
 	if sess.Ownership == "managed" || strings.TrimSpace(sess.SocketPath) != "" {
+		ReconcileManagedAntigravityBinding(ctx, st, sess)
 		caps := parseCapsMap(sess.CapabilitiesJSON)
 		if stringFromMap(caps, "nativeConversationId", "nativeThreadId", "nativeSessionId", "nativeSessionUri", "transcriptPath", "rolloutPath") != "" {
 			_ = EnsureSessionIndexed(ctx, st, sess.SessionURI)

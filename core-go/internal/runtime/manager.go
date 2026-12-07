@@ -2,10 +2,14 @@ package runtime
 
 import (
 	"context"
+	"crypto/sha1"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -376,7 +380,47 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 		}
 	}
 
+	// Deterministic idempotency key: if a prior send with the same (fromUri, toUri, idempotencyKey)
+	// already exists in durable SQLite storage, return its truthful delivery/read state without re-pushing.
+	msgID := strings.TrimSpace(req.MessageID)
+	if idem := strings.TrimSpace(req.IdempotencyKey); idem != "" {
+		sum := sha1.Sum([]byte(req.FromURI + "|" + req.ToURI + "|" + idem))
+		msgID = "msg-idem-" + hex.EncodeToString(sum[:8])
+		req.MessageID = msgID
+		if existing, lErr := m.st.ListMessages(ctx, req.ToURI, true, msgID, 1); lErr == nil && len(existing) == 1 {
+			m0 := existing[0]
+			actual := "queued_mailbox"
+			if m0.DeliveredAt != nil {
+				actual = "pushed_live"
+				if sess != nil {
+					sSum := store.SummarizeSession(*sess)
+					switch sSum.WakeupCapability {
+					case "antigravity_sidecar_push":
+						actual = "antigravity_sidecar_push"
+					case "codex_queue_resume":
+						actual = "codex_queue_resume"
+					}
+				}
+			}
+			return &RouteMessageResult{
+				MessageID:       m0.ID,
+				DeliveryActual:  actual,
+				WakeupTriggered: m0.DeliveredAt != nil,
+				RecipientRead:   m0.AckedAt != nil,
+				Deduplicated:    true,
+			}, nil
+		}
+	}
+	if msgID == "" {
+		msgID = newID("msg")
+		req.MessageID = msgID
+	}
+
 	var deliveryWarn string
+	driverName, threadID := ParseSessionURI(req.ToURI)
+	if sess != nil && sess.Driver != "" {
+		driverName = sess.Driver
+	}
 
 	if req.Delivery != "queue" {
 		// 1. In-process hosted PeerHost.
@@ -405,21 +449,15 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 			}
 		}
 
-		driverName, threadID := ParseSessionURI(req.ToURI)
-		if sess != nil && sess.Driver != "" {
-			driverName = sess.Driver
-		}
-
 		// 3. Opt-in Antigravity App Sidecar Bridge (`agentapi send-message <conversationId> <prompt>`).
 		// Only applies to Antigravity App (`surface == "app"`), never IDE (`surface == "ide"`).
 		if (driverName == "antigravity" || driverName == "agy") && threadID != "" &&
 			sess != nil && antigravitySurface(sess) == "app" && IsAntigravitySidecarAlive(ctx) {
-			msgID := newID("msg")
 			formatted := fmt.Sprintf("[LAP Peer Message %s from %s]\n%s\n\n(After handling, acknowledge via agent_send({sessionUri: %q, mode: \"ack\", messageIds: [%q]}))",
 				msgID, req.FromURI, req.Body, req.ToURI, msgID)
 			if err := CallAntigravitySidecarSend(ctx, threadID, formatted); err == nil {
 				now := time.Now().UnixMilli()
-				_ = m.st.SendMessage(ctx, &store.Message{
+				_, _ = m.st.SendMessageIdempotent(ctx, &store.Message{
 					ID:          msgID,
 					FromURI:     req.FromURI,
 					ToURI:       req.ToURI,
@@ -439,13 +477,16 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 			}
 		}
 
-		// 4. Codex live queue push when delivery == "push".
-		if req.Delivery == "push" && driverName == "codex" && threadID != "" {
-			receipt, qErr := CodexQueueDetailed(ctx, threadID, req.Body, true)
+		// 4. Codex live queue push: automatic on delivery=="auto" (when Codex CLI is available in
+		// the active environment) and always attempted on explicit delivery=="push".
+		wantCodexPush := req.Delivery == "push" || (req.Delivery == "auto" && shouldAutoNegotiateCodexPush())
+		if wantCodexPush && driverName == "codex" && threadID != "" {
+			formatted := fmt.Sprintf("[LAP Peer Message %s from %s]\n%s\n\n(After handling, acknowledge via agent_send({sessionUri: %q, mode: \"ack\", messageIds: [%q]}))",
+				msgID, req.FromURI, req.Body, req.ToURI, msgID)
+			receipt, qErr := CodexQueueDetailed(ctx, threadID, formatted, true)
 			if qErr == nil && receipt != nil && receipt.Resumed {
 				now := time.Now().UnixMilli()
-				msgID := newID("msg")
-				_ = m.st.SendMessage(ctx, &store.Message{
+				_, _ = m.st.SendMessageIdempotent(ctx, &store.Message{
 					ID:          msgID,
 					FromURI:     req.FromURI,
 					ToURI:       req.ToURI,
@@ -470,7 +511,6 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 	}
 
 	// 5. Fallback: durable SQLite mailbox (queued_mailbox; never claims woken or read!).
-	msgID := newID("msg")
 	msg := &store.Message{
 		ID:        msgID,
 		FromURI:   req.FromURI,
@@ -479,7 +519,7 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 		Body:      req.Body,
 		CreatedAt: time.Now().UnixMilli(),
 	}
-	if err := m.st.SendMessage(ctx, msg); err != nil {
+	if _, err := m.st.SendMessageIdempotent(ctx, msg); err != nil {
 		return nil, err
 	}
 	return &RouteMessageResult{
@@ -488,7 +528,47 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 		WakeupTriggered: false,
 		RecipientRead:   false,
 		DeliveryWarning: deliveryWarn,
+		RecoveryHint:    buildDeliveryRecoveryHint(driverName, sess, req.ToURI),
 	}, nil
+}
+
+func shouldAutoNegotiateCodexPush() bool {
+	if strings.TrimSpace(os.Getenv("LAP_CODEX_BIN")) != "" || strings.TrimSpace(os.Getenv("CODEX_HOME")) != "" {
+		return true
+	}
+	// In isolated test environments setting LAP_HOME without LAP_CODEX_BIN/CODEX_HOME, avoid
+	// shelling out to the developer's host codex CLI.
+	if strings.TrimSpace(os.Getenv("LAP_HOME")) != "" {
+		return false
+	}
+	_, err := exec.LookPath("codex")
+	return err == nil
+}
+
+func buildDeliveryRecoveryHint(driverName string, sess *store.Session, targetURI string) string {
+	drv := strings.ToLower(strings.TrimSpace(driverName))
+	surf := ""
+	if sess != nil {
+		surf = strings.ToLower(strings.TrimSpace(store.SummarizeSession(*sess).Surface))
+	}
+	switch drv {
+	case "antigravity", "agy":
+		if surf == "ide" {
+			return "Antigravity IDE does not support Sidecars and cannot be woken externally from idle. Run `agents setup --antigravity` for hooks.json next-turn/pre-stop injection, or use `session_read(view='handoff')` + `agent_spawn(driver='antigravity')` for a live-push managed CLI session."
+		}
+		if surf == "app" {
+			return "Antigravity App message queued in LAP mailbox. For idle App wakeup, run `agents setup --antigravity` and enable 'LAP Peer Wakeup Bridge' once in Antigravity App -> Automations/Sidecars (run `agents doctor` to verify readiness)."
+		}
+		return "Message queued in LAP mailbox. For Antigravity CLI, send a turn directly via `agent_send(mode='turn')` or inspect via `session_read(view='inbox')`."
+	case "codex":
+		return "Codex message queued in LAP mailbox. Ensure `codex` CLI is on PATH for automatic `codex queue --resume` wakeup, or send a turn via `agent_send(mode='turn')`."
+	case "claude-code", "claude":
+		return "Claude Code message queued in LAP mailbox. Run `agents setup --claude` to install SessionStart/UserPromptSubmit/PreToolUse/Stop hooks for automatic zero-UI injection, or use `agent_send(mode='turn')`."
+	case "opencode", "gemini-cli", "gemini":
+		return fmt.Sprintf("Message queued in LAP mailbox for %s. Observed sessions cannot be woken from idle; use `agent_send(mode='turn')` or spawn a managed PeerHost session (`agents spawn --driver %s --bg`) for live `.sock` push.", targetURI, drv)
+	default:
+		return "Message queued in durable LAP mailbox; recipient can read via `session_read(view='inbox')` and acknowledge via `agent_send(mode='ack')`."
+	}
 }
 
 // LatestOutput returns the last assistant output captured by an in-process PeerHost if present.

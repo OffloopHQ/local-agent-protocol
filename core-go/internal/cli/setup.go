@@ -43,6 +43,7 @@ func newDoctorCmd() *cobra.Command {
 			drivers := driver.DefaultProbes(cmd.Context())
 			exePath, _ := os.Executable()
 			mcpProcs, staleProcs := detectRunningMCPProcesses(exePath)
+			readiness := collectDeliveryReadiness(cmd.Context())
 			report := map[string]any{
 				"cliVersion":        buildinfo.Version(),
 				"commit":            buildinfo.Commit(),
@@ -52,6 +53,7 @@ func newDoctorCmd() *cobra.Command {
 				"stateDbExists":     dbErr == nil,
 				"substrate":         sub,
 				"drivers":           drivers,
+				"deliveryReadiness": readiness,
 				"mcpProcesses":      mcpProcs,
 				"staleMcpProcesses": staleProcs,
 			}
@@ -85,6 +87,23 @@ func newDoctorCmd() *cobra.Command {
 				rows = append(rows, []string{d.ID, ver, d.Steering, d.OutputSchema})
 			}
 			ui.renderTable([]string{"DRIVER", "STATUS", "STEERING", "OUTPUT SCHEMA"}, rows)
+			ui.line("")
+			ui.line(ui.style(ui.title, fmt.Sprintf("Delivery & Wakeup Readiness (%s/%s, transport=%s)", readiness.Platform.OS, readiness.Platform.Arch, readiness.Platform.PeerSocketTransport)))
+			rRows := make([][]string, 0, len(readiness.Surfaces))
+			for _, s := range readiness.Surfaces {
+				rRows = append(rRows, []string{
+					s.ID,
+					ui.statusBadge(s.Status),
+					s.WakeupCapability,
+					fmt.Sprintf("idle=%t busy=%t turn=%t", s.CanWakeFromIdle, s.BusyTurnAutoDeliver, s.CanSendTurn),
+				})
+			}
+			ui.renderTable([]string{"SURFACE", "READINESS", "WAKEUP", "CAPABILITIES"}, rRows)
+			for _, s := range readiness.Surfaces {
+				if s.NextAction != "" {
+					ui.linef("%s [%s] %s", ui.style(ui.warn, "Next ->"), s.ID, s.NextAction)
+				}
+			}
 			return nil
 		},
 	}
@@ -230,12 +249,35 @@ func newSkillCmd() *cobra.Command {
 }
 
 func newSetupCmd() *cobra.Command {
-	var dryRun, doSkill, doClaude, doCodex, doAntigravity, doAll, asJSON bool
+	var dryRun, doSkill, doClaude, doCodex, doAntigravity, doAll, ifPresent, noSkill, asJSON bool
 	cmd := &cobra.Command{
 		Use:   "setup",
-		Short: "One-command onboarding to wire LAP CLI, Skill, and MCP server into local coding agents",
+		Short: "One-command onboarding to wire LAP CLI, Skill, Hooks, and MCP server into local coding agents",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			jsonMode := wantsJSON(cmd, asJSON)
+			exe, err := os.Executable()
+			if err != nil || strings.TrimSpace(exe) == "" {
+				exe = "agents"
+			}
+			if ifPresent {
+				actions := refreshInstalledIntegrationsWithOptions(exe, dryRun, !noSkill)
+				out := map[string]any{
+					"dryRun":    dryRun,
+					"ifPresent": true,
+					"binary":    exe,
+					"actions":   actions,
+				}
+				if jsonMode {
+					return printJSON(out)
+				}
+				ui := newTerminalUI(os.Stdout)
+				for _, a := range actions {
+					if applied, _ := a["applied"].(bool); applied {
+						ui.linef("%s Refreshed %s (%s)", ui.style(ui.ok, "✓"), a["target"], a["path"])
+					}
+				}
+				return nil
+			}
 
 			// Explicit human-input boundary (corp/intel pattern): run Charm Huh interactive
 			// wizard ONLY when invoked on a TTY with no flags and non-JSON output.
@@ -278,10 +320,6 @@ func newSetupCmd() *cobra.Command {
 				}
 			}
 
-			exe, err := os.Executable()
-			if err != nil || strings.TrimSpace(exe) == "" {
-				exe = "agents"
-			}
 			dbPath, err := paths.StateDBPath()
 			if err != nil {
 				return err
@@ -363,6 +401,23 @@ func newSetupCmd() *cobra.Command {
 					"command": strings.Join(claudeMCPCmd, " "),
 					"applied": applied,
 					"note":    errMsg,
+				})
+
+				claudeSettingsPath := claudeSettingsConfigPath()
+				claudeHooksApplied := false
+				var claudeHooksErr string
+				if !dryRun {
+					if err := mergeClaudeHooksConfig(claudeSettingsPath, exe); err != nil {
+						claudeHooksErr = err.Error()
+					} else {
+						claudeHooksApplied = true
+					}
+				}
+				actions = append(actions, map[string]any{
+					"target":  "claude-hooks",
+					"path":    claudeSettingsPath,
+					"applied": claudeHooksApplied,
+					"note":    claudeHooksErr,
 				})
 			}
 
@@ -505,8 +560,10 @@ func newSetupCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&doSkill, "skill", false, "Install ~/.agents/skills/agents/SKILL.md stub")
 	cmd.Flags().BoolVar(&doClaude, "claude", false, "Install Claude Code Skill stub and register `agents mcp`")
 	cmd.Flags().BoolVar(&doCodex, "codex", false, "Register `agents mcp` in Codex CLI/Desktop")
-	cmd.Flags().BoolVar(&doAntigravity, "antigravity", false, "Install Skill stub and register `agents mcp` in Google Antigravity")
-	cmd.Flags().BoolVar(&doAll, "all", false, "Configure Skill + Claude Code + Codex + Antigravity MCP together")
+	cmd.Flags().BoolVar(&doAntigravity, "antigravity", false, "Install Skill stub, hooks.json, staged sidecar.json, and register `agents mcp` in Google Antigravity")
+	cmd.Flags().BoolVar(&doAll, "all", false, "Configure Skill + Claude Code + Codex + Antigravity MCP/hooks together")
+	cmd.Flags().BoolVar(&ifPresent, "if-present", false, "Upgrade-safe refresh of already-installed non-privileged LAP configs (never enables privileged host permissions)")
+	cmd.Flags().BoolVar(&noSkill, "no-skill", false, "Skip Skill stub refresh during --if-present (used when `agents skill install --if-present` runs separately)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
 	return cmd
 }

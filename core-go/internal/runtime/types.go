@@ -115,12 +115,13 @@ type AdoptResult struct {
 }
 
 type RouteMessageRequest struct {
-	MessageID string `json:"messageId,omitempty"`
-	FromURI   string `json:"fromUri"`
-	ToURI     string `json:"toUri"`
-	Channel   string `json:"channel,omitempty"`
-	Body      string `json:"body"`
-	Delivery  string `json:"delivery,omitempty"`
+	MessageID      string `json:"messageId,omitempty"`
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
+	FromURI        string `json:"fromUri"`
+	ToURI          string `json:"toUri"`
+	Channel        string `json:"channel,omitempty"`
+	Body           string `json:"body"`
+	Delivery       string `json:"delivery,omitempty"`
 }
 
 type RouteMessageResult struct {
@@ -128,7 +129,9 @@ type RouteMessageResult struct {
 	DeliveryActual  string `json:"deliveryActual"`
 	WakeupTriggered bool   `json:"wakeupTriggered"`
 	RecipientRead   bool   `json:"recipientRead"`
+	Deduplicated    bool   `json:"deduplicated,omitempty"`
 	DeliveryWarning string `json:"deliveryWarning,omitempty"`
+	RecoveryHint    string `json:"recoveryHint,omitempty"`
 }
 
 type PeerStatusInfo struct {

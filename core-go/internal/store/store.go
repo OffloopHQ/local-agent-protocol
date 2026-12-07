@@ -1339,3 +1339,22 @@ func (s *Store) ListTasks(ctx context.Context, teamID, status string) ([]Task, e
 	}
 	return tasks, err
 }
+
+// PurgeSessionTranscriptEventsByRawSubstr deletes transcript_events and transcript_sources rows
+// for sessionURI whose raw_file / locator contains rawSubstr, preserving PeerHost-authored events
+// (raw_file == ”), lifecycle_events, watch_subscriptions, and the session row itself.
+func (s *Store) PurgeSessionTranscriptEventsByRawSubstr(ctx context.Context, sessionURI, rawSubstr string) error {
+	sessionURI = strings.TrimSpace(sessionURI)
+	rawSubstr = strings.TrimSpace(rawSubstr)
+	if sessionURI == "" || rawSubstr == "" {
+		return nil
+	}
+	pattern := "%" + escapeSQLiteLike(rawSubstr) + "%"
+	if _, err := s.sqldb.ExecContext(ctx, `DELETE FROM transcript_events WHERE session_uri = ? AND COALESCE(raw_file, '') LIKE ? ESCAPE '\'`, sessionURI, pattern); err != nil {
+		return err
+	}
+	if _, err := s.sqldb.ExecContext(ctx, `DELETE FROM transcript_sources WHERE session_uri = ? AND COALESCE(locator, '') LIKE ? ESCAPE '\'`, sessionURI, pattern); err != nil {
+		return err
+	}
+	return nil
+}

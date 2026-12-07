@@ -145,7 +145,8 @@ Unified session communication, follow-up turn, mid-turn steering, and mailbox ac
 | `mode` | `string` | `"message"` | `"message"` (live push or SQLite mailbox; delivery/read tracking only), `"turn"` (requires `canSendTurn=true`; auto-subscribes by default), `"steer"` (requires `canSteer=true`), or `"ack"` (mark unread mailbox `read_acked`) |
 | `message` | `string` | — | Message body, turn prompt, or steering instruction (required unless `mode: "ack"`) |
 | `fromUri` | `string` | `"lap://mcp/client"` | Sender session URI |
-| `delivery` | `string` | `"auto"` | Mailbox routing for `mode: "message"`: `"auto"`, `"push"`, or `"queue"` |
+| `delivery` | `string` | `"auto"` | Mailbox routing for `mode: "message"`: `"auto"` (automatically negotiates `live_socket_push` -> `antigravity_sidecar_push` -> `codex_queue_resume` -> hooks -> `queued_mailbox`), `"push"`, or `"queue"` |
+| `idempotencyKey` | `string` | — | Optional caller-supplied deduplication key for `mode: "message"` so retries return the existing message (`deduplicated: true`) instead of double-delivering |
 | `strategy` | `string` | `"inject"` | Steering strategy for `mode: "steer"`: `"inject"`, `"queue_next"`, or `"interrupt_and_replace"` |
 | `expectedTurnId` | `string` | — | Optimistic concurrency guard for `mode: "steer"` |
 | `background` | `boolean` | `false` | For `mode: "turn"`: start turn asynchronously (`waitSec: 0`) with auto-subscribed watch |

@@ -96,7 +96,9 @@ func newUpdateCmd() *cobra.Command {
 			if err := updater.UpdateTo(cmd.Context(), latest, exe); err != nil {
 				return fmt.Errorf("apply update to %s: %w", latest.Version(), err)
 			}
+			refreshed := refreshInstalledIntegrations(exe, false)
 			result["updated"] = true
+			result["refreshedIntegrations"] = refreshed
 			if wantsJSON(cmd, asJSON) {
 				return printJSON(result)
 			}

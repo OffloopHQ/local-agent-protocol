@@ -14,9 +14,17 @@ import (
 
 // ClaudeHookInput represents the JSON payload Claude Code / Desktop Code Tab passes on stdin to hooks.
 type ClaudeHookInput struct {
-	SessionID     string `json:"session_id"`
-	Cwd           string `json:"cwd"`
-	HookEventName string `json:"hook_event_name"`
+	SessionID      string `json:"session_id"`
+	Cwd            string `json:"cwd"`
+	HookEventName  string `json:"hook_event_name"`
+	StopHookActive bool   `json:"stop_hook_active"`
+}
+
+// ClaudeStopHookOutput is the JSON response expected by Claude Code Stop hooks to continue
+// processing newly arrived peer messages before going idle.
+type ClaudeStopHookOutput struct {
+	Decision string `json:"decision"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 // AntigravityHookInput represents the camelCase JSON payload Google Antigravity (App, IDE, CLI)
@@ -169,6 +177,12 @@ func handleClaudeHookCheck(ctx context.Context, st *store.Store, input ClaudeHoo
 		return fmt.Errorf("upsert attached claude session: %w", err)
 	}
 
+	// Stop hook loop guard: if Claude Code is already continuing from a Stop hook, allow exit.
+	if strings.EqualFold(strings.TrimSpace(input.HookEventName), "Stop") && input.StopHookActive {
+		_, err := io.WriteString(stdout, "{}\n")
+		return err
+	}
+
 	// Deliver each queued message once via hook injection without faking read_acked:
 	// set delivered_at (`delivered_unacked`) and keep acked_at NULL (`recipientRead=false`)
 	// until the recipient explicitly acknowledges via agent_send(mode="ack").
@@ -198,7 +212,19 @@ func handleClaudeHookCheck(ctx context.Context, st *store.Store, input ClaudeHoo
 		return fmt.Errorf("mark inbox messages delivered: %w", err)
 	}
 
-	eventName := input.HookEventName
+	eventName := strings.TrimSpace(input.HookEventName)
+	if strings.EqualFold(eventName, "Stop") {
+		out := ClaudeStopHookOutput{
+			Decision: "block",
+			Reason:   strings.TrimRight(sb.String(), "\n"),
+		}
+		b, err := json.Marshal(out)
+		if err != nil {
+			return err
+		}
+		_, err = stdout.Write(append(b, '\n'))
+		return err
+	}
 	if eventName == "" {
 		eventName = "UserPromptSubmit"
 	}

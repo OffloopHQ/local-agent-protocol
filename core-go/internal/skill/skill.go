@@ -61,7 +61,7 @@ func FullGuide(version string) string {
 	return fmt.Sprintf(`# Local Agent Protocol (LAP v0.1, %s) — MCP & CLI Guide
 
 LAP coordinates local coding agents across **Codex (CLI + Desktop)**, **Claude Code (CLI + Desktop Code Tab & Cowork)**, **OpenCode**, **Google Antigravity (App, IDE & `+"`agy`"+` CLI)**, and **ACP harnesses (Gemini CLI)** with **zero global resident daemon**:
-- **Tier 1 (Live Peer Control)**: Each managed session owns a `+"`0600`"+` Unix Domain Socket (`+"`.sock`"+`) in `+"`$XDG_RUNTIME_DIR/lap/`"+` (Linux) or `+"`$TMPDIR/lap-<uid>/`"+` (macOS).
+- **Tier 1 (Live Peer Control)**: Each managed session owns an ephemeral Unix Domain Socket (`+"`.sock`"+`) in `+"`$XDG_RUNTIME_DIR/lap/`"+` (Linux), `+"`$TMPDIR/lap-<uid>/`"+` (macOS, `+"`0600`"+`), or `+"`%%TEMP%%\\lap-<user>\\`"+` (Windows `+"`AF_UNIX`"+`).
 - **Tier 2 (Durable Control Plane)**: SQLite WAL + FTS5 at `+"`~/.agents/lap/state.db`"+` (override with `+"`LAP_HOME`"+`).
 
 ## 1. Execution Mode Priority
@@ -72,7 +72,7 @@ LAP coordinates local coding agents across **Codex (CLI + Desktop)**, **Claude C
    - `+"`sessions_search`"+` (`+"`query`"+`, `+"`driver`"+`, `+"`cwd`"+`, `+"`since`"+`, `+"`limit`"+`)
    - `+"`session_read`"+` (`+"`sessionUri`"+`, `+"`view: \"summary\"|\"outline\"|\"slice\"|\"files\"|\"media\"|\"handoff\"|\"inbox\"`"+`, `+"`turnStart`"+`, `+"`turnEnd`"+`, `+"`maxChars`"+`, `+"`includeImages`"+`, `+"`messageId`"+`, `+"`includeAcked`"+`)
    - `+"`agent_wait`"+` (`+"`sessionUri`"+`, `+"`timeoutMs`"+`, `+"`notifyOnComplete`"+`, `+"`notifySessionUri`"+`, `+"`continuous`"+`, `+"`includeProgress`"+`, `+"`progressIntervalMs`"+`, `+"`stallTimeoutMs`"+`, `+"`action: \"wait\"|\"status\"|\"list\"|\"events\"|\"ack\"|\"cancel\"`"+`, `+"`subscriptionId`"+`, `+"`ackEventSeq`"+`)
-   - `+"`agent_spawn`"+`, `+"`agent_send`"+` (`+"`mode: \"message\"|\"turn\"|\"steer\"|\"ack\"`"+`, `+"`message`"+`, `+"`expectedTurnId`"+`, `+"`messageIds`"+`), `+"`agent_stop`"+`
+   - `+"`agent_spawn`"+`, `+"`agent_send`"+` (`+"`mode: \"message\"|\"turn\"|\"steer\"|\"ack\"`"+`, `+"`message`"+`, `+"`delivery: \"auto\"|\"push\"|\"queue\"`"+`, `+"`idempotencyKey`"+`, `+"`expectedTurnId`"+`, `+"`messageIds`"+`), `+"`agent_stop`"+`
    - Need legacy CLI-overlap MCP aliases? Start the server with `+"`agents mcp --all-tools`"+` (or `+"`LAP_MCP_ALL_TOOLS=1`"+`).
    - MCP Resources & Templates: `+"`lap://inbox/unread`"+`, `+"`lap://{driver}/{id}`"+`, `+"`lap://{driver}/{id}/files`"+`, `+"`lap://{driver}/{id}/media/{name}`"+`
    - MCP Prompts: `+"`weekly_recap`"+`, `+"`cross_agent_handoff`"+`, `+"`parallel_worktree_fix`"+`
@@ -95,16 +95,18 @@ Whenever the user authorizes cross-agent delegation or ongoing follow-up, execut
 5. **Verify deliverables before closing (`+"`turn_quiescent`"+` != task done)**: on `+"`turn_quiescent`"+` / `+"`session_quiescent`"+`, inspect actual output, touched files, and tests (`+"`session_read(view=\"summary\"|\"files\"|\"slice\")`"+`). If incomplete or failing, send targeted repair instructions via `+"`agent_send`"+` while keeping the subscription active until the user's goal passes acceptance.
 6. **Cancel cleanly on closure**: once the goal passes acceptance (or is aborted), cancel the subscription (`+"`agent_wait({action: \"cancel\", subscriptionId})`"+`) and stop managed worktrees (`+"`agent_stop`"+`).
 
-### Honest Host Wakeup & Observation Capability Matrix
+### Honest Cross-OS & Cross-Surface Wakeup Capability Matrix
 
-| Target / Subscriber Host | `+"`observationMode`"+` | `+"`wakeupCapability`"+` | `+"`canWakeFromIdle`"+` | Practical Follow-Up Behavior |
-| --- | --- | --- | --- | --- |
-| LAP-managed `+"`PeerHost`"+` (`+"`.sock`"+`) | `+"`native_push`"+` | `+"`live_socket_push`"+` | `+"`true`"+` | Instant live push & wakeup over `+"`0600`"+` Peer UDS. |
-| Codex CLI / Desktop (attached) | `+"`polled_degraded`"+` | `+"`codex_queue_resume`"+` | `+"`true`"+` (when resume succeeds) | Wakes via `+"`codex queue --resume`"+`; honestly downgrades to `+"`codex_queued_only`"+` (`+"`wakeupTriggered=false`"+`) if resume cannot wake. |
-| Claude Code (hook-attached) | `+"`polled_degraded`"+` | `+"`claude_hook_next_turn`"+` | `+"`false`"+` | Persists to mailbox; injects automatically on the next turn/tool boundary via `+"`agents hook-check`"+`. |
-| Antigravity App (opt-in Sidecar enabled) | `+"`polled_degraded`"+` | `+"`antigravity_sidecar_push`"+` | `+"`true`"+` | Wakes idle App conversations via the user-enabled `+"`LAP Peer Wakeup Bridge`"+` Sidecar (`+"`agentapi send-message`"+`, App only); `+"`recipientRead`"+` stays `+"`false`"+` until acknowledged. |
-| Antigravity App / IDE (`+"`hooks.json`"+` attached) | `+"`polled_degraded`"+` | `+"`antigravity_hook_next_turn`"+` | `+"`false`"+` | Injects unread mail on `+"`SessionStart`"+`/`+"`PreInvocation`"+` and continues before idle on `+"`Stop`"+` via `+"`agents hook-check`"+`; cannot wake an already-idle conversation externally. |
-| Antigravity IDE / App (no Sidecar) / Claude Cowork | `+"`polled_degraded`"+` | `+"`none`"+` | `+"`false`"+` | Antigravity IDE has no Sidecar support and cannot be woken externally from idle; inspect mailbox via `+"`session_read(view=\"inbox\")`"+` or replay `+"`agent_wait(action=\"events\")`"+`. |
+On `+"`delivery: \"auto\"`"+`, LAP negotiates the strongest host-sanctioned live delivery path (`+"`live_socket_push`"+` -> `+"`antigravity_sidecar_push`"+` -> `+"`codex_queue_resume`"+` -> official lifecycle hooks -> durable `+"`queued_mailbox`"+`), deduplicates retries via `+"`idempotencyKey`"+`, and returns honest `+"`deliveryActual`"+`, `+"`wakeupTriggered`"+`, `+"`recipientRead`"+`, and `+"`recoveryHint`"+`.
+
+| Target / Subscriber Host | OS Support | `+"`observationMode`"+` | `+"`wakeupCapability`"+` | `+"`canWakeFromIdle`"+` | Practical Follow-Up Behavior |
+| --- | --- | --- | --- | --- | --- |
+| LAP-managed `+"`PeerHost`"+` (`+"`.sock`"+`) | macOS, Linux, Windows (`+"`AF_UNIX`"+`) | `+"`native_push`"+` | `+"`live_socket_push`"+` | `+"`true`"+` | Instant live push & wakeup over ephemeral Peer UDS (zero global daemon). |
+| Codex CLI / Desktop (attached) | macOS, Linux, Windows | `+"`polled_degraded`"+` | `+"`codex_queue_resume`"+` | `+"`true`"+` (when resume succeeds) | Auto-negotiated on `+"`delivery: \"auto\"`"+` via `+"`codex queue --resume`"+`; honestly downgrades to `+"`codex_queued_only`"+` (`+"`wakeupTriggered=false`"+`) if resume cannot wake. |
+| Claude Code (hook-attached) | macOS, Linux, Windows | `+"`polled_degraded`"+` | `+"`claude_hook_next_turn`"+` | `+"`false`"+` | `+"`agents setup --claude`"+` wires `+"`UserPromptSubmit`"+`/`+"`PreToolUse`"+`/`+"`Stop`"+` hooks in `+"`~/.claude/settings.json`"+`; continues before idle on `+"`Stop`"+` with anti-loop guard. |
+| Antigravity App (opt-in Sidecar enabled) | macOS, Linux, Windows | `+"`polled_degraded`"+` | `+"`antigravity_sidecar_push`"+` | `+"`true`"+` | Wakes idle App conversations via the user-enabled `+"`LAP Peer Wakeup Bridge`"+` Sidecar (`+"`agentapi send-message`"+`, App only); LAP never auto-writes `+"`config.json`"+`; `+"`recipientRead`"+` stays `+"`false`"+` until acknowledged. |
+| Antigravity App / IDE / `+"`agy`"+` CLI (`+"`hooks.json`"+`) | macOS, Linux, Windows | `+"`polled_degraded`"+` | `+"`antigravity_hook_next_turn`"+` | `+"`false`"+` | Injects unread mail on `+"`SessionStart`"+`/`+"`PreInvocation`"+` and continues before idle on `+"`Stop`"+` via `+"`agents hook-check`"+`; cannot wake an already-idle conversation externally. |
+| Antigravity IDE / App (no Sidecar) / OpenCode / Gemini CLI | macOS, Linux, Windows | `+"`polled_degraded`"+` | `+"`none`"+` | `+"`false`"+` | Durable SQLite mailbox; inspect via `+"`session_read(view=\"inbox\")`"+` or replay `+"`agent_wait(action=\"events\")`"+`. |
 
 ## 3. CLI Fallback Reference: Discovery, Search & Progressive Inspection
 
@@ -165,8 +167,9 @@ agents adopt <session-uri> --on-conflict queue --prompt "Continue with tests" --
 ## 5. Setup, Diagnostics & Self-Describing RPC Schema
 
 ` + "```bash" + `
-agents doctor --json                     # Detect installed harnesses, terminal substrates & DB health
-agents setup --all --json                # Wire Skill + Claude/Codex/Antigravity MCP + Hooks
+agents doctor --json                     # Detect harnesses, deliveryReadiness matrix & DB health
+agents setup --all --json                # Wire Skill + Claude/Codex/Antigravity MCP, Hooks & opt-in Sidecar
+agents setup --if-present --json         # Refresh existing Skill, hooks & Sidecar in place after upgrades (no new opt-ins)
 agents skill install --if-present        # Refresh existing installed Skill stubs in place (no-op if absent)
 agents api list --json                   # List all LAP v0.1 JSON-RPC methods
 agents api describe turn.steer           # Inspect exact schema & error codes

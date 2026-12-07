@@ -1126,3 +1126,351 @@ func inspectAntigravityTranscriptTail(filePath string) (lastType, lastStatus str
 	}
 	return "", "", false, mtimeMs, false
 }
+
+// SameCanonicalDir compares two directory paths after resolving symlinks and cleaning.
+func SameCanonicalDir(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	norm := func(p string) string {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+			return filepath.Clean(resolved)
+		}
+		if abs, err := filepath.Abs(p); err == nil && abs != "" {
+			return filepath.Clean(abs)
+		}
+		return filepath.Clean(p)
+	}
+	return norm(a) == norm(b)
+}
+
+// InspectAntigravityTranscriptHeader inspects at most the first 64 KiB of an Antigravity
+// transcript.jsonl to extract earliest timestamp, workspace cwd, and initial user request.
+func InspectAntigravityTranscriptHeader(path string) (firstTsMs int64, cwd string, firstUser string) {
+	if strings.TrimSpace(path) == "" {
+		return 0, "", ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, "", ""
+	}
+	defer f.Close()
+	buf := make([]byte, 64*1024)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return 0, "", ""
+	}
+	for _, rawLine := range strings.Split(string(buf[:n]), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) != nil {
+			continue
+		}
+		if firstTsMs == 0 {
+			if tsStr, ok := obj["timestamp"].(string); ok && tsStr != "" {
+				if t, pErr := time.Parse(time.RFC3339Nano, tsStr); pErr == nil {
+					firstTsMs = t.UnixMilli()
+				} else if t, pErr := time.Parse(time.RFC3339, tsStr); pErr == nil {
+					firstTsMs = t.UnixMilli()
+				}
+			}
+		}
+		var text string
+		for _, k := range []string{"content", "text", "message"} {
+			if s, ok := obj[k].(string); ok && s != "" {
+				text = s
+				break
+			}
+		}
+		if text == "" {
+			continue
+		}
+		if cwd == "" {
+			if idx := strings.Index(text, "Command Working Directory:"); idx >= 0 {
+				rest := text[idx+len("Command Working Directory:"):]
+				if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+					rest = rest[:nl]
+				}
+				if d := strings.TrimSpace(rest); d != "" {
+					cwd = d
+				}
+			}
+		}
+		if cwd == "" {
+			if idx := strings.Index(text, "Active Workspaces:"); idx >= 0 {
+				rest := text[idx+len("Active Workspaces:"):]
+				for _, wl := range strings.Split(rest, "\n") {
+					wl = strings.TrimSpace(wl)
+					if strings.HasPrefix(wl, "- ") {
+						if d := strings.TrimSpace(strings.TrimPrefix(wl, "- ")); d != "" {
+							cwd = d
+							break
+						}
+					}
+				}
+			}
+		}
+		if firstUser == "" {
+			if sIdx := strings.Index(text, "<USER_REQUEST>"); sIdx >= 0 {
+				rest := text[sIdx+len("<USER_REQUEST>"):]
+				if eIdx := strings.Index(rest, "</USER_REQUEST>"); eIdx >= 0 {
+					rest = rest[:eIdx]
+				}
+				if u := strings.TrimSpace(rest); u != "" {
+					firstUser = u
+				}
+			} else if tStr, _ := obj["type"].(string); strings.EqualFold(tStr, "USER") || strings.EqualFold(tStr, "user") || strings.EqualFold(tStr, "USER_INPUT") {
+				firstUser = strings.TrimSpace(text)
+			}
+		}
+		if firstTsMs > 0 && cwd != "" && firstUser != "" {
+			break
+		}
+	}
+	return firstTsMs, cwd, firstUser
+}
+
+func antigravityPromptsCorrelate(managedPrompt, candidatePrompt string) bool {
+	norm := func(s string) string {
+		return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(s))), " ")
+	}
+	m := norm(managedPrompt)
+	c := norm(candidatePrompt)
+	if m == "" || c == "" {
+		return true
+	}
+	if strings.Contains(c, m) || strings.Contains(m, c) {
+		return true
+	}
+	const prefixLen = 48
+	mp, cp := m, c
+	if len(mp) > prefixLen {
+		mp = mp[:prefixLen]
+	}
+	if len(cp) > prefixLen {
+		cp = cp[:prefixLen]
+	}
+	return strings.Contains(c, mp) || strings.Contains(m, cp)
+}
+
+// ReconcileManagedAntigravityBinding validates and non-disruptively self-heals the native CLI
+// conversation binding on a managed Antigravity session without restarting the PeerHost process:
+//  1. If a cached nativeConversationId / transcriptPath belongs to a different workspace cwd or
+//     finished before this managed session launched, it scrubs the stale binding and purges ONLY
+//     the misbound raw_file transcript_events/transcript_sources under sess.SessionURI.
+//  2. If unbound, it discovers the unique CLI conversation matching launch time, workspace cwd,
+//     and optional PeerHost prompt (fail-closed when ambiguous or lacking positive cwd match).
+func ReconcileManagedAntigravityBinding(ctx context.Context, st *store.Store, sess *store.Session) bool {
+	if st == nil || sess == nil {
+		return false
+	}
+	drv := strings.ToLower(strings.TrimSpace(sess.Driver))
+	if drv != "antigravity" && drv != "agy" {
+		return false
+	}
+	if sess.Ownership != "managed" && strings.TrimSpace(sess.SocketPath) == "" {
+		return false
+	}
+
+	// Fast watermark-guarded metadata refresh so antigravity-cli/conversation_summaries.db rows
+	// (authoritative workspace_uris -> cwd and last_modified_time) are visible in sessions.
+	syncAntigravity(ctx, st, SyncOptions{MaxFilesPerDriver: 5}, &SyncReport{})
+
+	var cliRoot string
+	for _, r := range AntigravityRoots() {
+		if strings.EqualFold(r.Surface, "cli") {
+			cliRoot = r.Dir
+			break
+		}
+	}
+
+	var launchMs int64
+	if sess.ProcStartMs > 0 {
+		launchMs = sess.ProcStartMs
+	}
+	if evs, eErr := st.ListLifecycleEvents(ctx, sess.SessionURI, 0, 50); eErr == nil {
+		for _, ev := range evs {
+			if ev.Kind == "turn_started" && ev.CreatedAt > 0 {
+				if launchMs == 0 || ev.CreatedAt < launchMs {
+					launchMs = ev.CreatedAt
+				}
+				break
+			}
+		}
+	}
+	var minStartMs int64
+	if launchMs > 0 {
+		minStartMs = launchMs - 2000
+	}
+
+	// Build raw observed/attached map (bypassing managed alias redirect) and sibling managed bindings.
+	boundElsewhere := map[string]struct{}{}
+	nativeRows := map[string]store.Session{}
+	if allSessions, lErr := st.ListSessions(ctx, true); lErr == nil {
+		for _, other := range allSessions {
+			oDrv := strings.ToLower(strings.TrimSpace(other.Driver))
+			if oDrv != "antigravity" && oDrv != "agy" {
+				continue
+			}
+			if other.SessionURI != sess.SessionURI {
+				oCaps := parseCapsMap(other.CapabilitiesJSON)
+				if nid := stringFromMap(oCaps, "nativeConversationId"); nid != "" {
+					boundElsewhere[nid] = struct{}{}
+				}
+			}
+			if other.Ownership != "managed" && strings.TrimSpace(other.SocketPath) == "" {
+				cid := extractAntigravityConvID(other.SessionURI)
+				if cid != "" && !strings.HasPrefix(cid, "sess-") {
+					nativeRows[cid] = other
+				}
+			}
+		}
+	}
+
+	caps := parseCapsMap(sess.CapabilitiesJSON)
+	cachedConvID := stringFromMap(caps, "nativeConversationId")
+	if cachedConvID == "" {
+		if nURI := stringFromMap(caps, "nativeSessionUri"); nURI != "" {
+			cachedConvID = extractAntigravityConvID(nURI)
+		}
+	}
+	cachedPath := stringFromMap(caps, "transcriptPath")
+	if cachedConvID == "" && cachedPath != "" {
+		normPath := strings.ReplaceAll(cachedPath, "\\", "/")
+		if idx := strings.Index(normPath, "/brain/"); idx >= 0 {
+			rest := normPath[idx+len("/brain/"):]
+			if slash := strings.IndexByte(rest, '/'); slash > 0 {
+				cachedConvID = rest[:slash]
+			}
+		}
+	}
+
+	changed := false
+	var scrubbedConvID string
+	if cachedConvID != "" {
+		var nativeCwd string
+		var nativeModMs int64
+		if nr, ok := nativeRows[cachedConvID]; ok {
+			nativeCwd = strings.TrimSpace(nr.Cwd)
+			nativeModMs = nr.UpdatedAt
+		}
+		checkPath := cachedPath
+		if checkPath == "" {
+			checkPath, _ = ResolveAntigravityTranscriptPath(cachedConvID)
+		}
+		firstTsMs, hdrCwd, _ := InspectAntigravityTranscriptHeader(checkPath)
+		if nativeCwd == "" {
+			nativeCwd = hdrCwd
+		}
+		if nativeModMs == 0 && checkPath != "" {
+			if fi, ok := antigravityTranscriptFileInfo(checkPath); ok {
+				nativeModMs = fi.ModTime().UnixMilli()
+			}
+		}
+
+		cwdMismatch := strings.TrimSpace(sess.Cwd) != "" && nativeCwd != "" && !SameCanonicalDir(nativeCwd, sess.Cwd)
+		preSpawnMod := minStartMs > 0 && nativeModMs > 0 && nativeModMs < minStartMs
+		preSpawnFirst := minStartMs > 0 && firstTsMs > 0 && firstTsMs < minStartMs
+		if cwdMismatch || preSpawnMod || preSpawnFirst {
+			scrubbedConvID = cachedConvID
+			_ = st.PurgeSessionTranscriptEventsByRawSubstr(ctx, sess.SessionURI, "/brain/"+cachedConvID+"/")
+			if cachedPath != "" {
+				_ = st.PurgeSessionTranscriptEventsByRawSubstr(ctx, sess.SessionURI, cachedPath)
+			}
+			delete(caps, "nativeConversationId")
+			delete(caps, "nativeSessionUri")
+			delete(caps, "transcriptPath")
+			sess.CapabilitiesJSON = marshalCapsMap(caps)
+			sess.UpdatedAt = time.Now().UnixMilli()
+			_ = st.UpsertSession(ctx, sess)
+			cachedConvID = ""
+			cachedPath = ""
+			changed = true
+		}
+	}
+
+	if cachedConvID != "" || cliRoot == "" {
+		return changed
+	}
+
+	// Discover the true native CLI conversation (fail-closed on cwd + launch time + optional PeerHost prompt).
+	var managedFirstUser string
+	if tev, tErr := st.ListTranscriptEvents(ctx, sess.SessionURI); tErr == nil {
+		for _, e := range tev {
+			if e.Role == "user" && strings.TrimSpace(e.RawFile) == "" && strings.TrimSpace(e.TextSnippet) != "" {
+				managedFirstUser = strings.TrimSpace(e.TextSnippet)
+				break
+			}
+		}
+	}
+
+	brainDir := filepath.Join(cliRoot, "brain")
+	entries, err := os.ReadDir(brainDir)
+	if err != nil {
+		return changed
+	}
+	type cand struct {
+		convID string
+		path   string
+	}
+	var cands []cand
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		convID := entry.Name()
+		if convID == scrubbedConvID {
+			continue
+		}
+		if _, taken := boundElsewhere[convID]; taken {
+			continue
+		}
+		tp := filepath.Join(brainDir, convID, ".system_generated", "logs", "transcript.jsonl")
+		fi, sErr := os.Stat(tp)
+		if sErr != nil || fi.IsDir() || fi.Size() == 0 {
+			continue
+		}
+		mtimeMs := fi.ModTime().UnixMilli()
+		if minStartMs > 0 && mtimeMs < minStartMs {
+			continue
+		}
+		firstTsMs, hdrCwd, hdrUser := InspectAntigravityTranscriptHeader(tp)
+		if firstTsMs > 0 && minStartMs > 0 && firstTsMs < minStartMs {
+			continue
+		}
+		candCwd := hdrCwd
+		if nr, ok := nativeRows[convID]; ok {
+			if candCwd == "" {
+				candCwd = strings.TrimSpace(nr.Cwd)
+			}
+			if nr.Status == "stopped" && minStartMs > 0 && nr.UpdatedAt > 0 && nr.UpdatedAt < minStartMs {
+				continue
+			}
+		}
+		if strings.TrimSpace(sess.Cwd) != "" {
+			if candCwd == "" || !SameCanonicalDir(candCwd, sess.Cwd) {
+				continue
+			}
+		}
+		if managedFirstUser != "" && hdrUser != "" && !antigravityPromptsCorrelate(managedFirstUser, hdrUser) {
+			continue
+		}
+		cands = append(cands, cand{convID: convID, path: tp})
+	}
+	if len(cands) == 1 {
+		caps["nativeConversationId"] = cands[0].convID
+		caps["nativeSessionUri"] = "lap://antigravity/" + cands[0].convID
+		caps["transcriptPath"] = cands[0].path
+		caps["surface"] = "cli"
+		sess.CapabilitiesJSON = marshalCapsMap(caps)
+		sess.UpdatedAt = time.Now().UnixMilli()
+		_ = st.UpsertSession(ctx, sess)
+		return true
+	}
+	return changed
+}

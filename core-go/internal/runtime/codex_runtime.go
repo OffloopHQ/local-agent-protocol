@@ -408,7 +408,11 @@ func CodexQueueDetailed(ctx context.Context, threadID, message string, resume bo
 	if resume {
 		args = append(args, "--resume")
 	}
-	cmd := exec.CommandContext(ctx, "codex", args...)
+	codexBin := strings.TrimSpace(os.Getenv("LAP_CODEX_BIN"))
+	if codexBin == "" {
+		codexBin = "codex"
+	}
+	cmd := exec.CommandContext(ctx, codexBin, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("codex queue failed: %w: %s", err, strings.TrimSpace(string(out)))
@@ -471,7 +475,11 @@ func CodexAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
 		if strings.TrimSpace(req.Prompt) != "" {
 			args = append(args, req.Prompt)
 		}
-		cmd := exec.CommandContext(ctx, "codex", args...)
+		codexBin := strings.TrimSpace(os.Getenv("LAP_CODEX_BIN"))
+	if codexBin == "" {
+		codexBin = "codex"
+	}
+	cmd := exec.CommandContext(ctx, codexBin, args...)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -490,7 +498,11 @@ func CodexAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
 		if strings.TrimSpace(req.Prompt) != "" {
 			args = append(args, req.Prompt)
 		}
-		cmd := exec.CommandContext(ctx, "codex", args...)
+		codexBin := strings.TrimSpace(os.Getenv("LAP_CODEX_BIN"))
+	if codexBin == "" {
+		codexBin = "codex"
+	}
+	cmd := exec.CommandContext(ctx, codexBin, args...)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -536,7 +548,11 @@ func CodexAppServerProxySteer(ctx context.Context, sockPath, threadID, expectedT
 		return nil, err
 	}
 
-	cmd := exec.CommandContext(ctx, "codex", args...)
+	codexBin := strings.TrimSpace(os.Getenv("LAP_CODEX_BIN"))
+	if codexBin == "" {
+		codexBin = "codex"
+	}
+	cmd := exec.CommandContext(ctx, codexBin, args...)
 	cmd.Stdin = bytes.NewReader(append(reqBytes, '\n'))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

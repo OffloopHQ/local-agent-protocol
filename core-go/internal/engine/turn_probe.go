@@ -229,21 +229,12 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 				nativeURI := strings.TrimSpace(info.NativeSessionURI)
 				nativeConvID := strings.TrimSpace(info.NativeConversationID)
 				transcriptPath := strings.TrimSpace(info.TranscriptPath)
-				capsNativeURI, capsNativeConvID, capsTranscriptPath := extractNativeBindingFromCaps(sess.CapabilitiesJSON)
-				// If live PeerHost has not confirmed a nativeConversationId yet, guard against a
-				// previously misbound cached Antigravity transcript belonging to another workspace.
-				if nativeConvID == "" && isAntigravityDriver(sess.Driver) && strings.TrimSpace(sess.Cwd) != "" {
-					checkPath := capsTranscriptPath
-					if checkPath == "" && capsNativeConvID != "" {
-						checkPath, _ = indexer.ResolveAntigravityTranscriptPath(capsNativeConvID)
-					}
-					if checkPath != "" {
-						if _, hdrCwd, _ := inspectAntigravityTranscriptHeader(checkPath); hdrCwd != "" && !sameCanonicalDir(hdrCwd, sess.Cwd) {
-							capsNativeURI, capsNativeConvID, capsTranscriptPath = "", "", ""
-							clearManagedNativeTranscriptCaps(ctx, st, sess, now)
-						}
-					}
+				// If live PeerHost has not confirmed a nativeConversationId yet, reconcile cached
+				// managed Antigravity binding against workspace cwd & launch time (self-healing any stale binding).
+				if nativeConvID == "" && isAntigravityDriver(sess.Driver) {
+					indexer.ReconcileManagedAntigravityBinding(ctx, st, sess)
 				}
+				capsNativeURI, capsNativeConvID, capsTranscriptPath := extractNativeBindingFromCaps(sess.CapabilitiesJSON)
 				if nativeURI == "" {
 					nativeURI = capsNativeURI
 				}

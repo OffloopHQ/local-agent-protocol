@@ -15,8 +15,14 @@ Run `agents setup --all` to initialize `~/.agents/lap/state.db`, install the lig
 # Preview planned changes without writing files
 agents setup --dry-run --all
 
-# Apply MCP + Skill setup across all detected hosts
+# Apply MCP + Skill + sanctioned Hook setup across all detected hosts
 agents setup --all
+
+# Refresh already-installed Skill stubs, hooks, and Sidecar definitions after an upgrade (never adds new opt-ins)
+agents setup --if-present
+
+# Inspect per-surface instant delivery & wakeup readiness across all harnesses
+agents doctor --json
 ```
 
 ---
@@ -37,20 +43,27 @@ agents setup --all
     claude mcp add -s user lap -- ~/.local/bin/agents mcp
     ```
 
-    **Optional live peer-inbox hook**: To automatically surface unread peer messages sent via `agent_send` / `agents send` inside an active Claude Code turn, add a `PreToolUse` hook to `~/.claude/settings.json`:
+    **Sanctioned live peer-inbox hooks**: `agents setup --claude` automatically merges `UserPromptSubmit`, `PreToolUse`, and `Stop` hooks into `~/.claude/settings.json` (preserving your existing hooks and settings) so unread peer messages sent via `agent_send` / `agents send` are surfaced at turn/tool boundaries and before an active turn goes idle (with an anti-loop `stop_hook_active` guard):
 
     ```json
     {
       "hooks": {
+        "UserPromptSubmit": [
+          {
+            "matcher": "*",
+            "hooks": [{ "type": "command", "command": "agents hook-check --event UserPromptSubmit" }]
+          }
+        ],
         "PreToolUse": [
           {
             "matcher": "*",
-            "hooks": [
-              {
-                "type": "command",
-                "command": "agents hook-check --event PreToolUse"
-              }
-            ]
+            "hooks": [{ "type": "command", "command": "agents hook-check --event PreToolUse" }]
+          }
+        ],
+        "Stop": [
+          {
+            "matcher": "*",
+            "hooks": [{ "type": "command", "command": "agents hook-check --event Stop" }]
           }
         ]
       }
@@ -171,6 +184,21 @@ agents setup --all
 | **Google Antigravity** | `~/.gemini/antigravity/mcp_config.json` | Yes (all 14) | Yes | Yes | Yes | Discovers `.user_uploaded/` & `browser_evidence/` media; supports `hooks.json` (`SessionStart`/`PreInvocation`/`Stop`) + opt-in App Sidecar (`agentapi send-message`, App only) |
 | **OpenCode** | `~/.config/opencode/opencode.json` | Yes (all 14) | Yes | Varies by version | Yes | Indexes SQLite v2 + legacy JSON session stores |
 | **Gemini CLI** | `~/.gemini/settings.json` | Yes (all 14) | Yes | Yes | Yes | Indexes local Gemini CLI chat history |
+
+---
+
+## Cross-OS & Cross-Surface Instant Delivery Matrix
+
+`agent_send` / `agents send` defaults to `delivery: "auto"`, automatically negotiating the strongest host-sanctioned live delivery mechanism (`live_socket_push` -> `antigravity_sidecar_push` -> `codex_queue_resume` -> lifecycle hooks -> durable `queued_mailbox`) with **zero global resident daemon**. Run `agents doctor --json` to inspect live `deliveryReadiness` on macOS, Linux, or Windows:
+
+| Surface | OS Support | Active Delivery Path | Idle Wakeup | Notes |
+| --- | --- | --- | --- | --- |
+| **LAP Managed PeerHost (`.sock`)** | macOS, Linux, Windows (`AF_UNIX`) | `live_socket_push` | Yes | Direct ephemeral Peer UDS (`0600` on POSIX, `%TEMP%\lap-<user>\` on Windows) |
+| **OpenAI Codex (CLI & Desktop)** | macOS, Linux, Windows | `codex_queue_resume` | Yes (when resume succeeds) | Auto-negotiated on `delivery: "auto"`; downgrades honestly to `codex_queued_only` if resume cannot wake |
+| **Google Antigravity App** | macOS, Linux, Windows | `antigravity_sidecar_push` (opt-in) / `antigravity_hook_next_turn` | Yes (when user enables Sidecar in App) | `agents setup --antigravity` installs hooks + Sidecar definition without ever auto-writing `config.json` |
+| **Google Antigravity IDE / `agy` CLI** | macOS, Linux, Windows | `antigravity_hook_next_turn` / `queued_mailbox` | No (next turn / pre-stop only) | Antigravity IDE has no Sidecar support; `hooks.json` injects at `SessionStart`/`PreInvocation`/`Stop` |
+| **Claude Code** | macOS, Linux, Windows | `claude_hook_next_turn` / `queued_mailbox` | No (next turn / pre-stop only) | `agents setup --claude` merges `UserPromptSubmit`/`PreToolUse`/`Stop` hooks into `~/.claude/settings.json` |
+| **OpenCode / Gemini CLI** | macOS, Linux, Windows | `queued_mailbox` | No | Durable SQLite mailbox; inspect via `session_read(view="inbox")` or `agents inbox` |
 
 ---
 

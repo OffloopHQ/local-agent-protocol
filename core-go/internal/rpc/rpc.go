@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 )
 
@@ -59,7 +60,7 @@ func ListenUnix(sockPath string, h Handler) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(sockPath, 0o600); err != nil {
+	if err := os.Chmod(sockPath, 0o600); err != nil && runtime.GOOS != "windows" {
 		_ = ln.Close()
 		return nil, err
 	}

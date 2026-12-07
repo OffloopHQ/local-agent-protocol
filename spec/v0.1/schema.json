@@ -1024,6 +1024,7 @@
         "message": { "type": "string" },
         "mode": { "$ref": "#/$defs/SendMode", "default": "message" },
         "delivery": { "$ref": "#/$defs/MessageDeliveryPolicy", "default": "auto" },
+        "idempotencyKey": { "type": "string", "minLength": 1 },
         "strategy": { "$ref": "#/$defs/SteerStrategy", "default": "inject" },
         "expectedTurnId": { "type": "string" },
         "background": { "type": "boolean", "default": false },

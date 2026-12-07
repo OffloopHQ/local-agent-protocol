@@ -185,6 +185,9 @@ func EnsureSessionIndexed(ctx context.Context, st *store.Store, sessionURI strin
 	case "opencode":
 		syncOpenCode(ctx, st, SyncOptions{MaxFilesPerDriver: 5}, rep)
 	case "antigravity", "agy":
+		if ReconcileManagedAntigravityBinding(ctx, st, sess) {
+			caps = parseCapsMap(sess.CapabilitiesJSON)
+		}
 		var resolvedPath, resolvedSurface string
 		if p := stringFromMap(caps, "transcriptPath"); p != "" {
 			if _, ok := antigravityTranscriptFileInfo(p); ok {

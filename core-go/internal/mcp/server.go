@@ -206,7 +206,8 @@ type sendInput struct {
 	FromURI          string   `json:"fromUri,omitempty" jsonschema:"Sender session URI"`
 	Message          string   `json:"message,omitempty" jsonschema:"Message body, turn prompt, or steering instruction (required unless mode='ack')"`
 	Mode             string   `json:"mode,omitempty" jsonschema:"Action mode: message (default, delivery/read tracking only) | turn (canSendTurn=true, auto-subscribes by default) | steer (canSteer=true) | ack (ack unread inbox)"`
-	Delivery         string   `json:"delivery,omitempty" jsonschema:"Mailbox routing for mode='message': auto (default) | push | queue"`
+	Delivery         string   `json:"delivery,omitempty" jsonschema:"Mailbox routing for mode='message': auto (default, negotiates live socket / Antigravity Sidecar / Codex queue --resume / mailbox) | push | queue"`
+	IdempotencyKey   string   `json:"idempotencyKey,omitempty" jsonschema:"Optional caller idempotency key for mode='message' to guarantee retry-safe durable deduplication"`
 	Strategy         string   `json:"strategy,omitempty" jsonschema:"Steering strategy for mode='steer': inject (default) | queue_next | interrupt_and_replace"`
 	ExpectedTurnID   string   `json:"expectedTurnId,omitempty" jsonschema:"Optimistic lock on active turnId for mode='steer'"`
 	Background       bool     `json:"background,omitempty" jsonschema:"For mode='turn': start turn asynchronously without waiting (returns immediately with auto-subscribed watch)"`
@@ -1765,10 +1766,11 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			targetSummary = &sum
 		}
 		res, err := mgr.RouteMessage(ctx, runtime.RouteMessageRequest{
-			FromURI:  from,
-			ToURI:    targetURI,
-			Body:     in.Message,
-			Delivery: in.Delivery,
+			FromURI:        from,
+			ToURI:          targetURI,
+			Body:           in.Message,
+			Delivery:       in.Delivery,
+			IdempotencyKey: in.IdempotencyKey,
 		})
 		if err != nil {
 			return toolError(fmt.Sprintf("route message: %v", err), true, "Verify target sessionUri or retry with delivery='queue'.")
