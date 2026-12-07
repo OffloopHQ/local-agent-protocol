@@ -234,7 +234,8 @@ Waits (up to `50s`) for a managed or external session to reach a requested compl
 | `subscriptionId` | `string` | Conditional | `""` | Durable subscription identifier (`sub-*`). Required for `action="ack"` and `action="cancel"`; optional selector for `status`/`events`. |
 | `continuous` | `boolean` | No | `true` *(when `notifyOnComplete: true` unless `once: true`)* | When `true`, keeps the durable watch subscription `active` across multiple subsequent turns until cancelled or expired. |
 | `once` | `boolean` | No | `false` | When `true`, completes the subscription after the first matching boundary (sets `continuous: false`). |
-| `includeProgress` | `boolean` | No | `true` *(on background subscriptions)* | Emit throttled `turn_progress`, `session_blocked`, `peer_reply`, and `stall_detected` patrol notifications. |
+| `events` | `WatchEventCategory[]` | No | `["final", "blocker"]` | Explicit notification category filter (`final`, `blocker`, `milestone`, `turn`, `lifecycle`, `stall`, `reply`, `all`). |
+| `includeProgress` | `boolean` | No | `false` | Legacy convenience alias: when `true` and `events` is omitted, enables `milestone`, `stall`, and `reply` patrol notifications in addition to `final` and `blocker`. |
 | `progressIntervalMs` | `integer` | No | `60000` | Minimum throttle interval in ms between `turn_progress` notifications (`>= 0`). |
 | `stallTimeoutMs` | `integer` | No | `180000` | Inactivity threshold in ms before emitting `stall_detected` during a running turn (`>= 0`). |
 | `afterEventSeq` | `integer` | No | `0` | For `action="events"`: return durable `lifecycle_events` with `seq > afterEventSeq`. |
@@ -340,7 +341,9 @@ Spawns a LAP-managed subagent session (`PeerHost` + `.sock`) with optional Git w
 | `worktree` | `boolean` | No | `false` | Boolean shorthand for `workspace: "git_worktree"`. **Conflict rule**: combining `worktree: true` with `workspace: "readonly"` is mutually exclusive and `MUST` be rejected with `isError: true`. |
 | `background` | `boolean` | No | `false` | Forces `waitSec = 0` and returns `status: "running"` immediately while the initial turn executes asynchronously. |
 | `waitSec` | `integer` | No | `25` (max `50`) | Max seconds to wait (with 3s progress heartbeats) before returning `status: "running"`. Values `<= 0` default to `25` (unless `background: true`); values `> 50` clamp to `50`. |
-| `autoSubscribe` | `boolean` | No | `true` | Automatically persists caller->target delegation association and creates/reuses a deduplicated **continuous** (`continuous: true`, `includeProgress: true`, 2h TTL) durable watch subscription pushing results, progress, and blockers back to the calling session. Continuous mode is intentional for live managed sessions (`turn_quiescent` != final task closure; supports follow-up turns on the same single-owner subscription) and auto-closes cleanly on `agent_stop` (`delivered`), `session_crashed` (`delivered`), explicit `agent_wait(action="cancel")` (`cancelled`), or TTL expiry (`timed_out`). Pass `false` to opt out. |
+| `autoSubscribe` | `boolean` | No | `true` | Automatically persists caller->target delegation association and creates a **task-bound** (`continuous: false`, `once: true`) **`final`-only** (`events: ["final", "blocker"]`, 2h TTL) durable watch subscription pushing only the converged final outcome (`succeeded`\|`failed`\|`cancelled`\|`timed_out`) and genuine user/coordinator blockers (`blocked`) with zero intermediate progress/stall/reply noise. Pass `events` and/or `continuous: true` to explicitly opt into fine-grained patrol. Pass `false` to opt out. |
+| `continuous` | `boolean` | No | `false` | Keep the auto-subscription active across subsequent turns after the initial task converges. |
+| `events` | `WatchEventCategory[]` | No | `["final", "blocker"]` | Explicit notification category filter (`final`, `blocker`, `milestone`, `turn`, `lifecycle`, `stall`, `reply`, `all`). |
 | `notifySessionUri` | `string` | No | *(auto-inferred)* | Optional explicit caller session URI for auto-subscribe notifications. |
 | `fromUri` | `string` | No | *(auto-inferred)* | Optional originating caller session URI. |
 | `outputSchema` | `object` | No | `nil` | JSON Schema enforced natively where supported + host-side validation with 1 automatic schema-repair retry. |
@@ -370,7 +373,9 @@ Unified coordination tool supporting four modes: peer messaging (`message`, deli
 | `expectedTurnId` | `string` | No | `""` | Optimistic concurrency lock for `mode="steer"`. Mismatch fails with `-32002` (`TURN_MISMATCH_OR_ENDED`). |
 | `background` | `boolean` | No | `false` | For `mode="turn"`: forces `waitSec = 0` and returns `status: "running"` immediately with an active auto-subscribed watch. |
 | `waitSec` | `integer` | No | `25` (max `50`) | For `mode="turn"`: max seconds to wait before seamlessly returning `status: "running"` with an active auto-subscribed watch. |
-| `autoSubscribe` | `boolean` | No | `true` | For `mode="turn"`: automatically creates/reuses a deduplicated durable watch pushing results back to the calling session (pass `false` to opt out; ignored for `mode="message"`). |
+| `autoSubscribe` | `boolean` | No | `true` | For `mode="turn"`: automatically creates a task-bound final-only (`events: ["final", "blocker"]`) durable watch pushing converged results back to the calling session (pass `false` to opt out; ignored for `mode="message"`). |
+| `continuous` | `boolean` | No | `false` | For `mode="turn"`: keep the auto-subscription active across subsequent turns. |
+| `events` | `WatchEventCategory[]` | No | `["final", "blocker"]` | For `mode="turn"`: explicit notification category filter (`final`, `blocker`, `milestone`, `turn`, `lifecycle`, `stall`, `reply`, `all`). |
 | `notifySessionUri` | `string` | No | *(auto-inferred)* | For `mode="turn"`: optional explicit caller session URI for auto-subscribe notifications. |
 | `messageIds` | `string[]` | No | *(all unread)* | Specific message IDs to acknowledge for `mode="ack"`. When omitted, acknowledges up to `100` unread messages for `sessionUri`. |
 | `format` | `string` | No | `"markdown"` | `"markdown"` or `"json"`. |

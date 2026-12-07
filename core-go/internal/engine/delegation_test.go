@@ -281,7 +281,8 @@ func TestDelegatedAutoWatch_FailureNotificationAndCleanStopClosure(t *testing.T)
 		t.Fatalf("expected turn_failed notification with error detail, got %+v", failMsgs)
 	}
 
-	// Case B: stopping a managed session whose turn already completed inline closes cleanly with 0 spam.
+	// Case B: stopping a managed session whose turn already completed inline records a delivered
+	// task-bound subscription immediately (0 active lingering watchers, 0 extra stop spam).
 	spawned, err := mgr.StartHostedSession(ctx, runtime.SpawnRequest{
 		Driver: "mock",
 		Cwd:    t.TempDir(),
@@ -299,7 +300,7 @@ func TestDelegatedAutoWatch_FailureNotificationAndCleanStopClosure(t *testing.T)
 		AlreadyCompletedInline: true,
 		AutoSubscribe:          true,
 	})
-	if err != nil || !inlineRec.AutoSubscribed {
+	if err != nil || !inlineRec.AutoSubscribed || inlineRec.SubscriptionStatus != "delivered" || !inlineRec.TaskBound || inlineRec.Continuous {
 		t.Fatalf("EnsureDelegatedAutoWatch(inline): %+v err=%v", inlineRec, err)
 	}
 	beforeStop, _ := st.InboxMessages(ctx, coordURI, 50)
@@ -307,8 +308,8 @@ func TestDelegatedAutoWatch_FailureNotificationAndCleanStopClosure(t *testing.T)
 		t.Fatal(err)
 	}
 	closed := CloseSubscriptionsForStoppedManagedSession(ctx, st, mgr, spawned.SessionURI)
-	if closed != 1 {
-		t.Fatalf("expected 1 closed subscription, got %d", closed)
+	if closed != 0 {
+		t.Fatalf("expected 0 lingering active subscriptions for already-delivered task-bound inline turn, got %d", closed)
 	}
 	subAfter, err := st.GetSubscription(ctx, inlineRec.SubscriptionID)
 	if err != nil || subAfter.Status != "delivered" {
@@ -317,6 +318,36 @@ func TestDelegatedAutoWatch_FailureNotificationAndCleanStopClosure(t *testing.T)
 	afterStop, _ := st.InboxMessages(ctx, coordURI, 50)
 	if len(afterStop) != len(beforeStop) {
 		t.Fatalf("expected 0 extra spam notifications when stopping already-completed session (before=%d after=%d)", len(beforeStop), len(afterStop))
+	}
+
+	// Case C: explicit continuous=true subscription stays active after inline completion and closes cleanly on stop.
+	spawnedCont, err := mgr.StartHostedSession(ctx, runtime.SpawnRequest{
+		Driver: "mock",
+		Cwd:    t.TempDir(),
+		Prompt: "inline continuous done",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCont := true
+	contRec, err := EnsureDelegatedAutoWatch(ctx, st, mgr, AutoWatchRequest{
+		TargetURI:              spawnedCont.SessionURI,
+		SubscriberURI:          coordURI,
+		TargetTurnID:           spawnedCont.TurnID,
+		TurnStatus:             "completed",
+		TurnSeq:                1,
+		AlreadyCompletedInline: true,
+		AutoSubscribe:          true,
+		Continuous:             &wantCont,
+	})
+	if err != nil || !contRec.AutoSubscribed || !contRec.Continuous || contRec.SubscriptionStatus != "active" {
+		t.Fatalf("EnsureDelegatedAutoWatch(continuous inline): %+v err=%v", contRec, err)
+	}
+	if err := mgr.Stop(ctx, spawnedCont.SessionURI); err != nil {
+		t.Fatal(err)
+	}
+	if closedCont := CloseSubscriptionsForStoppedManagedSession(ctx, st, mgr, spawnedCont.SessionURI); closedCont != 1 {
+		t.Fatalf("expected 1 closed continuous subscription, got %d", closedCont)
 	}
 }
 

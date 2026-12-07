@@ -18,6 +18,8 @@ export interface AgentOptions {
   sessionUri?: string;
   autoSubscribe?: boolean;
   notifySessionUri?: string;
+  events?: string[];
+  continuous?: boolean;
 }
 
 export interface ParallelOptions {
@@ -39,6 +41,8 @@ export interface TurnOptions {
   gate?: GateSpec | string;
   autoSubscribe?: boolean;
   notifySessionUri?: string;
+  events?: string[];
+  continuous?: boolean;
 }
 
 export interface AgentHandle extends PromiseLike<unknown> {
@@ -145,6 +149,8 @@ export function agent(prompt?: string, options: AgentOptions = {}): AgentHandle 
     const effectiveGate = turnOpts.gate ?? options.gate;
     const effectiveAutoSubscribe = turnOpts.autoSubscribe ?? options.autoSubscribe ?? true;
     const effectiveNotifyUri = turnOpts.notifySessionUri ?? options.notifySessionUri;
+    const effectiveEvents = turnOpts.events ?? options.events;
+    const effectiveContinuous = turnOpts.continuous ?? options.continuous;
 
     const cliArgs: string[] = ["run", "--json", "--driver", driver];
     if (sessionUri) {
@@ -162,6 +168,12 @@ export function agent(prompt?: string, options: AgentOptions = {}): AgentHandle 
     }
     if (!effectiveAutoSubscribe) {
       cliArgs.push("--auto-subscribe=false");
+    }
+    if (effectiveContinuous) {
+      cliArgs.push("--continuous");
+    }
+    if (effectiveEvents && effectiveEvents.length > 0) {
+      cliArgs.push("--events", effectiveEvents.join(","));
     }
     if (effectiveNotifyUri) {
       cliArgs.push("--notify", effectiveNotifyUri);

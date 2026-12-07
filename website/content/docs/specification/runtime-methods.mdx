@@ -818,7 +818,8 @@ Blocks cleanly (within a bounded timeout) until `any` or `all` target sessions s
 | `turnScope` | `TurnScope` | No | `"auto"` | `auto \| current \| next \| turn_id` |
 | `waitUntil` | `WaitUntil` | No | `"quiescent"` | `quiescent \| turn \| stopped` |
 | `continuous` | `boolean` | No | `false` | When `true`, creates or maintains a durable multi-turn watch subscription |
-| `includeProgress` | `boolean` | No | `true` | Emit throttled `turn_progress`, `session_blocked`, `peer_reply`, and `stall_detected` patrol notifications |
+| `events` | `WatchEventCategory[]` | No | `["final", "blocker"]` | Explicit notification category filter (`final`, `blocker`, `milestone`, `turn`, `lifecycle`, `stall`, `reply`, `all`) |
+| `includeProgress` | `boolean` | No | `false` | Legacy convenience alias: when `true` and `events` is omitted, enables `milestone`, `stall`, and `reply` patrol notifications |
 | `progressIntervalMs` | `integer` | No | `60000` | Minimum throttle interval in ms between `turn_progress` notifications (`>= 0`) |
 | `stallTimeoutMs` | `integer` | No | `180000` | Inactivity threshold in ms before emitting `stall_detected` while running (`>= 0`) |
 
@@ -928,7 +929,8 @@ Creates a durable one-shot or continuous watch subscription in `watch_subscripti
 | `waitUntil` | `WaitUntil` | No | `"quiescent"` | `quiescent \| turn \| stopped` |
 | `continuous` | `boolean` | No | `false` | Stay active across multiple turns until cancelled or expired |
 | `once` | `boolean` | No | `true` | Complete after the first matching event when `continuous == false` |
-| `includeProgress` | `boolean` | No | `true` | Emit throttled `turn_progress`, `session_blocked`, `peer_reply`, and `stall_detected` patrol notifications |
+| `events` | `WatchEventCategory[]` | No | `["final", "blocker"]` | Explicit notification category filter (`final`, `blocker`, `milestone`, `turn`, `lifecycle`, `stall`, `reply`, `all`) |
+| `includeProgress` | `boolean` | No | `false` | Legacy convenience alias: when `true` and `events` is omitted, enables `milestone`, `stall`, and `reply` patrol notifications |
 | `progressIntervalMs` | `integer` | No | `60000` | Minimum throttle interval in ms between `turn_progress` notifications (`>= 0`) |
 | `stallTimeoutMs` | `integer` | No | `180000` | Inactivity threshold in ms before emitting `stall_detected` while running (`>= 0`) |
 | `ttlMs` | `integer` | No | `7200000` | `1000..86400000` (default `2h`) |

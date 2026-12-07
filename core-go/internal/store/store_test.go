@@ -344,6 +344,9 @@ func TestParseSinceStrictAndSummarizeSession(t *testing.T) {
 		t.Fatalf("ParseSince should return 0 on invalid input")
 	}
 
+	t.Setenv("LAP_HOME", t.TempDir())
+	t.Setenv("LAP_ANTIGRAVITY_HOME", t.TempDir())
+	t.Setenv("LAP_GEMINI_HOME", t.TempDir())
 	cases := []struct {
 		name        string
 		sess        Session

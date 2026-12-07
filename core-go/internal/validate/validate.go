@@ -102,9 +102,27 @@ var (
 		"session_blocked",
 		"peer_reply",
 		"stall_detected",
+		"timed_out",
 		"session_stopped",
 		"session_crashed",
 		"status_changed",
+	}
+	WatchEventCategories = []string{
+		"final",
+		"blocker",
+		"milestone",
+		"turn",
+		"lifecycle",
+		"stall",
+		"reply",
+		"all",
+	}
+	TaskOutcomes = []string{
+		"succeeded",
+		"failed",
+		"cancelled",
+		"timed_out",
+		"blocked",
 	}
 	ObservationModes = []string{"native_push", "polled_degraded"}
 	WatchDeliveryStates = []string{
@@ -406,4 +424,17 @@ func ValidateWaitAction(raw string) (string, error) {
 // ValidateObservationMode validates observation transport mode ("polled_degraded" default).
 func ValidateObservationMode(raw string) (string, error) {
 	return validateEnum("observationMode", raw, "polled_degraded", ObservationModes, nil)
+}
+
+// ValidateWatchEventCategory validates a single subscription event filter category.
+// Input alias "progress" normalizes to "milestone".
+func ValidateWatchEventCategory(raw string) (string, error) {
+	return validateEnum("events", raw, "", WatchEventCategories, map[string]string{
+		"progress": "milestone",
+	})
+}
+
+// ValidateTaskOutcome validates a normalized task outcome ("succeeded", "failed", "cancelled", "timed_out", "blocked").
+func ValidateTaskOutcome(raw string) (string, error) {
+	return validateEnum("taskOutcome", raw, "", TaskOutcomes, nil)
 }

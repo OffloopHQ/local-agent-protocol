@@ -169,12 +169,16 @@ func ProbeSessionTurnState(ctx context.Context, st *store.Store, mgr *runtime.Ma
 		if snap.Evidence.StepCount == 0 {
 			snap.Evidence.StepCount = last.StepCount
 		}
-		if snap.MilestoneSummary == "" && last.MilestoneSummary != "" {
-			snap.MilestoneSummary = last.MilestoneSummary
-			snap.Evidence.MilestoneSummary = last.MilestoneSummary
-		}
-		if snap.MilestoneFP == "" && last.MilestoneFP != "" {
-			snap.MilestoneFP = last.MilestoneFP
+		// Only surface active turn milestones while the turn is running or has pending work so
+		// a completed turn's old milestone snapshot never leaks onto a subsequent turn.
+		if last.Status == "running" || last.WorkPending {
+			if snap.MilestoneSummary == "" && last.MilestoneSummary != "" {
+				snap.MilestoneSummary = last.MilestoneSummary
+				snap.Evidence.MilestoneSummary = last.MilestoneSummary
+			}
+			if snap.MilestoneFP == "" && last.MilestoneFP != "" {
+				snap.MilestoneFP = scopeMilestoneFP(last.TurnSeq, last.MilestoneFP)
+			}
 		}
 		if snap.BlockerDetail == "" && last.BlockerDetail != "" {
 			snap.BlockerDetail = last.BlockerDetail
@@ -226,6 +230,20 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 				nativeConvID := strings.TrimSpace(info.NativeConversationID)
 				transcriptPath := strings.TrimSpace(info.TranscriptPath)
 				capsNativeURI, capsNativeConvID, capsTranscriptPath := extractNativeBindingFromCaps(sess.CapabilitiesJSON)
+				// If live PeerHost has not confirmed a nativeConversationId yet, guard against a
+				// previously misbound cached Antigravity transcript belonging to another workspace.
+				if nativeConvID == "" && isAntigravityDriver(sess.Driver) && strings.TrimSpace(sess.Cwd) != "" {
+					checkPath := capsTranscriptPath
+					if checkPath == "" && capsNativeConvID != "" {
+						checkPath, _ = indexer.ResolveAntigravityTranscriptPath(capsNativeConvID)
+					}
+					if checkPath != "" {
+						if _, hdrCwd, _ := inspectAntigravityTranscriptHeader(checkPath); hdrCwd != "" && !sameCanonicalDir(hdrCwd, sess.Cwd) {
+							capsNativeURI, capsNativeConvID, capsTranscriptPath = "", "", ""
+							clearManagedNativeTranscriptCaps(ctx, st, sess, now)
+						}
+					}
+				}
 				if nativeURI == "" {
 					nativeURI = capsNativeURI
 				}
@@ -345,25 +363,46 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 				turns = reconcilePeerTurns(turns, info)
 				if boundReadable && len(parsedFromRaw) > 0 {
 					lastRaw := parsedFromRaw[len(parsedFromRaw)-1]
-					snap.Evidence.StepCount = lastRaw.StepCount
-					snap.MilestoneSummary = lastRaw.MilestoneSummary
-					snap.MilestoneFP = lastRaw.MilestoneFP
-					snap.KnownIdleWait = lastRaw.KnownIdleWait
-					if lastRaw.BlockerDetail != "" {
-						snap.BlockerDetail = lastRaw.BlockerDetail
-					}
+					rawMatchesManaged := true
+					var managedTurnSeq int64
 					if len(turns) > 0 {
 						lastManaged := &turns[len(turns)-1]
-						lastManaged.StepCount = lastRaw.StepCount
-						if lastRaw.MilestoneSummary != "" {
-							lastManaged.MilestoneSummary = lastRaw.MilestoneSummary
+						managedTurnSeq = lastManaged.TurnSeq
+						if lastManaged.Status == "running" {
+							// Guard against Turn #(N-1)'s completed raw transcript entry bleeding
+							// onto newly started Turn #N before Turn #N flushes its first raw step.
+							rawMatchesManaged = int64(len(parsedFromRaw)) >= lastManaged.TurnSeq &&
+								lastRaw.Status == "running" &&
+								!(lastRaw.EndedAt > 0 && lastManaged.StartedAt > 0 && lastRaw.EndedAt <= lastManaged.StartedAt)
+						} else {
+							rawMatchesManaged = int64(len(parsedFromRaw)) == lastManaged.TurnSeq
 						}
-						if lastRaw.MilestoneFP != "" {
-							lastManaged.MilestoneFP = lastRaw.MilestoneFP
+					}
+					if rawMatchesManaged {
+						snap.Evidence.StepCount = lastRaw.StepCount
+						if lastRaw.Status == "running" || lastRaw.WorkPending {
+							snap.MilestoneSummary = lastRaw.MilestoneSummary
+							if lastRaw.MilestoneFP != "" {
+								snap.MilestoneFP = scopeMilestoneFP(managedTurnSeq, lastRaw.MilestoneFP)
+							}
 						}
-						lastManaged.KnownIdleWait = lastRaw.KnownIdleWait
-						if lastManaged.Status != "running" && strings.TrimSpace(lastManaged.Output) == "" && strings.TrimSpace(lastRaw.Output) != "" {
-							lastManaged.Output = truncateOutput(lastRaw.Output, 2000)
+						snap.KnownIdleWait = lastRaw.KnownIdleWait
+						if lastRaw.BlockerDetail != "" {
+							snap.BlockerDetail = lastRaw.BlockerDetail
+						}
+						if len(turns) > 0 {
+							lastManaged := &turns[len(turns)-1]
+							lastManaged.StepCount = lastRaw.StepCount
+							if lastRaw.MilestoneSummary != "" {
+								lastManaged.MilestoneSummary = lastRaw.MilestoneSummary
+							}
+							if lastRaw.MilestoneFP != "" {
+								lastManaged.MilestoneFP = scopeMilestoneFP(lastManaged.TurnSeq, lastRaw.MilestoneFP)
+							}
+							lastManaged.KnownIdleWait = lastRaw.KnownIdleWait
+							if lastManaged.Status != "running" && strings.TrimSpace(lastManaged.Output) == "" && strings.TrimSpace(lastRaw.Output) != "" {
+								lastManaged.Output = truncateOutput(lastRaw.Output, 2000)
+							}
 						}
 					}
 				}
@@ -2678,21 +2717,33 @@ func discoverManagedAntigravityTranscript(ctx context.Context, st *store.Store, 
 		return "", ""
 	}
 
-	// Compute lower-bound start time from earliest turn_started lifecycle event or session UpdatedAt.
-	minStartMs := sess.UpdatedAt - 120_000
+	// Compute strict launch lower bound from ProcStartMs or earliest turn_started (never a 2-minute lookback).
+	var launchMs int64
+	if sess.ProcStartMs > 0 {
+		launchMs = sess.ProcStartMs
+	}
 	if evs, eErr := st.ListLifecycleEvents(ctx, sess.SessionURI, 0, 50); eErr == nil {
 		for _, ev := range evs {
 			if ev.Kind == "turn_started" && ev.CreatedAt > 0 {
-				if ev.CreatedAt-5000 > minStartMs || minStartMs <= 0 {
-					minStartMs = ev.CreatedAt - 5000
+				if launchMs == 0 || ev.CreatedAt < launchMs {
+					launchMs = ev.CreatedAt
 				}
 				break
 			}
 		}
 	}
+	if launchMs == 0 {
+		launchMs = sess.UpdatedAt
+	}
+	var minStartMs int64
+	if launchMs > 0 {
+		minStartMs = launchMs - 2000
+	}
 
-	// Collect nativeConversationIds already owned by OTHER sessions so we never hijack a sibling.
+	// Collect nativeConversationIds already owned by OTHER sessions, plus observed sessions that
+	// clearly belong to a different workspace or finished before this managed session launched.
 	boundElsewhere := map[string]struct{}{}
+	observedCwdByConvID := map[string]string{}
 	if allSessions, lErr := st.ListSessions(ctx, true); lErr == nil {
 		for _, other := range allSessions {
 			if other.SessionURI == sess.SessionURI || !isAntigravityDriver(other.Driver) {
@@ -2701,6 +2752,31 @@ func discoverManagedAntigravityTranscript(ctx context.Context, st *store.Store, 
 			_, otherNativeID, _ := extractNativeBindingFromCaps(other.CapabilitiesJSON)
 			if otherNativeID != "" {
 				boundElsewhere[otherNativeID] = struct{}{}
+			}
+			if other.Ownership == "observed" {
+				convID := strings.TrimPrefix(strings.TrimPrefix(other.SessionURI, "lap://antigravity/"), "lap://agy/")
+				if convID != "" && !strings.HasPrefix(convID, "sess-") {
+					if strings.TrimSpace(other.Cwd) != "" {
+						observedCwdByConvID[convID] = other.Cwd
+					}
+					if strings.TrimSpace(sess.Cwd) != "" && strings.TrimSpace(other.Cwd) != "" && !sameCanonicalDir(other.Cwd, sess.Cwd) {
+						boundElsewhere[convID] = struct{}{}
+					}
+					if other.Status == "stopped" && minStartMs > 0 && other.UpdatedAt > 0 && other.UpdatedAt < minStartMs {
+						boundElsewhere[convID] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
+	// Optional prompt correlation from the managed session's first recorded user turn event.
+	var managedFirstUser string
+	if tev, tErr := st.ListTranscriptEvents(ctx, sess.SessionURI); tErr == nil {
+		for _, e := range tev {
+			if e.Role == "user" && strings.TrimSpace(e.TextSnippet) != "" {
+				managedFirstUser = strings.TrimSpace(e.TextSnippet)
+				break
 			}
 		}
 	}
@@ -2728,12 +2804,175 @@ func discoverManagedAntigravityTranscript(ctx context.Context, st *store.Store, 
 		if minStartMs > 0 && mtimeMs < minStartMs {
 			continue
 		}
+		firstTsMs, headerCwd, headerUser := inspectAntigravityTranscriptHeader(tp)
+		if firstTsMs > 0 && minStartMs > 0 && firstTsMs < minStartMs {
+			continue
+		}
+		candCwd := headerCwd
+		if candCwd == "" {
+			candCwd = observedCwdByConvID[convID]
+		}
+		// Fail closed: whenever the managed session has a workspace cwd, require positive cwd match.
+		if strings.TrimSpace(sess.Cwd) != "" {
+			if candCwd == "" || !sameCanonicalDir(candCwd, sess.Cwd) {
+				continue
+			}
+		}
+		if managedFirstUser != "" && headerUser != "" && !promptsCorrelate(managedFirstUser, headerUser) {
+			continue
+		}
 		cands = append(cands, candidate{convID: convID, path: tp, mtime: mtimeMs})
 	}
 	if len(cands) == 1 {
 		return cands[0].convID, cands[0].path
 	}
 	return "", ""
+}
+
+func sameCanonicalDir(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	norm := func(p string) string {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+			return filepath.Clean(resolved)
+		}
+		if abs, err := filepath.Abs(p); err == nil && abs != "" {
+			return filepath.Clean(abs)
+		}
+		return filepath.Clean(p)
+	}
+	return norm(a) == norm(b)
+}
+
+func normalizePromptTokens(s string) string {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(s)))
+	return strings.Join(fields, " ")
+}
+
+func promptsCorrelate(managedPrompt, candidatePrompt string) bool {
+	m := normalizePromptTokens(managedPrompt)
+	c := normalizePromptTokens(candidatePrompt)
+	if m == "" || c == "" {
+		return true
+	}
+	if strings.Contains(c, m) || strings.Contains(m, c) {
+		return true
+	}
+	const prefixLen = 48
+	mp := m
+	if len(mp) > prefixLen {
+		mp = mp[:prefixLen]
+	}
+	cp := c
+	if len(cp) > prefixLen {
+		cp = cp[:prefixLen]
+	}
+	return strings.Contains(c, mp) || strings.Contains(m, cp)
+}
+
+func inspectAntigravityTranscriptHeader(path string) (firstTsMs int64, cwd string, firstUser string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, "", ""
+	}
+	defer f.Close()
+	buf := make([]byte, 64*1024)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return 0, "", ""
+	}
+	for _, rawLine := range strings.Split(string(buf[:n]), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) != nil {
+			continue
+		}
+		if firstTsMs == 0 {
+			if tsStr, ok := obj["timestamp"].(string); ok && tsStr != "" {
+				if t, pErr := time.Parse(time.RFC3339Nano, tsStr); pErr == nil {
+					firstTsMs = t.UnixMilli()
+				} else if t, pErr := time.Parse(time.RFC3339, tsStr); pErr == nil {
+					firstTsMs = t.UnixMilli()
+				}
+			}
+		}
+		var text string
+		for _, k := range []string{"content", "text", "message"} {
+			if s, ok := obj[k].(string); ok && s != "" {
+				text = s
+				break
+			}
+		}
+		if text == "" {
+			continue
+		}
+		if cwd == "" {
+			if idx := strings.Index(text, "Command Working Directory:"); idx >= 0 {
+				rest := text[idx+len("Command Working Directory:"):]
+				if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+					rest = rest[:nl]
+				}
+				if d := strings.TrimSpace(rest); d != "" {
+					cwd = d
+				}
+			}
+		}
+		if cwd == "" {
+			if idx := strings.Index(text, "Active Workspaces:"); idx >= 0 {
+				rest := text[idx+len("Active Workspaces:"):]
+				for _, wl := range strings.Split(rest, "\n") {
+					wl = strings.TrimSpace(wl)
+					if strings.HasPrefix(wl, "- ") {
+						if d := strings.TrimSpace(strings.TrimPrefix(wl, "- ")); d != "" {
+							cwd = d
+							break
+						}
+					}
+				}
+			}
+		}
+		if firstUser == "" {
+			if sIdx := strings.Index(text, "<USER_REQUEST>"); sIdx >= 0 {
+				rest := text[sIdx+len("<USER_REQUEST>"):]
+				if eIdx := strings.Index(rest, "</USER_REQUEST>"); eIdx >= 0 {
+					rest = rest[:eIdx]
+				}
+				if u := strings.TrimSpace(rest); u != "" {
+					firstUser = u
+				}
+			} else if tStr, _ := obj["type"].(string); strings.EqualFold(tStr, "USER") || strings.EqualFold(tStr, "user") {
+				firstUser = strings.TrimSpace(text)
+			}
+		}
+		if firstTsMs > 0 && cwd != "" && firstUser != "" {
+			break
+		}
+	}
+	return firstTsMs, cwd, firstUser
+}
+
+func clearManagedNativeTranscriptCaps(ctx context.Context, st *store.Store, sess *store.Session, now int64) {
+	if st == nil || sess == nil {
+		return
+	}
+	caps := map[string]any{}
+	if strings.TrimSpace(sess.CapabilitiesJSON) != "" {
+		_ = json.Unmarshal([]byte(sess.CapabilitiesJSON), &caps)
+	}
+	delete(caps, "nativeConversationId")
+	delete(caps, "nativeSessionUri")
+	delete(caps, "transcriptPath")
+	if b, err := json.Marshal(caps); err == nil {
+		sess.CapabilitiesJSON = string(b)
+		sess.UpdatedAt = now
+		_ = st.UpsertSession(ctx, sess)
+	}
 }
 
 func healManagedNativeTranscriptCaps(ctx context.Context, st *store.Store, sess *store.Session, nativeConvID, nativeURI, surface, transcriptPath string, now int64) {

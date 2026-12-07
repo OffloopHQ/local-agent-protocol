@@ -272,6 +272,7 @@ func TestProactiveWatch_PeerReplyCorrelationAndAntiLoop(t *testing.T) {
 		SubscriberURI:      subURI,
 		TurnScope:          "auto",
 		WaitUntil:          "quiescent",
+		EventFilter:        "final,blocker,reply",
 		IncludeProgress:    false,
 		ProgressIntervalMs: 120,
 		StallTimeoutMs:     -1,
@@ -381,6 +382,7 @@ func TestProactiveWatch_StallPatrolBackoffAndReset(t *testing.T) {
 		SubscriberURI:      subURI,
 		TurnScope:          "auto",
 		WaitUntil:          "quiescent",
+		EventFilter:        "final,blocker,stall",
 		IncludeProgress:    false,
 		ProgressIntervalMs: -1,
 		StallTimeoutMs:     120, // 120ms, 240ms, 480ms backoff windows

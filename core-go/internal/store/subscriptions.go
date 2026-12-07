@@ -5,11 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/uptrace/bun"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/validate"
 )
 
 type LifecycleEvent struct {
@@ -56,6 +59,8 @@ type WatchSubscription struct {
 	NotificationMsgID  string `bun:"notification_msg_id" json:"notificationMsgId,omitempty"`
 	LastError          string `bun:"last_error" json:"lastError,omitempty"`
 	IncludeProgress    bool   `bun:"include_progress,notnull" json:"includeProgress"`
+	EventFilter        string `bun:"event_filter,notnull" json:"eventFilter,omitempty"`
+	TaskOutcome        string `bun:"task_outcome,notnull" json:"taskOutcome,omitempty"`
 	ProgressIntervalMs int64  `bun:"progress_interval_ms,notnull" json:"progressIntervalMs"`
 	StallTimeoutMs     int64  `bun:"stall_timeout_ms,notnull" json:"stallTimeoutMs"`
 	LastProgressAtMs   int64  `bun:"last_progress_at_ms,notnull" json:"lastProgressAtMs,omitempty"`
@@ -186,9 +191,110 @@ func (s *Store) LatestLifecycleEventSeq(ctx context.Context, sessionURI string) 
 	return maxSeq.Int64, nil
 }
 
+// CanonicalWatchEventOrder defines the deterministic canonical ordering of watch event categories.
+var CanonicalWatchEventOrder = []string{
+	"final",
+	"blocker",
+	"milestone",
+	"turn",
+	"lifecycle",
+	"stall",
+	"reply",
+}
+
+// DefaultWatchEventFilter is the canonical task-bound default filter: final outcome plus genuine
+// action-required user/coordinator blockers, with zero intermediate progress/stall/reply noise.
+const DefaultWatchEventFilter = "final,blocker"
+
+// LegacyProgressWatchEventFilter preserves pre-v0.1.4 includeProgress=true patrol semantics for
+// upgraded v1-v3 rows and callers that explicitly pass includeProgress=true without events.
+const LegacyProgressWatchEventFilter = "final,blocker,milestone,stall,reply"
+
+// NormalizeEventFilter parses, validates, and canonicalizes a list of watch event categories
+// (supporting comma-separated entries and the "progress" -> "milestone" alias).
+// When events is empty:
+//   - legacyIncludeProgress == true  -> "final,blocker,milestone,stall,reply"
+//   - otherwise                      -> "final,blocker"
+// "final" is always included so every watch subscription delivers terminal task convergence.
+func NormalizeEventFilter(events []string, legacyIncludeProgress *bool) (canonicalCSV string, cats map[string]bool, list []string, err error) {
+	cats = map[string]bool{}
+	tokens := make([]string, 0, len(events))
+	for _, raw := range events {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				tokens = append(tokens, p)
+			}
+		}
+	}
+	if len(tokens) == 0 {
+		cats["final"] = true
+		cats["blocker"] = true
+		if legacyIncludeProgress != nil && *legacyIncludeProgress {
+			cats["milestone"] = true
+			cats["stall"] = true
+			cats["reply"] = true
+		}
+	} else {
+		cats["final"] = true
+		for _, tok := range tokens {
+			norm, vErr := validate.ValidateWatchEventCategory(tok)
+			if vErr != nil {
+				return "", nil, nil, fmt.Errorf("invalid event filter %q: %w", tok, vErr)
+			}
+			if norm == "all" {
+				for _, c := range CanonicalWatchEventOrder {
+					cats[c] = true
+				}
+				continue
+			}
+			cats[norm] = true
+		}
+	}
+
+	list = make([]string, 0, len(cats))
+	for _, c := range CanonicalWatchEventOrder {
+		if cats[c] {
+			list = append(list, c)
+		}
+	}
+	return strings.Join(list, ","), cats, list, nil
+}
+
+// EffectiveEventCategories resolves the effective normalized event filter for a subscription row,
+// preserving legacy v1-v3 rows (where event_filter == "") via their persisted include_progress flag.
+func EffectiveEventCategories(sub *WatchSubscription) (string, map[string]bool) {
+	if sub == nil {
+		csv, cats, _, _ := NormalizeEventFilter(nil, nil)
+		return csv, cats
+	}
+	if raw := strings.TrimSpace(sub.EventFilter); raw != "" {
+		if csv, cats, _, err := NormalizeEventFilter([]string{raw}, nil); err == nil {
+			return csv, cats
+		}
+	}
+	legacy := sub.IncludeProgress
+	csv, cats, _, _ := NormalizeEventFilter(nil, &legacy)
+	return csv, cats
+}
+
+// EffectiveEventFilter returns the canonical CSV event filter for a subscription row.
+func EffectiveEventFilter(sub *WatchSubscription) string {
+	csv, _ := EffectiveEventCategories(sub)
+	return csv
+}
+
+// EffectiveEventList returns the canonical ordered event category slice for a subscription row.
+func EffectiveEventList(sub *WatchSubscription) []string {
+	csv, _ := EffectiveEventCategories(sub)
+	if csv == "" {
+		return []string{"final", "blocker"}
+	}
+	return strings.Split(csv, ",")
+}
+
 // CreateOrReuseSubscription inserts a new WatchSubscription, or reuses an existing active row
-// matching sub.DedupKey or the same continuous (target, subscriber, waitUntil) owner across
-// coalesced managed/native identity aliases.
+// matching sub.DedupKey or the same (target, subscriber, once, waitUntil, eventFilter, baseline)
+// owner across coalesced managed/native identity aliases without clobbering different filters.
 func (s *Store) CreateOrReuseSubscription(ctx context.Context, sub *WatchSubscription) (*WatchSubscription, bool, error) {
 	canonicalTarget, targetAliases := s.SessionIdentityAliases(ctx, sub.TargetURI)
 	if canonicalTarget != "" && strings.Contains(sub.TargetURI, "://") {
@@ -199,6 +305,26 @@ func (s *Store) CreateOrReuseSubscription(ctx context.Context, sub *WatchSubscri
 	if canonicalSub != "" && strings.Contains(sub.SubscriberURI, "://") {
 		sub.SubscriberURI = canonicalSub
 	}
+
+	// Normalize event filter before starting transaction so invalid filters fail fast.
+	var filterCSV string
+	var filterCats map[string]bool
+	if strings.TrimSpace(sub.EventFilter) != "" {
+		var err error
+		filterCSV, filterCats, _, err = NormalizeEventFilter([]string{sub.EventFilter}, nil)
+		if err != nil {
+			return nil, false, err
+		}
+	} else {
+		legacy := sub.IncludeProgress
+		if sub.StallTimeoutMs > 0 && !legacy {
+			filterCSV, filterCats, _, _ = NormalizeEventFilter([]string{"final", "blocker", "stall"}, nil)
+		} else {
+			filterCSV, filterCats, _, _ = NormalizeEventFilter(nil, &legacy)
+		}
+	}
+	sub.EventFilter = filterCSV
+	sub.IncludeProgress = filterCats["milestone"]
 
 	var out *WatchSubscription
 	var reused bool
@@ -216,14 +342,25 @@ func (s *Store) CreateOrReuseSubscription(ctx context.Context, sub *WatchSubscri
 		if sub.DeliveryState == "" {
 			sub.DeliveryState = "pending"
 		}
-		if sub.ProgressIntervalMs == 0 {
-			sub.ProgressIntervalMs = 60000
-		} else if sub.ProgressIntervalMs < 0 {
-			sub.ProgressIntervalMs = 0
+		if filterCats["milestone"] {
+			if sub.ProgressIntervalMs == 0 {
+				sub.ProgressIntervalMs = 60000
+			} else if sub.ProgressIntervalMs < 0 {
+				sub.ProgressIntervalMs = 0
+				sub.IncludeProgress = false
+			}
+		} else {
+			if sub.ProgressIntervalMs < 0 {
+				sub.ProgressIntervalMs = 0
+			}
 			sub.IncludeProgress = false
 		}
-		if sub.StallTimeoutMs == 0 {
-			sub.StallTimeoutMs = 180000
+		if filterCats["stall"] {
+			if sub.StallTimeoutMs == 0 {
+				sub.StallTimeoutMs = 180000
+			} else if sub.StallTimeoutMs < 0 {
+				sub.StallTimeoutMs = 0
+			}
 		} else if sub.StallTimeoutMs < 0 {
 			sub.StallTimeoutMs = 0
 		}
@@ -232,6 +369,26 @@ func (s *Store) CreateOrReuseSubscription(ctx context.Context, sub *WatchSubscri
 		}
 		if sub.UpdatedAt == 0 {
 			sub.UpdatedAt = now
+		}
+
+		matchesSubscriptionContract := func(existing *WatchSubscription) bool {
+			if existing == nil || existing.Status != "active" {
+				return false
+			}
+			if existing.Once != sub.Once || existing.WaitUntil != sub.WaitUntil {
+				return false
+			}
+			if EffectiveEventFilter(existing) != filterCSV {
+				return false
+			}
+			if sub.Once && existing.BaselineTurnSeq != sub.BaselineTurnSeq {
+				return false
+			}
+			if strings.TrimSpace(sub.TargetTurnID) != "" && strings.TrimSpace(existing.TargetTurnID) != "" &&
+				strings.TrimSpace(sub.TargetTurnID) != strings.TrimSpace(existing.TargetTurnID) {
+				return false
+			}
+			return true
 		}
 
 		reuseExisting := func(existing *WatchSubscription) error {
@@ -263,42 +420,45 @@ func (s *Store) CreateOrReuseSubscription(ctx context.Context, sub *WatchSubscri
 			return nil
 		}
 
-		if dk := strings.TrimSpace(sub.DedupKey); dk != "" {
-			var existing WatchSubscription
-			err := tx.NewSelect().
-				Model(&existing).
-				Where("dedup_key = ? AND status = 'active'", dk).
-				Order("created_at ASC").
-				Limit(1).
-				Scan(ctx)
-			if err == nil {
-				return reuseExisting(&existing)
+		if sub.Status == "active" {
+			if dk := strings.TrimSpace(sub.DedupKey); dk != "" {
+				var existing WatchSubscription
+				err := tx.NewSelect().
+					Model(&existing).
+					Where("dedup_key = ? AND status = 'active'", dk).
+					Order("created_at ASC").
+					Limit(1).
+					Scan(ctx)
+				if err == nil && matchesSubscriptionContract(&existing) {
+					return reuseExisting(&existing)
+				}
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
 			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-		}
 
-		// Single-owner deduplication for continuous watches across turn_scope ('auto'|'next')
-		// and managed/native identity aliases.
-		if !sub.Once && strings.TrimSpace(sub.TargetTurnID) == "" && len(targetAliases) > 0 && len(subAliases) > 0 {
-			var existing WatchSubscription
-			err := tx.NewSelect().
-				Model(&existing).
-				Where("status = 'active'").
-				Where("once = 0").
-				Where("COALESCE(target_turn_id, '') = ''").
-				Where("wait_until = ?", sub.WaitUntil).
-				Where("target_uri IN (?)", bun.In(targetAliases)).
-				Where("subscriber_uri IN (?)", bun.In(subAliases)).
-				Order("created_at ASC").
-				Limit(1).
-				Scan(ctx)
-			if err == nil {
-				return reuseExisting(&existing)
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return err
+			// Single-owner deduplication across managed/native identity aliases ONLY when
+			// once, wait_until, event_filter, and (for task-bound once=true) baseline_turn_seq match.
+			// Never hijack or overwrite an existing subscription with a different event filter!
+			if len(targetAliases) > 0 && len(subAliases) > 0 {
+				var candidates []WatchSubscription
+				err := tx.NewSelect().
+					Model(&candidates).
+					Where("status = 'active'").
+					Where("once = ?", sub.Once).
+					Where("wait_until = ?", sub.WaitUntil).
+					Where("target_uri IN (?)", bun.In(targetAliases)).
+					Where("subscriber_uri IN (?)", bun.In(subAliases)).
+					Order("created_at ASC").
+					Scan(ctx)
+				if err != nil {
+					return err
+				}
+				for i := range candidates {
+					if matchesSubscriptionContract(&candidates[i]) {
+						return reuseExisting(&candidates[i])
+					}
+				}
 			}
 		}
 
@@ -533,12 +693,29 @@ func (s *Store) RecordSubscriptionNotification(
 	return err
 }
 
+// SetSubscriptionTaskOutcome updates task_outcome on a subscription row.
+func (s *Store) SetSubscriptionTaskOutcome(ctx context.Context, id, taskOutcome string) error {
+	taskOutcome = strings.TrimSpace(taskOutcome)
+	if taskOutcome == "" {
+		return nil
+	}
+	now := time.Now().UnixMilli()
+	_, err := s.db.NewUpdate().
+		Model((*WatchSubscription)(nil)).
+		Set("task_outcome = ?", taskOutcome).
+		Set("updated_at = ?", now).
+		Where("id = ?", id).
+		Exec(ctx)
+	return err
+}
+
 // CancelSubscription marks a subscription cancelled and clears its watcher lease.
 func (s *Store) CancelSubscription(ctx context.Context, id string) (*WatchSubscription, error) {
 	now := time.Now().UnixMilli()
 	res, err := s.db.NewUpdate().
 		Model((*WatchSubscription)(nil)).
 		Set("status = ?", "cancelled").
+		Set("task_outcome = CASE WHEN COALESCE(task_outcome, '') = '' THEN 'cancelled' ELSE task_outcome END").
 		Set("lease_until_ms = 0").
 		Set("watcher_pid = 0").
 		Set("updated_at = ?", now).
@@ -559,6 +736,7 @@ func (s *Store) MarkSubscriptionTimedOut(ctx context.Context, id, lastErr string
 	_, err := s.db.NewUpdate().
 		Model((*WatchSubscription)(nil)).
 		Set("status = ?", "timed_out").
+		Set("task_outcome = ?", "timed_out").
 		Set("last_error = ?", lastErr).
 		Set("lease_until_ms = 0").
 		Set("watcher_pid = 0").
@@ -628,6 +806,14 @@ func (s *Store) CloseSubscription(ctx context.Context, id, finalStatus, lastErr 
 		Where("id = ? AND status = 'active'", id)
 	if strings.TrimSpace(lastErr) != "" {
 		q = q.Set("last_error = ?", strings.TrimSpace(lastErr))
+	}
+	switch finalStatus {
+	case "cancelled":
+		q = q.Set("task_outcome = CASE WHEN COALESCE(task_outcome, '') = '' THEN 'cancelled' ELSE task_outcome END")
+	case "timed_out":
+		q = q.Set("task_outcome = ?", "timed_out")
+	case "failed":
+		q = q.Set("task_outcome = ?", "failed")
 	}
 	_, err := q.Exec(ctx)
 	return err

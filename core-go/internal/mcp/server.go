@@ -191,7 +191,9 @@ type spawnInput struct {
 	Worktree         bool           `json:"worktree,omitempty" jsonschema:"Isolate session in a dedicated Git worktree"`
 	Background       bool           `json:"background,omitempty" jsonschema:"Run initial prompt asynchronously without waiting"`
 	WaitSec          int            `json:"waitSec,omitempty" jsonschema:"Max seconds to wait for initial prompt before returning running handle (default 25, max 50; 0 when background=true)"`
-	AutoSubscribe    *bool          `json:"autoSubscribe,omitempty" jsonschema:"Automatically create/reuse a durable watch subscription pushing results, progress, and blockers back to the calling session (default true; pass false to opt out)"`
+	AutoSubscribe    *bool          `json:"autoSubscribe,omitempty" jsonschema:"Automatically create a task-bound final-only watch subscription (default true, events=['final','blocker'], continuous=false; pass false to opt out)"`
+	Continuous       *bool          `json:"continuous,omitempty" jsonschema:"Keep the auto-watch subscription active across subsequent turns after the initial task converges (default false: task-bound once=true)"`
+	Events           []string       `json:"events,omitempty" jsonschema:"Explicit event filter categories: final, blocker, milestone (alias progress), turn, lifecycle, stall, reply, all (default ['final','blocker'] — zero intermediate progress/stall noise)"`
 	NotifySessionURI string         `json:"notifySessionUri,omitempty" jsonschema:"Optional explicit caller session URI for auto-subscribe notifications (auto-inferred when omitted)"`
 	FromURI          string         `json:"fromUri,omitempty" jsonschema:"Optional originating caller session URI"`
 	OutputSchema     map[string]any `json:"outputSchema,omitempty" jsonschema:"Optional JSON Schema for structured output validation"`
@@ -209,7 +211,9 @@ type sendInput struct {
 	ExpectedTurnID   string   `json:"expectedTurnId,omitempty" jsonschema:"Optimistic lock on active turnId for mode='steer'"`
 	Background       bool     `json:"background,omitempty" jsonschema:"For mode='turn': start turn asynchronously without waiting (returns immediately with auto-subscribed watch)"`
 	WaitSec          int      `json:"waitSec,omitempty" jsonschema:"For mode='turn': max seconds to wait before returning running handle (default 25, max 50; 0 when background=true)"`
-	AutoSubscribe    *bool    `json:"autoSubscribe,omitempty" jsonschema:"For mode='turn': automatically create/reuse a durable watch subscription pushing results back to the calling session (default true; pass false to opt out; ignored for mode='message')"`
+	AutoSubscribe    *bool    `json:"autoSubscribe,omitempty" jsonschema:"For mode='turn': automatically create a task-bound final-only watch subscription (default true, events=['final','blocker'], continuous=false; pass false to opt out; ignored for mode='message')"`
+	Continuous       *bool    `json:"continuous,omitempty" jsonschema:"For mode='turn': keep the auto-watch subscription active across subsequent turns (default false: task-bound once=true)"`
+	Events           []string `json:"events,omitempty" jsonschema:"For mode='turn': explicit event filter categories: final, blocker, milestone (alias progress), turn, lifecycle, stall, reply, all (default ['final','blocker'])"`
 	NotifySessionURI string   `json:"notifySessionUri,omitempty" jsonschema:"For mode='turn': optional explicit caller session URI for auto-subscribe notifications (auto-inferred when omitted)"`
 	MessageIDs       []string `json:"messageIds,omitempty" jsonschema:"Specific message IDs to acknowledge for mode='ack' (defaults to all unread for sessionUri)"`
 	Format           string   `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
@@ -238,9 +242,10 @@ type waitInput struct {
 	NotifyOnComplete   bool   `json:"notifyOnComplete,omitempty" jsonschema:"If still running after timeoutMs, keep watching in background via a durable subscription and push completion/progress/blocker/stall events back to the calling session (auto-inferred, no URI needed)"`
 	NotifySessionURI   string `json:"notifySessionUri,omitempty" jsonschema:"Optional override session URI to notify on completion (defaults to auto-inferred calling session)"`
 	SubscriptionID     string `json:"subscriptionId,omitempty" jsonschema:"Subscription ID for action='status'|'ack'|'cancel'"`
-	Continuous         *bool  `json:"continuous,omitempty" jsonschema:"Keep background watch active across subsequent turns (default true when notifyOnComplete=true unless once=true)"`
-	Once               bool   `json:"once,omitempty" jsonschema:"Deliver only a single matching turn notification and stop watching (sets continuous=false)"`
-	IncludeProgress    *bool  `json:"includeProgress,omitempty" jsonschema:"Emit throttled turn_progress, session_blocked, peer_reply, and stall_detected patrol notifications on background subscriptions (default true when notifyOnComplete=true)"`
+	Continuous         *bool    `json:"continuous,omitempty" jsonschema:"Keep background watch active across subsequent turns (default true when notifyOnComplete=true unless once=true)"`
+	Once               bool     `json:"once,omitempty" jsonschema:"Deliver only a single matching turn notification and stop watching (sets continuous=false)"`
+	Events             []string `json:"events,omitempty" jsonschema:"Explicit event filter categories: final, blocker, milestone (alias progress), turn, lifecycle, stall, reply, all (default ['final','blocker'] unless includeProgress=true)"`
+	IncludeProgress    *bool    `json:"includeProgress,omitempty" jsonschema:"Legacy convenience alias: when true and events is omitted, enables milestone, stall, and reply patrol notifications in addition to final and blocker (default false)"`
 	ProgressIntervalMs int    `json:"progressIntervalMs,omitempty" jsonschema:"Minimum interval in ms between throttled turn_progress notifications (default 60000)"`
 	StallTimeoutMs     int    `json:"stallTimeoutMs,omitempty" jsonschema:"Inactivity threshold in ms before emitting stall_detected while a turn is running (default 180000)"`
 	AfterEventSeq      int64  `json:"afterEventSeq,omitempty" jsonschema:"For action='events': replay lifecycle events with seq > afterEventSeq"`
@@ -1252,6 +1257,11 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			}
 			matchTokens = append(matchTokens, p)
 		}
+		if len(in.Events) > 0 {
+			if _, _, _, fErr := store.NormalizeEventFilter(in.Events, nil); fErr != nil {
+				return toolError(fErr.Error(), false, "Valid events categories: final, blocker, milestone (or progress), turn, lifecycle, stall, reply, all.")
+			}
+		}
 		callerURI, callerSkipReason := resolveDelegationCaller(ctx, req, st, "agent_spawn", in.NotifySessionURI, in.FromURI, matchTokens, res.SessionURI)
 		startWorker := func(subID string) {
 			startBackgroundSubscriptionWorker(st, mgr, subID)
@@ -1270,6 +1280,8 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 					TurnSeq:                0,
 					AlreadyCompletedInline: false,
 					AutoSubscribe:          wantAutoSubscribe,
+					Continuous:             in.Continuous,
+					Events:                 in.Events,
 					SkipReason:             callerSkipReason,
 					StartWorker:            startWorker,
 				})
@@ -1324,6 +1336,8 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 						TurnSeq:                1,
 						AlreadyCompletedInline: true,
 						AutoSubscribe:          wantAutoSubscribe,
+						Continuous:             in.Continuous,
+						Events:                 in.Events,
 						SkipReason:             callerSkipReason,
 						StartWorker:            startWorker,
 					})
@@ -1338,6 +1352,8 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 						TurnSeq:                0,
 						AlreadyCompletedInline: false,
 						AutoSubscribe:          wantAutoSubscribe,
+						Continuous:             in.Continuous,
+						Events:                 in.Events,
 						SkipReason:             callerSkipReason,
 						StartWorker:            startWorker,
 					})
@@ -1351,6 +1367,8 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 				TurnSeq:                0,
 				AlreadyCompletedInline: false,
 				AutoSubscribe:          wantAutoSubscribe,
+				Continuous:             in.Continuous,
+				Events:                 in.Events,
 				SkipReason:             callerSkipReason,
 				StartWorker:            startWorker,
 			})
@@ -1510,6 +1528,11 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			return textResult(fmt.Sprintf("Steer `%s`: **%s** (effectiveStrategy: `%s`, turnId: `%s`).", in.SessionURI, receipt.DeliveryStatus, receipt.EffectiveStrategy, receipt.TurnID))
 		}
 		if mode == "turn" {
+			if len(in.Events) > 0 {
+				if _, _, _, fErr := store.NormalizeEventFilter(in.Events, nil); fErr != nil {
+					return toolError(fErr.Error(), false, "Valid events categories: final, blocker, milestone (or progress), turn, lifecycle, stall, reply, all.")
+				}
+			}
 			engine.ReconcileSubscriptions(ctx, st, mgr, func(subID string) {
 				startBackgroundSubscriptionWorker(st, mgr, subID)
 			})
@@ -1583,6 +1606,8 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 					TurnSeq:                preTurnSeq,
 					AlreadyCompletedInline: false,
 					AutoSubscribe:          wantAutoSubscribe,
+					Continuous:             in.Continuous,
+					Events:                 in.Events,
 					SkipReason:             callerSkipReason,
 					StartWorker:            startWorker,
 				})
@@ -1657,6 +1682,8 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 						TurnSeq:                postTurnSeq,
 						AlreadyCompletedInline: true,
 						AutoSubscribe:          wantAutoSubscribe,
+						Continuous:             in.Continuous,
+						Events:                 in.Events,
 						SkipReason:             callerSkipReason,
 						StartWorker:            startWorker,
 					})
@@ -1671,6 +1698,8 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 						TurnSeq:                preTurnSeq,
 						AlreadyCompletedInline: false,
 						AutoSubscribe:          wantAutoSubscribe,
+						Continuous:             in.Continuous,
+						Events:                 in.Events,
 						SkipReason:             callerSkipReason,
 						StartWorker:            startWorker,
 					})
@@ -2038,6 +2067,19 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			timeoutMs = 50000
 		}
 
+		// Validate explicit event filter categories upfront before waiting.
+		var waitEventFilter string
+		var waitEventCats map[string]bool
+		if len(in.Events) > 0 || in.IncludeProgress != nil {
+			var fErr error
+			waitEventFilter, waitEventCats, _, fErr = store.NormalizeEventFilter(in.Events, in.IncludeProgress)
+			if fErr != nil {
+				return toolError(fErr.Error(), false, "Valid events categories: final, blocker, milestone (or progress), turn, lifecycle, stall, reply, all.")
+			}
+		} else {
+			waitEventFilter, waitEventCats, _, _ = store.NormalizeEventFilter(nil, nil)
+		}
+
 		// Resolve target session first (preferring coalesced managed owner if a native URI was passed).
 		waitTarget := in.SessionURI
 		if canonical, _ := st.SessionIdentityAliases(ctx, in.SessionURI); canonical != "" {
@@ -2093,16 +2135,17 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			if in.Once || (in.Continuous != nil && !*in.Continuous) {
 				continuous = false
 			}
-			includeProgress := true
-			if in.IncludeProgress != nil {
-				includeProgress = *in.IncludeProgress
-			}
+			includeProgress := waitEventCats["milestone"]
 			progressIntervalMs := int64(in.ProgressIntervalMs)
-			if progressIntervalMs <= 0 {
+			if !waitEventCats["milestone"] {
+				progressIntervalMs = -1
+			} else if progressIntervalMs <= 0 {
 				progressIntervalMs = 60000
 			}
 			stallTimeoutMs := int64(in.StallTimeoutMs)
-			if stallTimeoutMs <= 0 {
+			if !waitEventCats["stall"] {
+				stallTimeoutMs = -1
+			} else if stallTimeoutMs <= 0 {
 				stallTimeoutMs = 180000
 			}
 			scope := strings.ToLower(strings.TrimSpace(in.TurnScope))
@@ -2124,7 +2167,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			channel, note := engine.DescribeNotifyChannel(ctx, st, recipientURI)
 			sub, _, sErr := st.CreateOrReuseSubscription(ctx, &store.WatchSubscription{
 				ID:                 engine.NewSubscriptionID(),
-				DedupKey:           engine.SubscriptionDedupKey(wRes.Session.SessionURI, recipientURI, scope, waitUntil, in.TurnID, !continuous),
+				DedupKey:           engine.SubscriptionDedupKeyWithFilter(wRes.Session.SessionURI, recipientURI, scope, waitUntil, in.TurnID, !continuous, waitEventFilter, baselineTurnSeq),
 				TargetURI:          wRes.Session.SessionURI,
 				SubscriberURI:      recipientURI,
 				TurnScope:          effectiveScope,
@@ -2134,6 +2177,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 				BaselineEventSeq:   wRes.LastEventSeq,
 				Once:               !continuous,
 				IncludeProgress:    includeProgress,
+				EventFilter:        waitEventFilter,
 				ProgressIntervalMs: progressIntervalMs,
 				StallTimeoutMs:     stallTimeoutMs,
 				ExpiresAtMs:        time.Now().Add(2 * time.Hour).UnixMilli(),

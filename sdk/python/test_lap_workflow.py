@@ -190,6 +190,25 @@ class TestLAPWorkflowSDK(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(handle.subscription_id)
             assert handle.subscription_id is not None
             self.assertTrue(handle.subscription_id.startswith("sub-"))
+            assert handle.last_receipt is not None
+            self.assertEqual(handle.last_receipt.get("eventFilter"), "final,blocker")
+            self.assertTrue(handle.last_receipt.get("taskBound"))
+            self.assertFalse(handle.last_receipt.get("continuous"))
+
+            # Explicit opt-in events & continuous forwarding
+            opt_in_handle = agent(
+                driver="mock",
+                cwd=str(self.tmp_path),
+                notify_session_uri=coord_uri,
+                events=["final", "blocker", "milestone"],
+                continuous=True,
+            )
+            opt_in_handle.session_uri = bg_uri
+            res2 = await opt_in_handle("Continue hosted session with opt-in milestone")
+            self.assertIn("Continue hosted session with opt-in milestone", res2)
+            assert opt_in_handle.last_receipt is not None
+            self.assertEqual(opt_in_handle.last_receipt.get("eventFilter"), "final,blocker,milestone")
+            self.assertTrue(opt_in_handle.last_receipt.get("continuous"))
         finally:
             await lap_workflow._run_cli(["stop", bg_uri, "--json"], cwd=str(self.tmp_path))
 

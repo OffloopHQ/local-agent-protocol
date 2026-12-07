@@ -1736,7 +1736,7 @@ def _probe_historical_db_upgrades(
         v1_unread = conn.execute("SELECT acked_at FROM messages WHERE id='msg-v1-unread'").fetchone()[0]
     finally:
         conn.close()
-    if v1_ver != 3 or v1_sess != 1 or v1_acked is None or v1_unread is not None:
+    if v1_ver != 4 or v1_sess != 1 or v1_acked is None or v1_unread is not None:
         return (
             {
                 "fingerprint": {
@@ -1744,7 +1744,7 @@ def _probe_historical_db_upgrades(
                     "checkpoint": "v1_state_preservation",
                     "code": "v1_state_lost",
                 },
-                "diagnostics": f"v1->v3 state check failed: ver={v1_ver} sess={v1_sess} acked={v1_acked} unread={v1_unread}",
+                "diagnostics": f"v1->v4 state check failed: ver={v1_ver} sess={v1_sess} acked={v1_acked} unread={v1_unread}",
             },
             {},
         )
@@ -1813,14 +1813,14 @@ def _probe_historical_db_upgrades(
         v2_ver = conn.execute("SELECT MAX(version_id) FROM goose_db_version").fetchone()[0]
         row = conn.execute(
             """
-            SELECT status, acked_event_seq, delivery_state, include_progress, progress_interval_ms, stall_timeout_ms
+            SELECT status, acked_event_seq, delivery_state, include_progress, progress_interval_ms, stall_timeout_ms, event_filter, task_outcome
             FROM watch_subscriptions WHERE id='sub-legacy-v2-keep'
             """
         ).fetchone()
     finally:
         conn.close()
     if (
-        v2_ver != 3
+        v2_ver != 4
         or row is None
         or row[0] != "active"
         or row[1] != 42
@@ -1828,6 +1828,8 @@ def _probe_historical_db_upgrades(
         or row[3] != 1
         or row[4] != 60000
         or row[5] != 180000
+        or row[6] != ""
+        or row[7] != ""
     ):
         return (
             {
@@ -1836,7 +1838,7 @@ def _probe_historical_db_upgrades(
                     "checkpoint": "v2_subscription_preservation",
                     "code": "v2_subscription_ack_lost",
                 },
-                "diagnostics": f"v2->v3 subscription preservation failed: ver={v2_ver} row={row}",
+                "diagnostics": f"v2->v4 subscription preservation failed: ver={v2_ver} row={row}",
             },
             {},
         )

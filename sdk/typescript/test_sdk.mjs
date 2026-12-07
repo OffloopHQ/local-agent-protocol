@@ -164,6 +164,23 @@ test("agent exposes auto-subscribe receipt and supports explicit opt-out", async
     assert.match(String(res), /Continue hosted session via TS SDK/);
     assert.equal(handle.autoSubscribed, true);
     assert.ok(typeof handle.subscriptionId === "string" && handle.subscriptionId.startsWith("sub-"));
+    assert.equal(handle.lastReceipt?.eventFilter, "final,blocker");
+    assert.equal(handle.lastReceipt?.taskBound, true);
+    assert.equal(handle.lastReceipt?.continuous, false);
+
+    // Explicit opt-in events & continuous forwarding
+    const optInHandle = agent(undefined, {
+      driver: "mock",
+      cwd: tmpDir,
+      sessionUri: bgUri,
+      notifySessionUri: coordUri,
+      events: ["final", "blocker", "milestone"],
+      continuous: true,
+    });
+    const res2 = await optInHandle("Continue hosted session with opt-in milestone");
+    assert.match(String(res2), /Continue hosted session with opt-in milestone/);
+    assert.equal(optInHandle.lastReceipt?.eventFilter, "final,blocker,milestone");
+    assert.equal(optInHandle.lastReceipt?.continuous, true);
   } finally {
     spawnSync(agentsBin(), ["stop", bgUri, "--json"], { env: process.env, encoding: "utf8" });
   }

@@ -53,8 +53,8 @@ func resolveCLICallerURI(ctx context.Context, st *store.Store, explicitNotify, t
 }
 
 func newRunCmd() *cobra.Command {
-	var driverName, sessionURI, workspaceMode, role, model, schemaStr, gateStr, cwd, notifyURI string
-	var autoSubscribe, bg, asJSON bool
+	var driverName, sessionURI, workspaceMode, role, model, schemaStr, gateStr, cwd, notifyURI, eventsCSV string
+	var autoSubscribe, continuous, bg, asJSON bool
 	cmd := &cobra.Command{
 		Use:   "run <prompt>",
 		Short: "Execute a single turn (optionally with worktree, JSON Schema validation, deterministic gate, and automatic task subscription)",
@@ -64,6 +64,18 @@ func newRunCmd() *cobra.Command {
 			case "", "shared", "git_worktree", "worktree", "readonly":
 			default:
 				return fmt.Errorf("invalid --workspace %q (expected shared|git_worktree|readonly)", workspaceMode)
+			}
+			var eventList []string
+			if strings.TrimSpace(eventsCSV) != "" {
+				if _, _, _, fErr := store.NormalizeEventFilter([]string{eventsCSV}, nil); fErr != nil {
+					return fErr
+				}
+				eventList = []string{eventsCSV}
+			}
+			var continuousPtr *bool
+			if cmd.Flags().Changed("continuous") {
+				c := continuous
+				continuousPtr = &c
 			}
 			st, err := openStore(cmd.Context())
 			if err != nil {
@@ -111,6 +123,8 @@ func newRunCmd() *cobra.Command {
 						TurnSeq:                preTurnSeq,
 						AlreadyCompletedInline: false,
 						AutoSubscribe:          autoSubscribe,
+						Continuous:             continuousPtr,
+						Events:                 eventList,
 						SkipReason:             skipReason,
 						StartWorker:            startDetachedWatchWorker,
 					})
@@ -170,6 +184,8 @@ func newRunCmd() *cobra.Command {
 					AlreadyCompletedInline: true,
 					SessionTerminal:        sessionTerminal,
 					AutoSubscribe:          autoSubscribe,
+					Continuous:             continuousPtr,
+					Events:                 eventList,
 					SkipReason:             skipReason,
 					StartWorker:            startDetachedWatchWorker,
 				})
@@ -210,6 +226,8 @@ func newRunCmd() *cobra.Command {
 				AlreadyCompletedInline: true,
 				SessionTerminal:        true,
 				AutoSubscribe:          autoSubscribe,
+				Continuous:             continuousPtr,
+				Events:                 eventList,
 				SkipReason:             skipReason,
 			})
 			if wantsJSON(cmd, asJSON) {
@@ -231,7 +249,9 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&schemaStr, "output-schema", "", "JSON Schema string for structured output validation")
 	cmd.Flags().StringVar(&gateStr, "gate", "", "Deterministic gate command or JSON GateSpec")
 	cmd.Flags().StringVar(&cwd, "cwd", "", "Working directory")
-	cmd.Flags().BoolVar(&autoSubscribe, "auto-subscribe", true, "Automatically subscribe the calling session to delegated task results (pass --auto-subscribe=false to opt out)")
+	cmd.Flags().BoolVar(&autoSubscribe, "auto-subscribe", true, "Automatically subscribe the calling session to delegated task final results (default events=final,blocker, task-bound; pass --auto-subscribe=false to opt out)")
+	cmd.Flags().BoolVar(&continuous, "continuous", false, "Keep auto-subscribe active across subsequent turns after this task converges")
+	cmd.Flags().StringVar(&eventsCSV, "events", "", "Comma-separated watch event categories to opt into: final,blocker,milestone,turn,lifecycle,stall,reply,all (default final,blocker)")
 	cmd.Flags().StringVar(&notifyURI, "notify", "", "Optional caller session URI for auto-subscribe notifications (defaults to LAP_CALLER_SESSION_URI / host env)")
 	cmd.Flags().BoolVar(&bg, "bg", false, "With --session: run the follow-up turn asynchronously in background with auto-subscribe")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
@@ -239,12 +259,24 @@ func newRunCmd() *cobra.Command {
 }
 
 func newSpawnCmd() *cobra.Command {
-	var driverName, role, cwd, model, prompt, schemaStr, gateStr, notifyURI string
-	var useWorktree, bg, autoSubscribe, asJSON bool
+	var driverName, role, cwd, model, prompt, schemaStr, gateStr, notifyURI, eventsCSV string
+	var useWorktree, bg, autoSubscribe, continuous, asJSON bool
 	cmd := &cobra.Command{
 		Use:   "spawn",
-		Short: "Spawn a managed session with optional git worktree isolation, background .sock Peer UDS hosting, and default auto-subscribe",
+		Short: "Spawn a managed session with optional git worktree isolation, background .sock Peer UDS hosting, and default task-bound final-only auto-subscribe",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			var eventList []string
+			if strings.TrimSpace(eventsCSV) != "" {
+				if _, _, _, fErr := store.NormalizeEventFilter([]string{eventsCSV}, nil); fErr != nil {
+					return fErr
+				}
+				eventList = []string{eventsCSV}
+			}
+			var continuousPtr *bool
+			if cmd.Flags().Changed("continuous") {
+				c := continuous
+				continuousPtr = &c
+			}
 			if cwd == "" {
 				var err error
 				cwd, err = os.Getwd()
@@ -353,6 +385,8 @@ func newSpawnCmd() *cobra.Command {
 					TurnSeq:                0,
 					AlreadyCompletedInline: false,
 					AutoSubscribe:          autoSubscribe,
+					Continuous:             continuousPtr,
+					Events:                 eventList,
 					SkipReason:             skipReason,
 					StartWorker:            startDetachedWatchWorker,
 				})
@@ -413,6 +447,8 @@ func newSpawnCmd() *cobra.Command {
 					AlreadyCompletedInline: true,
 					SessionTerminal:        true,
 					AutoSubscribe:          autoSubscribe,
+					Continuous:             continuousPtr,
+					Events:                 eventList,
 					SkipReason:             skipReason,
 				})
 				if wantsJSON(cmd, asJSON) {
@@ -452,6 +488,8 @@ func newSpawnCmd() *cobra.Command {
 				AlreadyCompletedInline: true,
 				SessionTerminal:        true,
 				AutoSubscribe:          autoSubscribe,
+				Continuous:             continuousPtr,
+				Events:                 eventList,
 				SkipReason:             skipReason,
 			})
 			if wantsJSON(cmd, asJSON) {
@@ -474,18 +512,20 @@ func newSpawnCmd() *cobra.Command {
 	cmd.Flags().StringVar(&gateStr, "gate", "", "Optional deterministic verification gate command or JSON")
 	cmd.Flags().BoolVar(&useWorktree, "worktree", false, "Isolate session inside a dedicated Git worktree")
 	cmd.Flags().BoolVar(&bg, "bg", false, "Host session in a detached per-session .sock Peer UDS process")
-	cmd.Flags().BoolVar(&autoSubscribe, "auto-subscribe", true, "Automatically subscribe the calling session to delegated task results (pass --auto-subscribe=false to opt out)")
+	cmd.Flags().BoolVar(&autoSubscribe, "auto-subscribe", true, "Automatically subscribe the calling session to delegated task final results (default events=final,blocker, task-bound; pass --auto-subscribe=false to opt out)")
+	cmd.Flags().BoolVar(&continuous, "continuous", false, "Keep auto-subscribe active across subsequent turns after the initial task converges")
+	cmd.Flags().StringVar(&eventsCSV, "events", "", "Comma-separated watch event categories to opt into: final,blocker,milestone,turn,lifecycle,stall,reply,all (default final,blocker)")
 	cmd.Flags().StringVar(&notifyURI, "notify", "", "Optional caller session URI for auto-subscribe notifications (defaults to LAP_CALLER_SESSION_URI / host env)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
 	return cmd
 }
 
 func newSendCmd() *cobra.Command {
-	var fromURI, delivery, channel, sendMode, notifyURI string
-	var autoSubscribe, bg, asJSON bool
+	var fromURI, delivery, channel, sendMode, notifyURI, eventsCSV string
+	var autoSubscribe, continuous, bg, asJSON bool
 	cmd := &cobra.Command{
 		Use:   "send <target-uri> <message>",
-		Short: "Send a peer message (default, delivery/read tracking only) or delegated turn (--mode turn, auto-subscribes by default)",
+		Short: "Send a peer message (default, delivery/read tracking only) or delegated turn (--mode turn, task-bound final-only auto-subscribe by default)",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			mode := strings.ToLower(strings.TrimSpace(sendMode))
@@ -494,6 +534,18 @@ func newSendCmd() *cobra.Command {
 			}
 			if mode != "message" && mode != "turn" {
 				return fmt.Errorf("invalid --mode %q (expected message|turn)", sendMode)
+			}
+			var eventList []string
+			if strings.TrimSpace(eventsCSV) != "" {
+				if _, _, _, fErr := store.NormalizeEventFilter([]string{eventsCSV}, nil); fErr != nil {
+					return fErr
+				}
+				eventList = []string{eventsCSV}
+			}
+			var continuousPtr *bool
+			if cmd.Flags().Changed("continuous") {
+				c := continuous
+				continuousPtr = &c
 			}
 			if mode == "message" {
 				if _, err := runtime.NormalizeMessageDelivery(delivery); err != nil {
@@ -540,6 +592,8 @@ func newSendCmd() *cobra.Command {
 						TurnSeq:                preTurnSeq,
 						AlreadyCompletedInline: false,
 						AutoSubscribe:          autoSubscribe,
+						Continuous:             continuousPtr,
+						Events:                 eventList,
 						SkipReason:             skipReason,
 						StartWorker:            startDetachedWatchWorker,
 					})
@@ -589,6 +643,8 @@ func newSendCmd() *cobra.Command {
 					TurnSeq:                postTurnSeq,
 					AlreadyCompletedInline: true,
 					AutoSubscribe:          autoSubscribe,
+					Continuous:             continuousPtr,
+					Events:                 eventList,
 					SkipReason:             skipReason,
 					StartWorker:            startDetachedWatchWorker,
 				})
@@ -632,7 +688,9 @@ func newSendCmd() *cobra.Command {
 	cmd.Flags().StringVar(&sendMode, "mode", "message", "Send mode: message (default, delivery/read tracking only) | turn (delegated turn, auto-subscribes by default)")
 	cmd.Flags().StringVar(&delivery, "delivery", "auto", "Delivery mode for --mode message: auto | push | queue")
 	cmd.Flags().StringVar(&channel, "channel", "direct", "Logical message channel for --mode message")
-	cmd.Flags().BoolVar(&autoSubscribe, "auto-subscribe", true, "For --mode turn: automatically subscribe caller session to delegated task results (pass --auto-subscribe=false to opt out)")
+	cmd.Flags().BoolVar(&autoSubscribe, "auto-subscribe", true, "For --mode turn: automatically subscribe caller session to delegated task final results (default events=final,blocker, task-bound; pass --auto-subscribe=false to opt out)")
+	cmd.Flags().BoolVar(&continuous, "continuous", false, "For --mode turn: keep auto-subscribe active across subsequent turns after this task converges")
+	cmd.Flags().StringVar(&eventsCSV, "events", "", "For --mode turn: comma-separated watch event categories to opt into: final,blocker,milestone,turn,lifecycle,stall,reply,all (default final,blocker)")
 	cmd.Flags().StringVar(&notifyURI, "notify", "", "For --mode turn: optional caller session URI for auto-subscribe notifications")
 	cmd.Flags().BoolVar(&bg, "bg", false, "For --mode turn: run turn asynchronously in background with auto-subscribe")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
@@ -712,7 +770,7 @@ func newInterruptCmd() *cobra.Command {
 }
 
 func newWaitCmd() *cobra.Command {
-	var timeoutStr, progressIntervalStr, stallTimeoutStr, notifyURI, turnID, scope, waitUntil, subID, cancelSubID string
+	var timeoutStr, progressIntervalStr, stallTimeoutStr, notifyURI, turnID, scope, waitUntil, subID, cancelSubID, eventFilterCSV string
 	var bg, once, listSubs, showEvents, asJSON bool
 	var afterSeq, ackSeq int64
 	cmd := &cobra.Command{
@@ -875,18 +933,32 @@ func newWaitCmd() *cobra.Command {
 				} else {
 					expiresAt = time.Now().Add(2 * time.Hour).UnixMilli()
 				}
-				includeProgress := progressInterval > 0
+				var filterCSV string
+				var filterCats map[string]bool
+				if strings.TrimSpace(eventFilterCSV) != "" {
+					var fErr error
+					filterCSV, filterCats, _, fErr = store.NormalizeEventFilter([]string{eventFilterCSV}, nil)
+					if fErr != nil {
+						return fErr
+					}
+				} else if cmd.Flags().Changed("progress-interval") && progressInterval > 0 {
+					legacy := true
+					filterCSV, filterCats, _, _ = store.NormalizeEventFilter(nil, &legacy)
+				} else {
+					filterCSV, filterCats, _, _ = store.NormalizeEventFilter(nil, nil)
+				}
+				includeProgress := filterCats["milestone"] && progressInterval > 0
 				progressIntervalMs := progressInterval.Milliseconds()
 				if !includeProgress {
 					progressIntervalMs = -1
 				}
 				stallTimeoutMs := stallTimeout.Milliseconds()
-				if stallTimeout == 0 {
+				if !filterCats["stall"] || stallTimeout == 0 {
 					stallTimeoutMs = -1
 				}
 				sub, _, sErr := st.CreateOrReuseSubscription(cmd.Context(), &store.WatchSubscription{
 					ID:                 engine.NewSubscriptionID(),
-					DedupKey:           engine.SubscriptionDedupKey(snap.Session.SessionURI, notifyURI, normScope, normUntil, turnID, once),
+					DedupKey:           engine.SubscriptionDedupKeyWithFilter(snap.Session.SessionURI, notifyURI, normScope, normUntil, turnID, once, filterCSV, baselineTurnSeq),
 					TargetURI:          snap.Session.SessionURI,
 					SubscriberURI:      notifyURI,
 					TurnScope:          effectiveScope,
@@ -896,6 +968,7 @@ func newWaitCmd() *cobra.Command {
 					BaselineEventSeq:   baselineEventSeq,
 					Once:               once,
 					IncludeProgress:    includeProgress,
+					EventFilter:        filterCSV,
 					ProgressIntervalMs: progressIntervalMs,
 					StallTimeoutMs:     stallTimeoutMs,
 					ExpiresAtMs:        expiresAt,
@@ -924,6 +997,8 @@ func newWaitCmd() *cobra.Command {
 					"baselineEventSeq":     sub.BaselineEventSeq,
 					"initialSnapshot":      initialSnapshot,
 					"initialSessionStatus": snap.Session.Status,
+					"eventFilter":          store.EffectiveEventFilter(sub),
+					"events":               store.EffectiveEventList(sub),
 					"includeProgress":      sub.IncludeProgress,
 					"progressIntervalMs":   sub.ProgressIntervalMs,
 					"stallTimeoutMs":       sub.StallTimeoutMs,
@@ -994,6 +1069,7 @@ func newWaitCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&listSubs, "list", false, "List watch subscriptions")
 	cmd.Flags().StringVar(&cancelSubID, "cancel", "", "Cancel a watch subscription by ID")
 	cmd.Flags().BoolVar(&showEvents, "events", false, "Replay lifecycle events for the target session")
+	cmd.Flags().StringVar(&eventFilterCSV, "event-filter", "", "Comma-separated watch notification categories to opt into with --bg: final,blocker,milestone,turn,lifecycle,stall,reply,all (default final,blocker)")
 	cmd.Flags().Int64Var(&afterSeq, "after-seq", 0, "Replay lifecycle events with seq > after-seq")
 	cmd.Flags().Int64Var(&ackSeq, "ack-seq", 0, "Acknowledge subscription events up to ack-seq (use with --sub)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")

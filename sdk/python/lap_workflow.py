@@ -117,6 +117,8 @@ class AgentHandle:
         cwd: str | None = None,
         auto_subscribe: bool = True,
         notify_session_uri: str | None = None,
+        events: list[str] | None = None,
+        continuous: bool | None = None,
     ) -> None:
         self.initial_prompt = prompt
         self.schema = schema
@@ -128,6 +130,8 @@ class AgentHandle:
         self.cwd = cwd
         self.auto_subscribe = auto_subscribe
         self.notify_session_uri = notify_session_uri
+        self.events = list(events) if events is not None else None
+        self.continuous = continuous
         self.session_uri: str | None = None
         self.subscription_id: str | None = None
         self.auto_subscribed: bool = False
@@ -142,11 +146,15 @@ class AgentHandle:
         gate: dict[str, Any] | str | None = None,
         auto_subscribe: bool | None = None,
         notify_session_uri: str | None = None,
+        events: list[str] | None = None,
+        continuous: bool | None = None,
     ) -> list[str]:
         effective_schema = schema if schema is not None else self.schema
         effective_gate = gate if gate is not None else self.gate
         effective_auto_sub = self.auto_subscribe if auto_subscribe is None else auto_subscribe
         effective_notify = notify_session_uri if notify_session_uri is not None else self.notify_session_uri
+        effective_events = events if events is not None else self.events
+        effective_continuous = self.continuous if continuous is None else continuous
 
         cli_args: list[str] = ["run", "--json", "--driver", self.driver]
         if self.session_uri:
@@ -160,6 +168,10 @@ class AgentHandle:
                 cli_args.extend(["--model", self.model])
         if not effective_auto_sub:
             cli_args.append("--auto-subscribe=false")
+        if effective_continuous:
+            cli_args.append("--continuous")
+        if effective_events:
+            cli_args.extend(["--events", ",".join(effective_events)])
         if effective_notify:
             cli_args.extend(["--notify", effective_notify])
         if effective_schema is not None:
@@ -182,6 +194,8 @@ class AgentHandle:
         gate: dict[str, Any] | str | None = None,
         auto_subscribe: bool | None = None,
         notify_session_uri: str | None = None,
+        events: list[str] | None = None,
+        continuous: bool | None = None,
     ) -> Any:
         if self._turns == 0 and self.initial_prompt and prompt != self.initial_prompt:
             combined_prompt = f"{self.initial_prompt}\n\n{prompt}"
@@ -194,6 +208,8 @@ class AgentHandle:
             gate=gate,
             auto_subscribe=auto_subscribe,
             notify_session_uri=notify_session_uri,
+            events=events,
+            continuous=continuous,
         )
         resp = await _run_cli(cli_args, cwd=self.cwd)
         self._turns += 1
@@ -227,6 +243,8 @@ class AgentHandle:
         gate: dict[str, Any] | str | None = None,
         auto_subscribe: bool | None = None,
         notify_session_uri: str | None = None,
+        events: list[str] | None = None,
+        continuous: bool | None = None,
     ) -> Any:
         return await self._execute_turn(
             prompt,
@@ -234,6 +252,8 @@ class AgentHandle:
             gate=gate,
             auto_subscribe=auto_subscribe,
             notify_session_uri=notify_session_uri,
+            events=events,
+            continuous=continuous,
         )
 
 
@@ -249,6 +269,8 @@ def agent(
     cwd: str | None = None,
     auto_subscribe: bool = True,
     notify_session_uri: str | None = None,
+    events: list[str] | None = None,
+    continuous: bool | None = None,
 ) -> AgentHandle:
     """Create a lazy agent handle for single-turn ``await`` or stateful multi-turn calls."""
     return AgentHandle(
@@ -262,6 +284,8 @@ def agent(
         cwd=cwd,
         auto_subscribe=auto_subscribe,
         notify_session_uri=notify_session_uri,
+        events=events,
+        continuous=continuous,
     )
 
 

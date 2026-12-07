@@ -268,6 +268,7 @@ steps:
 }
 
 func TestMCPCodexRegressions_SelectorAndAntigravityMailbox(t *testing.T) {
+	t.Setenv("LAP_HOME", t.TempDir())
 	cs, st, _ := setupMCPTestClient(t)
 	ctx := context.Background()
 

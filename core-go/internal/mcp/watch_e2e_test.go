@@ -62,6 +62,7 @@ func TestMCPWatchE2E_ToolSurfaceStaysSevenTools(t *testing.T) {
 }
 
 func TestMCPWatchE2E_ContinuousSubagentPauseEventsAckAndCancel(t *testing.T) {
+	t.Setenv("LAP_HOME", t.TempDir())
 	cs, st, _ := setupMCPTestClient(t)
 	ctx := context.Background()
 	tmp := t.TempDir()

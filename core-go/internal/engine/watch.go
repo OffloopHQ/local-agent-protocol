@@ -49,6 +49,7 @@ type WatchResult struct {
 	TurnSeq           int64                `json:"turnSeq,omitempty"`
 	TurnStatus        string               `json:"turnStatus,omitempty"`
 	EventKind         string               `json:"eventKind,omitempty"`
+	TaskOutcome       string               `json:"taskOutcome,omitempty"`
 	EndReason         string               `json:"endReason,omitempty"`
 	WorkPending       bool                 `json:"workPending,omitempty"`
 	ActiveChildren    []string             `json:"activeChildren,omitempty"`
@@ -520,6 +521,7 @@ func buildWatchResultFromProbe(
 		TurnSeq:           turnSeq,
 		TurnStatus:        turnStatus,
 		EventKind:         eventKind,
+		TaskOutcome:       DeriveTaskOutcome(eventKind, turnStatus, timedOut),
 		EndReason:         endReason,
 		WorkPending:       workPending,
 		ActiveChildren:    snap.ActiveChildren,
@@ -838,6 +840,36 @@ func DeliverWatchNotificationForSub(
 	}, nil
 }
 
+// DeriveTaskOutcome maps a lifecycle event kind / turn status / timeout flag into the canonical
+// LAP TaskOutcome enum ("succeeded", "failed", "cancelled", "timed_out", "blocked").
+func DeriveTaskOutcome(eventKind, status string, timedOut bool) string {
+	if timedOut || eventKind == "timed_out" || status == "timed_out" {
+		return "timed_out"
+	}
+	if eventKind == "session_blocked" || status == "blocked" {
+		return "blocked"
+	}
+	if eventKind == "turn_failed" || eventKind == "session_crashed" || status == "failed" || status == "crashed" || status == "error" {
+		return "failed"
+	}
+	if eventKind == "turn_interrupted" || eventKind == "session_stopped" || status == "interrupted" || status == "cancelled" || status == "stopped" {
+		return "cancelled"
+	}
+	return "succeeded"
+}
+
+func scopeMilestoneFP(turnSeq int64, fp string) string {
+	fp = strings.TrimSpace(fp)
+	if fp == "" || turnSeq <= 0 {
+		return fp
+	}
+	prefix := fmt.Sprintf("t%d:", turnSeq)
+	if strings.HasPrefix(fp, prefix) {
+		return fp
+	}
+	return prefix + fp
+}
+
 func formatWatchNotificationBody(res *WatchResult, sub *store.WatchSubscription) string {
 	var b strings.Builder
 	turnID := res.ObservedTurnID
@@ -851,6 +883,10 @@ func formatWatchNotificationBody(res *WatchResult, sub *store.WatchSubscription)
 	endReason := res.EndReason
 	if endReason == "" {
 		endReason = turnStatus
+	}
+	outcome := strings.TrimSpace(res.TaskOutcome)
+	if outcome == "" {
+		outcome = DeriveTaskOutcome(res.EventKind, turnStatus, res.TimedOut)
 	}
 
 	obsMode := res.ObservationMode
@@ -866,16 +902,22 @@ func formatWatchNotificationBody(res *WatchResult, sub *store.WatchSubscription)
 		prefix = "[LAP Lifecycle | Initial Snapshot — pre-existing state before watch; no new turn executed]"
 	}
 	switch {
+	case res.EventKind == "timed_out":
+		fmt.Fprintf(&b, "%s Delegated task timed out on %s (event=timed_out, outcome=timed_out, lastStatus=%s, lastTurn=%s#%d)",
+			prefix, res.Session.SessionURI, turnStatus, turnID, res.TurnSeq)
+	case res.EventKind == "turn_started":
+		fmt.Fprintf(&b, "%s Turn %s (#%d) started on %s (event=turn_started, observationMode=%s)",
+			prefix, turnID, res.TurnSeq, res.Session.SessionURI, obsMode)
 	case res.EventKind == "peer_reply":
 		fmt.Fprintf(&b, "%s Peer reply from %s (event=peer_reply, replyMessageId=%s)",
 			prefix, res.Session.SessionURI, res.ReplyMessageID)
 	case res.EventKind == "session_blocked":
 		detail := strings.TrimSpace(res.BlockerDetail)
 		if detail != "" {
-			fmt.Fprintf(&b, "%s Session %s BLOCKED (event=session_blocked, reason=%s, detail=%s)",
+			fmt.Fprintf(&b, "%s Session %s BLOCKED (event=session_blocked, outcome=blocked, reason=%s, detail=%s)",
 				prefix, res.Session.SessionURI, endReason, detail)
 		} else {
-			fmt.Fprintf(&b, "%s Session %s BLOCKED (event=session_blocked, reason=%s)",
+			fmt.Fprintf(&b, "%s Session %s BLOCKED (event=session_blocked, outcome=blocked, reason=%s)",
 				prefix, res.Session.SessionURI, endReason)
 		}
 	case res.EventKind == "turn_progress":
@@ -889,17 +931,17 @@ func formatWatchNotificationBody(res *WatchResult, sub *store.WatchSubscription)
 		fmt.Fprintf(&b, "%s No-progress patrol alert on %s (event=stall_detected, turn=%s#%d, stalledFor=%s, observationMode=%s, rawOffset=%d)",
 			prefix, res.Session.SessionURI, turnID, res.TurnSeq, (time.Duration(res.StalledForMs) * time.Millisecond).Round(time.Millisecond), obsMode, rawOff)
 	case res.EventKind == "session_stopped" || res.EventKind == "session_crashed" || turnStatus == "stopped" || turnStatus == "crashed":
-		fmt.Fprintf(&b, "%s Session %s terminated (event=%s, status=%s, reason=%s, lastTurn=%s#%d)",
-			prefix, res.Session.SessionURI, res.EventKind, turnStatus, endReason, turnID, res.TurnSeq)
+		fmt.Fprintf(&b, "%s Session %s terminated (event=%s, status=%s, reason=%s, outcome=%s, lastTurn=%s#%d)",
+			prefix, res.Session.SessionURI, res.EventKind, turnStatus, endReason, outcome, turnID, res.TurnSeq)
 	case res.WorkPending:
 		fmt.Fprintf(&b, "%s Turn %s (#%d) paused on %s (event=%s, workPending=true, reason=%s, activeChildren=%d; NOT final completion)",
 			prefix, turnID, res.TurnSeq, res.Session.SessionURI, res.EventKind, endReason, len(res.ActiveChildren))
 	case res.EventKind == "turn_quiescent":
-		fmt.Fprintf(&b, "%s Turn %s (#%d) observed quiescent on %s (event=turn_quiescent, turnStatus=%s, reason=%s, sessionStatus=%s, workPending=false — observed turn quiescence, not guaranteed overall task completion)",
-			prefix, turnID, res.TurnSeq, res.Session.SessionURI, turnStatus, endReason, res.Session.Status)
+		fmt.Fprintf(&b, "%s Turn %s (#%d) observed quiescent on %s (event=turn_quiescent, outcome=%s, turnStatus=%s, reason=%s, sessionStatus=%s, workPending=false — observed turn quiescence, not guaranteed overall task completion)",
+			prefix, turnID, res.TurnSeq, res.Session.SessionURI, outcome, turnStatus, endReason, res.Session.Status)
 	default:
-		fmt.Fprintf(&b, "%s Turn %s (#%d) reached %s on %s (event=%s, reason=%s, sessionStatus=%s, workPending=false)",
-			prefix, turnID, res.TurnSeq, turnStatus, res.Session.SessionURI, res.EventKind, endReason, res.Session.Status)
+		fmt.Fprintf(&b, "%s Turn %s (#%d) reached %s on %s (event=%s, outcome=%s, reason=%s, sessionStatus=%s, workPending=false)",
+			prefix, turnID, res.TurnSeq, turnStatus, res.Session.SessionURI, res.EventKind, outcome, endReason, res.Session.Status)
 	}
 
 	if res.Session.Title != "" {
@@ -995,13 +1037,35 @@ func NewSubscriptionID() string {
 
 // SubscriptionDedupKey computes a stable deduplication key for an active watch subscription.
 func SubscriptionDedupKey(targetURI, subscriberURI, turnScope, waitUntil, targetTurnID string, once bool) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%s|%t",
+	return SubscriptionDedupKeyWithFilter(targetURI, subscriberURI, turnScope, waitUntil, targetTurnID, once, "", 0)
+}
+
+// SubscriptionDedupKeyWithFilter computes a filter- and task-baseline-aware deduplication key so
+// subscriptions with different event filters (e.g. default final,blocker vs explicit patrol) or
+// different task baselines never hijack or overwrite one another.
+func SubscriptionDedupKeyWithFilter(targetURI, subscriberURI, turnScope, waitUntil, targetTurnID string, once bool, eventFilter string, baselineTurnSeq int64) string {
+	filter := strings.TrimSpace(eventFilter)
+	if filter == "" {
+		filter = store.DefaultWatchEventFilter
+	}
+	if once {
+		return fmt.Sprintf("%s|%s|%s|%s|%s|once|%s|base:%d",
+			strings.TrimSpace(targetURI),
+			strings.TrimSpace(subscriberURI),
+			normalizeTurnScope(turnScope),
+			normalizeWaitUntil(waitUntil),
+			strings.TrimSpace(targetTurnID),
+			filter,
+			baselineTurnSeq,
+		)
+	}
+	return fmt.Sprintf("%s|%s|%s|%s|%s|continuous|%s",
 		strings.TrimSpace(targetURI),
 		strings.TrimSpace(subscriberURI),
 		normalizeTurnScope(turnScope),
 		normalizeWaitUntil(waitUntil),
 		strings.TrimSpace(targetTurnID),
-		once,
+		filter,
 	)
 }
 
@@ -1117,7 +1181,7 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 				return ctx.Err()
 			}
 			if expired {
-				_ = st.MarkSubscriptionTimedOut(ctx, subID, wErr.Error())
+				handleSubscriptionTimeout(ctx, st, mgr, sub, nil, wErr.Error())
 				return nil
 			}
 			select {
@@ -1134,7 +1198,7 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 				if res != nil && res.RefreshError != "" {
 					lastErr = res.RefreshError
 				}
-				_ = st.MarkSubscriptionTimedOut(ctx, subID, lastErr)
+				handleSubscriptionTimeout(ctx, st, mgr, sub, res, lastErr)
 				return nil
 			}
 			if snap, pErr := ProbeSessionTurnState(ctx, st, mgr, sub.TargetURI); pErr == nil && snap != nil && snap.Freshness == "fresh" {
@@ -1160,12 +1224,25 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 		}
 		sub = latestSub
 
-		// Check any pending direct peer replies before delivering turn completion/blocker.
-		if snap, pErr := ProbeSessionTurnState(ctx, st, mgr, sub.TargetURI); pErr == nil && snap != nil && snap.Freshness == "fresh" {
-			deliverDirectPeerReplies(ctx, st, mgr, sub, snap)
+		_, subCats := store.EffectiveEventCategories(sub)
+
+		// Check any pending direct peer replies before delivering turn completion/blocker (opt-in "reply").
+		if subCats["reply"] {
+			if snap, pErr := ProbeSessionTurnState(ctx, st, mgr, sub.TargetURI); pErr == nil && snap != nil && snap.Freshness == "fresh" {
+				deliverDirectPeerReplies(ctx, st, mgr, sub, snap)
+			}
 		}
 
 		if res.EventKind == "session_blocked" {
+			if !subCats["blocker"] {
+				// Caller explicitly excluded blockers (e.g. --events final): keep waiting for final outcome.
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(150 * time.Millisecond):
+				}
+				continue
+			}
 			blockerKey := fmt.Sprintf("%d:%s:%s", res.TurnSeq, res.EndReason, res.BlockerDetail)
 			if blockerKey == patrolState.lastBlockedKey {
 				if res.TurnSeq > currentBaseline {
@@ -1247,6 +1324,7 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 			rep.MessageID,
 			markDelivered,
 		)
+		_ = st.SetSubscriptionTaskOutcome(ctx, sub.ID, DeriveTaskOutcome(res.EventKind, res.TurnStatus, res.TimedOut))
 
 		if markDelivered {
 			return nil
@@ -1276,6 +1354,78 @@ type subscriptionPatrolState struct {
 	lastObservedMilestoneFP string
 	lastChildCount          int
 	lastBlockedKey          string
+	lastStartedTurnSeq      int64
+	lastPausedTurnSeq       int64
+}
+
+func handleSubscriptionTimeout(
+	ctx context.Context,
+	st *store.Store,
+	mgr *runtime.Manager,
+	sub *store.WatchSubscription,
+	lastRes *WatchResult,
+	lastErr string,
+) {
+	if st == nil || sub == nil {
+		return
+	}
+	now := time.Now().UnixMilli()
+	var sum store.SessionSummary
+	if lastRes != nil && lastRes.Session.SessionURI != "" {
+		sum = lastRes.Session
+	} else if sess, err := st.GetSession(ctx, sub.TargetURI); err == nil && sess != nil {
+		sum = store.SummarizeSession(*sess)
+	} else {
+		sum = store.SessionSummary{SessionURI: sub.TargetURI, Status: "unknown"}
+	}
+	turnID := sub.ResultTurnID
+	turnSeq := sub.BaselineTurnSeq
+	lastStatus := sum.Status
+	if lastRes != nil {
+		if lastRes.ObservedTurnID != "" {
+			turnID = lastRes.ObservedTurnID
+		}
+		if lastRes.TurnSeq > 0 {
+			turnSeq = lastRes.TurnSeq
+		}
+		if lastRes.TurnStatus != "" {
+			lastStatus = lastRes.TurnStatus
+		}
+	}
+	evID := fmt.Sprintf("ev-%s-timed_out", sub.ID)
+	_, evSeq, _ := st.AppendLifecycleEvent(ctx, &store.LifecycleEvent{
+		EventID:       evID,
+		SessionURI:    sub.TargetURI,
+		TurnID:        turnID,
+		TurnSeq:       turnSeq,
+		Method:        "event.status",
+		Kind:          "timed_out",
+		Status:        "timed_out",
+		EndReason:     "timed_out",
+		OutputSnippet: truncateOutput(lastErr, 500),
+		CreatedAt:     now,
+	})
+	_, cats := store.EffectiveEventCategories(sub)
+	if strings.TrimSpace(sub.SubscriberURI) != "" && cats["final"] {
+		timeoutRes := &WatchResult{
+			Session:           sum,
+			TimedOut:          true,
+			ObservedTurnID:    turnID,
+			TurnSeq:           turnSeq,
+			TurnStatus:        lastStatus,
+			EventKind:         "timed_out",
+			TaskOutcome:       "timed_out",
+			EndReason:         "timed_out",
+			LatestOutput:      lastErr,
+			EvidenceFreshness: "fresh",
+			ObservationMode:   "polled_degraded",
+			LastEventSeq:      evSeq,
+		}
+		if rep, dErr := DeliverWatchNotificationForSub(ctx, st, mgr, timeoutRes, sub.SubscriberURI, sub, evSeq); dErr == nil && rep != nil {
+			_ = st.RecordSubscriptionNotification(ctx, sub.ID, evSeq, turnSeq, turnID, "timed_out", "timed_out", rep.DeliveryChannel, rep.DeliveryState, rep.WakeupTriggered, rep.MessageID, false)
+		}
+	}
+	_ = st.MarkSubscriptionTimedOut(ctx, sub.ID, lastErr)
 }
 
 func isSessionTerminalForPatrol(snap *TurnProbeSnapshot) bool {
@@ -1371,8 +1521,12 @@ func patrolSubscriptionMidFlight(
 		}
 	}
 
-	// 2. Immediate loop-safe direct peer_reply correlation.
-	deliverDirectPeerReplies(ctx, st, mgr, sub, snap)
+	_, cats := store.EffectiveEventCategories(sub)
+
+	// 2. Immediate loop-safe direct peer_reply correlation (opt-in "reply" only).
+	if cats["reply"] {
+		deliverDirectPeerReplies(ctx, st, mgr, sub, snap)
+	}
 
 	summary := store.SummarizeSession(*snap.Session)
 	turnID := snap.ActiveTurnID
@@ -1382,8 +1536,77 @@ func patrolSubscriptionMidFlight(
 	evBytes, _ := json.Marshal(snap.Evidence)
 	sum := sha1.Sum([]byte(sub.TargetURI))
 
-	// 3. Immediate session_blocked (deduplicated per blockerKey; keeps subscription active).
-	if snap.TurnState == "blocked" {
+	// 2b. Opt-in lifecycle turn_started notification (only when "lifecycle" is requested).
+	if cats["lifecycle"] && snap.TurnState == "running" && snap.TurnSeq > currentBaseline && snap.TurnSeq > state.lastStartedTurnSeq {
+		state.lastStartedTurnSeq = snap.TurnSeq
+		evID := fmt.Sprintf("ev-%x-t%d-turn_started", sum[:6], snap.TurnSeq)
+		_, evSeq, _ := st.AppendLifecycleEvent(ctx, &store.LifecycleEvent{
+			EventID:      evID,
+			SessionURI:   sub.TargetURI,
+			TurnID:       turnID,
+			TurnSeq:      snap.TurnSeq,
+			Method:       "event.turn",
+			Kind:         "turn_started",
+			Status:       "running",
+			EndReason:    "running",
+			EvidenceJSON: string(evBytes),
+			CreatedAt:    now,
+		})
+		evCopy := snap.Evidence
+		startRes := &WatchResult{
+			Session:           summary,
+			ObservedTurnID:    turnID,
+			TurnSeq:           snap.TurnSeq,
+			TurnStatus:        "running",
+			EventKind:         "turn_started",
+			EndReason:         "running",
+			EvidenceFreshness: snap.Freshness,
+			ObservationMode:   snap.ObservationMode,
+			Evidence:          &evCopy,
+			LastEventSeq:      evSeq,
+		}
+		_, _ = DeliverWatchNotificationForSub(ctx, st, mgr, startRes, sub.SubscriberURI, sub, evSeq)
+	}
+
+	// 2c. Opt-in intermediate per-turn checkpoint when workPending=true (only when "turn" is requested).
+	if cats["turn"] && snap.WorkPending && snap.TurnState != "running" && snap.TurnSeq > currentBaseline && snap.TurnSeq > state.lastPausedTurnSeq {
+		state.lastPausedTurnSeq = snap.TurnSeq
+		evID := fmt.Sprintf("ev-%x-t%d-turn_paused", sum[:6], snap.TurnSeq)
+		_, evSeq, _ := st.AppendLifecycleEvent(ctx, &store.LifecycleEvent{
+			EventID:       evID,
+			SessionURI:    sub.TargetURI,
+			TurnID:        turnID,
+			TurnSeq:       snap.TurnSeq,
+			Method:        "event.turn",
+			Kind:          "turn_paused",
+			Status:        snap.TurnState,
+			EndReason:     snap.EndReason,
+			WorkPending:   true,
+			OutputSnippet: truncateOutput(snap.LastTurnOutput, 500),
+			EvidenceJSON:  string(evBytes),
+			CreatedAt:     now,
+		})
+		evCopy := snap.Evidence
+		pauseRes := &WatchResult{
+			Session:           summary,
+			ObservedTurnID:    turnID,
+			TurnSeq:           snap.TurnSeq,
+			TurnStatus:        snap.TurnState,
+			EventKind:         "turn_paused",
+			EndReason:         snap.EndReason,
+			WorkPending:       true,
+			ActiveChildren:    snap.ActiveChildren,
+			LatestOutput:      snap.LastTurnOutput,
+			EvidenceFreshness: snap.Freshness,
+			ObservationMode:   snap.ObservationMode,
+			Evidence:          &evCopy,
+			LastEventSeq:      evSeq,
+		}
+		_, _ = DeliverWatchNotificationForSub(ctx, st, mgr, pauseRes, sub.SubscriberURI, sub, evSeq)
+	}
+
+	// 3. Immediate session_blocked (deduplicated per blockerKey; keeps subscription active; enabled by default in "final,blocker").
+	if cats["blocker"] && snap.TurnState == "blocked" {
 		blockerKey := fmt.Sprintf("%d:%s:%s", snap.TurnSeq, snap.EndReason, snap.BlockerDetail)
 		if blockerKey != state.lastBlockedKey {
 			state.lastBlockedKey = blockerKey
@@ -1398,6 +1621,7 @@ func patrolSubscriptionMidFlight(
 				TurnSeq:           snap.TurnSeq,
 				TurnStatus:        "blocked",
 				EventKind:         "session_blocked",
+				TaskOutcome:       "blocked",
 				EndReason:         snap.EndReason,
 				BlockerDetail:     snap.BlockerDetail,
 				LatestOutput:      snap.LastTurnOutput,
@@ -1408,16 +1632,17 @@ func patrolSubscriptionMidFlight(
 			}
 			if rep, dErr := DeliverWatchNotificationForSub(ctx, st, mgr, blockedRes, sub.SubscriberURI, sub, evSeq); dErr == nil && rep != nil {
 				_ = st.RecordSubscriptionNotification(ctx, sub.ID, evSeq, snap.TurnSeq, turnID, "blocked", snap.EndReason, rep.DeliveryChannel, rep.DeliveryState, rep.WakeupTriggered, rep.MessageID, false)
+				_ = st.SetSubscriptionTaskOutcome(ctx, sub.ID, "blocked")
 			}
 		}
 	}
 
-	// 4. Throttled semantic turn_progress milestones.
+	// 4. Throttled semantic turn_progress milestones (opt-in "milestone" only).
 	lastProgressRef := sub.LastProgressAtMs
 	if sub.CreatedAt > lastProgressRef {
 		lastProgressRef = sub.CreatedAt
 	}
-	if sub.IncludeProgress && sub.ProgressIntervalMs > 0 &&
+	if cats["milestone"] && sub.ProgressIntervalMs > 0 &&
 		shouldEmitTurnProgress(snap, currentBaseline) &&
 		snap.MilestoneFP != "" && snap.MilestoneFP != sub.LastMilestoneFP &&
 		now-lastProgressRef >= sub.ProgressIntervalMs {
@@ -1458,9 +1683,9 @@ func patrolSubscriptionMidFlight(
 		_, _ = DeliverWatchNotificationForSub(ctx, st, mgr, progRes, sub.SubscriberURI, sub, evSeq)
 	}
 
-	// 5. No-progress stall patrol with exponential backoff (1x, 2x, 4x; max 3 alerts per stall).
+	// 5. No-progress stall patrol with exponential backoff (1x, 2x, 4x; max 3 alerts per stall; opt-in "stall" only).
 	// Strictly gated on genuine active turn execution (never on stopped/completed/idle sessions or known CI/timer waits).
-	if sub.StallTimeoutMs > 0 && patrollableForStall && sub.StallAlertCount < 3 {
+	if cats["stall"] && sub.StallTimeoutMs > 0 && patrollableForStall && sub.StallAlertCount < 3 {
 		window := sub.StallTimeoutMs << uint(sub.StallAlertCount)
 		stalledFor := now - state.lastActivityAtMs
 		if stalledFor >= window && (sub.LastStallAtMs == 0 || now-sub.LastStallAtMs >= sub.StallTimeoutMs) {
@@ -1611,7 +1836,8 @@ func ReconcileSubscriptions(ctx context.Context, st *store.Store, mgr *runtime.M
 				!sub.Once &&
 				normalizeTurnScope(sub.TurnScope) != "current"
 			alreadyNotified := sub.LastEventSeq > 0 && evSeq <= sub.LastEventSeq && res.TurnSeq <= sub.BaselineTurnSeq
-			if !alreadyNotified && !preBaselineHistorical {
+			_, subCats := store.EffectiveEventCategories(&sub)
+			if !alreadyNotified && !preBaselineHistorical && (res.EventKind != "session_blocked" || subCats["blocker"]) {
 				rep, dErr := DeliverWatchNotificationForSub(ctx, st, mgr, res, sub.SubscriberURI, &sub, evSeq)
 				if dErr == nil && rep != nil {
 					isManagedStop := res.Session.Ownership == "managed" && res.TurnStatus == "stopped"
@@ -1630,6 +1856,7 @@ func ReconcileSubscriptions(ctx context.Context, st *store.Store, mgr *runtime.M
 						rep.MessageID,
 						markDelivered,
 					)
+					_ = st.SetSubscriptionTaskOutcome(ctx, sub.ID, DeriveTaskOutcome(res.EventKind, res.TurnStatus, res.TimedOut))
 					reconciled++
 					if markDelivered {
 						continue
@@ -1651,7 +1878,7 @@ func ReconcileSubscriptions(ctx context.Context, st *store.Store, mgr *runtime.M
 		}
 
 		if sub.ExpiresAtMs > 0 && now >= sub.ExpiresAtMs {
-			_ = st.MarkSubscriptionTimedOut(ctx, sub.ID, "subscription expired while watcher was offline")
+			handleSubscriptionTimeout(ctx, st, mgr, &sub, res, "subscription expired while watcher was offline")
 			reconciled++
 			continue
 		}

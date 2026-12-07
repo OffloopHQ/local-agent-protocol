@@ -93,10 +93,15 @@ func TestMCPAutoSubscribe_AgentSpawnBackgroundAndFollowUpTurn(t *testing.T) {
 		t.Fatalf("timed out waiting for auto-subscribed notification containing %q; got %+v", substr, msgs)
 	}
 
-	// 2. WITHOUT calling agent_wait, coordinator inbox automatically receives Turn 1 completion!
+	// 2. WITHOUT calling agent_wait, coordinator inbox automatically receives Turn 1 completion,
+	// and the default task-bound final-only subscription closes cleanly as "delivered"!
 	waitForInbox("delegated turn one", 4*time.Second)
+	sub1After, err := st.GetSubscription(ctx, spawnOut.SubscriptionID)
+	if err != nil || sub1After.Status != "delivered" || !sub1After.Once || sub1After.EventFilter != "final,blocker" {
+		t.Fatalf("expected task-bound final,blocker subscription closed as delivered, got %+v err=%v", sub1After, err)
+	}
 
-	// 3. Follow-up agent_send(mode="turn", background=true) reuses the exact single-owner subscription!
+	// 3. Follow-up agent_send(mode="turn", background=true) creates a fresh task-bound subscription!
 	turn2Res, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name: "agent_send",
 		Arguments: map[string]any{
@@ -115,25 +120,28 @@ func TestMCPAutoSubscribe_AgentSpawnBackgroundAndFollowUpTurn(t *testing.T) {
 		AutoSubscribed     bool   `json:"autoSubscribed"`
 		SubscriptionID     string `json:"subscriptionId"`
 		SubscriptionReused bool   `json:"subscriptionReused"`
+		Continuous         bool   `json:"continuous"`
+		TaskBound          bool   `json:"taskBound"`
+		EventFilter        string `json:"eventFilter"`
 		NotifySessionURI   string `json:"notifySessionUri"`
 	}
 	if err := json.Unmarshal([]byte(firstText(t, turn2Res)), &turn2Out); err != nil {
 		t.Fatalf("unmarshal turn2Out: %v", err)
 	}
-	if turn2Out.Status != "running" || !turn2Out.AutoSubscribed || !turn2Out.SubscriptionReused || turn2Out.SubscriptionID != spawnOut.SubscriptionID {
-		t.Fatalf("expected single-owner reuse of %q on follow-up turn, got %+v", spawnOut.SubscriptionID, turn2Out)
+	if turn2Out.Status != "running" || !turn2Out.AutoSubscribed || turn2Out.SubscriptionReused || turn2Out.SubscriptionID == "" || turn2Out.SubscriptionID == spawnOut.SubscriptionID || turn2Out.Continuous || !turn2Out.TaskBound || turn2Out.EventFilter != "final,blocker" {
+		t.Fatalf("expected fresh task-bound final,blocker subscription on follow-up turn, got %+v", turn2Out)
 	}
 
 	// Coordinator automatically receives Turn 2 completion!
 	waitForInbox("delegated turn two", 4*time.Second)
 
-	// Verify only 1 subscription exists for this target/caller pair.
+	// Verify 2 task-bound delivered subscriptions exist for this target/caller pair.
 	subs, err := st.ListSubscriptions(ctx, spawnOut.SessionURI, coordURI, "", 10)
-	if err != nil || len(subs) != 1 {
-		t.Fatalf("expected exactly 1 deduplicated subscription, got %+v err=%v", subs, err)
+	if err != nil || len(subs) != 2 {
+		t.Fatalf("expected 2 task-bound subscriptions (1 per delegated turn), got %+v err=%v", subs, err)
 	}
 
-	// 4. Stopping the managed session cleanly closes the active subscription.
+	// 4. Stopping the managed session cleanly leaves both subscriptions "delivered".
 	stopRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name: "agent_stop",
 		Arguments: map[string]any{
@@ -144,7 +152,7 @@ func TestMCPAutoSubscribe_AgentSpawnBackgroundAndFollowUpTurn(t *testing.T) {
 	if err != nil || stopRes.IsError {
 		t.Fatalf("agent_stop failed: err=%v text=%s", err, firstText(t, stopRes))
 	}
-	subAfterStop, err := st.GetSubscription(ctx, spawnOut.SubscriptionID)
+	subAfterStop, err := st.GetSubscription(ctx, turn2Out.SubscriptionID)
 	if err != nil || subAfterStop.Status != "delivered" {
 		t.Fatalf("expected subscription cleanly closed ('delivered') after agent_stop, got %+v err=%v", subAfterStop, err)
 	}
@@ -188,13 +196,11 @@ func TestMCPAutoSubscribe_SyncInlineNoDuplicateAndMarkdownReceipt(t *testing.T) 
 		t.Fatalf("expected Markdown launch receipt to explicitly confirm Auto-Subscribed with sub- ID, got:\n%s", mdText)
 	}
 
-	subs, _ := st.ListSubscriptions(ctx, "", coordURI, "active", 10)
-	if len(subs) != 1 {
-		t.Fatalf("expected 1 active subscription, got %d", len(subs))
+	// Default task-bound inline completion records a "delivered" subscription immediately (0 lingering active watchers).
+	subs, _ := st.ListSubscriptions(ctx, "", coordURI, "", 10)
+	if len(subs) != 1 || subs[0].Status != "delivered" || !subs[0].Once || subs[0].EventFilter != "final,blocker" {
+		t.Fatalf("expected 1 delivered task-bound final,blocker subscription, got %+v", subs)
 	}
-	t.Cleanup(func() {
-		_, _ = st.CancelSubscription(context.Background(), subs[0].ID)
-	})
 
 	// Wait briefly to confirm Turn 1 (already returned inline) does NOT fire a duplicate notification.
 	time.Sleep(350 * time.Millisecond)
@@ -203,7 +209,7 @@ func TestMCPAutoSubscribe_SyncInlineNoDuplicateAndMarkdownReceipt(t *testing.T) 
 		t.Fatalf("expected 0 duplicate notifications for inline-completed turn, got %+v", msgs)
 	}
 
-	// Follow-up async turn on the same session reuses the subscription and DOES deliver automatically!
+	// Follow-up async turn on the same session arms a new task-bound subscription and DOES deliver automatically!
 	turn2Res, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name: "agent_send",
 		Arguments: map[string]any{

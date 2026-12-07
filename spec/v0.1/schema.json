@@ -309,11 +309,37 @@
         "session_blocked",
         "peer_reply",
         "stall_detected",
+        "timed_out",
         "session_stopped",
         "session_crashed",
         "status_changed"
       ],
       "description": "Canonical durable lifecycle event discriminator persisted in lifecycle_events."
+    },
+    "WatchEventCategory": {
+      "type": "string",
+      "enum": [
+        "final",
+        "blocker",
+        "milestone",
+        "turn",
+        "lifecycle",
+        "stall",
+        "reply",
+        "all"
+      ],
+      "description": "Subscription notification category filter. Default delegated auto-subscriptions enable ['final', 'blocker'] (task-bound final outcome plus genuine user/coordinator blockers). 'progress' is accepted as an input alias for 'milestone'."
+    },
+    "TaskOutcome": {
+      "type": "string",
+      "enum": [
+        "succeeded",
+        "failed",
+        "cancelled",
+        "timed_out",
+        "blocked"
+      ],
+      "description": "Normalized terminal or action-required task outcome reported by task-bound and continuous subscriptions."
     },
     "ObservationMode": {
       "type": "string",
@@ -794,6 +820,12 @@
         "waitUntil": { "$ref": "#/$defs/WaitUntil" },
         "continuous": { "type": "boolean" },
         "once": { "type": "boolean" },
+        "eventFilter": { "type": "string" },
+        "events": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WatchEventCategory" }
+        },
+        "taskOutcome": { "$ref": "#/$defs/TaskOutcome" },
         "includeProgress": { "type": "boolean" },
         "progressIntervalMs": { "type": "integer", "minimum": 0 },
         "stallTimeoutMs": { "type": "integer", "minimum": 0 },
@@ -826,6 +858,7 @@
         "turnSeq": { "type": "integer", "minimum": 0 },
         "turnStatus": { "$ref": "#/$defs/TurnStatus" },
         "eventKind": { "$ref": "#/$defs/LifecycleEventKind" },
+        "taskOutcome": { "$ref": "#/$defs/TaskOutcome" },
         "endReason": { "type": "string" },
         "workPending": { "type": "boolean" },
         "activeChildren": { "type": "integer", "minimum": 0 },
@@ -938,7 +971,11 @@
         "subscriptionId": { "type": "string", "minLength": 1 },
         "continuous": { "type": "boolean", "default": false },
         "once": { "type": "boolean", "default": true },
-        "includeProgress": { "type": "boolean", "default": true },
+        "events": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WatchEventCategory" }
+        },
+        "includeProgress": { "type": "boolean", "default": false },
         "progressIntervalMs": { "type": "integer", "minimum": 0, "default": 60000 },
         "stallTimeoutMs": { "type": "integer", "minimum": 0, "default": 180000 },
         "afterEventSeq": { "type": "integer", "minimum": 0, "default": 0 },
@@ -964,6 +1001,11 @@
         "background": { "type": "boolean", "default": false },
         "waitSec": { "type": "integer", "minimum": 0, "maximum": 50, "default": 25 },
         "autoSubscribe": { "type": "boolean", "default": true },
+        "continuous": { "type": "boolean", "default": false },
+        "events": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WatchEventCategory" }
+        },
         "notifySessionUri": { "$ref": "#/$defs/SessionSelector" },
         "fromUri": { "$ref": "#/$defs/SessionSelector" },
         "outputSchema": { "type": "object" },
@@ -987,6 +1029,11 @@
         "background": { "type": "boolean", "default": false },
         "waitSec": { "type": "integer", "minimum": 0, "maximum": 50, "default": 25 },
         "autoSubscribe": { "type": "boolean", "default": true },
+        "continuous": { "type": "boolean", "default": false },
+        "events": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WatchEventCategory" }
+        },
         "notifySessionUri": { "$ref": "#/$defs/SessionSelector" },
         "messageIds": {
           "type": "array",

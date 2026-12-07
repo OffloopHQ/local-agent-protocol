@@ -31,12 +31,13 @@ type AutoWatchRequest struct {
 	TurnSeq                int64  // optional pre-captured or post-completed turnSeq
 	AlreadyCompletedInline bool   // true when the delegated turn already finished and returned inline
 	SessionTerminal        bool   // true when the target session is already stopped (e.g. one-shot CLI run)
-	AutoSubscribe          bool   // default true; false = explicit opt-out
-	SkipReason             string // optional reason when SubscriberURI is empty
-	Continuous             *bool  // default true
-	IncludeProgress        *bool  // default true
-	ProgressIntervalMs     int64  // default 60000
-	StallTimeoutMs         int64  // default 180000
+	AutoSubscribe          bool     // default true; false = explicit opt-out
+	SkipReason             string   // optional reason when SubscriberURI is empty
+	Continuous             *bool    // default false (task-bound once=true)
+	Events                 []string // default ["final", "blocker"]
+	IncludeProgress        *bool    // legacy alias; default false
+	ProgressIntervalMs     int64    // default -1 unless milestone opted in (then 60000)
+	StallTimeoutMs         int64    // default -1 unless stall opted in (then 180000)
 	TTL                    time.Duration
 	StartWorker            func(subID string)
 }
@@ -44,20 +45,24 @@ type AutoWatchRequest struct {
 // AutoWatchReceipt reports the real, durable auto-subscription and notification delivery state
 // returned by delegated task launchers across MCP, CLI, and SDKs.
 type AutoWatchReceipt struct {
-	AutoSubscribed          bool   `json:"autoSubscribed"`
-	AutoSubscribeOptedOut   bool   `json:"autoSubscribeOptedOut,omitempty"`
-	AutoSubscribeSkipReason string `json:"autoSubscribeSkipReason,omitempty"`
-	SubscriptionID          string `json:"subscriptionId,omitempty"`
-	SubscriptionReused      bool   `json:"subscriptionReused,omitempty"`
-	SubscriptionStatus      string `json:"subscriptionStatus,omitempty"` // active | delivered | opted_out | skipped
-	Continuous              bool   `json:"continuous,omitempty"`
-	NotifySessionURI        string `json:"notifySessionUri,omitempty"`
-	NotifyDelivery          string `json:"notifyDelivery,omitempty"`
-	NotifyNote              string `json:"notifyNote,omitempty"`
-	WakeupCapability        string `json:"wakeupCapability,omitempty"`
-	DeliveryState           string `json:"deliveryState,omitempty"`
-	DelegatedBy             string `json:"delegatedBy,omitempty"`
-	NativeSessionURI        string `json:"nativeSessionUri,omitempty"`
+	AutoSubscribed          bool     `json:"autoSubscribed"`
+	AutoSubscribeOptedOut   bool     `json:"autoSubscribeOptedOut,omitempty"`
+	AutoSubscribeSkipReason string   `json:"autoSubscribeSkipReason,omitempty"`
+	SubscriptionID          string   `json:"subscriptionId,omitempty"`
+	SubscriptionReused      bool     `json:"subscriptionReused,omitempty"`
+	SubscriptionStatus      string   `json:"subscriptionStatus,omitempty"` // active | delivered | idle_awaiting_task | opted_out | skipped
+	Continuous              bool     `json:"continuous,omitempty"`
+	TaskBound               bool     `json:"taskBound,omitempty"`
+	EventFilter             string   `json:"eventFilter,omitempty"`
+	Events                  []string `json:"events,omitempty"`
+	TaskOutcome             string   `json:"taskOutcome,omitempty"`
+	NotifySessionURI        string   `json:"notifySessionUri,omitempty"`
+	NotifyDelivery          string   `json:"notifyDelivery,omitempty"`
+	NotifyNote              string   `json:"notifyNote,omitempty"`
+	WakeupCapability        string   `json:"wakeupCapability,omitempty"`
+	DeliveryState           string   `json:"deliveryState,omitempty"`
+	DelegatedBy             string   `json:"delegatedBy,omitempty"`
+	NativeSessionURI        string   `json:"nativeSessionUri,omitempty"`
 }
 
 // IsSyntheticCallerURI returns true for generic placeholder sender URIs that do not represent
@@ -282,20 +287,28 @@ func EnsureDelegatedAutoWatch(
 		}, nil
 	}
 
-	continuous := true
+	// Default product semantics: task-bound (continuous=false, once=true) and final-only
+	// event filter ("final,blocker" — converged final outcome + genuine user/coordinator blockers,
+	// with zero turn_started/paused/milestone/stall/peer_reply noise unless explicitly opted in).
+	continuous := false
 	if req.Continuous != nil {
 		continuous = *req.Continuous
 	}
-	includeProgress := true
-	if req.IncludeProgress != nil {
-		includeProgress = *req.IncludeProgress
+	eventFilter, cats, eventList, fErr := store.NormalizeEventFilter(req.Events, req.IncludeProgress)
+	if fErr != nil {
+		return nil, fErr
 	}
+	includeProgress := cats["milestone"]
 	progressIntervalMs := req.ProgressIntervalMs
-	if progressIntervalMs == 0 {
+	if !cats["milestone"] {
+		progressIntervalMs = -1
+	} else if progressIntervalMs == 0 {
 		progressIntervalMs = 60000
 	}
 	stallTimeoutMs := req.StallTimeoutMs
-	if stallTimeoutMs == 0 {
+	if !cats["stall"] {
+		stallTimeoutMs = -1
+	} else if stallTimeoutMs == 0 {
 		stallTimeoutMs = 180000
 	}
 	ttl := req.TTL
@@ -303,18 +316,41 @@ func EnsureDelegatedAutoWatch(
 		ttl = 2 * time.Hour
 	}
 
+	// 4b. Idle session spawned without an initial task: for default task-bound subscriptions,
+	// persist delegation metadata and wait until a real turn is delegated (unless continuous=true).
+	if !continuous && strings.EqualFold(strings.TrimSpace(req.TurnStatus), "idle") &&
+		strings.TrimSpace(req.TargetTurnID) == "" && !req.AlreadyCompletedInline {
+		_ = PersistDelegationMeta(ctx, st, canonicalTarget, DelegationMeta{
+			DelegatedBy: subscriberURI,
+			DelegatedAt: now,
+		})
+		return &AutoWatchReceipt{
+			AutoSubscribed:          false,
+			SubscriptionStatus:      "idle_awaiting_task",
+			TaskBound:               true,
+			EventFilter:             eventFilter,
+			Events:                  eventList,
+			AutoSubscribeSkipReason: "session spawned idle without initial task; task-bound final-only subscription arms automatically when a turn is delegated",
+			DelegatedBy:             subscriberURI,
+			NotifySessionURI:        subscriberURI,
+			NativeSessionURI:        nativeURI,
+		}, nil
+	}
+
 	// Determine scope & baseline cleanly:
-	// - Always use TurnScope="next" with BaselineTurnSeq = preTurnSeq (when running/idle) or
+	// - Always use TurnScope="next" with BaselineTurnSeq = preTurnSeq (when running/in-flight) or
 	//   postTurnSeq (when AlreadyCompletedInline=true) so:
 	//     * Fast turns that finish right before the watcher polls still satisfy TurnSeq > BaselineTurnSeq.
-	//     * Inline-completed turns are NOT double-notified, while follow-up turns ARE watched.
-	// - Use DedupKey with canonical "auto" scope for continuous subscriptions so agent_wait and
-	//   auto-subscribe share a single owner without duplicate watchers.
+	//     * Inline-completed task-bound turns record a delivered receipt immediately with no lingering
+	//       background watcher and zero duplicate notifications.
+	// - Filter-aware DedupKey prevents a final-only auto-subscription from ever hijacking or
+	//   clobbering an existing explicit patrol subscription (e.g. includeProgress=true).
 	baselineTurnSeq := req.TurnSeq
 	lastEventSeq, _ := st.LatestLifecycleEventSeq(ctx, canonicalTarget)
 	turnScope := "next"
-	var initResultTurnID, initResultStatus string
+	var initResultTurnID, initResultStatus, initTaskOutcome string
 	var initLastEventSeq int64
+	initStatus := "active"
 	if req.AlreadyCompletedInline {
 		if baselineTurnSeq == 0 {
 			if snap, pErr := ProbeSessionTurnState(ctx, st, mgr, canonicalTarget); pErr == nil && snap != nil && snap.TurnSeq > 0 {
@@ -327,6 +363,10 @@ func EnsureDelegatedAutoWatch(
 		if initResultStatus == "" {
 			initResultStatus = "completed"
 		}
+		initTaskOutcome = DeriveTaskOutcome("", initResultStatus, false)
+		if !continuous {
+			initStatus = "delivered"
+		}
 	}
 
 	channel, note := DescribeNotifyChannel(ctx, st, subscriberURI)
@@ -335,7 +375,12 @@ func EnsureDelegatedAutoWatch(
 		wakeupCap = store.SummarizeSession(*rs).WakeupCapability
 	}
 
-	dedupKey := SubscriptionDedupKey(canonicalTarget, subscriberURI, "auto", "quiescent", "", !continuous)
+	var dedupKey string
+	if continuous {
+		dedupKey = SubscriptionDedupKeyWithFilter(canonicalTarget, subscriberURI, "auto", "quiescent", "", false, eventFilter, 0)
+	} else {
+		dedupKey = SubscriptionDedupKeyWithFilter(canonicalTarget, subscriberURI, "next", "quiescent", strings.TrimSpace(req.TargetTurnID), true, eventFilter, baselineTurnSeq)
+	}
 	sub, reused, err := st.CreateOrReuseSubscription(ctx, &store.WatchSubscription{
 		ID:                 NewSubscriptionID(),
 		DedupKey:           dedupKey,
@@ -349,10 +394,13 @@ func EnsureDelegatedAutoWatch(
 		LastEventSeq:       initLastEventSeq,
 		ResultTurnID:       initResultTurnID,
 		ResultStatus:       initResultStatus,
+		TaskOutcome:        initTaskOutcome,
 		Once:               !continuous,
+		Status:             initStatus,
 		DeliveryChannel:    channel,
 		DeliveryState:      "pending",
 		IncludeProgress:    includeProgress,
+		EventFilter:        eventFilter,
 		ProgressIntervalMs: progressIntervalMs,
 		StallTimeoutMs:     stallTimeoutMs,
 		ExpiresAtMs:        time.Now().Add(ttl).UnixMilli(),
@@ -361,8 +409,8 @@ func EnsureDelegatedAutoWatch(
 		return nil, err
 	}
 
-	// If an existing active subscription was reused after an inline-completed turn, monotonically
-	// advance its baseline so the active worker does not emit a duplicate notification for that turn.
+	// If an existing active continuous subscription was reused after an inline-completed turn,
+	// monotonically advance its baseline so the active worker does not emit a duplicate notification.
 	if reused && req.AlreadyCompletedInline && baselineTurnSeq > 0 {
 		_ = st.AdvanceSubscriptionBaseline(ctx, sub.ID, baselineTurnSeq, lastEventSeq, initResultTurnID, initResultStatus)
 		if refreshed, gErr := st.GetSubscription(ctx, sub.ID); gErr == nil && refreshed != nil {
@@ -395,12 +443,17 @@ func EnsureDelegatedAutoWatch(
 		deliveryState = "pending"
 	}
 
+	effFilter := store.EffectiveEventFilter(sub)
 	return &AutoWatchReceipt{
 		AutoSubscribed:     true,
 		SubscriptionID:     sub.ID,
 		SubscriptionReused: reused,
 		SubscriptionStatus: sub.Status,
 		Continuous:         !sub.Once,
+		TaskBound:          sub.Once,
+		EventFilter:        effFilter,
+		Events:             store.EffectiveEventList(sub),
+		TaskOutcome:        sub.TaskOutcome,
 		NotifySessionURI:   sub.SubscriberURI,
 		NotifyDelivery:     deliveryChannel,
 		NotifyNote:         note,
@@ -470,6 +523,7 @@ func NotifyDelegatedTurnFailure(
 		TurnSeq:           turnSeq,
 		TurnStatus:        "failed",
 		EventKind:         "turn_failed",
+		TaskOutcome:       "failed",
 		EndReason:         "turn_failed",
 		LatestOutput:      errMsg,
 		EvidenceFreshness: "fresh",
@@ -497,6 +551,7 @@ func NotifyDelegatedTurnFailure(
 				rep.MessageID,
 				sub.Once,
 			)
+			_ = st.SetSubscriptionTaskOutcome(ctx, sub.ID, "failed")
 		}
 	}
 }
@@ -558,6 +613,7 @@ func CloseSubscriptionsForStoppedManagedSession(
 				TurnSeq:           sub.BaselineTurnSeq,
 				TurnStatus:        "stopped",
 				EventKind:         "session_stopped",
+				TaskOutcome:       "cancelled",
 				EndReason:         "session_stopped",
 				EvidenceFreshness: "fresh",
 				ObservationMode:   "native_push",
@@ -578,6 +634,7 @@ func CloseSubscriptionsForStoppedManagedSession(
 					rep.MessageID,
 					true,
 				)
+				_ = st.SetSubscriptionTaskOutcome(ctx, sub.ID, "cancelled")
 				closed++
 				continue
 			}
@@ -614,7 +671,17 @@ func ApplyAutoWatchReceiptToMap(payload map[string]any, receipt *AutoWatchReceip
 		payload["activeSubscriptionId"] = receipt.SubscriptionID
 		payload["subscriptionReused"] = receipt.SubscriptionReused
 		payload["continuous"] = receipt.Continuous
+		payload["taskBound"] = receipt.TaskBound
 		payload["watchingInBackground"] = receipt.SubscriptionStatus == "active"
+	}
+	if receipt.EventFilter != "" {
+		payload["eventFilter"] = receipt.EventFilter
+	}
+	if len(receipt.Events) > 0 {
+		payload["events"] = receipt.Events
+	}
+	if receipt.TaskOutcome != "" {
+		payload["taskOutcome"] = receipt.TaskOutcome
 	}
 	if receipt.NotifySessionURI != "" {
 		payload["notifySessionUri"] = receipt.NotifySessionURI
@@ -650,8 +717,12 @@ func FormatAutoWatchMarkdown(receipt *AutoWatchReceipt) string {
 		if receipt.SubscriptionReused {
 			reusedTag = ", reused=true"
 		}
-		return fmt.Sprintf("- **Auto-Subscribed:** yes (`%s`, status=%s, continuous=%t%s) -> notifies `%s` via `%s` (deliveryState=`%s`, wakeupCapability=`%s`)\n  - _%s_\n",
-			receipt.SubscriptionID, receipt.SubscriptionStatus, receipt.Continuous, reusedTag,
+		eventsTag := ""
+		if receipt.EventFilter != "" {
+			eventsTag = fmt.Sprintf(", events=%s", receipt.EventFilter)
+		}
+		return fmt.Sprintf("- **Auto-Subscribed:** yes (`%s`, status=%s, continuous=%t%s%s) -> notifies `%s` via `%s` (deliveryState=`%s`, wakeupCapability=`%s`)\n  - _%s_\n",
+			receipt.SubscriptionID, receipt.SubscriptionStatus, receipt.Continuous, eventsTag, reusedTag,
 			receipt.NotifySessionURI, receipt.NotifyDelivery, receipt.DeliveryState, receipt.WakeupCapability, receipt.NotifyNote)
 	}
 	if receipt.AutoSubscribeOptedOut {

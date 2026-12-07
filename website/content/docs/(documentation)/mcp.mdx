@@ -82,7 +82,7 @@ Progressively inspect a session transcript, touched files, multimodal screenshot
 
 ### 4. `agent_wait`
 
-Wait (up to `50s`) for a managed or external session to reach `quiescent`, `turn`, or `stopped`, returning `latestOutput`, `observationMode`, and a read-only `worktree` diff summary, or manage durable multi-turn patrol subscriptions (`action: "wait" | "status" | "list" | "events" | "ack" | "cancel"`). Set `notifyOnComplete: true` (which defaults to `continuous: true` and `includeProgress: true`) to keep watching in background and push `turn_progress`, `session_blocked`, `peer_reply`, `stall_detected`, and `session_quiescent` notifications back to the calling session.
+Wait (up to `50s`) for a managed or external session to reach `quiescent`, `turn`, or `stopped`, returning `latestOutput`, `observationMode`, `taskOutcome`, and a read-only `worktree` diff summary, or manage durable watch subscriptions (`action: "wait" | "status" | "list" | "events" | "ack" | "cancel"`). Set `notifyOnComplete: true` to watch in background; subscriptions default to `events: ["final", "blocker"]` (converged final outcome plus genuine user/coordinator blockers) unless you explicitly opt into fine-grained categories via `events` (`"milestone"`, `"turn"`, `"lifecycle"`, `"stall"`, `"reply"`, `"all"`) or legacy `includeProgress: true`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -96,7 +96,8 @@ Wait (up to `50s`) for a managed or external session to reach `quiescent`, `turn
 | `notifySessionUri` | `string` | auto-inferred | Optional override session URI to receive notifications |
 | `continuous` | `boolean` | `true` (when `notifyOnComplete: true`) | Keep the background watch active across subsequent turns until cancelled or expired |
 | `once` | `boolean` | `false` | Complete after a single matching boundary (sets `continuous: false`) |
-| `includeProgress` | `boolean` | `true` (when `notifyOnComplete: true`) | Emit throttled `turn_progress`, `session_blocked`, `peer_reply`, and `stall_detected` patrol notifications |
+| `events` | `string[]` | `["final", "blocker"]` | Explicit notification category filter (`final`, `blocker`, `milestone`, `turn`, `lifecycle`, `stall`, `reply`, `all`) |
+| `includeProgress` | `boolean` | `false` | Legacy convenience alias: when `true` and `events` is omitted, enables `milestone`, `stall`, and `reply` patrol notifications |
 | `progressIntervalMs` | `integer` | `60000` | Minimum throttle interval in milliseconds between `turn_progress` notifications |
 | `stallTimeoutMs` | `integer` | `180000` | Inactivity threshold in milliseconds before emitting `stall_detected` during a running turn |
 | `subscriptionId` | `string` | — | Durable subscription ID for `action: "status" \| "ack" \| "cancel"` |
@@ -123,7 +124,9 @@ Wait (up to `50s`) for a managed or external session to reach `quiescent`, `turn
 | `worktree` | `boolean` | `false` | Shorthand for `workspace: "git_worktree"` |
 | `background` | `boolean` | `false` | Return immediately (`waitSec: 0`) while the turn runs in background |
 | `waitSec` | `integer` | `25` (max `50`) | Bounded wait before seamlessly returning `status: "running"` so MCP clients never hit 60s tool timeouts |
-| `autoSubscribe` | `boolean` | `true` | Automatically persist caller->target association and create/reuse a deduplicated durable watch subscription pushing results, progress, and blockers back to the calling session (pass `false` to opt out) |
+| `autoSubscribe` | `boolean` | `true` | Automatically create a task-bound (`continuous: false`) final-only (`events: ["final", "blocker"]`) watch subscription pushing the converged outcome (`succeeded`\|`failed`\|`cancelled`\|`timed_out`) and genuine blockers (`blocked`) back to the calling session (pass `false` to opt out) |
+| `continuous` | `boolean` | `false` | Keep the auto-subscription active across subsequent turns after the initial task converges |
+| `events` | `string[]` | `["final", "blocker"]` | Explicit notification categories to opt into (`final`, `blocker`, `milestone`, `turn`, `lifecycle`, `stall`, `reply`, `all`) |
 | `notifySessionUri` | `string` | *(auto-inferred)* | Optional explicit caller session URI for auto-subscribe notifications |
 | `fromUri` | `string` | *(auto-inferred)* | Optional originating caller session URI |
 | `outputSchema` | `object` | — | JSON Schema object for validated `structuredOutput` |
@@ -132,7 +135,7 @@ Wait (up to `50s`) for a managed or external session to reach `quiescent`, `turn
 
 ### 6. `agent_send`
 
-Unified session communication, follow-up turn, mid-turn steering, and mailbox acknowledgement tool. Delegated `mode: "turn"` calls automatically create/reuse a deduplicated durable watch (`autoSubscribe: true` by default; pass `autoSubscribe: false` to opt out) and return real `subscriptionId` / delivery state directly in the launch receipt. Ordinary `mode: "message"` calls track delivery/read state only (`queued_unread` / `delivered_unacked` / `read_acked`) and never auto-subscribe, surfacing `activeSubscriptionId` if a watch already exists or a concise `followUpHint` otherwise. Never auto-reply via `agent_send` to automated `[LAP Lifecycle]` `channel="watch"` notifications.
+Unified session communication, follow-up turn, mid-turn steering, and mailbox acknowledgement tool. Delegated `mode: "turn"` calls automatically create a task-bound (`continuous: false`), final-only (`events: ["final", "blocker"]`) watch (`autoSubscribe: true` by default; pass `autoSubscribe: false` to opt out, or pass `events` / `continuous: true` to opt into fine-grained patrol) and return real `subscriptionId` / `eventFilter` / delivery state directly in the launch receipt. Ordinary `mode: "message"` calls track delivery/read state only (`queued_unread` / `delivered_unacked` / `read_acked`) and never auto-subscribe, surfacing `activeSubscriptionId` if a watch already exists or a concise `followUpHint` otherwise. Never auto-reply via `agent_send` to automated `[LAP Lifecycle]` `channel="watch"` notifications.
 
 *Annotations:* `ReadOnlyHint: false`, `DestructiveHint: false`, `IdempotentHint: false`, `OpenWorldHint: false`.
 
@@ -147,7 +150,9 @@ Unified session communication, follow-up turn, mid-turn steering, and mailbox ac
 | `expectedTurnId` | `string` | — | Optimistic concurrency guard for `mode: "steer"` |
 | `background` | `boolean` | `false` | For `mode: "turn"`: start turn asynchronously (`waitSec: 0`) with auto-subscribed watch |
 | `waitSec` | `integer` | `25` (max `50`) | For `mode: "turn"`: bounded wait before returning `status: "running"` with active auto-subscribe receipt |
-| `autoSubscribe` | `boolean` | `true` | For `mode: "turn"`: automatically create/reuse a durable watch pushing results back to the calling session (pass `false` to opt out; ignored for `mode: "message"`) |
+| `autoSubscribe` | `boolean` | `true` | For `mode: "turn"`: automatically create a task-bound final-only (`events: ["final", "blocker"]`) watch pushing converged results back to the calling session (pass `false` to opt out; ignored for `mode: "message"`) |
+| `continuous` | `boolean` | `false` | For `mode: "turn"`: keep the auto-watch active across subsequent turns |
+| `events` | `string[]` | `["final", "blocker"]` | For `mode: "turn"`: explicit event categories to opt into (`final`, `blocker`, `milestone`, `turn`, `lifecycle`, `stall`, `reply`, `all`) |
 | `notifySessionUri` | `string` | *(auto-inferred)* | For `mode: "turn"`: optional explicit caller session URI for auto-subscribe notifications |
 | `messageIds` | `string[]` | all unread | Specific message IDs to acknowledge for `mode: "ack"` |
 | `format` | `string` | `"markdown"` | `"markdown"` or `"json"` |

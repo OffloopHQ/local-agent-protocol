@@ -605,11 +605,18 @@
           "default": false,
           "description": "When true, create or maintain a durable multi-turn watch subscription across subsequent turns."
         },
+        "events": {
+          "type": "array",
+          "items": { "$ref": "schema.json#/$defs/WatchEventCategory" },
+          "required": false,
+          "default": ["final", "blocker"],
+          "description": "Explicit notification category filter ('final', 'blocker', 'milestone', 'turn', 'lifecycle', 'stall', 'reply', 'all'). Defaults to ['final', 'blocker'] so only converged final outcomes and genuine user/coordinator blockers are pushed unless fine-grained categories are explicitly requested."
+        },
         "includeProgress": {
           "type": "boolean",
           "required": false,
-          "default": true,
-          "description": "When true on a subscription, emit throttled turn_progress, session_blocked, peer_reply, and stall_detected patrol notifications."
+          "default": false,
+          "description": "Legacy convenience alias: when true and 'events' is omitted, enables milestone, stall, and reply patrol notifications in addition to final and blocker."
         },
         "progressIntervalMs": {
           "type": "integer",
@@ -647,6 +654,11 @@
           "$ref": "schema.json#/$defs/TurnStatus",
           "required": false,
           "description": "Normalized turn outcome for the observed turn."
+        },
+        "taskOutcome": {
+          "$ref": "schema.json#/$defs/TaskOutcome",
+          "required": false,
+          "description": "Normalized terminal or action-required task outcome ('succeeded', 'failed', 'cancelled', 'timed_out', 'blocked')."
         },
         "endReason": {
           "type": "string",
@@ -739,11 +751,18 @@
           "default": true,
           "description": "When true (and continuous=false), complete the subscription after the first matching event."
         },
+        "events": {
+          "type": "array",
+          "items": { "$ref": "schema.json#/$defs/WatchEventCategory" },
+          "required": false,
+          "default": ["final", "blocker"],
+          "description": "Explicit notification category filter ('final', 'blocker', 'milestone', 'turn', 'lifecycle', 'stall', 'reply', 'all'). Defaults to ['final', 'blocker']."
+        },
         "includeProgress": {
           "type": "boolean",
           "required": false,
-          "default": true,
-          "description": "Emit throttled turn_progress, session_blocked, peer_reply, and stall_detected patrol notifications."
+          "default": false,
+          "description": "Legacy convenience alias: when true and 'events' is omitted, enables milestone, stall, and reply patrol notifications."
         },
         "progressIntervalMs": {
           "type": "integer",

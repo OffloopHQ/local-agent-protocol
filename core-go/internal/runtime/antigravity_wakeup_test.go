@@ -15,6 +15,7 @@ import (
 
 func TestAntigravityHooksLifecycle(t *testing.T) {
 	tmp := t.TempDir()
+	t.Setenv("LAP_HOME", tmp)
 	ctx := context.Background()
 
 	st, err := store.Open(ctx, filepath.Join(tmp, "state.db"))
