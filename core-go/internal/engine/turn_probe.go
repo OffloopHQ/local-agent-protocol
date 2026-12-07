@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -321,9 +322,17 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 					}
 				}
 
-				// Build Turns from transcript_events + live PeerStatusInfo.
+				// Build canonical managed Turns from PeerHost lifecycle_events + live PeerStatusInfo so
+				// raw driver-indexed transcript steps (e.g. Antigravity "step-0") NEVER shadow or
+				// duplicate the managed PeerHost's logical turnId ("turn-<hex>").
+				lifecycleEvs, _ := st.ListLifecycleEvents(ctx, sess.SessionURI, 0, 200)
 				events, _ := st.ListTranscriptEvents(ctx, sess.SessionURI)
-				turns := turnsFromTranscriptEvents(events, sess.Status)
+				turns := turnsFromLifecycleEvents(lifecycleEvs)
+				if len(turns) > 0 {
+					enrichTurnsOutputFromTranscriptEvents(turns, events)
+				} else if info.TurnSeq == 0 && info.ActiveTurnID == "" && info.LastTurnID == "" && len(events) > 0 {
+					turns = turnsFromTranscriptEvents(events, sess.Status)
+				}
 				turns = reconcilePeerTurns(turns, info)
 				if boundReadable && len(parsedFromRaw) > 0 {
 					lastRaw := parsedFromRaw[len(parsedFromRaw)-1]
@@ -464,9 +473,17 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 
 func reconcilePeerTurns(turns []TurnRecord, info runtime.PeerStatusInfo) []TurnRecord {
 	if info.LastTurnID != "" && info.LastTurnStatus != "" {
+		seq := info.TurnSeq
+		if info.ActiveTurnID != "" && info.ActiveTurnID != info.LastTurnID && seq > 1 {
+			seq--
+		}
+		if seq <= 0 {
+			seq = int64(len(turns) + 1)
+		}
 		found := false
 		for i := range turns {
-			if turns[i].TurnID == info.LastTurnID {
+			if turns[i].TurnID == info.LastTurnID || (seq > 0 && turns[i].TurnSeq == seq) {
+				turns[i].TurnID = info.LastTurnID
 				turns[i].Status = info.LastTurnStatus
 				turns[i].EndReason = endReasonForTurnStatus(info.LastTurnStatus, "peer_turn_done")
 				if strings.TrimSpace(info.LastOutput) != "" {
@@ -477,13 +494,6 @@ func reconcilePeerTurns(turns []TurnRecord, info runtime.PeerStatusInfo) []TurnR
 			}
 		}
 		if !found {
-			seq := info.TurnSeq
-			if info.ActiveTurnID != "" && info.ActiveTurnID != info.LastTurnID && seq > 1 {
-				seq--
-			}
-			if seq <= 0 {
-				seq = int64(len(turns) + 1)
-			}
 			turns = append(turns, TurnRecord{
 				TurnSeq:   seq,
 				TurnID:    info.LastTurnID,
@@ -494,19 +504,20 @@ func reconcilePeerTurns(turns []TurnRecord, info runtime.PeerStatusInfo) []TurnR
 		}
 	}
 	if info.ActiveTurnID != "" {
+		seq := info.TurnSeq
+		if seq <= 0 {
+			seq = int64(len(turns) + 1)
+		}
 		found := false
 		for i := range turns {
-			if turns[i].TurnID == info.ActiveTurnID {
+			if turns[i].TurnID == info.ActiveTurnID || (seq > 0 && turns[i].TurnSeq == seq) {
+				turns[i].TurnID = info.ActiveTurnID
 				turns[i].Status = "running"
 				found = true
 				break
 			}
 		}
 		if !found {
-			seq := info.TurnSeq
-			if seq <= 0 {
-				seq = int64(len(turns) + 1)
-			}
 			turns = append(turns, TurnRecord{
 				TurnSeq: seq,
 				TurnID:  info.ActiveTurnID,
@@ -517,10 +528,125 @@ func reconcilePeerTurns(turns []TurnRecord, info runtime.PeerStatusInfo) []TurnR
 	return turns
 }
 
+func turnsFromLifecycleEvents(events []store.LifecycleEvent) []TurnRecord {
+	bySeq := make(map[int64]*TurnRecord)
+	var seqOrder []int64
+	for _, ev := range events {
+		if ev.Method != "event.turn" || ev.TurnSeq <= 0 {
+			continue
+		}
+		tr, ok := bySeq[ev.TurnSeq]
+		if !ok {
+			tr = &TurnRecord{
+				TurnSeq:   ev.TurnSeq,
+				TurnID:    strings.TrimSpace(ev.TurnID),
+				StartedAt: ev.CreatedAt,
+			}
+			bySeq[ev.TurnSeq] = tr
+			seqOrder = append(seqOrder, ev.TurnSeq)
+		}
+		if tid := strings.TrimSpace(ev.TurnID); tid != "" {
+			if tr.TurnID == "" || (!strings.HasPrefix(tr.TurnID, "turn-") && strings.HasPrefix(tid, "turn-")) {
+				tr.TurnID = tid
+			}
+		}
+		switch ev.Kind {
+		case "turn_started":
+			if tr.Status == "" {
+				tr.Status = "running"
+				tr.EndReason = "turn_running"
+			}
+			if tr.StartedAt == 0 || (ev.CreatedAt > 0 && ev.CreatedAt < tr.StartedAt) {
+				tr.StartedAt = ev.CreatedAt
+			}
+		case "turn_completed", "turn_quiescent":
+			tr.Status = "completed"
+			if ev.EndReason != "" {
+				tr.EndReason = ev.EndReason
+			} else if tr.EndReason == "" || tr.EndReason == "turn_running" {
+				tr.EndReason = "peer_turn_done"
+			}
+			tr.WorkPending = ev.WorkPending
+			tr.EndedAt = ev.CreatedAt
+		case "turn_failed":
+			tr.Status = "failed"
+			if ev.EndReason != "" {
+				tr.EndReason = ev.EndReason
+			} else {
+				tr.EndReason = "turn_error"
+			}
+			tr.WorkPending = false
+			tr.EndedAt = ev.CreatedAt
+		case "turn_interrupted":
+			tr.Status = "interrupted"
+			if ev.EndReason != "" {
+				tr.EndReason = ev.EndReason
+			} else {
+				tr.EndReason = "turn_interrupted"
+			}
+			tr.WorkPending = false
+			tr.EndedAt = ev.CreatedAt
+		case "turn_paused":
+			tr.WorkPending = true
+			if ev.EndReason != "" {
+				tr.EndReason = ev.EndReason
+			}
+		}
+		if strings.TrimSpace(ev.OutputSnippet) != "" && ev.Kind != "turn_progress" {
+			tr.Output = truncateOutput(ev.OutputSnippet, 2000)
+		}
+	}
+	if len(seqOrder) == 0 {
+		return nil
+	}
+	sort.Slice(seqOrder, func(i, j int) bool { return seqOrder[i] < seqOrder[j] })
+	out := make([]TurnRecord, 0, len(seqOrder))
+	for _, seq := range seqOrder {
+		tr := bySeq[seq]
+		if tr.TurnID == "" {
+			tr.TurnID = fmt.Sprintf("turn-%d", seq)
+		}
+		if tr.Status == "" {
+			tr.Status = "running"
+		}
+		out = append(out, *tr)
+	}
+	return out
+}
+
+func enrichTurnsOutputFromTranscriptEvents(turns []TurnRecord, events []store.TranscriptEvent) {
+	if len(turns) == 0 || len(events) == 0 {
+		return
+	}
+	outputByTurnID := make(map[string]string)
+	for _, ev := range events {
+		if !strings.EqualFold(strings.TrimSpace(ev.Role), "assistant") {
+			continue
+		}
+		tid := strings.TrimSpace(ev.TurnID)
+		txt := strings.TrimSpace(ev.TextSnippet)
+		if tid != "" && txt != "" {
+			outputByTurnID[tid] = txt
+		}
+	}
+	for i := range turns {
+		if txt, ok := outputByTurnID[turns[i].TurnID]; ok && len(txt) > len(turns[i].Output) {
+			turns[i].Output = truncateOutput(txt, 2000)
+		}
+	}
+}
+
 func populateTurnsFromStore(ctx context.Context, st *store.Store, mgr *runtime.Manager, sess *store.Session, snap *TurnProbeSnapshot) {
+	lifecycleEvs, _ := st.ListLifecycleEvents(ctx, sess.SessionURI, 0, 200)
 	events, _ := st.ListTranscriptEvents(ctx, sess.SessionURI)
-	if len(events) > 0 {
-		snap.Turns = turnsFromTranscriptEvents(events, sess.Status)
+	turns := turnsFromLifecycleEvents(lifecycleEvs)
+	if len(turns) > 0 {
+		enrichTurnsOutputFromTranscriptEvents(turns, events)
+	} else if len(events) > 0 {
+		turns = turnsFromTranscriptEvents(events, sess.Status)
+	}
+	if len(turns) > 0 {
+		snap.Turns = turns
 		if len(snap.Turns) > 0 {
 			last := snap.Turns[len(snap.Turns)-1]
 			snap.TurnSeq = last.TurnSeq

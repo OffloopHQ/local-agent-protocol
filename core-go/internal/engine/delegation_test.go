@@ -319,3 +319,123 @@ func TestDelegatedAutoWatch_FailureNotificationAndCleanStopClosure(t *testing.T)
 		t.Fatalf("expected 0 extra spam notifications when stopping already-completed session (before=%d after=%d)", len(beforeStop), len(afterStop))
 	}
 }
+
+// Regression test for managed Antigravity/driver turnId consistency:
+// When raw indexed transcript_events contain driver-internal step IDs ("step-0", "step-1")
+// under the same managed session URI, ProbeSessionTurnState + RunSubscriptionWorker MUST still
+// report the canonical PeerHost turnId ("turn-<hex>") consistently across spawn receipt,
+// lifecycle_events, watch_subscriptions.result_turn_id, and the delivered notification text.
+func TestDelegatedAutoWatch_ManagedTurnIDConsistentDespiteRawStepEvents(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	mgr := runtime.NewManager(st)
+	defer mgr.CloseAll(context.Background())
+
+	now := time.Now().UnixMilli()
+	coordURI := "lap://codex/coord-turnid-consistency"
+	if err := st.UpsertSession(ctx, &store.Session{
+		SessionURI:       coordURI,
+		Driver:           "codex",
+		Ownership:        "observed",
+		Status:           "idle",
+		CapabilitiesJSON: `{"surface":"cli"}`,
+		UpdatedAt:        now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a managed PeerHost session and run Turn 1 so PeerHost assigns canonical turn-<hex>.
+	spawned, err := mgr.StartHostedSession(ctx, runtime.SpawnRequest{
+		Driver: "mock",
+		Cwd:    t.TempDir(),
+		Prompt: "LAP_TURNID_CONSISTENCY_OK",
+	})
+	if err != nil {
+		t.Fatalf("StartHostedSession: %v", err)
+	}
+	if !strings.HasPrefix(spawned.TurnID, "turn-") {
+		t.Fatalf("expected canonical PeerHost turnId starting with 'turn-', got %q", spawned.TurnID)
+	}
+
+	// Simulate raw driver transcript indexing (e.g. Antigravity syncAntigravityTranscriptFile)
+	// writing step-0 / step-1 transcript_events at seq 1..2 BEFORE/ALONGSIDE the PeerHost turn.
+	if err := st.InsertTranscriptEvent(ctx, &store.TranscriptEvent{
+		SessionURI:  spawned.SessionURI,
+		TurnID:      "step-0",
+		Seq:         0,
+		Role:        "user",
+		Kind:        "message",
+		TextSnippet: "LAP_TURNID_CONSISTENCY_OK",
+		CreatedAt:   now - 50,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertTranscriptEvent(ctx, &store.TranscriptEvent{
+		SessionURI:  spawned.SessionURI,
+		TurnID:      "step-1",
+		Seq:         0,
+		Role:        "assistant",
+		Kind:        "message",
+		TextSnippet: "mock: LAP_TURNID_CONSISTENCY_OK",
+		CreatedAt:   now - 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Probe managed session: Turns MUST contain canonical PeerHost turnId, NEVER "step-0".
+	snap, err := ProbeSessionTurnState(ctx, st, mgr, spawned.SessionURI)
+	if err != nil {
+		t.Fatalf("ProbeSessionTurnState: %v", err)
+	}
+	if len(snap.Turns) != 1 || snap.Turns[0].TurnID != spawned.TurnID || snap.Turns[0].TurnSeq != 1 {
+		t.Fatalf("expected single canonical TurnRecord{TurnSeq:1, TurnID:%q}, got %+v", spawned.TurnID, snap.Turns)
+	}
+
+	// Auto-subscribe with BaselineTurnSeq=0 and run worker/reconcile to deliver Turn 1.
+	rec, err := EnsureDelegatedAutoWatch(ctx, st, mgr, AutoWatchRequest{
+		TargetURI:              spawned.SessionURI,
+		SubscriberURI:          coordURI,
+		TargetTurnID:           spawned.TurnID,
+		TurnStatus:             "running",
+		TurnSeq:                0,
+		AlreadyCompletedInline: false,
+		AutoSubscribe:          true,
+	})
+	if err != nil || !rec.AutoSubscribed {
+		t.Fatalf("EnsureDelegatedAutoWatch: rec=%+v err=%v", rec, err)
+	}
+
+	if n := ReconcileSubscriptions(ctx, st, mgr, nil); n == 0 {
+		t.Fatalf("expected ReconcileSubscriptions to deliver Turn 1")
+	}
+
+	sub, err := st.GetSubscription(ctx, rec.SubscriptionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.ResultTurnID != spawned.TurnID {
+		t.Fatalf("expected watch_subscriptions.result_turn_id=%q, got %q", spawned.TurnID, sub.ResultTurnID)
+	}
+	msgs, err := st.InboxMessages(ctx, coordURI, 10)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("expected 1 notification message, got %+v err=%v", msgs, err)
+	}
+	if !strings.Contains(msgs[0].Body, "Turn "+spawned.TurnID+" (#1)") || strings.Contains(msgs[0].Body, "step-0") {
+		t.Fatalf("expected notification text to reference canonical %q and never 'step-0', got:\n%s", spawned.TurnID, msgs[0].Body)
+	}
+
+	// Verify lifecycle_events ALSO consistently use the same canonical turnId.
+	evs, err := st.ListLifecycleEvents(ctx, spawned.SessionURI, 0, 50)
+	if err != nil || len(evs) == 0 {
+		t.Fatalf("ListLifecycleEvents: evs=%+v err=%v", evs, err)
+	}
+	for _, ev := range evs {
+		if ev.Method == "event.turn" && ev.TurnID != spawned.TurnID {
+			t.Fatalf("lifecycle_event #%d (%s) had mismatched turnId %q (expected %q)", ev.Seq, ev.Kind, ev.TurnID, spawned.TurnID)
+		}
+	}
+}
