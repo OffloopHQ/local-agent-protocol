@@ -424,6 +424,12 @@ func syncClaudeLiveAgents(ctx context.Context, st *store.Store, opts SyncOptions
 		}
 		uri := "lap://claude-code/" + id
 
+		existing, getErr := st.GetSession(ctx, uri)
+		caps := map[string]any{}
+		if getErr == nil && existing != nil {
+			caps = parseCapsMap(existing.CapabilitiesJSON)
+		}
+
 		rawStatus := stringFromMap(item, "status", "state")
 		status := "stopped"
 		ownership := "observed"
@@ -441,18 +447,31 @@ func syncClaudeLiveAgents(ctx context.Context, st *store.Store, opts SyncOptions
 			lifecycleState = "idle"
 		}
 		pid := int(sqliteAnyToInt64(item["pid"]))
+
+		// Never let an empty-status or passive `claude agents` entry demote an already live,
+		// OS-PID-verified session (such as an active Claude Desktop Code tab from ~/.claude/sessions/*.json).
+		existingLive := existing != nil &&
+			((existing.PID > 0 && store.IsPIDAlive(existing.PID)) ||
+				strings.HasPrefix(stringFromMap(caps, "statusSource"), "claude_session_descriptor"))
+		forceStatus := rawStatus != "" && status != "stopped"
+		if existingLive && (rawStatus == "" || status == "stopped") {
+			status = existing.Status
+			ownership = existing.Ownership
+			if pid == 0 {
+				pid = existing.PID
+			}
+			forceStatus = false
+		} else {
+			caps["lifecycleState"] = lifecycleState
+			caps["statusSource"] = "claude_live_probe"
+		}
+
 		agentPath := stringFromMap(item, "path")
 		if agentPath == "" {
 			if name := stringFromMap(item, "agentName", "agent_name", "name"); name != "" {
 				agentPath = "/root/" + name
 			}
 		}
-		caps := map[string]any{}
-		if existing, getErr := st.GetSession(ctx, uri); getErr == nil && existing != nil {
-			caps = parseCapsMap(existing.CapabilitiesJSON)
-		}
-		caps["lifecycleState"] = lifecycleState
-		caps["statusSource"] = "claude_live_probe"
 		if kind := stringFromMap(item, "kind"); kind != "" {
 			caps["kind"] = kind
 		}
@@ -479,7 +498,7 @@ func syncClaudeLiveAgents(ctx context.Context, st *store.Store, opts SyncOptions
 			CapabilitiesJSON: capsJSON,
 			UpdatedAt:        updatedAt,
 		}
-		if upserted, err := upsertSessionPreserving(ctx, st, sess, true); err != nil {
+		if upserted, err := upsertSessionPreserving(ctx, st, sess, forceStatus); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("claude live upsert %s: %v", sess.SessionURI, err))
 		} else if upserted {
 			rep.SessionsUpserted++
@@ -958,6 +977,16 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s get source %s: %v", driver, filePath, err))
 		return
 	}
+
+	// Self-heal pre-v0.1.7 subagent cursors where a `/subagents/agent-*.jsonl` file was previously
+	// indexed under its parent's session URI: purge those polluted rows from the parent and reset
+	// startOffset to 0 so the subagent is cleanly indexed under its own URI with parentUri populated.
+	isSubPath, expectedSubID, expectedParentID, _ := resolveClaudeSubagentLineage(filePath, "", "", "", false)
+	if isSubPath && existingSrc != nil && existingSrc.SessionURI != uriPrefix+expectedSubID {
+		_ = st.PurgeSessionTranscriptEventsByRawSubstr(ctx, existingSrc.SessionURI, filePath)
+		existingSrc = nil
+	}
+
 	startOffset := parseOffsetCursor(existingSrc)
 
 	lines, newOffset, mtimeMs, err := readJSONLLinesIncremental(filePath, startOffset)
@@ -966,6 +995,17 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 		return
 	}
 	if len(lines) == 0 && existingSrc != nil && newOffset == startOffset {
+		if isSubPath && expectedParentID != "" {
+			if existingSess, gErr := st.GetSession(ctx, uriPrefix+expectedSubID); gErr == nil && existingSess != nil {
+				c := parseCapsMap(existingSess.CapabilitiesJSON)
+				if stringFromMap(c, "parentUri") == "" {
+					c["isSubagent"] = true
+					c["parentUri"] = uriPrefix + expectedParentID
+					existingSess.CapabilitiesJSON = marshalCapsMap(c)
+					_ = st.UpsertSession(ctx, existingSess)
+				}
+			}
+		}
 		return
 	}
 

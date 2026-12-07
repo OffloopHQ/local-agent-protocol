@@ -153,6 +153,15 @@ func EnsureSessionIndexed(ctx context.Context, st *store.Store, sessionURI strin
 		if drv == "claude" {
 			drv = "claude-code"
 		}
+		if drv == "claude-code" {
+			if home := ClaudeHome(); home != "" {
+				syncClaudeSessionDescriptors(ctx, st, home, rep)
+				if fresh, gErr := st.GetSession(ctx, sess.SessionURI); gErr == nil && fresh != nil {
+					sess = fresh
+					caps = parseCapsMap(sess.CapabilitiesJSON)
+				}
+			}
+		}
 		uriPrefix := "lap://" + drv + "/"
 		transcriptPath := stringFromMap(caps, "transcriptPath")
 		if transcriptPath != "" {
