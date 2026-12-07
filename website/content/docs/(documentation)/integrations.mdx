@@ -105,6 +105,10 @@ agents setup --all
       }
     }
     ```
+
+    **Sanctioned Hook & Opt-in App Sidecar Wakeup**: `agents setup --antigravity` also installs:
+    - Official `hooks.json` entries (`SessionStart`, `PreInvocation`, `Stop` -> `agents hook-check`) in `~/.gemini/config/hooks.json` so unread LAP mailbox messages inject at invocation/pre-stop boundaries without faking `read_acked`.
+    - An opt-in Sidecar definition (`~/.gemini/config/sidecars/lap-bridge/sidecar.json`) for **Antigravity App only**. LAP never auto-enables sidecars in `config.json`/`user_config.json`; enable **`LAP Peer Wakeup Bridge`** inside Antigravity App to allow `agentapi send-message` idle wakeup (`antigravity_sidecar_push`). **Antigravity IDE** does not support Sidecars and cannot be woken externally from idle (`queued_mailbox` / `antigravity_hook_next_turn`).
   </Tab>
 
   <Tab value="Claude Desktop">
@@ -164,7 +168,7 @@ agents setup --all
 | **Claude Code** | `~/.claude.json` | Yes (all 14) | Yes | Yes | Yes | Supports optional `PreToolUse` inbox hook + `ReadOnlyHint` |
 | **Claude Desktop / Cowork** | `claude_desktop_config.json` | Yes (all 14) | Yes | Yes | Yes | Requires full app restart after config edits |
 | **OpenAI Codex (CLI & Desktop)** | `~/.codex/config.toml` | Yes (all 14) | Yes | Yes | Yes | Single `config.toml` powers both CLI and Desktop app |
-| **Google Antigravity** | `~/.gemini/antigravity/mcp_config.json` | Yes (all 14) | Yes | Yes | Yes | Automatically discovers `.user_uploaded/` and `browser_evidence/` screenshots |
+| **Google Antigravity** | `~/.gemini/antigravity/mcp_config.json` | Yes (all 14) | Yes | Yes | Yes | Discovers `.user_uploaded/` & `browser_evidence/` media; supports `hooks.json` (`SessionStart`/`PreInvocation`/`Stop`) + opt-in App Sidecar (`agentapi send-message`, App only) |
 | **OpenCode** | `~/.config/opencode/opencode.json` | Yes (all 14) | Yes | Varies by version | Yes | Indexes SQLite v2 + legacy JSON session stores |
 | **Gemini CLI** | `~/.gemini/settings.json` | Yes (all 14) | Yes | Yes | Yes | Indexes local Gemini CLI chat history |
 

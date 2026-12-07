@@ -237,7 +237,7 @@
     },
     "MessageDeliveryActual": {
       "type": "string",
-      "enum": ["pushed_live", "codex_queue_resume", "queued_mailbox"],
+      "enum": ["pushed_live", "antigravity_sidecar_push", "codex_queue_resume", "queued_mailbox"],
       "description": "Actual message delivery channel achieved by message.send."
     },
     "MessageLifecycleState": {
@@ -249,9 +249,11 @@
       "type": "string",
       "enum": [
         "pushed_live",
+        "antigravity_sidecar_push",
         "codex_queue_resume",
         "codex_queued_only",
         "claude_hook_pending",
+        "antigravity_hook_pending",
         "queued_mailbox",
         "pull_only"
       ],
@@ -281,8 +283,10 @@
       "type": "string",
       "enum": [
         "live_socket_push",
+        "antigravity_sidecar_push",
         "codex_queue_resume",
         "claude_hook_next_turn",
+        "antigravity_hook_next_turn",
         "none"
       ],
       "description": "Highest-fidelity asynchronous wakeup mechanism available to wake a recipient session from idle."

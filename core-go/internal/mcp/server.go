@@ -1464,12 +1464,32 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		if err != nil {
 			return toolError(fmt.Sprintf("route message: %v", err), true, "Verify target sessionUri or retry with delivery='queue'.")
 		}
-		livePushed := res.DeliveryActual == "pushed_live"
+		livePushed := res.DeliveryActual == "pushed_live" || res.DeliveryActual == "antigravity_sidecar_push" || res.DeliveryActual == "codex_queue_resume"
+		wakeupCap := "none"
+		if targetSummary != nil && targetSummary.WakeupCapability != "" {
+			wakeupCap = targetSummary.WakeupCapability
+		}
 		deliveryNote := "Message pushed live to peer session."
-		if !livePushed {
+		switch res.DeliveryActual {
+		case "antigravity_sidecar_push":
+			deliveryNote = "Delivered via the user-enabled Antigravity App Sidecar (`agentapi send-message`); target conversation wakeup triggered (wakeupTriggered=true). recipientRead remains false (`delivered_unacked`) until the recipient acknowledges via agent_send({sessionUri, mode: \"ack\"})."
+		case "codex_queue_resume":
+			deliveryNote = "Delivered via `codex queue --resume`; Codex thread wakeup triggered (wakeupTriggered=true). recipientRead remains false (`delivered_unacked`) until acknowledged."
+		case "pushed_live":
+			deliveryNote = "Message pushed live over Peer UDS (.sock) (wakeupTriggered=true). recipientRead remains false until acknowledged."
+		default:
 			deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox). Recipient has NOT read it yet and is not woken automatically from idle; check read state later via session_read({sessionUri, view: \"inbox\", messageId, includeAcked: true})."
-			if targetSummary != nil && targetSummary.Driver == "antigravity" && (targetSummary.Surface == "app" || targetSummary.Surface == "ide") {
-				deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox). Antigravity App/IDE GUI sessions cannot be woken or injected externally; the message remains unread until the recipient calls agent_send({sessionUri, mode: \"ack\"}) or sees the unread badge in agents_list/session_read."
+			if targetSummary != nil && targetSummary.Driver == "antigravity" {
+				switch targetSummary.Surface {
+				case "app":
+					if targetSummary.WakeupCapability == "antigravity_hook_next_turn" {
+						deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Antigravity hooks (`hooks.json`) will inject this message on the next model invocation or pre-stop, but cannot wake an already-idle App window. For external idle wakeup, enable the optional `LAP Peer Wakeup Bridge` Sidecar (`agents setup --antigravity`) in Antigravity App, or continue headlessly via session_read(view='handoff') + agent_spawn."
+					} else {
+						deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). No active Antigravity App Sidecar bridge is enabled, so an idle App GUI window cannot be woken externally. Run `agents setup --antigravity` to install `hooks.json` (next-invocation/pre-stop injection) and stage the opt-in `LAP Peer Wakeup Bridge` Sidecar (enable it in Antigravity App for idle wakeup), or use session_read(view='handoff') + agent_spawn."
+					}
+				case "ide":
+					deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Antigravity IDE does not support Sidecars and cannot be woken externally from idle; install `hooks.json` (`agents setup --antigravity`) for next-invocation/pre-stop injection, or continue headlessly via session_read(view='handoff') + agent_spawn."
+				}
 			}
 		}
 		activeSubID, followUpHint := followUpSubscriptionHint(ctx, st, targetURI)
@@ -1479,8 +1499,13 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 				"sessionUri":        targetURI,
 				"deliveryActual":    res.DeliveryActual,
 				"livePushSupported": livePushed,
+				"wakeupCapability":  wakeupCap,
+				"wakeupTriggered":   res.WakeupTriggered,
 				"recipientRead":     false,
 				"deliveryNote":      deliveryNote,
+			}
+			if res.DeliveryWarning != "" {
+				payload["deliveryWarning"] = res.DeliveryWarning
 			}
 			if activeSubID != "" {
 				payload["activeSubscriptionId"] = activeSubID
@@ -1490,9 +1515,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			return jsonResult(payload)
 		}
 		if activeSubID != "" {
-			return textResult(fmt.Sprintf("Sent message `%s` to `%s` (**%s**, livePush=%t, recipientRead=false).\n\n_%s_\n\n_Active watch subscription: `%s`._", res.MessageID, targetURI, res.DeliveryActual, livePushed, deliveryNote, activeSubID))
+			return textResult(fmt.Sprintf("Sent message `%s` to `%s` (**%s**, livePush=%t, wakeupTriggered=%t, recipientRead=false).\n\n_%s_\n\n_Active watch subscription: `%s`._", res.MessageID, targetURI, res.DeliveryActual, livePushed, res.WakeupTriggered, deliveryNote, activeSubID))
 		}
-		return textResult(fmt.Sprintf("Sent message `%s` to `%s` (**%s**, livePush=%t, recipientRead=false).\n\n_%s_\n\n_%s_", res.MessageID, targetURI, res.DeliveryActual, livePushed, deliveryNote, followUpHint))
+		return textResult(fmt.Sprintf("Sent message `%s` to `%s` (**%s**, livePush=%t, wakeupTriggered=%t, recipientRead=false).\n\n_%s_\n\n_%s_", res.MessageID, targetURI, res.DeliveryActual, livePushed, res.WakeupTriggered, deliveryNote, followUpHint))
 	})
 
 	// Legacy standalone tools (agent_steer, agent_interrupt) — only registered with --all-tools / LAP_MCP_ALL_TOOLS=1.
@@ -2406,14 +2431,16 @@ func registerPrompts(srv *mcp.Server) {
 
 func formatInboxResult(targetURI string, msgs []store.Message, acked int64, format string) (*mcp.CallToolResult, any, error) {
 	type msgView struct {
-		ID             string `json:"id"`
-		FromURI        string `json:"fromUri"`
-		ToURI          string `json:"toUri"`
-		State          string `json:"state"`
-		Body           string `json:"body"`
-		CreatedAtISO   string `json:"createdAtIso"`
-		DeliveredAtISO string `json:"deliveredAtIso,omitempty"`
-		AckedAtISO     string `json:"ackedAtIso,omitempty"`
+		ID              string `json:"id"`
+		FromURI         string `json:"fromUri"`
+		ToURI           string `json:"toUri"`
+		State           string `json:"state"`
+		WakeupDelivered bool   `json:"wakeupDelivered"`
+		RecipientRead   bool   `json:"recipientRead"`
+		Body            string `json:"body"`
+		CreatedAtISO    string `json:"createdAtIso"`
+		DeliveredAtISO  string `json:"deliveredAtIso,omitempty"`
+		AckedAtISO      string `json:"ackedAtIso,omitempty"`
 	}
 	views := make([]msgView, len(msgs))
 	for i, m := range msgs {
@@ -2424,12 +2451,14 @@ func formatInboxResult(targetURI string, msgs []store.Message, acked int64, form
 			state = "delivered_unacked"
 		}
 		mv := msgView{
-			ID:           m.ID,
-			FromURI:      m.FromURI,
-			ToURI:        m.ToURI,
-			State:        state,
-			Body:         m.Body,
-			CreatedAtISO: time.UnixMilli(m.CreatedAt).UTC().Format(time.RFC3339),
+			ID:              m.ID,
+			FromURI:         m.FromURI,
+			ToURI:           m.ToURI,
+			State:           state,
+			WakeupDelivered: m.DeliveredAt != nil,
+			RecipientRead:   m.AckedAt != nil,
+			Body:            m.Body,
+			CreatedAtISO:    time.UnixMilli(m.CreatedAt).UTC().Format(time.RFC3339),
 		}
 		if m.DeliveredAt != nil {
 			mv.DeliveredAtISO = time.UnixMilli(*m.DeliveredAt).UTC().Format(time.RFC3339)

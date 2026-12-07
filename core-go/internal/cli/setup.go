@@ -417,6 +417,45 @@ func newSetupCmd() *cobra.Command {
 						"note":    errMsg,
 					})
 				}
+
+				// Install official Antigravity lifecycle hooks (`~/.gemini/config/hooks.json`) for
+				// SessionStart, PreInvocation, and Stop across Antigravity App, IDE, and CLI.
+				hooksPath := antigravityHooksConfigPath()
+				hooksApplied := false
+				var hooksErr string
+				if !dryRun {
+					if err := mergeAntigravityHooksConfig(hooksPath, exe); err != nil {
+						hooksErr = err.Error()
+					} else {
+						hooksApplied = true
+					}
+				}
+				actions = append(actions, map[string]any{
+					"target":  "antigravity-hooks",
+					"path":    hooksPath,
+					"applied": hooksApplied,
+					"note":    hooksErr,
+				})
+
+				// Stage optional Antigravity App Sidecar definition (`~/.gemini/config/sidecars/lap-bridge/sidecar.json`).
+				// Security boundary: NEVER edit config.json/user_config.json to auto-enable the sidecar;
+				// the user opts in explicitly inside Antigravity App > Automations/Sidecars.
+				sidecarPath := antigravitySidecarConfigPath()
+				sidecarApplied := false
+				sidecarNote := "disabled by default; enable 'LAP Peer Wakeup Bridge' in Antigravity App for idle App wakeup"
+				if !dryRun {
+					if err := writeAntigravitySidecarConfig(sidecarPath, exe); err != nil {
+						sidecarNote = err.Error()
+					} else {
+						sidecarApplied = true
+					}
+				}
+				actions = append(actions, map[string]any{
+					"target":  "antigravity-sidecar",
+					"path":    sidecarPath,
+					"applied": sidecarApplied,
+					"note":    sidecarNote,
+				})
 			}
 
 			plan["actions"] = actions
@@ -472,15 +511,94 @@ func findAntigravityCLI() string {
 	return ""
 }
 
-func antigravityMCPConfigPath() string {
+func antigravityConfigDir() string {
 	if base := strings.TrimSpace(os.Getenv("LAP_ANTIGRAVITY_HOME")); base != "" {
-		return filepath.Join(base, "config", "mcp_config.json")
+		return filepath.Join(base, "config")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".gemini", "config", "mcp_config.json")
+	return filepath.Join(home, ".gemini", "config")
+}
+
+func antigravityMCPConfigPath() string {
+	dir := antigravityConfigDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "mcp_config.json")
+}
+
+func antigravityHooksConfigPath() string {
+	dir := antigravityConfigDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "hooks.json")
+}
+
+func antigravitySidecarConfigPath() string {
+	dir := antigravityConfigDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "sidecars", "lap-bridge", "sidecar.json")
+}
+
+func mergeAntigravityHooksConfig(hooksPath, exe string) error {
+	if hooksPath == "" {
+		return fmt.Errorf("cannot resolve Antigravity hooks.json path")
+	}
+	if err := os.MkdirAll(filepath.Dir(hooksPath), 0o755); err != nil {
+		return err
+	}
+	root := map[string]any{}
+	if data, err := os.ReadFile(hooksPath); err == nil && len(strings.TrimSpace(string(data))) > 0 {
+		if err := json.Unmarshal(data, &root); err != nil {
+			return fmt.Errorf("parse existing %s: %w", hooksPath, err)
+		}
+	}
+	handler := func(event string) []map[string]any {
+		return []map[string]any{{
+			"type":    "command",
+			"command": fmt.Sprintf("%q hook-check --event %s", exe, event),
+			"timeout": 5,
+		}}
+	}
+	root["lap-peer-inbox"] = map[string]any{
+		"SessionStart":  handler("SessionStart"),
+		"PreInvocation": handler("PreInvocation"),
+		"Stop":          handler("Stop"),
+	}
+	encoded, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	return os.WriteFile(hooksPath, encoded, 0o644)
+}
+
+func writeAntigravitySidecarConfig(sidecarPath, exe string) error {
+	if sidecarPath == "" {
+		return fmt.Errorf("cannot resolve Antigravity sidecar.json path")
+	}
+	if err := os.MkdirAll(filepath.Dir(sidecarPath), 0o755); err != nil {
+		return err
+	}
+	cfg := map[string]any{
+		"display_name":   "LAP Peer Wakeup Bridge",
+		"description":    "Optional Local Agent Protocol wakeup bridge for Antigravity App using official `agentapi send-message` over a local 0600 Unix socket.",
+		"command":        exe,
+		"args":           []string{"__internal", "antigravity-sidecar"},
+		"restart_policy": "always",
+	}
+	encoded, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	return os.WriteFile(sidecarPath, encoded, 0o644)
 }
 
 func mergeAntigravityMCPConfig(configPath, exe string) error {

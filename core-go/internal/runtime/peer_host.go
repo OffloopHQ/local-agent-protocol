@@ -573,8 +573,10 @@ func (h *PeerHost) PushMessage(ctx context.Context, req RouteMessageRequest) (*R
 		return nil, err
 	}
 	return &RouteMessageResult{
-		MessageID:      msgID,
-		DeliveryActual: "pushed_live",
+		MessageID:       msgID,
+		DeliveryActual:  "pushed_live",
+		WakeupTriggered: true,
+		RecipientRead:   false,
 	}, nil
 }
 

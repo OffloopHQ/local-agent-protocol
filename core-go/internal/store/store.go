@@ -479,6 +479,52 @@ func (s *Store) InboxMessages(ctx context.Context, recipient string, limit int) 
 	return s.ListMessages(ctx, recipient, false, "", limit)
 }
 
+// UndeliveredInboxMessages fetches mailbox messages for recipient that have neither been
+// transport-delivered (delivered_at IS NULL) nor acknowledged (acked_at IS NULL).
+func (s *Store) UndeliveredInboxMessages(ctx context.Context, recipient string, limit int) ([]Message, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	recipient = strings.TrimSpace(recipient)
+	if recipient != "" && !strings.HasPrefix(recipient, "lap://") {
+		if sess, err := s.GetSession(ctx, recipient); err == nil && sess != nil {
+			recipient = sess.SessionURI
+		}
+	}
+	var msgs []Message
+	q := s.db.NewSelect().Model(&msgs).
+		Where("delivered_at IS NULL AND acked_at IS NULL")
+	if recipient != "" {
+		q = q.Where("to_uri = ?", recipient)
+	}
+	err := q.Order("created_at ASC").Limit(int64(limit)).Scan(ctx)
+	if msgs == nil {
+		msgs = []Message{}
+	}
+	return msgs, err
+}
+
+// MarkMessagesDelivered sets delivered_at on the given message IDs without touching acked_at,
+// transitioning them from queued_unread to delivered_unacked (recipientRead remains false).
+func (s *Store) MarkMessagesDelivered(ctx context.Context, ids []string, deliveredAtMs int64) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	if deliveredAtMs <= 0 {
+		deliveredAtMs = time.Now().UnixMilli()
+	}
+	res, err := s.db.NewUpdate().
+		Model((*Message)(nil)).
+		Set("delivered_at = ?", deliveredAtMs).
+		Where("id IN (?) AND delivered_at IS NULL", bun.In(ids)).
+		Exec(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // ListMessages fetches mailbox messages for a recipient (resolving shorthand IDs when possible),
 // optionally including acknowledged messages or filtering to a single messageId.
 func (s *Store) ListMessages(ctx context.Context, recipient string, includeAcked bool, messageID string, limit int) ([]Message, error) {

@@ -350,8 +350,9 @@ func (m *Manager) Stop(ctx context.Context, sessionURI string) error {
 	return err
 }
 
-// RouteMessage delivers a message via Peer UDS (pushed_live), Codex queue (when delivery=="push"),
-// or falls back to persisting in SQLite state.db (queued_mailbox).
+// RouteMessage delivers a message via Peer UDS (pushed_live), Antigravity App Sidecar
+// (antigravity_sidecar_push when user-enabled), Codex queue (codex_queue_resume when delivery=="push"),
+// or falls back honestly to persisting in SQLite state.db (queued_mailbox).
 func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*RouteMessageResult, error) {
 	if strings.TrimSpace(req.Body) == "" {
 		return nil, &rpc.Error{Code: errInvalidParams, Message: "message body is required"}
@@ -366,25 +367,30 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 		req.FromURI = "lap://local/caller"
 	}
 
-	// 1. In-process hosted PeerHost.
-	if host, ok := m.getHost(req.ToURI); ok {
-		return host.PushMessage(ctx, req)
-	}
-
-	// 2. Look up session in store to check for remote Peer UDS.
+	// Look up target session in store to resolve canonical URI, driver, surface, and Peer UDS.
 	var sess *store.Session
 	if req.ToURI != "" {
 		if found, err := m.st.GetSession(ctx, req.ToURI); err == nil {
 			sess = found
+			req.ToURI = sess.SessionURI
 		}
 	}
 
-	if sess != nil {
-		req.ToURI = sess.SessionURI
-		if host, ok := m.getHost(sess.SessionURI); ok {
-			return host.PushMessage(ctx, req)
+	var deliveryWarn string
+
+	if req.Delivery != "queue" {
+		// 1. In-process hosted PeerHost.
+		if host, ok := m.getHost(req.ToURI); ok {
+			res, hErr := host.PushMessage(ctx, req)
+			if hErr == nil && res != nil {
+				res.WakeupTriggered = res.DeliveryActual == "pushed_live"
+				res.RecipientRead = false
+				return res, nil
+			}
 		}
-		if sess.SocketPath != "" {
+
+		// 2. Remote Peer UDS (.sock).
+		if sess != nil && sess.SocketPath != "" {
 			raw, err := rpc.CallUnix(ctx, sess.SocketPath, "message.push", req)
 			if err == nil {
 				var res RouteMessageResult
@@ -392,38 +398,78 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 					if res.DeliveryActual == "" {
 						res.DeliveryActual = "pushed_live"
 					}
+					res.WakeupTriggered = res.DeliveryActual == "pushed_live"
+					res.RecipientRead = false
 					return &res, nil
 				}
 			}
 		}
-	}
 
-	// 3. Codex live queue push when delivery == "push".
-	driverName, threadID := ParseSessionURI(req.ToURI)
-	if sess != nil && sess.Driver != "" {
-		driverName = sess.Driver
-	}
-	if req.Delivery == "push" && driverName == "codex" && threadID != "" {
-		if err := CodexQueue(ctx, threadID, req.Body, false); err == nil {
-			now := time.Now().UnixMilli()
+		driverName, threadID := ParseSessionURI(req.ToURI)
+		if sess != nil && sess.Driver != "" {
+			driverName = sess.Driver
+		}
+
+		// 3. Opt-in Antigravity App Sidecar Bridge (`agentapi send-message <conversationId> <prompt>`).
+		// Only applies to Antigravity App (`surface == "app"`), never IDE (`surface == "ide"`).
+		if (driverName == "antigravity" || driverName == "agy") && threadID != "" &&
+			sess != nil && antigravitySurface(sess) == "app" && IsAntigravitySidecarAlive(ctx) {
 			msgID := newID("msg")
-			_ = m.st.SendMessage(ctx, &store.Message{
-				ID:          msgID,
-				FromURI:     req.FromURI,
-				ToURI:       req.ToURI,
-				Channel:     req.Channel,
-				Body:        req.Body,
-				DeliveredAt: &now,
-				CreatedAt:   now,
-			})
-			return &RouteMessageResult{
-				MessageID:      msgID,
-				DeliveryActual: "pushed_live",
-			}, nil
+			formatted := fmt.Sprintf("[LAP Peer Message %s from %s]\n%s\n\n(After handling, acknowledge via agent_send({sessionUri: %q, mode: \"ack\", messageIds: [%q]}))",
+				msgID, req.FromURI, req.Body, req.ToURI, msgID)
+			if err := CallAntigravitySidecarSend(ctx, threadID, formatted); err == nil {
+				now := time.Now().UnixMilli()
+				_ = m.st.SendMessage(ctx, &store.Message{
+					ID:          msgID,
+					FromURI:     req.FromURI,
+					ToURI:       req.ToURI,
+					Channel:     req.Channel,
+					Body:        req.Body,
+					DeliveredAt: &now,
+					CreatedAt:   now,
+				})
+				return &RouteMessageResult{
+					MessageID:       msgID,
+					DeliveryActual:  "antigravity_sidecar_push",
+					WakeupTriggered: true,
+					RecipientRead:   false,
+				}, nil
+			} else {
+				deliveryWarn = err.Error()
+			}
+		}
+
+		// 4. Codex live queue push when delivery == "push".
+		if req.Delivery == "push" && driverName == "codex" && threadID != "" {
+			receipt, qErr := CodexQueueDetailed(ctx, threadID, req.Body, true)
+			if qErr == nil && receipt != nil && receipt.Resumed {
+				now := time.Now().UnixMilli()
+				msgID := newID("msg")
+				_ = m.st.SendMessage(ctx, &store.Message{
+					ID:          msgID,
+					FromURI:     req.FromURI,
+					ToURI:       req.ToURI,
+					Channel:     req.Channel,
+					Body:        req.Body,
+					DeliveredAt: &now,
+					CreatedAt:   now,
+				})
+				return &RouteMessageResult{
+					MessageID:       msgID,
+					DeliveryActual:  "codex_queue_resume",
+					WakeupTriggered: true,
+					RecipientRead:   false,
+				}, nil
+			}
+			if receipt != nil && receipt.Warning != "" {
+				deliveryWarn = receipt.Warning
+			} else if qErr != nil {
+				deliveryWarn = qErr.Error()
+			}
 		}
 	}
 
-	// 4. Fallback: durable SQLite mailbox (queued_mailbox).
+	// 5. Fallback: durable SQLite mailbox (queued_mailbox; never claims woken or read!).
 	msgID := newID("msg")
 	msg := &store.Message{
 		ID:        msgID,
@@ -437,8 +483,11 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 		return nil, err
 	}
 	return &RouteMessageResult{
-		MessageID:      msgID,
-		DeliveryActual: "queued_mailbox",
+		MessageID:       msgID,
+		DeliveryActual:  "queued_mailbox",
+		WakeupTriggered: false,
+		RecipientRead:   false,
+		DeliveryWarning: deliveryWarn,
 	}, nil
 }
 

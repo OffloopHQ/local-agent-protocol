@@ -941,7 +941,7 @@
       "namespace": "message",
       "kind": "request",
       "stability": "draft",
-      "summary": "Send a peer-to-peer or channel message with honest deliveryActual status (pushed_live, codex_queue_resume, or queued_mailbox).",
+      "summary": "Send a peer-to-peer or channel message with honest deliveryActual, wakeupTriggered, and recipientRead status.",
       "params": {
         "from": {
           "$ref": "schema.json#/$defs/SessionUri",
@@ -991,8 +991,18 @@
         "deliveryActual": {
           "$ref": "schema.json#/$defs/MessageDeliveryActual",
           "required": true,
-          "enum": ["pushed_live", "codex_queue_resume", "queued_mailbox"],
+          "enum": ["pushed_live", "antigravity_sidecar_push", "codex_queue_resume", "queued_mailbox"],
           "description": "Truthful delivery channel actually achieved."
+        },
+        "wakeupTriggered": {
+          "type": "boolean",
+          "required": false,
+          "description": "True only when an active transport wakeup (Peer UDS, Antigravity App sidecar agentapi send-message, or Codex resume) succeeded."
+        },
+        "recipientRead": {
+          "type": "boolean",
+          "required": false,
+          "description": "Always false at send time; becomes true only after the recipient explicitly acknowledges the message."
         }
       },
       "errors": [-32602, -32001]

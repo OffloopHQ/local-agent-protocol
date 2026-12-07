@@ -268,11 +268,13 @@ LAP strictly separates **mailbox persistence** (`queued_unread`), **transport wa
 | Priority | `notifyDelivery` (`WatchDeliveryChannel`) | `wakeupCapability` | `wakeupTriggered` | `deliveryState` | Mechanism |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `pushed_live` | `live_socket_push` | `true` | `transport_delivered` | Live Peer UDS (`.sock`) `message.push` RPC to a LAP-managed `PeerHost`. |
-| 2 | `codex_queue_resume` | `codex_queue_resume` | `true` | `transport_delivered` | `codex queue --thread <id> --message <body> --resume` succeeded and actively resumed/woke the Codex thread. |
-| 3 | `codex_queued_only` | `codex_queue_resume` | `false` | `queued_unread` | `codex queue` accepted the message but emitted a resume warning or could not wake an idle thread. |
-| 4 | `claude_hook_pending` | `claude_hook_next_turn` | `false` | `queued_unread` | Persisted to SQLite `messages` for a hook-attached Claude session (`agents hook-check`); injects on the next turn/tool step only. |
-| 5 | `queued_mailbox` | `none` | `false` | `queued_unread` | Durable SQLite `messages` row (`acked_at = NULL`), readable via `session_read(view="inbox")`. |
-| 6 | `pull_only` | `none` | `false` | `queued_unread` | No push recipient configured; caller polls `agent_wait(action="events")`. |
+| 2 | `antigravity_sidecar_push` | `antigravity_sidecar_push` | `true` | `transport_delivered` | User-enabled Antigravity App Sidecar (`agentapi send-message <conversationId> <body>`) woke the idle App conversation (Antigravity App only; IDE unsupported). |
+| 3 | `codex_queue_resume` | `codex_queue_resume` | `true` | `transport_delivered` | `codex queue --thread <id> --message <body> --resume` succeeded and actively resumed/woke the Codex thread. |
+| 4 | `codex_queued_only` | `codex_queue_resume` | `false` | `queued_unread` | `codex queue` accepted the message but emitted a resume warning or could not wake an idle thread. |
+| 5 | `claude_hook_pending` | `claude_hook_next_turn` | `false` | `queued_unread` | Persisted to SQLite `messages` for a hook-attached Claude session (`agents hook-check`); injects on the next turn/tool step only. |
+| 6 | `antigravity_hook_pending` | `antigravity_hook_next_turn` | `false` | `queued_unread` | Persisted to SQLite `messages` for a hook-attached Antigravity session (`hooks.json` -> `agents hook-check`); injects on `SessionStart`/`PreInvocation` or continues on `Stop`. |
+| 7 | `queued_mailbox` | `none` | `false` | `queued_unread` | Durable SQLite `messages` row (`acked_at = NULL`), readable via `session_read(view="inbox")`. |
+| 8 | `pull_only` | `none` | `false` | `queued_unread` | No push recipient configured; caller polls `agent_wait(action="events")`. |
 
 #### JSON Output (`WatchResult`)
 
@@ -370,7 +372,7 @@ Unified coordination tool supporting four modes: peer messaging (`message`), fol
 
 | `mode` | Required Fields & Capability Gate | JSON Output (`format: "json"`) |
 | --- | --- | --- |
-| `message` | `sessionUri`, `message` | `{ messageId, sessionUri, deliveryActual ("pushed_live"\|"queued_mailbox"), livePushSupported, recipientRead: false, deliveryNote, activeSubscriptionId? \| followUpHint? }` — never claims a queued mailbox message was read or woke an idle GUI session; surfaces `activeSubscriptionId` if a patrol watch already exists or `followUpHint` otherwise. |
+| `message` | `sessionUri`, `message` | `{ messageId, sessionUri, deliveryActual ("pushed_live"\|"antigravity_sidecar_push"\|"codex_queue_resume"\|"queued_mailbox"), livePushSupported, wakeupCapability, wakeupTriggered, recipientRead: false, deliveryWarning?, deliveryNote, activeSubscriptionId? \| followUpHint? }` — never claims a queued mailbox message was read or woke an idle GUI session; surfaces `activeSubscriptionId` if a patrol watch already exists or `followUpHint` otherwise. |
 | `turn` | `sessionUri`, `message`; requires `canSendTurn == true` | `{ sessionUri, turnId, status, output, structuredOutput, activeSubscriptionId? \| followUpHint? }` |
 | `steer` | `sessionUri`, `message`; requires `canSteer == true` | `{ turnId, deliveryStatus, effectiveStrategy, messageId }` |
 | `ack` | `sessionUri` or `messageIds` | `{ sessionUri, acked, messageIds }` |

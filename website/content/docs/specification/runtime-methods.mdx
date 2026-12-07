@@ -1068,14 +1068,16 @@ Delivers an asynchronous peer-to-peer or channel message with **honest delivery 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `messageId` | `string` | Yes | Unique message identifier (`msg-<hex>`). |
-| `deliveryActual` | `MessageDeliveryActual` | Yes | Honest delivery outcome: `pushed_live \| codex_queue_resume \| queued_mailbox`. |
+| `deliveryActual` | `MessageDeliveryActual` | Yes | Honest delivery outcome: `pushed_live \| antigravity_sidecar_push \| codex_queue_resume \| queued_mailbox`. |
+| `wakeupTriggered` | `boolean` | No | `true` only when an active transport wakeup (Peer UDS, user-enabled Antigravity App Sidecar `agentapi send-message`, or Codex resume) succeeded. |
+| `recipientRead` | `boolean` | No | Always `false` at send time; transitions to `true` only after explicit `message.ack`. |
 
 #### Normative Rules & Error Codes
 
-- `auto`: Tries in-process `PeerHost.PushMessage` -> remote Peer UDS `message.push` -> SQLite `messages` fallback.
-- `push`: Same as `auto`, plus driver-native live queue (e.g., `codex queue`) before falling back to SQLite `messages`.
-- `queue` (or alias `mailbox`): Persists directly to SQLite `messages` with `delivered_at = NULL`, `acked_at = NULL`, returning `deliveryActual: "queued_mailbox"`.
-- Implementations `MUST NOT` report `pushed_live` unless live delivery actually succeeded.
+- `auto`: Tries in-process `PeerHost.PushMessage` -> remote Peer UDS `message.push` -> live user-enabled Antigravity App Sidecar (`agentapi send-message`, `surface == "app"` only) -> SQLite `messages` fallback.
+- `push`: Same as `auto`, plus driver-native live queue (e.g., `codex queue --resume`) before falling back to SQLite `messages`.
+- `queue` (or alias `mailbox`): Persists directly to SQLite `messages` with `delivered_at = NULL`, `acked_at = NULL`, returning `deliveryActual: "queued_mailbox"`, `wakeupTriggered: false`, `recipientRead: false`.
+- Implementations `MUST NOT` report `pushed_live` or `antigravity_sidecar_push` unless live delivery actually succeeded, and `MUST NOT` set `acked_at` on delivery.
 - Error codes: `-32602` (empty `body`, neither `to` nor `channel` provided, or unknown `delivery` enum).
 
 **Wire Example — Request**

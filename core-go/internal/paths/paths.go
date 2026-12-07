@@ -1,10 +1,14 @@
 package paths
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // HomeDir returns the single isolated LAP namespace (~/.agents/lap or $LAP_HOME).
@@ -57,4 +61,35 @@ func SkillStubPath() (string, error) {
 // EnsureDir creates a directory lazily with mode 0700.
 func EnsureDir(dir string) error {
 	return os.MkdirAll(dir, 0o700)
+}
+
+// AntigravityBridgeSocketPath returns the local 0600 Unix Domain Socket path for the optional
+// Antigravity App sidecar bridge (`agents __internal antigravity-sidecar`).
+// Isolated per explicit LAP_HOME (via a short hash suffix) so hermetic tests never collide
+// with a live host sidecar while staying well under macOS sun_path length limits.
+func AntigravityBridgeSocketPath() string {
+	if v := strings.TrimSpace(os.Getenv("LAP_ANTIGRAVITY_BRIDGE_SOCK")); v != "" {
+		return filepath.Clean(v)
+	}
+	if lapHome := strings.TrimSpace(os.Getenv("LAP_HOME")); lapHome != "" {
+		sum := sha1.Sum([]byte(filepath.Clean(lapHome)))
+		return filepath.Join(RuntimeDir(), "agy-bridge-"+hex.EncodeToString(sum[:4])+".sock")
+	}
+	return filepath.Join(RuntimeDir(), "agy-app-bridge.sock")
+}
+
+// IsSocketAlive reports whether a local Unix Domain Socket accepts connections within timeout.
+func IsSocketAlive(sockPath string, timeout time.Duration) bool {
+	if strings.TrimSpace(sockPath) == "" {
+		return false
+	}
+	if timeout <= 0 {
+		timeout = 80 * time.Millisecond
+	}
+	conn, err := net.DialTimeout("unix", sockPath, timeout)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }

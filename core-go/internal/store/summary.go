@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/paths"
 )
 
 // SessionSummary is the flattened, token-efficient session representation
@@ -53,6 +55,7 @@ func SummarizeSession(s Session) SessionSummary {
 		out.UpdatedAtISO = time.UnixMilli(s.UpdatedAt).UTC().Format(time.RFC3339)
 	}
 	var nativeConvID string
+	var hookAttached bool
 	if s.CapabilitiesJSON != "" && s.CapabilitiesJSON != "{}" {
 		var caps map[string]any
 		if json.Unmarshal([]byte(s.CapabilitiesJSON), &caps) == nil {
@@ -66,6 +69,9 @@ func SummarizeSession(s Session) SessionSummary {
 			nativeConvID = capString(caps, "nativeConversationId", "nativeSessionId")
 			if v, ok := caps["isSubagent"].(bool); ok {
 				out.IsSubagent = v
+			}
+			if v, ok := caps["hookAttached"].(bool); ok {
+				hookAttached = v
 			}
 		}
 	}
@@ -110,6 +116,18 @@ func SummarizeSession(s Session) SessionSummary {
 		case "claude-code", "claude":
 			out.WakeupCapability = "claude_hook_next_turn"
 			out.CanWakeFromIdle = false
+		case "antigravity", "agy":
+			if surf == "app" && paths.IsSocketAlive(paths.AntigravityBridgeSocketPath(), 60*time.Millisecond) {
+				out.MessageDelivery = "live_push"
+				out.WakeupCapability = "antigravity_sidecar_push"
+				out.CanWakeFromIdle = true
+			} else if s.Ownership == "attached" || hookAttached {
+				out.WakeupCapability = "antigravity_hook_next_turn"
+				out.CanWakeFromIdle = false
+			} else {
+				out.WakeupCapability = "none"
+				out.CanWakeFromIdle = false
+			}
 		default:
 			out.WakeupCapability = "none"
 			out.CanWakeFromIdle = false

@@ -650,11 +650,38 @@ func DeliverWatchNotificationForSub(
 		}
 	}
 
-	// 2. OpenAI Codex thread: queue + resume via `codex queue --resume` with honest receipt inspection.
+	// 2. Opt-in Antigravity App Sidecar Bridge (`agentapi send-message <conversationId> <body>`).
 	drv, threadID := runtime.ParseSessionURI(recipientURI)
-	if recipientSess != nil && recipientSess.Driver != "" {
-		drv = recipientSess.Driver
+	var recipientSum *store.SessionSummary
+	if recipientSess != nil {
+		sum := store.SummarizeSession(*recipientSess)
+		recipientSum = &sum
+		if recipientSess.Driver != "" {
+			drv = recipientSess.Driver
+		}
 	}
+	if (strings.EqualFold(drv, "antigravity") || strings.EqualFold(drv, "agy")) && threadID != "" &&
+		recipientSum != nil && strings.EqualFold(recipientSum.Surface, "app") && runtime.IsAntigravitySidecarAlive(ctx) {
+		if sErr := runtime.CallAntigravitySidecarSend(ctx, threadID, body); sErr == nil {
+			_, _ = st.SendMessageIdempotent(ctx, &store.Message{
+				ID:          msgID,
+				FromURI:     fromURI,
+				ToURI:       recipientURI,
+				Channel:     "watch",
+				Body:        body,
+				DeliveredAt: &now,
+				CreatedAt:   now,
+			})
+			return &DeliveryReport{
+				DeliveryChannel: "antigravity_sidecar_push",
+				DeliveryState:   "transport_delivered",
+				WakeupTriggered: true,
+				MessageID:       msgID,
+			}, nil
+		}
+	}
+
+	// 3. OpenAI Codex thread: queue + resume via `codex queue --resume` with honest receipt inspection.
 	if strings.EqualFold(drv, "codex") && threadID != "" {
 		receipt, qErr := runtime.CodexQueueDetailed(ctx, threadID, body, true)
 		if qErr == nil && receipt != nil {
@@ -694,7 +721,18 @@ func DeliverWatchNotificationForSub(
 		}
 	}
 
-	// 3. Fallback: durable SQLite mailbox (never claims woken or received!).
+	// 4. Fallback: durable SQLite mailbox (never claims woken or received!).
+	fallbackChannel := "queued_mailbox"
+	if recipientSum != nil {
+		switch recipientSum.WakeupCapability {
+		case "claude_hook_next_turn":
+			if recipientSess != nil && (recipientSess.Ownership == "attached" || strings.Contains(recipientSess.CapabilitiesJSON, `"hookAttached":true`)) {
+				fallbackChannel = "claude_hook_pending"
+			}
+		case "antigravity_hook_next_turn":
+			fallbackChannel = "antigravity_hook_pending"
+		}
+	}
 	if sub == nil && mgr != nil {
 		rRes, rErr := mgr.RouteMessage(ctx, runtime.RouteMessageRequest{
 			FromURI:  fromURI,
@@ -706,8 +744,12 @@ func DeliverWatchNotificationForSub(
 		if rErr != nil {
 			return nil, rErr
 		}
+		ch := rRes.DeliveryActual
+		if ch == "queued_mailbox" && fallbackChannel != "queued_mailbox" {
+			ch = fallbackChannel
+		}
 		return &DeliveryReport{
-			DeliveryChannel: rRes.DeliveryActual,
+			DeliveryChannel: ch,
 			DeliveryState:   "queued_unread",
 			WakeupTriggered: false,
 			MessageID:       rRes.MessageID,
@@ -725,7 +767,7 @@ func DeliverWatchNotificationForSub(
 		return nil, err
 	}
 	return &DeliveryReport{
-		DeliveryChannel: "queued_mailbox",
+		DeliveryChannel: fallbackChannel,
 		DeliveryState:   "queued_unread",
 		WakeupTriggered: false,
 		MessageID:       msgID,
@@ -852,9 +894,21 @@ func DescribeNotifyChannel(ctx context.Context, st *store.Store, recipientURI st
 		return "codex_queue_resume", "Will deliver via `codex queue --thread <id> --resume` (waking the Codex thread automatically) with SQLite mailbox fallback."
 	case "claude-code", "claude":
 		return "hook_or_mailbox", "Will write to LAP mailbox; injected automatically if Claude hooks (`agents hook-check`) are enabled, or readable via session_read(view='inbox')."
-	case "antigravity":
-		if surf == "app" || surf == "ide" {
-			return "queued_mailbox", "Will write to LAP mailbox (`session_read(view='inbox')`). Note: Antigravity App GUI cannot be woken externally from idle; for instant OS-level wakeup while idle, run `agents wait <target-uri>` as a background shell command."
+	case "antigravity", "agy":
+		if sess != nil {
+			sum := store.SummarizeSession(*sess)
+			if sum.WakeupCapability == "antigravity_sidecar_push" {
+				return "antigravity_sidecar_push", "Will deliver via the user-enabled Antigravity App Sidecar (`agentapi send-message`), waking the App conversation from idle (recipientRead stays false until acknowledged)."
+			}
+			if sum.WakeupCapability == "antigravity_hook_next_turn" {
+				return "antigravity_hook_pending", "Will write to LAP mailbox; injected on the next Antigravity invocation or pre-stop via `hooks.json` (`agents hook-check`), or enable the `LAP Peer Wakeup Bridge` Sidecar in Antigravity App for idle wakeup."
+			}
+		}
+		if surf == "app" {
+			return "queued_mailbox", "Will write to LAP mailbox (`session_read(view='inbox')`). Note: Antigravity App GUI cannot be woken externally from idle unless you enable the optional `LAP Peer Wakeup Bridge` Sidecar (`agents setup --antigravity`); alternatively run `agents wait <target-uri>` as a background shell command."
+		}
+		if surf == "ide" {
+			return "queued_mailbox", "Will write to LAP mailbox (`session_read(view='inbox')`). Antigravity IDE does not support Sidecars and cannot be woken externally from idle; install `hooks.json` (`agents setup --antigravity`) for next-invocation injection, or run `agents wait <target-uri>` as a background command."
 		}
 		return "queued_mailbox", "Will write to LAP mailbox (`session_read(view='inbox')`)."
 	default:

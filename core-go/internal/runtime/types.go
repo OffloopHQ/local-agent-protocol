@@ -123,8 +123,11 @@ type RouteMessageRequest struct {
 }
 
 type RouteMessageResult struct {
-	MessageID      string `json:"messageId"`
-	DeliveryActual string `json:"deliveryActual"`
+	MessageID       string `json:"messageId"`
+	DeliveryActual  string `json:"deliveryActual"`
+	WakeupTriggered bool   `json:"wakeupTriggered"`
+	RecipientRead   bool   `json:"recipientRead"`
+	DeliveryWarning string `json:"deliveryWarning,omitempty"`
 }
 
 type PeerStatusInfo struct {

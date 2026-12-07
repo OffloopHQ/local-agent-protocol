@@ -65,13 +65,15 @@ var (
 
 	MessageDeliveryCapabilities = []string{"live_push", "mailbox_queue"}
 	MessageDeliveryPolicies     = []string{"auto", "push", "queue"}
-	MessageDeliveryActuals      = []string{"pushed_live", "codex_queue_resume", "queued_mailbox"}
+	MessageDeliveryActuals      = []string{"pushed_live", "antigravity_sidecar_push", "codex_queue_resume", "queued_mailbox"}
 	MessageLifecycleStates      = []string{"queued_unread", "delivered_unacked", "read_acked"}
 	WatchDeliveryChannels = []string{
 		"pushed_live",
+		"antigravity_sidecar_push",
 		"codex_queue_resume",
 		"codex_queued_only",
 		"claude_hook_pending",
+		"antigravity_hook_pending",
 		"queued_mailbox",
 		"pull_only",
 	}
@@ -82,8 +84,10 @@ var (
 	EvidenceFreshnesses = []string{"fresh", "stale_cached", "refresh_failed", "source_missing"}
 	WakeupCapabilities  = []string{
 		"live_socket_push",
+		"antigravity_sidecar_push",
 		"codex_queue_resume",
 		"claude_hook_next_turn",
+		"antigravity_hook_next_turn",
 		"none",
 	}
 	SubscriptionStatuses = []string{"active", "delivered", "acked", "cancelled", "timed_out", "failed"}

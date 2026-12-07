@@ -946,17 +946,17 @@ func newHookCheckCmd() *cobra.Command {
 	var eventName string
 	cmd := &cobra.Command{
 		Use:   "hook-check",
-		Short: "Claude Code / Desktop Code Tab lifecycle hook handler (registers peer & injects unread LAP messages)",
+		Short: "Claude Code & Google Antigravity lifecycle hook handler (injects unread LAP peer messages without faking read ack)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			st, err := openStore(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer st.Close()
-			return runtime.HandleHookCheck(cmd.Context(), st, os.Stdin, os.Stdout)
+			return runtime.HandleHookCheckWithEvent(cmd.Context(), st, eventName, os.Stdin, os.Stdout)
 		},
 	}
-	cmd.Flags().StringVar(&eventName, "event", "", "Optional hook event name (PreToolUse | UserPromptSubmit)")
+	cmd.Flags().StringVar(&eventName, "event", "", "Optional hook event name (Claude: PreToolUse|UserPromptSubmit; Antigravity: SessionStart|PreInvocation|Stop)")
 	return cmd
 }
 
@@ -1114,6 +1114,16 @@ func newInternalCmd() *cobra.Command {
 	watchSessionCmd.Flags().StringVar(&watchNotify, "notify", "", "Recipient session URI to notify on completion (legacy)")
 	watchSessionCmd.Flags().StringVar(&watchTimeoutStr, "timeout", "2h", "Maximum watch duration (legacy)")
 
-	internalCmd.AddCommand(skillCmd, serveSessionCmd, watchSessionCmd)
+	antigravitySidecarCmd := &cobra.Command{
+		Use:   "antigravity-sidecar",
+		Short: "Run the opt-in Antigravity App Sidecar wakeup bridge over a local 0600 UDS (invokes official `agentapi send-message`)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx, stopSig := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, syscall.SIGINT)
+			defer stopSig()
+			return runtime.ServeAntigravitySidecar(ctx)
+		},
+	}
+
+	internalCmd.AddCommand(skillCmd, serveSessionCmd, watchSessionCmd, antigravitySidecarCmd)
 	return internalCmd
 }
