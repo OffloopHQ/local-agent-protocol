@@ -208,9 +208,10 @@ func WaitForCompletion(ctx context.Context, st *store.Store, mgr *runtime.Manage
 
 	initBinding(snap)
 	initialPoll := true
+	initialWasCrashed := snap != nil && snap.Freshness == "fresh" && (snap.TurnState == "crashed" || (snap.Session != nil && snap.Session.Status == "crashed"))
 
 	for {
-		matched, alreadyTerminal, matchedTurn := evaluateWatchMatch(snap, opts, boundTurnID, boundTurnSeq, baselineTurnSeq, initialPoll)
+		matched, alreadyTerminal, matchedTurn := evaluateWatchMatch(snap, opts, boundTurnID, boundTurnSeq, baselineTurnSeq, initialPoll, initialWasCrashed)
 		if matched {
 			return buildWatchResultFromProbe(ctx, st, mgr, snap, matchedTurn, false, alreadyTerminal), nil
 		}
@@ -280,6 +281,7 @@ func evaluateWatchMatch(
 	boundTurnSeq int64,
 	baselineTurnSeq int64,
 	initialPoll bool,
+	initialWasCrashed bool,
 ) (matched bool, alreadyTerminal bool, matchedTurn *TurnRecord) {
 	// Strict freshness rule: NEVER declare completion from stale/unreadable/unknown state.
 	if snap == nil || snap.Freshness != "fresh" || snap.TurnState == "unknown" {
@@ -331,9 +333,9 @@ func evaluateWatchMatch(
 			return true, false, t
 		}
 		// Never fire a duplicate completion notification when an already-notified turn's session
-		// merely ages from idle -> stopped with no new turn (TurnSeq <= baselineTurnSeq).
-		// Only unexpected crash or mid-turn stop on a new turn (> baselineTurnSeq) matches here.
-		if snap.TurnState == "crashed" || (snap.TurnState == "stopped" && snap.TurnSeq > baselineTurnSeq) {
+		// merely ages from idle -> stopped with no new turn (TurnSeq <= baselineTurnSeq), or when
+		// the session was ALREADY crashed prior to subscribing (`initialWasCrashed` with no newer turn).
+		if (snap.TurnState == "crashed" && (!initialWasCrashed || snap.TurnSeq > baselineTurnSeq)) || (snap.TurnState == "stopped" && snap.TurnSeq > baselineTurnSeq) {
 			return true, false, nil
 		}
 		return false, false, nil
@@ -1345,9 +1347,12 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 			evSeq = res.TurnSeq
 		}
 		// Guard 0: Strict next-scope baseline enforcement — a `--scope next` watch MUST NEVER
-		// re-deliver a turn <= currentBaseline or a pre-baseline historical event <= BaselineEventSeq.
-		if currentScope == "next" && res.TurnStatus != "crashed" && waitUntil != "stopped" {
-			if res.TurnSeq <= currentBaseline || (sub.BaselineEventSeq > 0 && evSeq > 0 && evSeq <= sub.BaselineEventSeq) {
+		// re-deliver a turn <= currentBaseline or a pre-baseline historical event <= BaselineEventSeq
+		// (including a historical `crashed` event that already existed before the subscription was created).
+		if currentScope == "next" && waitUntil != "stopped" {
+			preBaselineEv := sub.BaselineEventSeq > 0 && evSeq > 0 && evSeq <= sub.BaselineEventSeq
+			if (res.TurnStatus != "crashed" && (res.TurnSeq <= currentBaseline || preBaselineEv)) ||
+				(res.TurnStatus == "crashed" && preBaselineEv && res.TurnSeq <= currentBaseline) {
 				targetTurnID = ""
 				select {
 				case <-ctx.Done():

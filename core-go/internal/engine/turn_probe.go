@@ -539,10 +539,14 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 		return
 	}
 
-	// Managed session without a socket path (e.g. stopped or seeded in unit tests).
+	// Managed session without a socket path (e.g. stopped, externally resumed native CLI, or seeded in unit tests).
 	snap.ObservationMode = "polled_degraded"
 	if freshSess, gErr := st.GetSession(ctx, sess.SessionURI); gErr == nil && freshSess != nil {
 		sess = freshSess
+		snap.Session = sess
+	}
+	if isAntigravityDriver(sess.Driver) {
+		indexer.ReconcileManagedAntigravityBinding(ctx, st, sess)
 		snap.Session = sess
 	}
 	if (sess.Status == "running" || sess.Status == "starting") && sess.PID > 0 && !store.IsPIDAlive(sess.PID) {

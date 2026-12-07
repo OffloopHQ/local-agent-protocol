@@ -73,8 +73,11 @@ func (a AntigravityBackend) RunTurn(ctx context.Context, session *store.Session,
 	var resumeID string
 	if session != nil {
 		resumeID = antigravityNativeConversationID(session)
-		if resumeID == "" && session.Ownership == "attached" && antigravitySurface(session) == "cli" {
-			_, resumeID = ParseSessionURI(session.SessionURI)
+		if resumeID == "" && (session.Ownership == "attached" || session.Ownership == "observed") && antigravitySurface(session) == "cli" {
+			_, id := ParseSessionURI(session.SessionURI)
+			if !strings.HasPrefix(id, "sess-") {
+				resumeID = id
+			}
 		}
 		if resumeID != "" {
 			args = append(args, "--resume", resumeID)

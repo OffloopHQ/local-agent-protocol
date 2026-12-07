@@ -1544,8 +1544,7 @@ func newInternalCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			sess, _ := st.GetSession(ctx, bgTurnSession)
-			isHosted := sess != nil && strings.TrimSpace(sess.SocketPath) != ""
+			preEventSeq, _ := st.LatestLifecycleEventSeq(ctx, bgTurnSession)
 			var preTurnSeq int64
 			if preSnap, pErr := engine.ProbeSessionTurnState(ctx, st, mgr, bgTurnSession); pErr == nil && preSnap != nil {
 				preTurnSeq = preSnap.TurnSeq
@@ -1555,12 +1554,15 @@ func newInternalCmd() *cobra.Command {
 				Prompt:       bgTurnPrompt,
 				OutputSchema: schema,
 			})
-			if tErr != nil && !isHosted {
-				tid := ""
-				if res != nil {
-					tid = res.TurnID
+			if tErr != nil {
+				postEventSeq, _ := st.LatestLifecycleEventSeq(context.Background(), bgTurnSession)
+				if postEventSeq <= preEventSeq {
+					tid := ""
+					if res != nil {
+						tid = res.TurnID
+					}
+					engine.NotifyDelegatedTurnFailure(context.Background(), st, mgr, bgTurnSession, tid, preTurnSeq+1, tErr)
 				}
-				engine.NotifyDelegatedTurnFailure(context.Background(), st, mgr, bgTurnSession, tid, preTurnSeq+1, tErr)
 			}
 			return tErr
 		},

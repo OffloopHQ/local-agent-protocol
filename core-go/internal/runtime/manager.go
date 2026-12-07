@@ -195,25 +195,42 @@ func (m *Manager) SendTurn(ctx context.Context, req TurnRequest) (*TurnResult, e
 		return host.SendTurn(ctx, req)
 	}
 
+	hadDeadSocket := false
 	if sess.SocketPath != "" {
-		callCtx := ctx
-		if req.Timeout > 0 {
-			var cancel context.CancelFunc
-			callCtx, cancel = context.WithTimeout(ctx, req.Timeout+time.Second)
-			defer cancel()
+		if isManagedPeerSocketLive(ctx, sess) {
+			callCtx := ctx
+			if req.Timeout > 0 {
+				var cancel context.CancelFunc
+				callCtx, cancel = context.WithTimeout(ctx, req.Timeout+time.Second)
+				defer cancel()
+			}
+			raw, err := rpc.CallUnix(callCtx, sess.SocketPath, "turn.send", req)
+			if err != nil {
+				return nil, err
+			}
+			var res TurnResult
+			if err := json.Unmarshal(raw, &res); err != nil {
+				return nil, err
+			}
+			return &res, nil
 		}
-		raw, err := rpc.CallUnix(callCtx, sess.SocketPath, "turn.send", req)
-		if err != nil {
-			return nil, err
+		// PeerHost socket is dead/crashed/stopped: clear stale SocketPath so we never
+		// repeatedly dial a dead socket, then either resume via native CLI or reject cleanly.
+		hadDeadSocket = true
+		_ = os.Remove(sess.SocketPath)
+		sess.SocketPath = ""
+		if sess.Status == "running" || sess.Status == "starting" {
+			sess.Status = "crashed"
 		}
-		var res TurnResult
-		if err := json.Unmarshal(raw, &res); err != nil {
-			return nil, err
-		}
-		return &res, nil
+		sess.UpdatedAt = time.Now().UnixMilli()
+		_ = m.st.UpsertSession(ctx, sess)
 	}
 
-	if err := validateDirectTurnSupported(sess); err != nil {
+	if sess.Ownership == "managed" {
+		if ok, rErr := canResumeDeadManagedViaDirectTurn(sess, hadDeadSocket); !ok {
+			return nil, rErr
+		}
+	} else if err := validateDirectTurnSupported(sess); err != nil {
 		return nil, err
 	}
 
@@ -221,20 +238,116 @@ func (m *Manager) SendTurn(ctx context.Context, req TurnRequest) (*TurnResult, e
 	if !ok {
 		return nil, &rpc.Error{Code: rpc.ErrCapabilityUnsupported, Message: fmt.Sprintf("unsupported driver %q", sess.Driver)}
 	}
+
+	isManagedDirect := sess.Ownership == "managed"
+	var turnID string
+	var nextTurnSeq int64
+	if isManagedDirect {
+		turnID = newID("turn")
+		nextTurnSeq = 1
+		if evs, eErr := m.st.ListLifecycleEvents(ctx, sess.SessionURI, 0, 200); eErr == nil {
+			for _, ev := range evs {
+				if ev.TurnSeq >= nextTurnSeq {
+					nextTurnSeq = ev.TurnSeq + 1
+				}
+			}
+		}
+		sess.Status = "running"
+		sess.SocketPath = ""
+		sess.PID = os.Getpid()
+		sess.UpdatedAt = time.Now().UnixMilli()
+		_ = m.st.UpsertSession(ctx, sess)
+		_, _, _ = m.st.AppendLifecycleEvent(ctx, &store.LifecycleEvent{
+			EventID:    fmt.Sprintf("ev-%s-start", turnID),
+			SessionURI: sess.SessionURI,
+			TurnID:     turnID,
+			TurnSeq:    nextTurnSeq,
+			Method:     "event.turn",
+			Kind:       "turn_started",
+			Status:     "running",
+			EndReason:  "turn_running",
+			CreatedAt:  time.Now().UnixMilli(),
+		})
+	}
+
 	prevCaps := sess.CapabilitiesJSON
 	res, err := backend.RunTurn(ctx, sess, req.Prompt, req.OutputSchema, nil)
 	if sess.CapabilitiesJSON != prevCaps {
 		sess.UpdatedAt = time.Now().UnixMilli()
-		_ = m.st.UpsertSession(ctx, sess)
+		_ = m.st.UpsertSession(context.Background(), sess)
 	}
 	if err != nil {
+		if isManagedDirect {
+			sess.Status = "idle"
+			sess.PID = 0
+			sess.UpdatedAt = time.Now().UnixMilli()
+			_ = m.st.UpsertSession(context.Background(), sess)
+			snippet := strings.TrimSpace(err.Error())
+			if len(snippet) > 512 {
+				snippet = snippet[:512]
+			}
+			_, _, _ = m.st.AppendLifecycleEvent(context.Background(), &store.LifecycleEvent{
+				EventID:       fmt.Sprintf("ev-%s-end", turnID),
+				SessionURI:    sess.SessionURI,
+				TurnID:        turnID,
+				TurnSeq:       nextTurnSeq,
+				Method:        "event.turn",
+				Kind:          "turn_failed",
+				Status:        "failed",
+				EndReason:     "turn_error",
+				OutputSnippet: snippet,
+				CreatedAt:     time.Now().UnixMilli(),
+			})
+		}
 		return res, err
 	}
+	if res == nil {
+		res = &TurnResult{}
+	}
 	if res.TurnID == "" {
-		res.TurnID = newID("turn")
+		if turnID != "" {
+			res.TurnID = turnID
+		} else {
+			res.TurnID = newID("turn")
+		}
 	}
 	if res.Status == "" {
 		res.Status = "completed"
+	}
+	if isManagedDirect {
+		if strings.TrimSpace(res.Output) != "" {
+			if nextSeq, seqErr := m.st.NextTranscriptSeq(context.Background(), sess.SessionURI); seqErr == nil {
+				_ = m.st.InsertTranscriptEvent(context.Background(), &store.TranscriptEvent{
+					SessionURI:  sess.SessionURI,
+					TurnID:      res.TurnID,
+					Seq:         nextSeq,
+					Role:        "assistant",
+					Kind:        "message",
+					TextSnippet: res.Output,
+					CreatedAt:   time.Now().UnixMilli(),
+				})
+			}
+		}
+		sess.Status = "idle"
+		sess.PID = 0
+		sess.UpdatedAt = time.Now().UnixMilli()
+		_ = m.st.UpsertSession(context.Background(), sess)
+		snippet := strings.TrimSpace(res.Output)
+		if len(snippet) > 512 {
+			snippet = snippet[:512]
+		}
+		_, _, _ = m.st.AppendLifecycleEvent(context.Background(), &store.LifecycleEvent{
+			EventID:       fmt.Sprintf("ev-%s-end", res.TurnID),
+			SessionURI:    sess.SessionURI,
+			TurnID:        res.TurnID,
+			TurnSeq:       nextTurnSeq,
+			Method:        "event.turn",
+			Kind:          "turn_completed",
+			Status:        res.Status,
+			EndReason:     res.Status,
+			OutputSnippet: snippet,
+			CreatedAt:     time.Now().UnixMilli(),
+		})
 	}
 	return res, nil
 }
@@ -673,7 +786,85 @@ func (m *Manager) ValidateSendTurn(ctx context.Context, sessionURI string) error
 	if _, ok := m.getHost(sess.SessionURI); ok {
 		return nil
 	}
+	if sess.Ownership == "managed" || strings.TrimSpace(sess.SocketPath) != "" {
+		if isManagedPeerSocketLive(ctx, sess) {
+			return nil
+		}
+		hadDeadSocket := sess.SocketPath != ""
+		if hadDeadSocket {
+			_ = os.Remove(sess.SocketPath)
+			sess.SocketPath = ""
+			if sess.Status == "running" || sess.Status == "starting" {
+				sess.Status = "crashed"
+			}
+			sess.UpdatedAt = time.Now().UnixMilli()
+			_ = m.st.UpsertSession(ctx, sess)
+		}
+		if ok, rErr := canResumeDeadManagedViaDirectTurn(sess, hadDeadSocket); !ok {
+			return rErr
+		}
+		return nil
+	}
 	return validateDirectTurnSupported(sess)
+}
+
+func isManagedPeerSocketLive(ctx context.Context, sess *store.Session) bool {
+	if sess == nil || strings.TrimSpace(sess.SocketPath) == "" {
+		return false
+	}
+	if sess.Status == "crashed" || sess.Status == "stopped" {
+		return false
+	}
+	if sess.PID > 0 && !store.IsPIDAlive(sess.PID) {
+		return false
+	}
+	if _, err := os.Stat(sess.SocketPath); err != nil {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	_, err := rpc.CallUnix(probeCtx, sess.SocketPath, "status.get", nil)
+	return err == nil
+}
+
+func canResumeDeadManagedViaDirectTurn(sess *store.Session, hadDeadSocket bool) (bool, error) {
+	if sess == nil {
+		return false, &rpc.Error{Code: rpc.ErrSessionNotFound, Message: "session not found"}
+	}
+	s := *sess
+	s.SocketPath = ""
+	if err := validateDirectTurnSupported(&s); err != nil {
+		return false, err
+	}
+	switch strings.ToLower(strings.TrimSpace(s.Driver)) {
+	case "antigravity", "agy":
+		if id := antigravityNativeConversationID(&s); id != "" && antigravitySurface(&s) != "app" && antigravitySurface(&s) != "ide" {
+			return true, nil
+		}
+	case "codex":
+		if codexNativeThreadID(&s) != "" {
+			return true, nil
+		}
+	case "claude-code", "claude":
+		if claudeNativeSessionID(&s) != "" {
+			return true, nil
+		}
+	case "opencode":
+		if openCodeNativeSessionID(&s) != "" {
+			return true, nil
+		}
+	case "mock":
+		// Cleanly stopped one-shot mock sessions (used by SDK multi-turn `agents run --session`)
+		// can continue directly; crashed or dead-socket mock PeerHosts are rejected upfront.
+		if !hadDeadSocket && s.Status != "crashed" {
+			return true, nil
+		}
+	}
+	return false, &rpc.Error{
+		Code: rpc.ErrSessionNotFound,
+		Message: fmt.Sprintf("managed session %q PeerHost is %s and has no resumable native CLI session; recoveryHint: spawn a new session in %q or run `agents handoff %s`",
+			sess.SessionURI, sess.Status, sess.Cwd, sess.SessionURI),
+	}
 }
 
 // CloseAll stops all in-process hosted peers cleanly.

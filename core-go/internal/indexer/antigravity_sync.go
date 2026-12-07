@@ -1398,6 +1398,29 @@ func ReconcileManagedAntigravityBinding(ctx context.Context, st *store.Store, se
 			cachedConvID = ""
 			cachedPath = ""
 			changed = true
+		} else if sess.Status == "crashed" && checkPath != "" {
+			// If a crashed managed PeerHost's bound native CLI conversation was resumed externally
+			// (e.g. `agy --conversation <id>`), its transcript mtime advances past sess.UpdatedAt.
+			// Heal the stale crashed status and clear the dead SocketPath so summary/probe reflect reality.
+			if fi, ok := antigravityTranscriptFileInfo(checkPath); ok {
+				modMs := fi.ModTime().UnixMilli()
+				if modMs > sess.UpdatedAt {
+					if sess.SocketPath != "" {
+						_ = os.Remove(sess.SocketPath)
+						sess.SocketPath = ""
+					}
+					sess.PID = 0
+					lastType, lastStatus, hasToolCalls, _, tailOK := inspectAntigravityTranscriptTail(checkPath)
+					if tailOK && (lastType == "USER_INPUT" || (lastType == "PLANNER_RESPONSE" && hasToolCalls) || lastType == "GENERIC" || lastStatus == "RUNNING" || lastStatus == "PENDING") {
+						sess.Status = "running"
+					} else {
+						sess.Status = "idle"
+					}
+					sess.UpdatedAt = modMs
+					_ = st.UpsertSession(ctx, sess)
+					changed = true
+				}
+			}
 		}
 	}
 
