@@ -39,21 +39,22 @@ type TurnRecord struct {
 
 // ObservationEvidence records the authoritative source and freshness of a turn probe.
 type ObservationEvidence struct {
-	Freshness        string   `json:"freshness"` // fresh | refresh_failed | source_missing | stale_cached
-	ObservationMode  string   `json:"observationMode,omitempty"`
-	SourceKind       string   `json:"sourceKind,omitempty"`
-	SourcePath       string   `json:"sourcePath,omitempty"`
-	RawOffset        int64    `json:"rawOffset,omitempty"`
-	BgLogBytes       int64    `json:"bgLogBytes,omitempty"`
-	TurnID           string   `json:"turnId,omitempty"`
-	TurnSeq          int64    `json:"turnSeq,omitempty"`
-	EndReason        string   `json:"endReason,omitempty"`
-	WorkPending      bool     `json:"workPending,omitempty"`
-	StepCount        int      `json:"stepCount,omitempty"`
-	MilestoneSummary string   `json:"milestoneSummary,omitempty"`
-	ActiveChildren   []string `json:"activeChildren,omitempty"`
-	ObservedAtMs     int64    `json:"observedAtMs"`
-	RefreshError     string   `json:"refreshError,omitempty"`
+	Freshness          string   `json:"freshness"` // fresh | refresh_failed | source_missing | stale_cached
+	ObservationMode    string   `json:"observationMode,omitempty"`
+	ProgressObservable *bool    `json:"progressObservable,omitempty"`
+	SourceKind         string   `json:"sourceKind,omitempty"`
+	SourcePath         string   `json:"sourcePath,omitempty"`
+	RawOffset          int64    `json:"rawOffset,omitempty"`
+	BgLogBytes         int64    `json:"bgLogBytes,omitempty"`
+	TurnID             string   `json:"turnId,omitempty"`
+	TurnSeq            int64    `json:"turnSeq,omitempty"`
+	EndReason          string   `json:"endReason,omitempty"`
+	WorkPending        bool     `json:"workPending,omitempty"`
+	StepCount          int      `json:"stepCount,omitempty"`
+	MilestoneSummary   string   `json:"milestoneSummary,omitempty"`
+	ActiveChildren     []string `json:"activeChildren,omitempty"`
+	ObservedAtMs       int64    `json:"observedAtMs"`
+	RefreshError       string   `json:"refreshError,omitempty"`
 }
 
 // TurnProbeSnapshot is the authoritative, freshness-verified snapshot of a session's turn state.
@@ -61,6 +62,8 @@ type TurnProbeSnapshot struct {
 	Session                     *store.Session      `json:"session"`
 	Freshness                   string              `json:"freshness"`
 	ObservationMode             string              `json:"observationMode,omitempty"`
+	ProgressObservable          bool                `json:"progressObservable,omitempty"`
+	NativeSessionURI            string              `json:"nativeSessionUri,omitempty"`
 	RefreshError                string              `json:"refreshError,omitempty"`
 	TurnState                   string              `json:"turnState"`
 	ActiveTurnID                string              `json:"activeTurnId,omitempty"`
@@ -113,11 +116,26 @@ func ProbeSessionTurnState(ctx context.Context, st *store.Store, mgr *runtime.Ma
 
 	// Child subagent check applies across ALL drivers when probe is fresh.
 	if snap.Freshness == "fresh" {
-		if children, cErr := st.ListActiveChildSessions(ctx, snap.Session.SessionURI); cErr == nil && len(children) > 0 {
-			childURIs := make([]string, 0, len(children))
-			for _, c := range children {
-				childURIs = append(childURIs, c.SessionURI)
+		childSet := make(map[string]struct{})
+		var childURIs []string
+		collectChildren := func(parentURI string) {
+			if strings.TrimSpace(parentURI) == "" {
+				return
 			}
+			if children, cErr := st.ListActiveChildSessions(ctx, parentURI); cErr == nil && len(children) > 0 {
+				for _, c := range children {
+					if _, dup := childSet[c.SessionURI]; !dup {
+						childSet[c.SessionURI] = struct{}{}
+						childURIs = append(childURIs, c.SessionURI)
+					}
+				}
+			}
+		}
+		collectChildren(snap.Session.SessionURI)
+		if snap.NativeSessionURI != "" && snap.NativeSessionURI != snap.Session.SessionURI {
+			collectChildren(snap.NativeSessionURI)
+		}
+		if len(childURIs) > 0 {
 			snap.WorkPending = true
 			snap.KnownIdleWait = true
 			snap.ActiveChildren = childURIs
@@ -138,6 +156,8 @@ func ProbeSessionTurnState(ctx context.Context, st *store.Store, mgr *runtime.Ma
 	// Synchronize ObservationEvidence with snapshot fields.
 	snap.Evidence.Freshness = snap.Freshness
 	snap.Evidence.ObservationMode = snap.ObservationMode
+	po := snap.ProgressObservable
+	snap.Evidence.ProgressObservable = &po
 	snap.Evidence.RefreshError = snap.RefreshError
 	snap.Evidence.TurnSeq = snap.TurnSeq
 	snap.Evidence.EndReason = snap.EndReason
@@ -185,9 +205,6 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 			var info runtime.PeerStatusInfo
 			if jErr := json.Unmarshal(raw, &info); jErr == nil {
 				snap.Freshness = "fresh"
-				snap.ObservationMode = "native_push"
-				snap.Evidence.SourceKind = "peer_uds"
-				snap.Evidence.SourcePath = sock
 				snap.WorkPending = info.QueuedTurnCount > 0
 				snap.TurnSeq = info.TurnSeq
 				snap.ActiveTurnID = info.ActiveTurnID
@@ -204,10 +221,103 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 					sess.Status = info.Status
 				}
 
+				nativeURI := strings.TrimSpace(info.NativeSessionURI)
+				nativeConvID := strings.TrimSpace(info.NativeConversationID)
+				transcriptPath := strings.TrimSpace(info.TranscriptPath)
+				capsNativeURI, capsNativeConvID, capsTranscriptPath := extractNativeBindingFromCaps(sess.CapabilitiesJSON)
+				if nativeURI == "" {
+					nativeURI = capsNativeURI
+				}
+				if nativeConvID == "" {
+					nativeConvID = capsNativeConvID
+				}
+				if transcriptPath == "" {
+					transcriptPath = capsTranscriptPath
+				}
+				if nativeURI == "" && nativeConvID != "" && isAntigravityDriver(sess.Driver) {
+					nativeURI = "lap://antigravity/" + nativeConvID
+				}
+				snap.NativeSessionURI = nativeURI
+
+				if transcriptPath == "" && isAntigravityDriver(sess.Driver) {
+					if nativeConvID != "" {
+						if p, _ := indexer.ResolveAntigravityTranscriptPath(nativeConvID); p != "" {
+							transcriptPath = p
+						}
+					}
+					if transcriptPath == "" && nativeURI != "" {
+						if p, _ := indexer.ResolveAntigravityTranscriptPath(nativeURI); p != "" {
+							transcriptPath = p
+						}
+					}
+				}
+
+				var parsedFromRaw []TurnRecord
+				boundReadable := false
+				if transcriptPath != "" {
+					if f, oErr := os.Open(transcriptPath); oErr == nil {
+						fi, sErr := f.Stat()
+						if sErr == nil && !fi.IsDir() {
+							if turns, rawOffset, pErr := parseDriverRawFile(sess.Driver, f); pErr == nil {
+								boundReadable = true
+								parsedFromRaw = turns
+								snap.ProgressObservable = true
+								snap.ObservationMode = "native_push"
+								snap.Evidence.SourceKind = "peer_uds+" + driverSourceKind(sess.Driver)
+								snap.Evidence.SourcePath = transcriptPath
+								snap.Evidence.RawOffset = rawOffset
+								if isAntigravityDriver(sess.Driver) {
+									snap.Evidence.BgLogBytes = measureAntigravityBgTaskLogs(transcriptPath)
+								}
+							}
+						}
+						_ = f.Close()
+					}
+				}
+
+				if !boundReadable {
+					if strings.EqualFold(strings.TrimSpace(sess.Driver), "mock") {
+						snap.ProgressObservable = true
+						snap.ObservationMode = "native_push"
+						snap.Evidence.SourceKind = "peer_uds"
+						snap.Evidence.SourcePath = sock
+					} else {
+						snap.ProgressObservable = false
+						snap.ObservationMode = "polled_degraded"
+						if transcriptPath != "" {
+							snap.Evidence.SourceKind = "peer_uds_source_missing"
+						} else {
+							snap.Evidence.SourceKind = "peer_uds_process_only"
+						}
+						snap.Evidence.SourcePath = sock
+					}
+				}
+
 				// Build Turns from transcript_events + live PeerStatusInfo.
 				events, _ := st.ListTranscriptEvents(ctx, sess.SessionURI)
 				turns := turnsFromTranscriptEvents(events, sess.Status)
 				turns = reconcilePeerTurns(turns, info)
+				if boundReadable && len(parsedFromRaw) > 0 {
+					lastRaw := parsedFromRaw[len(parsedFromRaw)-1]
+					snap.Evidence.StepCount = lastRaw.StepCount
+					snap.MilestoneSummary = lastRaw.MilestoneSummary
+					snap.MilestoneFP = lastRaw.MilestoneFP
+					snap.KnownIdleWait = lastRaw.KnownIdleWait
+					if lastRaw.BlockerDetail != "" {
+						snap.BlockerDetail = lastRaw.BlockerDetail
+					}
+					if len(turns) > 0 {
+						lastManaged := &turns[len(turns)-1]
+						lastManaged.StepCount = lastRaw.StepCount
+						if lastRaw.MilestoneSummary != "" {
+							lastManaged.MilestoneSummary = lastRaw.MilestoneSummary
+						}
+						if lastRaw.MilestoneFP != "" {
+							lastManaged.MilestoneFP = lastRaw.MilestoneFP
+						}
+						lastManaged.KnownIdleWait = lastRaw.KnownIdleWait
+					}
+				}
 				snap.Turns = turns
 				if snap.TurnSeq == 0 && len(turns) > 0 {
 					snap.TurnSeq = turns[len(turns)-1].TurnSeq
@@ -319,6 +429,7 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 	}
 	snap.Freshness = "fresh"
 	snap.Evidence.SourceKind = "store_managed"
+	snap.ProgressObservable = strings.EqualFold(strings.TrimSpace(sess.Driver), "mock")
 	populateTurnsFromStore(ctx, st, mgr, sess, snap)
 	applyStatusToManagedSnap(sess, snap)
 }
@@ -438,6 +549,8 @@ func applyStatusToManagedSnap(sess *store.Session, snap *TurnProbeSnapshot) {
 
 func probeExternalSession(ctx context.Context, st *store.Store, sess *store.Session, snap *TurnProbeSnapshot, now int64) {
 	snap.ObservationMode = "polled_degraded"
+	prevRawPath := extractRawSourcePath(sess.CapabilitiesJSON)
+	prevUnverifiedStopped := isUnverifiedStoppedStatusSource(sess.CapabilitiesJSON)
 	// Keep state.db fresh via indexer.
 	if refreshed, rErr := indexer.RefreshSession(ctx, st, sess.SessionURI); rErr == nil && refreshed != nil {
 		sess = refreshed
@@ -445,27 +558,55 @@ func probeExternalSession(ctx context.Context, st *store.Store, sess *store.Sess
 	}
 
 	rawPath := extractRawSourcePath(sess.CapabilitiesJSON)
+	healedSource := prevRawPath != "" && rawPath != "" && rawPath != prevRawPath
 	if rawPath == "" {
 		// Check transcript_events for a recorded raw_file locator.
-		if events, err := st.ListTranscriptEvents(ctx, sess.SessionURI); err == nil {
-			for i := len(events) - 1; i >= 0; i-- {
-				if p := strings.TrimSpace(events[i].RawFile); p != "" {
-					rawPath = p
-					break
-				}
+		if p := findExistingRawFileFromEvents(ctx, st, sess.SessionURI, ""); p != "" {
+			rawPath = p
+		} else if isAntigravityDriver(sess.Driver) {
+			if resolvedPath, resolvedSurface := resolveAntigravityExternalPath(sess); resolvedPath != "" {
+				rawPath = resolvedPath
+				healedSource = true
+				healSessionTranscriptCaps(ctx, st, sess, resolvedPath, resolvedSurface, now)
 			}
 		}
 	}
 
 	if rawPath != "" {
-		snap.Evidence.SourcePath = rawPath
 		f, err := os.Open(rawPath)
+		if err != nil && errors.Is(err, os.ErrNotExist) {
+			// Before declaring source_missing, attempt Antigravity multi-root self-heal
+			// or fallback to an existing raw_file recorded in transcript_events.
+			if isAntigravityDriver(sess.Driver) {
+				if resolvedPath, resolvedSurface := resolveAntigravityExternalPath(sess); resolvedPath != "" && resolvedPath != rawPath {
+					if f2, err2 := os.Open(resolvedPath); err2 == nil {
+						rawPath = resolvedPath
+						f = f2
+						err = nil
+						healedSource = true
+						healSessionTranscriptCaps(ctx, st, sess, resolvedPath, resolvedSurface, now)
+					}
+				}
+			}
+			if err != nil {
+				if fallbackPath := findExistingRawFileFromEvents(ctx, st, sess.SessionURI, rawPath); fallbackPath != "" {
+					if f2, err2 := os.Open(fallbackPath); err2 == nil {
+						rawPath = fallbackPath
+						f = f2
+						err = nil
+						healedSource = true
+					}
+				}
+			}
+		}
+		snap.Evidence.SourcePath = rawPath
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				snap.Freshness = "source_missing"
 			} else {
 				snap.Freshness = "refresh_failed"
 			}
+			snap.ProgressObservable = false
 			snap.RefreshError = err.Error()
 			snap.Evidence.SourceKind = driverSourceKind(sess.Driver)
 			snap.TurnState = "unknown"
@@ -476,6 +617,7 @@ func probeExternalSession(ctx context.Context, st *store.Store, sess *store.Sess
 		fi, statErr := f.Stat()
 		if statErr != nil {
 			snap.Freshness = "refresh_failed"
+			snap.ProgressObservable = false
 			snap.RefreshError = statErr.Error()
 			snap.Evidence.SourceKind = driverSourceKind(sess.Driver)
 			snap.TurnState = "unknown"
@@ -483,6 +625,7 @@ func probeExternalSession(ctx context.Context, st *store.Store, sess *store.Sess
 		}
 		if fi.IsDir() {
 			snap.Freshness = "refresh_failed"
+			snap.ProgressObservable = false
 			snap.RefreshError = "transcript source path is a directory"
 			snap.Evidence.SourceKind = driverSourceKind(sess.Driver)
 			snap.TurnState = "unknown"
@@ -492,6 +635,7 @@ func probeExternalSession(ctx context.Context, st *store.Store, sess *store.Sess
 		turns, rawOffset, parseErr := parseDriverRawFile(sess.Driver, f)
 		if parseErr != nil {
 			snap.Freshness = "refresh_failed"
+			snap.ProgressObservable = false
 			snap.RefreshError = parseErr.Error()
 			snap.Evidence.SourceKind = driverSourceKind(sess.Driver)
 			snap.TurnState = "unknown"
@@ -499,16 +643,25 @@ func probeExternalSession(ctx context.Context, st *store.Store, sess *store.Sess
 		}
 
 		snap.Freshness = "fresh"
+		snap.ProgressObservable = true
 		snap.Evidence.SourceKind = driverSourceKind(sess.Driver)
 		snap.Evidence.RawOffset = rawOffset
 		snap.Turns = turns
 
-		applyParsedTurnsToSnapshot(sess, snap, now)
-		if (strings.EqualFold(sess.Driver, "antigravity") || strings.EqualFold(sess.Driver, "agy")) && (snap.TurnState == "running" || snap.WorkPending) {
+		staleStopped := false
+		if sess.Status == "stopped" && len(turns) > 0 && turns[len(turns)-1].Status == "running" {
+			fileMtimeMs := fi.ModTime().UnixMilli()
+			if healedSource || prevUnverifiedStopped || sess.UpdatedAt == 0 || fileMtimeMs > sess.UpdatedAt || isUnverifiedStoppedStatusSource(sess.CapabilitiesJSON) {
+				staleStopped = true
+			}
+		}
+
+		applyParsedTurnsToSnapshot(sess, snap, now, staleStopped)
+		if isAntigravityDriver(sess.Driver) && (snap.TurnState == "running" || snap.WorkPending) {
 			snap.Evidence.BgLogBytes = measureAntigravityBgTaskLogs(rawPath)
 		}
 		// Synchronize session status in DB if raw file authoritatively shows running vs idle.
-		if snap.TurnState == "running" && sess.Status != "running" && sess.Status != "stopped" && sess.Status != "crashed" {
+		if snap.TurnState == "running" && sess.Status != "running" && sess.Status != "crashed" && (sess.Status != "stopped" || staleStopped) {
 			sess.Status = "running"
 			sess.UpdatedAt = now
 			_ = st.UpsertSession(ctx, sess)
@@ -524,34 +677,29 @@ func probeExternalSession(ctx context.Context, st *store.Store, sess *store.Sess
 	events, _ := st.ListTranscriptEvents(ctx, sess.SessionURI)
 	if len(events) > 0 {
 		snap.Freshness = "fresh"
+		snap.ProgressObservable = false
 		snap.Evidence.SourceKind = "transcript_events"
 		snap.Turns = turnsFromTranscriptEvents(events, sess.Status)
-		applyParsedTurnsToSnapshot(sess, snap, now)
+		applyParsedTurnsToSnapshot(sess, snap, now, false)
 		return
 	}
 
 	if strings.EqualFold(sess.Driver, "mock") {
 		snap.Freshness = "fresh"
+		snap.ProgressObservable = true
 		snap.Evidence.SourceKind = "store_state"
 		applyStatusToManagedSnap(sess, snap)
 		return
 	}
 
 	// External non-mock session with NO readable raw source file and NO transcript_events.
-	if sess.Status == "unknown" || sess.Status == "" {
-		snap.Freshness = "source_missing"
-		snap.RefreshError = "no readable raw transcript source file"
-		snap.TurnState = "unknown"
-		return
-	}
-
-	// External non-mock session with no raw source and no transcript_events cannot prove fresh completion.
 	snap.Freshness = "source_missing"
+	snap.ProgressObservable = false
 	snap.RefreshError = "no readable raw transcript source file for external session"
 	snap.TurnState = "unknown"
 }
 
-func applyParsedTurnsToSnapshot(sess *store.Session, snap *TurnProbeSnapshot, _ int64) {
+func applyParsedTurnsToSnapshot(sess *store.Session, snap *TurnProbeSnapshot, _ int64, staleStopped bool) {
 	if len(snap.Turns) == 0 {
 		switch sess.Status {
 		case "running", "starting":
@@ -609,6 +757,11 @@ func applyParsedTurnsToSnapshot(sess *store.Session, snap *TurnProbeSnapshot, _ 
 	switch sess.Status {
 	case "stopped":
 		if last.Status == "running" {
+			if staleStopped && snap.Freshness == "fresh" {
+				// Stale/unverified stopped status in state.db must NEVER override
+				// a freshly verified running transcript tail.
+				break
+			}
 			// Session stopped/exited mid-turn before the turn completed.
 			snap.Turns[len(snap.Turns)-1].Status = "stopped"
 			snap.Turns[len(snap.Turns)-1].EndReason = "session_stopped"
@@ -699,6 +852,110 @@ func extractRawSourcePath(capsJSON string) string {
 		}
 	}
 	return ""
+}
+
+func isAntigravityDriver(driver string) bool {
+	d := strings.ToLower(strings.TrimSpace(driver))
+	return d == "antigravity" || d == "agy"
+}
+
+func extractNativeBindingFromCaps(capsJSON string) (nativeURI, nativeConvID, transcriptPath string) {
+	if capsJSON == "" || capsJSON == "{}" {
+		return "", "", ""
+	}
+	var caps struct {
+		NativeSessionURI     string `json:"nativeSessionUri"`
+		NativeConversationID string `json:"nativeConversationId"`
+		NativeSessionID      string `json:"nativeSessionId"`
+		TranscriptPath       string `json:"transcriptPath"`
+		RolloutPath          string `json:"rolloutPath"`
+		RawFile              string `json:"rawFile"`
+	}
+	if json.Unmarshal([]byte(capsJSON), &caps) != nil {
+		return "", "", ""
+	}
+	nativeURI = strings.TrimSpace(caps.NativeSessionURI)
+	nativeConvID = strings.TrimSpace(caps.NativeConversationID)
+	if nativeConvID == "" {
+		nativeConvID = strings.TrimSpace(caps.NativeSessionID)
+	}
+	for _, p := range []string{caps.TranscriptPath, caps.RolloutPath, caps.RawFile} {
+		if t := strings.TrimSpace(p); t != "" {
+			transcriptPath = t
+			break
+		}
+	}
+	return nativeURI, nativeConvID, transcriptPath
+}
+
+func resolveAntigravityExternalPath(sess *store.Session) (string, string) {
+	if sess == nil {
+		return "", ""
+	}
+	if p, surf := indexer.ResolveAntigravityTranscriptPath(sess.SessionURI); p != "" {
+		return p, surf
+	}
+	_, nativeConvID, _ := extractNativeBindingFromCaps(sess.CapabilitiesJSON)
+	if nativeConvID != "" {
+		if p, surf := indexer.ResolveAntigravityTranscriptPath(nativeConvID); p != "" {
+			return p, surf
+		}
+	}
+	return "", ""
+}
+
+func healSessionTranscriptCaps(ctx context.Context, st *store.Store, sess *store.Session, resolvedPath, resolvedSurface string, now int64) {
+	if st == nil || sess == nil || strings.TrimSpace(resolvedPath) == "" {
+		return
+	}
+	caps := map[string]any{}
+	if strings.TrimSpace(sess.CapabilitiesJSON) != "" {
+		_ = json.Unmarshal([]byte(sess.CapabilitiesJSON), &caps)
+	}
+	caps["transcriptPath"] = resolvedPath
+	if strings.TrimSpace(resolvedSurface) != "" {
+		caps["surface"] = strings.TrimSpace(resolvedSurface)
+	}
+	if b, err := json.Marshal(caps); err == nil {
+		sess.CapabilitiesJSON = string(b)
+		sess.UpdatedAt = now
+		_ = st.UpsertSession(ctx, sess)
+	}
+}
+
+func findExistingRawFileFromEvents(ctx context.Context, st *store.Store, sessionURI, excludePath string) string {
+	events, err := st.ListTranscriptEvents(ctx, sessionURI)
+	if err != nil {
+		return ""
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		p := strings.TrimSpace(events[i].RawFile)
+		if p == "" || p == excludePath {
+			continue
+		}
+		if fi, sErr := os.Stat(p); sErr == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func isUnverifiedStoppedStatusSource(capsJSON string) bool {
+	if capsJSON == "" || capsJSON == "{}" {
+		return false
+	}
+	var caps struct {
+		StatusSource string `json:"statusSource"`
+	}
+	if json.Unmarshal([]byte(capsJSON), &caps) != nil {
+		return false
+	}
+	switch strings.TrimSpace(caps.StatusSource) {
+	case "antigravity_db_unverified", "antigravity_db_idle":
+		return true
+	default:
+		return false
+	}
 }
 
 func parseDriverRawFile(driver string, r io.Reader) ([]TurnRecord, int64, error) {

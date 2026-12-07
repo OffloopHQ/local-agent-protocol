@@ -29,8 +29,16 @@ func RefreshSession(ctx context.Context, st *store.Store, uriOrID string) (*stor
 		}
 	}
 
-	// Managed .sock sessions update state.db directly via PeerHost.
+	// Managed .sock sessions update state.db directly via PeerHost,
+	// but if bound to a native transcript, still run incremental transcript sync.
 	if sess.Ownership == "managed" || strings.TrimSpace(sess.SocketPath) != "" {
+		caps := parseCapsMap(sess.CapabilitiesJSON)
+		if stringFromMap(caps, "nativeConversationId", "nativeSessionUri", "transcriptPath", "rolloutPath") != "" {
+			_ = EnsureSessionIndexed(ctx, st, sess.SessionURI)
+			if updated, getErr := st.GetSession(ctx, sess.SessionURI); getErr == nil && updated != nil {
+				return updated, nil
+			}
+		}
 		return sess, nil
 	}
 
@@ -123,29 +131,61 @@ func refreshAntigravitySession(ctx context.Context, st *store.Store, sess *store
 	surface := stringFromMap(caps, "surface")
 	transcriptPath := stringFromMap(caps, "transcriptPath")
 	capsIsSubagent, _ := caps["isSubagent"].(bool)
+	convID := extractAntigravityConvID(sess.SessionURI)
 
-	if transcriptPath != "" {
-		if fi, err := os.Stat(transcriptPath); err == nil && !fi.IsDir() {
-			syncAntigravityTranscriptFile(ctx, st, transcriptPath, sess.SessionURI, rep)
+	capsHealed := false
+	if _, ok := antigravityTranscriptFileInfo(transcriptPath); !ok {
+		if resolvedPath, resolvedSurface := ResolveAntigravityTranscriptPath(convID); resolvedPath != "" {
+			if resolvedPath != transcriptPath {
+				transcriptPath = resolvedPath
+				caps["transcriptPath"] = resolvedPath
+				capsHealed = true
+			}
+			if resolvedSurface != "" && !strings.EqualFold(surface, resolvedSurface) {
+				surface = resolvedSurface
+				caps["surface"] = resolvedSurface
+				capsHealed = true
+			}
 		}
 	}
 
-	convID := strings.TrimPrefix(sess.SessionURI, "lap://antigravity/")
+	if _, ok := antigravityTranscriptFileInfo(transcriptPath); ok {
+		syncAntigravityTranscriptFile(ctx, st, transcriptPath, sess.SessionURI, rep)
+	}
+
 	rowState, matchedRoot := lookupAntigravityRowForRefresh(ctx, surface, convID)
 	rawStatus := rowState.rawStatus
 	killed := rowState.killed
 	notFullyIdle := rowState.notFullyIdle
 	if rowState.found {
-		if surface == "" {
-			surface = matchedRoot.Surface
-			if surface != "" {
-				caps["surface"] = surface
+		if matchedRoot.Dir != "" {
+			matchedPath := antigravityTranscriptPath(matchedRoot, convID)
+			_, hasMatchedTranscript := antigravityTranscriptFileInfo(matchedPath)
+			_, hasCurTranscript := antigravityTranscriptFileInfo(transcriptPath)
+			if !hasCurTranscript && hasMatchedTranscript {
+				transcriptPath = matchedPath
+				caps["transcriptPath"] = matchedPath
+				capsHealed = true
+			} else if transcriptPath == "" {
+				transcriptPath = matchedPath
+				caps["transcriptPath"] = matchedPath
+				capsHealed = true
 			}
-		}
-		if transcriptPath == "" && matchedRoot.Dir != "" {
-			transcriptPath = filepath.Join(matchedRoot.Dir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+			if matchedRoot.Surface != "" && (surface == "" || (hasMatchedTranscript && !strings.EqualFold(surface, matchedRoot.Surface))) {
+				surface = matchedRoot.Surface
+				caps["surface"] = surface
+				capsHealed = true
+			}
+		} else if surface == "" && matchedRoot.Surface != "" {
+			surface = matchedRoot.Surface
+			caps["surface"] = surface
+			capsHealed = true
 		}
 	} else {
+		if capsHealed {
+			sess.CapabilitiesJSON = marshalCapsMap(caps)
+			_ = st.UpsertSession(ctx, sess)
+		}
 		// No conversation_summaries.db row available (e.g., brain-only or test-seeded session):
 		// still inspect transcript.jsonl tail when currently active so completion is detected.
 		if (sess.Status != "running" && sess.Status != "starting") || transcriptPath == "" {
@@ -167,7 +207,7 @@ func refreshAntigravitySession(ctx context.Context, st *store.Store, sess *store
 
 	prevLifecycle := stringFromMap(caps, "lifecycleState")
 	prevSource := stringFromMap(caps, "statusSource")
-	if status != sess.Status || ownership != sess.Ownership || prevLifecycle != lifecycleState || prevSource != statusSource {
+	if capsHealed || status != sess.Status || ownership != sess.Ownership || prevLifecycle != lifecycleState || prevSource != statusSource {
 		caps["lifecycleState"] = lifecycleState
 		caps["statusSource"] = statusSource
 		if isSubagent {
@@ -185,33 +225,48 @@ func refreshAntigravitySession(ctx context.Context, st *store.Store, sess *store
 		_ = st.UpsertSession(ctx, sess)
 		// Re-sync transcript incrementally after a lifecycle transition so the terminal
 		// assistant reply that triggered idle/stopped is guaranteed to be in transcript_events.
-		if transcriptPath != "" {
-			if fi, err := os.Stat(transcriptPath); err == nil && !fi.IsDir() {
-				syncAntigravityTranscriptFile(ctx, st, transcriptPath, sess.SessionURI, rep)
-			}
+		if _, ok := antigravityTranscriptFileInfo(transcriptPath); ok {
+			syncAntigravityTranscriptFile(ctx, st, transcriptPath, sess.SessionURI, rep)
 		}
 	}
+}
+
+type antigravityRefreshCandidate struct {
+	row                 antigravityRowState
+	root                AntigravityRoot
+	hasTranscriptOnDisk bool
+	isCLIMatch          bool
+	isActive            bool
+	matchesHintSurface  bool
+}
+
+func betterAntigravityRefreshCandidate(a, b antigravityRefreshCandidate) bool {
+	if a.hasTranscriptOnDisk != b.hasTranscriptOnDisk {
+		return a.hasTranscriptOnDisk
+	}
+	if a.isCLIMatch != b.isCLIMatch {
+		return a.isCLIMatch
+	}
+	if a.isActive != b.isActive {
+		return a.isActive
+	}
+	if a.row.updatedAt != b.row.updatedAt {
+		return a.row.updatedAt > b.row.updatedAt
+	}
+	if a.matchesHintSurface != b.matchesHintSurface {
+		return a.matchesHintSurface
+	}
+	return false
 }
 
 func lookupAntigravityRowForRefresh(ctx context.Context, surface, convID string) (antigravityRowState, AntigravityRoot) {
 	if convID == "" {
 		return antigravityRowState{}, AntigravityRoot{}
 	}
-	roots := AntigravityRoots()
-	// Check matching surface first, then fall back to remaining roots.
-	ordered := make([]AntigravityRoot, 0, len(roots))
-	for _, r := range roots {
-		if surface != "" && strings.EqualFold(r.Surface, surface) {
-			ordered = append(ordered, r)
-		}
-	}
-	for _, r := range roots {
-		if surface == "" || !strings.EqualFold(r.Surface, surface) {
-			ordered = append(ordered, r)
-		}
-	}
+	var best antigravityRefreshCandidate
+	hasBest := false
 
-	for _, root := range ordered {
+	for _, root := range AntigravityRoots() {
 		dbPath := filepath.Join(root.Dir, "conversation_summaries.db")
 		if _, err := os.Stat(dbPath); err != nil {
 			continue
@@ -229,9 +284,25 @@ func lookupAntigravityRowForRefresh(ctx context.Context, surface, convID string)
 		parentMap := loadAntigravityParents(ctx, db)
 		rowState := queryAntigravityRowState(ctx, db, colSet, parentMap, convID)
 		_ = db.Close()
-		if rowState.found {
-			return rowState, root
+		if !rowState.found {
+			continue
+		}
+		_, hasTranscript := antigravityTranscriptFileInfo(antigravityTranscriptPath(root, convID))
+		cand := antigravityRefreshCandidate{
+			row:                 rowState,
+			root:                root,
+			hasTranscriptOnDisk: hasTranscript,
+			isCLIMatch:          isAntigravityCLISource(rowState.source) && strings.EqualFold(root.Surface, "cli"),
+			isActive:            !rowState.killed && (rowState.notFullyIdle || strings.Contains(strings.ToUpper(rowState.rawStatus), "RUNNING")),
+			matchesHintSurface:  surface != "" && strings.EqualFold(root.Surface, surface),
+		}
+		if !hasBest || betterAntigravityRefreshCandidate(cand, best) {
+			best = cand
+			hasBest = true
 		}
 	}
-	return antigravityRowState{}, AntigravityRoot{}
+	if !hasBest {
+		return antigravityRowState{}, AntigravityRoot{}
+	}
+	return best.row, best.root
 }

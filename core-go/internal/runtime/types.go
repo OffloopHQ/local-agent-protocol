@@ -128,14 +128,47 @@ type RouteMessageResult struct {
 }
 
 type PeerStatusInfo struct {
-	SessionURI      string `json:"sessionUri"`
-	Status          string `json:"status"`
-	ActiveTurnID    string `json:"activeTurnId,omitempty"`
-	LastTurnID      string `json:"lastTurnId,omitempty"`
-	LastTurnStatus  string `json:"lastTurnStatus,omitempty"`
-	TurnSeq         int64  `json:"turnSeq"`
-	QueuedTurnCount int    `json:"queuedTurnCount"`
-	LastOutput      string `json:"lastOutput,omitempty"`
+	SessionURI           string `json:"sessionUri"`
+	Status               string `json:"status"`
+	ActiveTurnID         string `json:"activeTurnId,omitempty"`
+	LastTurnID           string `json:"lastTurnId,omitempty"`
+	LastTurnStatus       string `json:"lastTurnStatus,omitempty"`
+	TurnSeq              int64  `json:"turnSeq"`
+	QueuedTurnCount      int    `json:"queuedTurnCount"`
+	LastOutput           string `json:"lastOutput,omitempty"`
+	NativeSessionURI     string `json:"nativeSessionUri,omitempty"`
+	NativeConversationID string `json:"nativeConversationId,omitempty"`
+	TranscriptPath       string `json:"transcriptPath,omitempty"`
+}
+
+// NativeSessionBinding records the underlying native runtime conversation/transcript
+// discovered for a managed PeerHost session (e.g. an Antigravity CLI conversation).
+type NativeSessionBinding struct {
+	NativeID       string
+	NativeURI      string
+	Surface        string
+	TranscriptPath string
+}
+
+type nativeSessionBinderKey struct{}
+
+// WithNativeSessionBinder attaches a callback to ctx so a DriverBackend can
+// asynchronously report a mid-turn native session/transcript binding to PeerHost.
+func WithNativeSessionBinder(ctx context.Context, fn func(NativeSessionBinding)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, nativeSessionBinderKey{}, fn)
+}
+
+// NotifyNativeSessionBinding invokes any native session binder attached to ctx.
+func NotifyNativeSessionBinding(ctx context.Context, b NativeSessionBinding) {
+	if ctx == nil {
+		return
+	}
+	if fn, ok := ctx.Value(nativeSessionBinderKey{}).(func(NativeSessionBinding)); ok && fn != nil {
+		fn(b)
+	}
 }
 
 type CodexQueueReceipt struct {

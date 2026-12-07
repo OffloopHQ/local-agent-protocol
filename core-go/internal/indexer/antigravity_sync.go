@@ -43,6 +43,101 @@ func AntigravityRoots() []AntigravityRoot {
 	}
 }
 
+func extractAntigravityConvID(uriOrID string) string {
+	s := strings.TrimSpace(uriOrID)
+	s = strings.TrimPrefix(s, "lap://antigravity/")
+	s = strings.TrimPrefix(s, "lap://agy/")
+	return strings.TrimSpace(s)
+}
+
+func antigravityTranscriptPath(root AntigravityRoot, convID string) string {
+	return filepath.Join(root.Dir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+}
+
+func antigravityTranscriptFileInfo(path string) (os.FileInfo, bool) {
+	if strings.TrimSpace(path) == "" {
+		return nil, false
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() {
+		return nil, false
+	}
+	return fi, true
+}
+
+// ResolveAntigravityTranscriptPath locates the authoritative transcript.jsonl on disk
+// across all local Antigravity roots (app, cli, ide). If multiple roots contain a
+// transcript file, it prefers the newest ModTime (breaking ties in favor of cli).
+func ResolveAntigravityTranscriptPath(uriOrID string) (path string, surface string) {
+	convID := extractAntigravityConvID(uriOrID)
+	if convID == "" {
+		return "", ""
+	}
+	var bestPath, bestSurface string
+	var bestMtime int64
+	hasBest := false
+	for _, root := range AntigravityRoots() {
+		p := antigravityTranscriptPath(root, convID)
+		fi, ok := antigravityTranscriptFileInfo(p)
+		if !ok {
+			continue
+		}
+		mtime := fi.ModTime().UnixNano()
+		if !hasBest || mtime > bestMtime || (mtime == bestMtime && strings.EqualFold(root.Surface, "cli") && !strings.EqualFold(bestSurface, "cli")) {
+			bestPath = p
+			bestSurface = root.Surface
+			bestMtime = mtime
+			hasBest = true
+		}
+	}
+	if !hasBest {
+		return "", ""
+	}
+	return bestPath, bestSurface
+}
+
+func isAntigravityCLISource(source string) bool {
+	return strings.Contains(strings.ToUpper(strings.TrimSpace(source)), "CLI")
+}
+
+// antigravityCanonicalRootFor determines whether a row read from currentRoot is a
+// shadow/mirror of a conversation owned by another Antigravity root (for example,
+// Antigravity App mirroring a CLI trajectory with stale IDLE status and no local transcript).
+func antigravityCanonicalRootFor(convID, source string, currentRoot AntigravityRoot) (bestRoot AntigravityRoot, transcriptPath string, isShadow bool) {
+	currentPath := antigravityTranscriptPath(currentRoot, convID)
+	_, hasCurrent := antigravityTranscriptFileInfo(currentPath)
+	resolvedPath, resolvedSurface := ResolveAntigravityTranscriptPath(convID)
+
+	findRoot := func(surface string) (AntigravityRoot, bool) {
+		for _, r := range AntigravityRoots() {
+			if strings.EqualFold(r.Surface, surface) {
+				return r, true
+			}
+		}
+		return AntigravityRoot{}, false
+	}
+
+	if strings.EqualFold(currentRoot.Surface, "app") && isAntigravityCLISource(source) {
+		if resolvedPath != "" {
+			if r, ok := findRoot(resolvedSurface); ok {
+				return r, resolvedPath, true
+			}
+		}
+		if cliRoot, ok := findRoot("cli"); ok {
+			return cliRoot, antigravityTranscriptPath(cliRoot, convID), true
+		}
+		return currentRoot, currentPath, true
+	}
+
+	if !hasCurrent && resolvedPath != "" && !strings.EqualFold(resolvedSurface, currentRoot.Surface) {
+		if r, ok := findRoot(resolvedSurface); ok {
+			return r, resolvedPath, true
+		}
+	}
+
+	return currentRoot, currentPath, false
+}
+
 type antigravityTranscriptCandidate struct {
 	path       string
 	sessionURI string
@@ -284,6 +379,11 @@ func syncAntigravitySQLite(
 		if convID == "" {
 			continue
 		}
+		source := sqliteAnyToString(rowMap["source"])
+		_, transcriptPath, isShadow := antigravityCanonicalRootFor(convID, source, root)
+		if isShadow {
+			continue
+		}
 		sessionURI := "lap://antigravity/" + convID
 		seenSessions[sessionURI] = struct{}{}
 
@@ -292,7 +392,6 @@ func syncAntigravitySQLite(
 		notFullyIdle := sqliteAnyToBool(rowMap["not_fully_idle"])
 		rawStatus := strings.ToUpper(strings.TrimSpace(sqliteAnyToString(rowMap["status"])))
 		updatedAt := parseAntigravityTime(rowMap["last_modified_time"], time.Now().UnixMilli())
-		transcriptPath := filepath.Join(root.Dir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
 
 		parentID := sqliteAnyToString(rowMap["parent_conversation_id"])
 		if parentID == "" {
@@ -300,8 +399,10 @@ func syncAntigravitySQLite(
 		}
 
 		status, ownership, lifecycleState, statusSource := resolveAntigravityLifecycle(root.Surface, rawStatus, killed, notFullyIdle, parentID != "", transcriptPath)
+		surface := root.Surface
 
-		if fi, err := os.Stat(transcriptPath); err == nil && !fi.IsDir() {
+		fi, hasCandidateTranscript := antigravityTranscriptFileInfo(transcriptPath)
+		if hasCandidateTranscript {
 			if _, ok := seenTranscripts[transcriptPath]; !ok {
 				seenTranscripts[transcriptPath] = struct{}{}
 				*candidates = append(*candidates, antigravityTranscriptCandidate{
@@ -310,10 +411,30 @@ func syncAntigravitySQLite(
 					mtime:      fi.ModTime().UnixNano(),
 				})
 			}
+		} else if existing, getErr := st.GetSession(ctx, sessionURI); getErr == nil && existing != nil {
+			existingCaps := parseCapsMap(existing.CapabilitiesJSON)
+			existingPath := stringFromMap(existingCaps, "transcriptPath")
+			if _, hasExisting := antigravityTranscriptFileInfo(existingPath); hasExisting {
+				transcriptPath = existingPath
+				if existingSurf := stringFromMap(existingCaps, "surface"); existingSurf != "" {
+					surface = existingSurf
+				}
+				existingActive := existing.Status == "running" || existing.Status == "starting" || existing.Status == "idle"
+				if existingActive && status == "stopped" {
+					status = existing.Status
+					ownership = existing.Ownership
+					if ls := stringFromMap(existingCaps, "lifecycleState"); ls != "" {
+						lifecycleState = ls
+					}
+					if ss := stringFromMap(existingCaps, "statusSource"); ss != "" {
+						statusSource = ss
+					}
+				}
+			}
 		}
 
 		caps := map[string]any{
-			"surface":        root.Surface,
+			"surface":        surface,
 			"transcriptPath": transcriptPath,
 			"lifecycleState": lifecycleState,
 			"statusSource":   statusSource,
@@ -324,8 +445,8 @@ func syncAntigravitySQLite(
 		if v := sqliteAnyToString(rowMap["preview"]); v != "" {
 			caps["preview"] = truncateSnippet(v, 512)
 		}
-		if v := sqliteAnyToString(rowMap["source"]); v != "" {
-			caps["source"] = v
+		if source != "" {
+			caps["source"] = source
 		}
 		if v := sqliteAnyToString(rowMap["project_id"]); v != "" {
 			caps["projectId"] = v
@@ -399,7 +520,15 @@ func loadAntigravityParents(ctx context.Context, db *sql.DB) map[string]string {
 
 func syncAntigravityTranscriptFile(ctx context.Context, st *store.Store, filePath, sessionURI string, rep *SyncReport) {
 	rep.SourcesScanned++
+	convID := antigravityConvIDFromTranscriptPath(filePath)
+	nativeURI := ""
+	if convID != "" {
+		nativeURI = "lap://antigravity/" + convID
+	}
 	sourceID := "antigravity:jsonl:" + filePath
+	if sessionURI != "" && nativeURI != "" && sessionURI != nativeURI {
+		sourceID = "antigravity:managed-jsonl:" + sessionURI + ":" + filePath
+	}
 
 	existingSrc, err := st.GetTranscriptSource(ctx, sourceID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -779,9 +908,11 @@ func resolveAntigravityStatusAndOwnership(surface, rawStatus string, killed, not
 
 type antigravityRowState struct {
 	rawStatus    string
+	source       string
 	killed       bool
 	notFullyIdle bool
 	parentID     string
+	updatedAt    int64
 	found        bool
 }
 
@@ -789,7 +920,7 @@ func queryAntigravityRowState(ctx context.Context, db *sql.DB, colSet map[string
 	if !colSet["conversation_id"] || convID == "" {
 		return antigravityRowState{}
 	}
-	desired := []string{"status", "not_fully_idle", "killed", "parent_conversation_id"}
+	desired := []string{"status", "source", "not_fully_idle", "killed", "parent_conversation_id", "last_modified_time"}
 	var selectCols []string
 	for _, c := range desired {
 		if colSet[c] {
@@ -816,11 +947,17 @@ func queryAntigravityRowState(ctx context.Context, db *sql.DB, colSet map[string
 	if parentID == "" && parentMap != nil {
 		parentID = parentMap[convID]
 	}
+	var updatedAt int64
+	if v := rowMap["last_modified_time"]; v != nil && sqliteAnyToString(v) != "" {
+		updatedAt = parseAntigravityTime(v, 0)
+	}
 	return antigravityRowState{
 		rawStatus:    strings.ToUpper(strings.TrimSpace(sqliteAnyToString(rowMap["status"]))),
+		source:       sqliteAnyToString(rowMap["source"]),
 		killed:       sqliteAnyToBool(rowMap["killed"]),
 		notFullyIdle: sqliteAnyToBool(rowMap["not_fully_idle"]),
 		parentID:     parentID,
+		updatedAt:    updatedAt,
 		found:        true,
 	}
 }
@@ -877,9 +1014,12 @@ func reconcileActiveAntigravitySessions(ctx context.Context, st *store.Store, ro
 		if ctx.Err() != nil {
 			return
 		}
-		convID := strings.TrimPrefix(cand.sess.SessionURI, "lap://antigravity/")
+		convID := extractAntigravityConvID(cand.sess.SessionURI)
 		rowState := queryAntigravityRowState(ctx, db, colSet, parentMap, convID)
 		if !rowState.found {
+			continue
+		}
+		if _, _, isShadow := antigravityCanonicalRootFor(convID, rowState.source, root); isShadow {
 			continue
 		}
 
@@ -890,12 +1030,27 @@ func reconcileActiveAntigravitySessions(ctx context.Context, st *store.Store, ro
 			}
 		}
 		transcriptPath := stringFromMap(cand.caps, "transcriptPath")
-		if transcriptPath == "" {
-			transcriptPath = filepath.Join(root.Dir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+		surface := root.Surface
+		capsChanged := false
+		if _, ok := antigravityTranscriptFileInfo(transcriptPath); !ok {
+			if resolvedPath, resolvedSurface := ResolveAntigravityTranscriptPath(convID); resolvedPath != "" {
+				if resolvedSurface != "" && !strings.EqualFold(resolvedSurface, root.Surface) {
+					continue
+				}
+				transcriptPath = resolvedPath
+				cand.caps["transcriptPath"] = resolvedPath
+				if resolvedSurface != "" {
+					surface = resolvedSurface
+					cand.caps["surface"] = resolvedSurface
+				}
+				capsChanged = true
+			} else if transcriptPath == "" {
+				transcriptPath = antigravityTranscriptPath(root, convID)
+			}
 		}
 
 		status, ownership, lifecycleState, statusSource := resolveAntigravityLifecycle(
-			root.Surface,
+			surface,
 			rowState.rawStatus,
 			rowState.killed,
 			rowState.notFullyIdle,
@@ -904,7 +1059,7 @@ func reconcileActiveAntigravitySessions(ctx context.Context, st *store.Store, ro
 		)
 		prevLifecycle := stringFromMap(cand.caps, "lifecycleState")
 		prevSource := stringFromMap(cand.caps, "statusSource")
-		if cand.sess.Status != status || cand.sess.Ownership != ownership || prevLifecycle != lifecycleState || prevSource != statusSource {
+		if capsChanged || cand.sess.Status != status || cand.sess.Ownership != ownership || prevLifecycle != lifecycleState || prevSource != statusSource {
 			cand.caps["lifecycleState"] = lifecycleState
 			cand.caps["statusSource"] = statusSource
 			if isSubagent {

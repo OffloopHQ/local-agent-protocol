@@ -112,35 +112,29 @@ func SyncAll(ctx context.Context, st *store.Store, opts SyncOptions) (*SyncRepor
 	return rep, ctx.Err()
 }
 
-// EnsureSessionIndexed lazily indexes a single session's transcript file on demand
-// when its metadata was discovered but its JSONL body has not been indexed yet.
+// EnsureSessionIndexed incrementally indexes a single session's transcript file on demand.
+// Because transcript sync uses byte-offset cursors in transcript_sources, calling this on
+// an already-indexed session is O(delta) and picks up newly appended live events.
 func EnsureSessionIndexed(ctx context.Context, st *store.Store, sessionURI string) error {
 	sess, err := st.GetSession(ctx, sessionURI)
 	if err != nil || sess == nil {
 		return nil
 	}
-	evs, err := st.ListTranscriptEvents(ctx, sess.SessionURI)
-	if err == nil && len(evs) > 0 {
-		return nil
-	}
 
-	var caps map[string]any
-	if sess.CapabilitiesJSON != "" {
-		_ = json.Unmarshal([]byte(sess.CapabilitiesJSON), &caps)
-	}
+	caps := parseCapsMap(sess.CapabilitiesJSON)
 	rep := &SyncReport{}
 
-	switch sess.Driver {
+	switch strings.ToLower(strings.TrimSpace(sess.Driver)) {
 	case "codex":
 		if p := stringFromMap(caps, "rolloutPath"); p != "" {
-			if _, statErr := os.Stat(p); statErr == nil {
+			if fi, statErr := os.Stat(p); statErr == nil && !fi.IsDir() {
 				syncCodexJSONLFile(ctx, st, p, rep)
 			}
 		}
 	case "claude-code", "claude-cowork":
 		uriPrefix := "lap://" + sess.Driver + "/"
 		if p := stringFromMap(caps, "transcriptPath"); p != "" {
-			if _, statErr := os.Stat(p); statErr == nil {
+			if fi, statErr := os.Stat(p); statErr == nil && !fi.IsDir() {
 				syncClaudeJSONLFile(ctx, st, p, sess.Driver, uriPrefix, rep)
 				return nil
 			}
@@ -152,24 +146,49 @@ func EnsureSessionIndexed(ctx context.Context, st *store.Store, sessionURI strin
 				syncClaudeJSONLFile(ctx, st, matches[0], sess.Driver, uriPrefix, rep)
 			}
 		}
-	case "antigravity":
+	case "antigravity", "agy":
+		var resolvedPath, resolvedSurface string
 		if p := stringFromMap(caps, "transcriptPath"); p != "" {
-			if _, statErr := os.Stat(p); statErr == nil {
-				syncAntigravityTranscriptFile(ctx, st, p, sess.SessionURI, rep)
-				return nil
+			if _, ok := antigravityTranscriptFileInfo(p); ok {
+				resolvedPath = p
 			}
 		}
-		const uriPrefix = "lap://antigravity/"
-		if strings.HasPrefix(sess.SessionURI, uriPrefix) {
-			convID := strings.TrimPrefix(sess.SessionURI, uriPrefix)
-			for _, root := range AntigravityRoots() {
-				p := filepath.Join(root.Dir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
-				if _, statErr := os.Stat(p); statErr == nil {
-					syncAntigravityTranscriptFile(ctx, st, p, sess.SessionURI, rep)
-					return nil
-				}
+		if resolvedPath == "" {
+			if nativeConvID := stringFromMap(caps, "nativeConversationId"); nativeConvID != "" {
+				resolvedPath, resolvedSurface = ResolveAntigravityTranscriptPath(nativeConvID)
 			}
 		}
+		if resolvedPath == "" {
+			if nativeURI := stringFromMap(caps, "nativeSessionUri"); nativeURI != "" {
+				resolvedPath, resolvedSurface = ResolveAntigravityTranscriptPath(nativeURI)
+			}
+		}
+		if resolvedPath == "" {
+			resolvedPath, resolvedSurface = ResolveAntigravityTranscriptPath(sess.SessionURI)
+		}
+		if resolvedPath == "" {
+			return nil
+		}
+
+		changed := false
+		if stringFromMap(caps, "transcriptPath") != resolvedPath {
+			caps["transcriptPath"] = resolvedPath
+			changed = true
+		}
+		if resolvedSurface != "" {
+			isManaged := sess.Ownership == "managed" || strings.TrimSpace(sess.SocketPath) != ""
+			curSurface := stringFromMap(caps, "surface")
+			if (!isManaged || curSurface == "") && !strings.EqualFold(curSurface, resolvedSurface) {
+				caps["surface"] = resolvedSurface
+				changed = true
+			}
+		}
+		if changed {
+			sess.CapabilitiesJSON = marshalCapsMap(caps)
+			_ = st.UpsertSession(ctx, sess)
+		}
+
+		syncAntigravityTranscriptFile(ctx, st, resolvedPath, sess.SessionURI, rep)
 	}
 	return nil
 }

@@ -36,10 +36,13 @@ type PeerHost struct {
 	turnSeq        int64
 	steerCh        chan string
 	cancelTurn     context.CancelFunc
-	queuedTurns    []string
-	replacePrompt  string
-	lastOutput     string
-	stopped        bool
+	queuedTurns          []string
+	replacePrompt        string
+	lastOutput           string
+	nativeSessionURI     string
+	nativeConversationID string
+	transcriptPath       string
+	stopped              bool
 }
 
 // NewPeerHost creates and starts a PeerHost listening on paths.SocketPath(sessionID).
@@ -67,6 +70,20 @@ func NewPeerHost(ctx context.Context, st *store.Store, sess *store.Session, back
 		stderr:      os.Stderr,
 		session:     *sess,
 		socketPath:  sockPath,
+	}
+	if strings.TrimSpace(sess.CapabilitiesJSON) != "" {
+		var caps map[string]any
+		if json.Unmarshal([]byte(sess.CapabilitiesJSON), &caps) == nil && caps != nil {
+			if v, ok := caps["nativeSessionUri"].(string); ok {
+				h.nativeSessionURI = strings.TrimSpace(v)
+			}
+			if v, ok := caps["nativeConversationId"].(string); ok {
+				h.nativeConversationID = strings.TrimSpace(v)
+			}
+			if v, ok := caps["transcriptPath"].(string); ok {
+				h.transcriptPath = strings.TrimSpace(v)
+			}
+		}
 	}
 
 	ln, err := rpc.ListenUnix(sockPath, h.handleRPC)
@@ -130,6 +147,80 @@ func (h *PeerHost) LastOutput() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.lastOutput
+}
+
+// BindNativeSession records the underlying native runtime conversation/transcript
+// discovered mid-turn (or on turn completion) and merges it into CapabilitiesJSON.
+func (h *PeerHost) BindNativeSession(b NativeSessionBinding) {
+	nativeID := strings.TrimSpace(b.NativeID)
+	nativeURI := strings.TrimSpace(b.NativeURI)
+	surface := strings.TrimSpace(b.Surface)
+	transcriptPath := strings.TrimSpace(b.TranscriptPath)
+	if nativeID == "" && nativeURI == "" && transcriptPath == "" && surface == "" {
+		return
+	}
+
+	h.mu.Lock()
+	if nativeID != "" {
+		h.nativeConversationID = nativeID
+	}
+	if nativeURI != "" {
+		h.nativeSessionURI = nativeURI
+	}
+	if transcriptPath != "" {
+		h.transcriptPath = transcriptPath
+	}
+
+	caps := map[string]any{}
+	if strings.TrimSpace(h.session.CapabilitiesJSON) != "" {
+		_ = json.Unmarshal([]byte(h.session.CapabilitiesJSON), &caps)
+	}
+	if h.nativeSessionURI != "" {
+		caps["nativeSessionUri"] = h.nativeSessionURI
+	}
+	if h.nativeConversationID != "" {
+		caps["nativeConversationId"] = h.nativeConversationID
+	}
+	if h.transcriptPath != "" {
+		caps["transcriptPath"] = h.transcriptPath
+	}
+	if surface != "" {
+		caps["nativeSurface"] = surface
+	}
+	if encoded, err := json.Marshal(caps); err == nil {
+		h.session.CapabilitiesJSON = string(encoded)
+	}
+	h.session.UpdatedAt = time.Now().UnixMilli()
+	sessCopy := h.session
+	h.mu.Unlock()
+
+	if h.st != nil {
+		_ = h.st.UpsertSession(context.Background(), &sessCopy)
+	}
+}
+
+func mergeCapabilitiesJSON(existingJSON, incomingJSON string) string {
+	merged := map[string]any{}
+	if strings.TrimSpace(existingJSON) != "" {
+		_ = json.Unmarshal([]byte(existingJSON), &merged)
+	}
+	incoming := map[string]any{}
+	if strings.TrimSpace(incomingJSON) != "" {
+		_ = json.Unmarshal([]byte(incomingJSON), &incoming)
+	}
+	for k, v := range incoming {
+		if _, exists := merged[k]; !exists {
+			merged[k] = v
+		}
+	}
+	if len(merged) == 0 {
+		return existingJSON
+	}
+	b, err := json.Marshal(merged)
+	if err != nil {
+		return existingJSON
+	}
+	return string(b)
 }
 
 func (h *PeerHost) emitStatus(state, msg string) {
@@ -206,6 +297,7 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 	})
 	h.emitStatus("working", "turn "+turnID)
 
+	turnCtx = WithNativeSessionBinder(turnCtx, h.BindNativeSession)
 	res, err := h.backend.RunTurn(turnCtx, &sessCopy, req.Prompt, req.OutputSchema, steerCh)
 	cancel()
 
@@ -256,7 +348,7 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 
 	h.mu.Lock()
 	if sessCopy.CapabilitiesJSON != "" && sessCopy.CapabilitiesJSON != h.session.CapabilitiesJSON {
-		h.session.CapabilitiesJSON = sessCopy.CapabilitiesJSON
+		h.session.CapabilitiesJSON = mergeCapabilitiesJSON(h.session.CapabilitiesJSON, sessCopy.CapabilitiesJSON)
 	}
 	if strings.TrimSpace(res.Output) != "" {
 		h.lastOutput = res.Output
@@ -495,14 +587,17 @@ func (h *PeerHost) StatusInfo() PeerStatusInfo {
 		queued++
 	}
 	return PeerStatusInfo{
-		SessionURI:      h.session.SessionURI,
-		Status:          h.session.Status,
-		ActiveTurnID:    h.activeTurnID,
-		LastTurnID:      h.lastTurnID,
-		LastTurnStatus:  h.lastTurnStatus,
-		TurnSeq:         h.turnSeq,
-		QueuedTurnCount: queued,
-		LastOutput:      h.lastOutput,
+		SessionURI:           h.session.SessionURI,
+		Status:               h.session.Status,
+		ActiveTurnID:         h.activeTurnID,
+		LastTurnID:           h.lastTurnID,
+		LastTurnStatus:       h.lastTurnStatus,
+		TurnSeq:              h.turnSeq,
+		QueuedTurnCount:      queued,
+		LastOutput:           h.lastOutput,
+		NativeSessionURI:     h.nativeSessionURI,
+		NativeConversationID: h.nativeConversationID,
+		TranscriptPath:       h.transcriptPath,
 	}
 }
 
@@ -514,7 +609,7 @@ func (h *PeerHost) Status() map[string]any {
 	if h.replacePrompt != "" {
 		queued++
 	}
-	return map[string]any{
+	out := map[string]any{
 		"sessionUri":      h.session.SessionURI,
 		"driver":          h.session.Driver,
 		"ownership":       h.session.Ownership,
@@ -528,6 +623,16 @@ func (h *PeerHost) Status() map[string]any {
 		"pid":             h.session.PID,
 		"socketPath":      h.socketPath,
 	}
+	if h.nativeSessionURI != "" {
+		out["nativeSessionUri"] = h.nativeSessionURI
+	}
+	if h.nativeConversationID != "" {
+		out["nativeConversationId"] = h.nativeConversationID
+	}
+	if h.transcriptPath != "" {
+		out["transcriptPath"] = h.transcriptPath
+	}
+	return out
 }
 
 // Stop shuts down the PeerHost listener, cancels any active turn, removes the socket, and marks the session stopped.

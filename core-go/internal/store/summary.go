@@ -13,8 +13,9 @@ import (
 // SessionSummary is the flattened, token-efficient session representation
 // promoted out of raw Session + CapabilitiesJSON (no nested capabilitiesJson string).
 type SessionSummary struct {
-	SessionURI      string `json:"sessionUri"`
-	Driver          string `json:"driver"`
+	SessionURI       string `json:"sessionUri"`
+	NativeSessionURI string `json:"nativeSessionUri,omitempty"`
+	Driver           string `json:"driver"`
 	Surface         string `json:"surface,omitempty"`
 	Ownership       string `json:"ownership"`
 	Status          string `json:"status"`
@@ -55,6 +56,7 @@ func SummarizeSession(s Session) SessionSummary {
 	if s.CapabilitiesJSON != "" && s.CapabilitiesJSON != "{}" {
 		var caps map[string]any
 		if json.Unmarshal([]byte(s.CapabilitiesJSON), &caps) == nil {
+			out.NativeSessionURI = capString(caps, "nativeSessionUri")
 			out.Surface = capString(caps, "surface")
 			out.LifecycleState = capString(caps, "lifecycleState")
 			out.StatusSource = capString(caps, "statusSource")

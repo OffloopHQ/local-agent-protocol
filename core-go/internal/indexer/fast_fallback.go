@@ -353,7 +353,7 @@ func fastDiscoverAntigravity(ctx context.Context, limit int) []store.Session {
 			continue
 		}
 		parentMap := loadAntigravityParents(ctx, db)
-		desired := []string{"conversation_id", "title", "preview", "last_modified_time", "workspace_uris", "status", "parent_conversation_id", "not_fully_idle", "killed"}
+		desired := []string{"conversation_id", "title", "preview", "last_modified_time", "workspace_uris", "status", "source", "parent_conversation_id", "not_fully_idle", "killed"}
 		var cols []string
 		for _, c := range desired {
 			if colSet[c] {
@@ -387,8 +387,12 @@ func fastDiscoverAntigravity(ctx context.Context, limit int) []store.Session {
 			if convID == "" {
 				continue
 			}
+			source := sqliteAnyToString(m["source"])
+			_, transcriptPath, isShadow := antigravityCanonicalRootFor(convID, source, root)
+			if isShadow {
+				continue
+			}
 			updatedAt := parseAntigravityTime(m["last_modified_time"], nowMs)
-			transcriptPath := filepath.Join(root.Dir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
 			pid := sqliteAnyToString(m["parent_conversation_id"])
 			if pid == "" {
 				pid = parentMap[convID]
@@ -412,6 +416,9 @@ func fastDiscoverAntigravity(ctx context.Context, limit int) []store.Session {
 			}
 			if v := sqliteAnyToString(m["preview"]); v != "" {
 				caps["preview"] = truncateSnippet(v, 300)
+			}
+			if source != "" {
+				caps["source"] = source
 			}
 			if pid != "" {
 				caps["isSubagent"] = true

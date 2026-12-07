@@ -410,7 +410,7 @@ func buildWatchResultFromProbe(
 		if strings.TrimSpace(matchedTurn.Output) != "" {
 			latestOut = truncateOutput(matchedTurn.Output, 2000)
 		}
-	} else if sess.Status == "stopped" && turnStatus != "crashed" {
+	} else if snap.Freshness == "fresh" && sess.Status == "stopped" && turnStatus != "crashed" {
 		// Session-level termination match (WaitUntil=="stopped" or mid-turn stop):
 		// keep status/endReason strictly consistent with session_stopped lifecycle event.
 		turnStatus = "stopped"
@@ -424,7 +424,7 @@ func buildWatchResultFromProbe(
 				turnSeq = lt.TurnSeq
 			}
 		}
-	} else if sess.Status == "crashed" {
+	} else if snap.Freshness == "fresh" && sess.Status == "crashed" {
 		turnStatus = "crashed"
 		endReason = "process_crashed"
 		workPending = false
@@ -814,6 +814,9 @@ func formatWatchNotificationBody(res *WatchResult, sub *store.WatchSubscription)
 		freshness = "fresh"
 	}
 	fmt.Fprintf(&b, "\nEvidence: freshness=%s source=%s observationMode=%s offset=%d", freshness, sourceKind, obsMode, rawOffset)
+	if res.Evidence != nil && res.Evidence.ProgressObservable != nil && !*res.Evidence.ProgressObservable {
+		fmt.Fprintf(&b, " progressObservable=false")
+	}
 
 	if sub != nil && !sub.Once {
 		fmt.Fprintf(&b, "\nSubscription: %s (status=active, continuous=true — continues watching subsequent turns; cancel via agents wait --cancel %s)",
@@ -1138,6 +1141,9 @@ func shouldEmitTurnProgress(snap *TurnProbeSnapshot, currentBaseline int64) bool
 // intentionally waiting on a known external CI watcher, timer, or active child subagent).
 func shouldPatrolForStall(snap *TurnProbeSnapshot, currentBaseline int64) bool {
 	if snap == nil || snap.Freshness != "fresh" || isSessionTerminalForPatrol(snap) {
+		return false
+	}
+	if !snap.ProgressObservable {
 		return false
 	}
 	if snap.TurnState != "running" {

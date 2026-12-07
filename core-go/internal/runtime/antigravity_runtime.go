@@ -1,14 +1,18 @@
 package runtime
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 )
@@ -65,14 +69,22 @@ func (a AntigravityBackend) RunTurn(ctx context.Context, session *store.Session,
 		}
 		args = append(args, "--json-schema", string(b))
 	}
+	var resumeID string
 	if session != nil {
-		resumeID := antigravityNativeConversationID(session)
+		resumeID = antigravityNativeConversationID(session)
 		if resumeID == "" && session.Ownership == "attached" && antigravitySurface(session) == "cli" {
 			_, resumeID = ParseSessionURI(session.SessionURI)
 		}
 		if resumeID != "" {
 			args = append(args, "--resume", resumeID)
 		}
+	}
+
+	cliRoot := resolveAntigravityCLIRoot()
+	startTime := time.Now().Add(-2 * time.Second)
+	var preExisting map[string]struct{}
+	if cliRoot != "" && resumeID == "" {
+		preExisting = snapshotAntigravityBrainDirs(cliRoot)
 	}
 
 	cmd := exec.CommandContext(ctx, a.bin(), args...)
@@ -82,16 +94,242 @@ func (a AntigravityBackend) RunTurn(ctx context.Context, session *store.Session,
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("agy -p failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+
+	bindCtx, cancelBind := context.WithCancel(ctx)
+	defer cancelBind()
+
+	var boundMu sync.Mutex
+	var boundID string
+	var boundPath string
+	emitBinding := func(convID, transcriptPath string) {
+		convID = strings.TrimSpace(convID)
+		transcriptPath = strings.TrimSpace(transcriptPath)
+		if convID == "" && transcriptPath == "" {
+			return
+		}
+		boundMu.Lock()
+		if boundID == convID && (transcriptPath == "" || boundPath == transcriptPath) {
+			boundMu.Unlock()
+			return
+		}
+		if convID != "" {
+			boundID = convID
+		}
+		if transcriptPath != "" {
+			boundPath = transcriptPath
+		}
+		finalID := boundID
+		finalPath := boundPath
+		boundMu.Unlock()
+
+		uri := ""
+		if finalID != "" {
+			uri = "lap://antigravity/" + finalID
+		}
+		NotifyNativeSessionBinding(ctx, NativeSessionBinding{
+			NativeID:       finalID,
+			NativeURI:      uri,
+			Surface:        "cli",
+			TranscriptPath: finalPath,
+		})
+	}
+
+	bindDone := make(chan struct{})
+	go func() {
+		defer close(bindDone)
+		if cliRoot == "" {
+			return
+		}
+		pollOnce := func() bool {
+			if resumeID != "" {
+				p := antigravityTranscriptPathForConv(cliRoot, resumeID)
+				if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+					emitBinding(resumeID, p)
+					return true
+				}
+				return false
+			}
+			if convID, p := discoverAntigravityCLITranscript(cliRoot, preExisting, startTime, prompt); convID != "" && p != "" {
+				emitBinding(convID, p)
+				return true
+			}
+			return false
+		}
+		if pollOnce() {
+			return
+		}
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bindCtx.Done():
+				return
+			case <-ticker.C:
+				if pollOnce() {
+					return
+				}
+			}
+		}
+	}()
+
+	waitErr := cmd.Wait()
+	cancelBind()
+	<-bindDone
+	if waitErr != nil {
+		return nil, fmt.Errorf("agy -p failed: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
 	}
 
 	raw := strings.TrimSpace(stdout.String())
 	res, convID := parseAntigravityJSONOutput(raw, outputSchema != nil)
-	if convID != "" && session != nil {
-		storeAntigravityNativeConversationID(session, convID)
+	if convID != "" {
+		if session != nil {
+			storeAntigravityNativeConversationID(session, convID)
+		}
+		transcriptPath := ""
+		if cliRoot != "" {
+			p := antigravityTranscriptPathForConv(cliRoot, convID)
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+				transcriptPath = p
+			}
+		}
+		emitBinding(convID, transcriptPath)
 	}
 	return res, nil
+}
+
+func resolveAntigravityCLIRoot() string {
+	if v := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CLI_HOME")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("LAP_ANTIGRAVITY_HOME")); v != "" {
+		return filepath.Join(v, "antigravity-cli")
+	}
+	if v := strings.TrimSpace(os.Getenv("LAP_GEMINI_HOME")); v != "" {
+		return filepath.Join(v, "antigravity-cli")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		home = strings.TrimSpace(os.Getenv("HOME"))
+	}
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".gemini", "antigravity-cli")
+}
+
+func antigravityTranscriptPathForConv(cliRoot, convID string) string {
+	return filepath.Join(cliRoot, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+}
+
+func snapshotAntigravityBrainDirs(cliRoot string) map[string]struct{} {
+	entries, err := os.ReadDir(filepath.Join(cliRoot, "brain"))
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
+			out[entry.Name()] = struct{}{}
+		}
+	}
+	return out
+}
+
+func discoverAntigravityCLITranscript(cliRoot string, preExisting map[string]struct{}, startTime time.Time, prompt string) (string, string) {
+	brainDir := filepath.Join(cliRoot, "brain")
+	entries, err := os.ReadDir(brainDir)
+	if err != nil {
+		return "", ""
+	}
+
+	wantPrompt := strings.TrimSpace(prompt)
+	var bestID, bestPath string
+	var bestMtime time.Time
+
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		convID := entry.Name()
+		p := antigravityTranscriptPathForConv(cliRoot, convID)
+		fi, err := os.Stat(p)
+		if err != nil || fi.IsDir() {
+			continue
+		}
+		if fi.ModTime().Before(startTime) {
+			continue
+		}
+		_, existed := preExisting[convID]
+		firstUserInput, hasUserLine := readFirstAntigravityUserInput(p)
+		if wantPrompt != "" {
+			if hasUserLine {
+				if !matchesAntigravityPrompt(firstUserInput, wantPrompt) {
+					continue
+				}
+			} else if existed || fi.Size() == 0 {
+				continue
+			}
+		} else if existed {
+			continue
+		}
+
+		if bestPath == "" || fi.ModTime().After(bestMtime) {
+			bestID = convID
+			bestPath = p
+			bestMtime = fi.ModTime()
+		}
+	}
+	return bestID, bestPath
+}
+
+func readFirstAntigravityUserInput(transcriptPath string) (string, bool) {
+	f, err := os.Open(transcriptPath)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+
+	lr := io.LimitReader(f, 64*1024)
+	scanner := bufio.NewScanner(lr)
+	scanner.Buffer(make([]byte, 0, 8*1024), 64*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) != nil {
+			continue
+		}
+		evType, _ := obj["type"].(string)
+		if strings.EqualFold(strings.TrimSpace(evType), "USER_INPUT") {
+			content, _ := obj["content"].(string)
+			return strings.TrimSpace(content), true
+		}
+	}
+	return "", false
+}
+
+func matchesAntigravityPrompt(observed, expected string) bool {
+	obs := strings.TrimSpace(observed)
+	exp := strings.TrimSpace(expected)
+	if obs == "" || exp == "" {
+		return false
+	}
+	const maxPrefix = 120
+	if len(exp) > maxPrefix {
+		exp = exp[:maxPrefix]
+	}
+	if len(obs) > maxPrefix {
+		obsPrefix := obs[:maxPrefix]
+		if strings.HasPrefix(obsPrefix, exp) || strings.HasPrefix(exp, obsPrefix) {
+			return true
+		}
+	}
+	return strings.HasPrefix(obs, exp) || strings.Contains(obs, exp) || strings.HasPrefix(exp, obs)
 }
 
 func parseAntigravityJSONOutput(raw string, hasSchema bool) (*TurnResult, string) {
@@ -104,7 +342,7 @@ func parseAntigravityJSONOutput(raw string, hasSchema bool) (*TurnResult, string
 		return res, ""
 	}
 
-	convID := firstNonEmptyString(payload, "conversation_id", "conversationId", "session_id", "sessionId")
+	convID := firstNonEmptyString(payload, "conversation_id", "conversationId", "session_id", "sessionId", "trajectory_id", "trajectoryId")
 	if text := firstNonEmptyString(payload, "result", "output", "response", "text", "content"); text != "" {
 		res.Output = text
 	}
