@@ -1,0 +1,204 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+)
+
+// TestMCPToolDiscoveryContractMatchesStub4AndCLI verifies that the live MCP tools/list surface
+// matches the v0.1.3+ skill stub4 & CLI contract:
+//   - agent_wait exposes action, notifyOnComplete, notifySessionUri, continuous, once, includeProgress, subscriptionId, ackEventSeq
+//   - agent_send exposes mode (including ack), messageIds, autoSubscribe
+//   - agent_spawn exposes autoSubscribe, notifySessionUri, fromUri and returns autoSubscribed/subscriptionId receipt
+func TestMCPToolDiscoveryContractMatchesStub4AndCLI(t *testing.T) {
+	cs, _, _ := setupMCPTestClient(t)
+	ctx := context.Background()
+
+	listRes, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	byName := make(map[string]*mcp.Tool, len(listRes.Tools))
+	for _, tool := range listRes.Tools {
+		byName[tool.Name] = tool
+	}
+
+	assertSchemaProps := func(toolName string, requiredProps ...string) {
+		t.Helper()
+		tool, ok := byName[toolName]
+		if !ok {
+			t.Fatalf("missing core MCP tool %q", toolName)
+		}
+		raw, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatalf("marshal schema for %s: %v", toolName, err)
+		}
+		var schema struct {
+			Properties map[string]any `json:"properties"`
+		}
+		if err := json.Unmarshal(raw, &schema); err != nil {
+			t.Fatalf("unmarshal schema for %s: %v", toolName, err)
+		}
+		for _, prop := range requiredProps {
+			if _, ok := schema.Properties[prop]; !ok {
+				t.Errorf("tool %q InputSchema missing property %q (schema=%s)", toolName, prop, string(raw))
+			}
+		}
+	}
+
+	assertSchemaProps("agent_wait",
+		"sessionUri", "action", "timeoutMs", "notifyOnComplete", "notifySessionUri",
+		"continuous", "once", "includeProgress", "subscriptionId", "afterEventSeq", "ackEventSeq",
+	)
+	assertSchemaProps("agent_send",
+		"sessionUri", "mode", "message", "messageIds", "autoSubscribe", "notifySessionUri",
+	)
+	assertSchemaProps("agent_spawn",
+		"driver", "prompt", "autoSubscribe", "notifySessionUri", "fromUri",
+	)
+}
+
+// TestMCPBinaryUpgradeHotReloadPreservesActiveSubscriptions builds a real `agents` binary into
+// a temp dir, starts an MCP server watching that binary path, seeds an active watch_subscription
+// in state.db, atomically replaces the watched binary on disk, and verifies:
+//  1. BinaryHotReloader detects the upgrade, spawns the new child backend, and emits notifications/tools/list_changed.
+//  2. Subsequent ListTools and CallTool (agents_list, agent_wait action=list) execute through the upgraded backend.
+//  3. Existing active watch_subscriptions in state.db remain completely intact across the upgrade.
+func TestMCPBinaryUpgradeHotReloadPreservesActiveSubscriptions(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping binary build hot-reload test in -short mode")
+	}
+	tmp := t.TempDir()
+	lapHome := filepath.Join(tmp, "lap-home")
+	t.Setenv("LAP_HOME", lapHome)
+	t.Setenv("CODEX_HOME", filepath.Join(tmp, "codex"))
+	t.Setenv("LAP_CLAUDE_HOME", filepath.Join(tmp, "claude"))
+	t.Setenv("LAP_GEMINI_HOME", filepath.Join(tmp, "gemini"))
+	t.Setenv("LAP_ANTIGRAVITY_HOME", filepath.Join(tmp, "agy"))
+	t.Setenv("LAP_OPENCODE_DATA_DIR", filepath.Join(tmp, "opencode"))
+	t.Setenv("LAP_DISABLE_LIVE_CLI_PROBE", "1")
+
+	// Build real `agents` binary into temp dir.
+	binPath := filepath.Join(tmp, "agents")
+	buildCmd := exec.Command("go", "build", "-o", binPath, "../../cmd/agents")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build agents binary: %v\n%s", err, string(out))
+	}
+	t.Setenv(envMCPWatchBinary, binPath)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dbPath := filepath.Join(lapHome, "state.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Seed an existing active watch_subscription that MUST survive binary upgrade undisturbed.
+	now := time.Now().UnixMilli()
+	_ = st.UpsertSession(ctx, &store.Session{
+		SessionURI: "lap://codex/existing-target",
+		Driver:     "codex",
+		Ownership:  "observed",
+		Status:     "running",
+		UpdatedAt:  now,
+	})
+	existingSub, _, err := st.CreateOrReuseSubscription(ctx, &store.WatchSubscription{
+		ID:            "sub-survives-upgrade",
+		DedupKey:      "lap://codex/existing-target|lap://codex/coord|auto|quiescent||false",
+		TargetURI:     "lap://codex/existing-target",
+		SubscriberURI: "lap://codex/coord",
+		TurnScope:     "auto",
+		WaitUntil:     "quiescent",
+		Once:          false,
+		ExpiresAtMs:   now + 3600_000,
+	})
+	if err != nil {
+		t.Fatalf("seed subscription: %v", err)
+	}
+
+	mgr := runtime.NewManager(st)
+	defer mgr.CloseAll(context.Background())
+
+	srv := NewServer(st, mgr, "0.1.3-before-upgrade")
+	reloader, closeReloader := AttachBinaryHotReloader(ctx, srv, false)
+	defer closeReloader()
+	if reloader == nil {
+		t.Fatalf("expected non-nil BinaryHotReloader")
+	}
+
+	t1, t2 := mcp.NewInMemoryTransports()
+	go func() {
+		_ = srv.Run(ctx, t1)
+	}()
+
+	var listChangedCount atomic.Int32
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-host", Version: "1.0.0"}, &mcp.ClientOptions{
+		ToolListChangedHandler: func(_ context.Context, _ *mcp.ToolListChangedRequest) {
+			listChangedCount.Add(1)
+		},
+	})
+	cs, err := client.Connect(ctx, t2, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	// Simulate atomic binary upgrade on disk (copy to temp + rename to new inode + bump mtime).
+	upgradedTmp := filepath.Join(tmp, "agents.new")
+	binBytes, err := os.ReadFile(binPath)
+	if err != nil {
+		t.Fatalf("read bin: %v", err)
+	}
+	if err := os.WriteFile(upgradedTmp, binBytes, 0o755); err != nil {
+		t.Fatalf("write upgraded bin: %v", err)
+	}
+	future := time.Now().Add(5 * time.Second)
+	_ = os.Chtimes(upgradedTmp, future, future)
+	if err := os.Rename(upgradedTmp, binPath); err != nil {
+		t.Fatalf("atomic rename upgraded bin: %v", err)
+	}
+
+	if !reloader.CheckAndReload(ctx, true) {
+		t.Fatalf("expected CheckAndReload to detect atomic binary replacement and reload")
+	}
+
+	// Verify notifications/tools/list_changed fired.
+	deadline := time.Now().Add(3 * time.Second)
+	for listChangedCount.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if listChangedCount.Load() == 0 {
+		t.Fatalf("expected notifications/tools/list_changed after binary upgrade")
+	}
+
+	// Verify CallTool succeeds through the hot-reloaded child backend and sees the existing active subscription intact!
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "agent_wait",
+		Arguments: map[string]any{
+			"action": "list",
+			"format": "json",
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("hot-reloaded agent_wait(action=list) failed: err=%v res=%+v", err, res)
+	}
+	txt := firstText(t, res)
+	if !strings.Contains(txt, existingSub.ID) || !strings.Contains(txt, `"status":"active"`) {
+		t.Fatalf("expected existing active subscription %s preserved after hot-reload, got: %s", existingSub.ID, txt)
+	}
+}

@@ -158,7 +158,7 @@ agents wait --cancel --subscription <sub-id> --json
 agents send <target-uri> "Schema updated in PR #42" --from lap://codex/main --json
 agents inbox <my-uri> --ack --json
 
-# Adopt a legacy/desktop session (Codex queue/resume/fork, Claude --resume/--desktop, OpenCode attach, Antigravity --resume)
+# Adopt a legacy/desktop session (Codex queue/resume/fork, Claude --resume/--desktop, OpenCode attach, Antigravity CLI --resume — surface=cli only; App/IDE UUIDs use Sidecar message push or handoff + spawn)
 agents adopt <session-uri> --on-conflict queue --prompt "Continue with tests" --json
 ` + "```" + `
 

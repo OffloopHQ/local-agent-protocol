@@ -373,6 +373,8 @@ func ServeStdioWithOptions(ctx context.Context, version string, includeAllTools 
 	defer mgr.CloseAll(context.Background())
 
 	srv := NewServerWithOptions(st, mgr, version, includeAllTools)
+	_, closeReloader := AttachBinaryHotReloader(ctx, srv, includeAllTools)
+	defer closeReloader()
 	return srv.Run(ctx, &mcp.StdioTransport{})
 }
 
@@ -1763,12 +1765,12 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 					switch targetSummary.Surface {
 					case "app":
 						if targetSummary.WakeupCapability == "antigravity_hook_next_turn" {
-							deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Antigravity hooks (`hooks.json`) will inject this message on the next model invocation or pre-stop, but cannot wake an already-idle App window. For external idle wakeup, enable the optional `LAP Peer Wakeup Bridge` Sidecar (`agents setup --antigravity`) in Antigravity App, or continue headlessly via session_read(view='handoff') + agent_spawn."
+							deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Do NOT pass this App UUID to `agy --resume`/`--conversation` (App `~/.gemini/antigravity` is isolated from `agy` CLI `~/.gemini/antigravity-cli`). Antigravity hooks (`hooks.json`) inject mail on the next turn; for external idle wakeup enable `LAP Peer Wakeup Bridge` Sidecar (`agents setup --antigravity`) in Antigravity App, or continue headlessly via session_read(view='handoff') + agent_spawn."
 						} else {
-							deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). No active Antigravity App Sidecar bridge is enabled, so an idle App GUI window cannot be woken externally. Run `agents setup --antigravity` to install `hooks.json` (next-invocation/pre-stop injection) and stage the opt-in `LAP Peer Wakeup Bridge` Sidecar (enable it in Antigravity App for idle wakeup), or use session_read(view='handoff') + agent_spawn."
+							deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). No active Antigravity App Sidecar bridge is enabled, so an idle App GUI window cannot be woken externally, and App UUIDs (`~/.gemini/antigravity`) cannot be resumed via `agy --resume`/`--conversation` (`~/.gemini/antigravity-cli`). Enable the opt-in `LAP Peer Wakeup Bridge` Sidecar (`agents setup --antigravity`) in Antigravity App for idle wakeup, reopen the conversation in App (`hooks.json`), or use session_read(view='handoff') + agent_spawn."
 						}
 					case "ide":
-						deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Antigravity IDE does not support Sidecars and cannot be woken externally from idle; install `hooks.json` (`agents setup --antigravity`) for next-invocation/pre-stop injection, or continue headlessly via session_read(view='handoff') + agent_spawn."
+						deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Antigravity IDE does not support Sidecars, cannot be woken externally from idle, and IDE UUIDs (`~/.gemini/antigravity-ide`) cannot be resumed via `agy --resume`/`--conversation`. Reopen in Antigravity IDE (`hooks.json` injects on next turn), or continue headlessly via session_read(view='handoff') + agent_spawn."
 					}
 				case "claude-code", "claude":
 					deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Claude Code hooks (`agents hook-check`) inject pending mail on the next `UserPromptSubmit`/`PreToolUse` boundary, but cannot wake an already-idle Claude session externally. To run a headless follow-up turn, use agent_send({sessionUri, mode: \"turn\"}) or session_read(view='handoff') + agent_spawn."
@@ -2115,13 +2117,17 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			if wRes.TurnStatus == "running" && baselineTurnSeq > 0 {
 				baselineTurnSeq--
 			}
+			effectiveScope := scope
+			if wRes.InitialSnapshot && continuous && scope == "auto" {
+				effectiveScope = "next"
+			}
 			channel, note := engine.DescribeNotifyChannel(ctx, st, recipientURI)
 			sub, _, sErr := st.CreateOrReuseSubscription(ctx, &store.WatchSubscription{
 				ID:                 engine.NewSubscriptionID(),
 				DedupKey:           engine.SubscriptionDedupKey(wRes.Session.SessionURI, recipientURI, scope, waitUntil, in.TurnID, !continuous),
 				TargetURI:          wRes.Session.SessionURI,
 				SubscriberURI:      recipientURI,
-				TurnScope:          scope,
+				TurnScope:          effectiveScope,
 				WaitUntil:          waitUntil,
 				TargetTurnID:       in.TurnID,
 				BaselineTurnSeq:    baselineTurnSeq,
@@ -2148,12 +2154,20 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			}
 		}
 
+		if wRes.InitialSnapshot && wRes.InitialSnapshotNote == "" {
+			wRes.InitialSnapshotNote = fmt.Sprintf("Initial snapshot: session is already %s at turn %s (#%d, eventSeq=%d); no new turn executed during this wait.",
+				wRes.Session.Status, wRes.ObservedTurnID, wRes.TurnSeq, wRes.LastEventSeq)
+		}
+
 		if wantsJSONFormat(in.Format) {
 			return jsonResult(wRes)
 		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "## Wait Result for `%s`\n- **Session Status:** %s (%s) | **Turn Status:** %s | **Timed Out:** %t\n",
 			wRes.Session.SessionURI, wRes.Session.Status, wRes.Session.Ownership, wRes.TurnStatus, wRes.TimedOut)
+		if wRes.InitialSnapshot {
+			fmt.Fprintf(&b, "- **Initial Snapshot:** true (_pre-existing state before watch; no new turn executed_)\n")
+		}
 		if wRes.ObservedTurnID != "" || wRes.EndReason != "" {
 			fmt.Fprintf(&b, "- **Turn:** `%s` (#%d) | **End Reason:** %s | **Work Pending:** %t | **Freshness:** %s",
 				wRes.ObservedTurnID, wRes.TurnSeq, wRes.EndReason, wRes.WorkPending, wRes.EvidenceFreshness)

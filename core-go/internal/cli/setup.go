@@ -6,7 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"time"
 
 	"charm.land/huh/v2"
 	"github.com/spf13/cobra"
@@ -38,15 +41,22 @@ func newDoctorCmd() *cobra.Command {
 			_, dbErr := os.Stat(dbPath)
 			sub := substrate.Detect()
 			drivers := driver.DefaultProbes(cmd.Context())
+			exePath, _ := os.Executable()
+			mcpProcs, staleProcs := detectRunningMCPProcesses(exePath)
 			report := map[string]any{
-				"cliVersion":      buildinfo.Version(),
-				"commit":          buildinfo.Commit(),
-				"protocolVersion": spec.ProtocolVersion,
-				"lapHome":         home,
-				"runtimeDir":      paths.RuntimeDir(),
-				"stateDbExists":   dbErr == nil,
-				"substrate":       sub,
-				"drivers":         drivers,
+				"cliVersion":        buildinfo.Version(),
+				"commit":            buildinfo.Commit(),
+				"protocolVersion":   spec.ProtocolVersion,
+				"lapHome":           home,
+				"runtimeDir":        paths.RuntimeDir(),
+				"stateDbExists":     dbErr == nil,
+				"substrate":         sub,
+				"drivers":           drivers,
+				"mcpProcesses":      mcpProcs,
+				"staleMcpProcesses": staleProcs,
+			}
+			if len(staleProcs) > 0 {
+				report["staleMcpHint"] = fmt.Sprintf("%d long-lived `agents mcp` stdio process(es) were started before the currently installed binary was built/upgraded. Reload the `lap` MCP server in the host app (or restart the host thread) to pick up the hot-reloading server; durable SQLite watch_subscriptions are preserved across reloads.", len(staleProcs))
 			}
 			if wantsJSON(cmd, asJSON) {
 				return printJSON(report)
@@ -57,6 +67,9 @@ func newDoctorCmd() *cobra.Command {
 			ui.linef("%s %s (state.db exists: %s)", ui.style(ui.label, "LAP Home   :"), home, ui.statusBadge(fmt.Sprintf("%v", dbErr == nil)))
 			ui.linef("%s %s", ui.style(ui.label, "Runtime Dir:"), paths.RuntimeDir())
 			ui.linef("%s active=%s available=%v", ui.style(ui.label, "Substrate  :"), sub.Active, sub.Available)
+			if len(staleProcs) > 0 {
+				ui.linef("%s %d stale `agents mcp` process(es) predating installed binary (reload host MCP to upgrade; active subscriptions stay intact)", ui.style(ui.warn, "MCP Reload :"), len(staleProcs))
+			}
 			ui.line("")
 
 			rows := make([][]string, 0, len(drivers))
@@ -701,4 +714,75 @@ func newMCPCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&allTools, "all-tools", false, "Also register legacy/CLI-overlap MCP tools (session_handoff, session_adopt, agent_steer, agent_interrupt, inbox_read, task_board, workflow_run, lap_api_describe)")
 	return cmd
+}
+
+type runningMCPProcess struct {
+	PID       int    `json:"pid"`
+	StartedAt string `json:"startedAt"`
+	Command   string `json:"command"`
+	Stale     bool   `json:"stale"`
+}
+
+func detectRunningMCPProcesses(currentBinPath string) (all []runningMCPProcess, stale []runningMCPProcess) {
+	all = []runningMCPProcess{}
+	stale = []runningMCPProcess{}
+	if runtime.GOOS == "windows" {
+		return all, stale
+	}
+	var binMtime time.Time
+	if strings.TrimSpace(currentBinPath) != "" {
+		if fi, err := os.Stat(currentBinPath); err == nil {
+			binMtime = fi.ModTime()
+		}
+	}
+	cmd := exec.Command("ps", "-axo", "pid=,lstart=,command=")
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.Output()
+	if err != nil {
+		return all, stale
+	}
+	myPID := os.Getpid()
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.Contains(line, " mcp") {
+			continue
+		}
+		fields := strings.Fields(line)
+		// Expected: <pid> <Dow> <Mon> <DD> <HH:MM:SS> <YYYY> <command...>
+		if len(fields) < 8 {
+			continue
+		}
+		pid, pErr := strconv.Atoi(fields[0])
+		if pErr != nil || pid <= 0 || pid == myPID {
+			continue
+		}
+		cmdStr := strings.Join(fields[6:], " ")
+		if !strings.Contains(cmdStr, "agents mcp") && !strings.HasSuffix(fields[6], "/agents") {
+			continue
+		}
+		if len(fields) < 8 || fields[7] != "mcp" {
+			continue
+		}
+		startStr := strings.Join(fields[1:6], " ")
+		startedAt, tErr := time.ParseInLocation("Mon Jan 2 15:04:05 2006", startStr, time.Local)
+		isStale := false
+		startedISO := startStr
+		if tErr == nil {
+			startedISO = startedAt.UTC().Format(time.RFC3339)
+			if !binMtime.IsZero() && startedAt.Before(binMtime.Add(-2*time.Second)) {
+				isStale = true
+			}
+		}
+		proc := runningMCPProcess{
+			PID:       pid,
+			StartedAt: startedISO,
+			Command:   cmdStr,
+			Stale:     isStale,
+		}
+		all = append(all, proc)
+		if isStale {
+			stale = append(stale, proc)
+		}
+	}
+	return all, stale
 }

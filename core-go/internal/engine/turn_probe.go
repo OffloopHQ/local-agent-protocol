@@ -264,6 +264,15 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 								transcriptPath = p
 							}
 						}
+						if transcriptPath == "" && (info.ActiveTurnID != "" || info.Status == "running" || info.Status == "idle") {
+							if foundConvID, foundPath := discoverManagedAntigravityTranscript(ctx, st, sess); foundConvID != "" && foundPath != "" {
+								nativeConvID = foundConvID
+								nativeURI = "lap://antigravity/" + foundConvID
+								transcriptPath = foundPath
+								snap.NativeSessionURI = nativeURI
+								healManagedNativeTranscriptCaps(ctx, st, sess, foundConvID, nativeURI, "cli", foundPath, now)
+							}
+						}
 					case "codex":
 						if nativeConvID != "" {
 							transcriptPath = indexer.ResolveCodexRolloutPath(nativeConvID)
@@ -353,6 +362,9 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 							lastManaged.MilestoneFP = lastRaw.MilestoneFP
 						}
 						lastManaged.KnownIdleWait = lastRaw.KnownIdleWait
+						if lastManaged.Status != "running" && strings.TrimSpace(lastManaged.Output) == "" && strings.TrimSpace(lastRaw.Output) != "" {
+							lastManaged.Output = truncateOutput(lastRaw.Output, 2000)
+						}
 					}
 				}
 				snap.Turns = turns
@@ -390,6 +402,21 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 					snap.TurnState = info.LastTurnStatus
 					snap.EndReason = endReasonForTurnStatus(info.LastTurnStatus, "peer_turn_done")
 				default:
+					if len(turns) > 0 {
+						lt := turns[len(turns)-1]
+						if lt.Status != "" && lt.Status != "running" {
+							if snap.LastCompletedTurnID == "" {
+								snap.LastCompletedTurnID = lt.TurnID
+							}
+							snap.LastTurnStatus = lt.Status
+							if snap.TurnSeq == 0 {
+								snap.TurnSeq = lt.TurnSeq
+							}
+							snap.TurnState = lt.Status
+							snap.EndReason = endReasonForTurnStatus(lt.Status, "peer_turn_done")
+							return
+						}
+					}
 					snap.TurnState = "idle"
 					snap.EndReason = "session_idle"
 				}
@@ -501,6 +528,22 @@ func reconcilePeerTurns(turns []TurnRecord, info runtime.PeerStatusInfo) []TurnR
 				EndReason: endReasonForTurnStatus(info.LastTurnStatus, "peer_turn_done"),
 				Output:    truncateOutput(info.LastOutput, 2000),
 			})
+		}
+	}
+	if info.ActiveTurnID == "" && (info.Status == "idle" || info.Status == "completed") {
+		resolvedStatus := "completed"
+		if isTerminalTurnState(info.LastTurnStatus) {
+			resolvedStatus = info.LastTurnStatus
+		}
+		for i := range turns {
+			if turns[i].Status == "running" {
+				turns[i].Status = resolvedStatus
+				turns[i].EndReason = endReasonForTurnStatus(resolvedStatus, "peer_turn_done")
+				turns[i].WorkPending = info.QueuedTurnCount > 0
+				if strings.TrimSpace(info.LastOutput) != "" && strings.TrimSpace(turns[i].Output) == "" {
+					turns[i].Output = truncateOutput(info.LastOutput, 2000)
+				}
+			}
 		}
 	}
 	if info.ActiveTurnID != "" {
@@ -2455,6 +2498,14 @@ func eventKindForSnapshot(snap *TurnProbeSnapshot) string {
 			return "turn_paused"
 		}
 		return "turn_quiescent"
+	case "idle":
+		if snap.WorkPending || len(snap.ActiveChildren) > 0 {
+			return "turn_paused"
+		}
+		if snap.TurnSeq > 0 || snap.LastCompletedTurnID != "" {
+			return "turn_quiescent"
+		}
+		return "session_quiescent"
 	case "running":
 		if snap.WorkPending {
 			return "turn_paused"
@@ -2529,5 +2580,185 @@ func recordProbeLifecycleEvent(ctx context.Context, st *store.Store, snap *TurnP
 			CreatedAt:     now,
 		})
 		snap.LastRecordedSessionEventSeq = stopSeq
+	}
+}
+
+// EnsureWatchResultLifecycleEvent guarantees single-observation atomic consistency between a
+// delivered WatchResult and its durable lifecycle_events row. It prevents stale pre-completion
+// events (e.g. an earlier turn_started seq) from ever being paired with a newer idle/quiescent
+// WatchResult snapshot and notification payload.
+func EnsureWatchResultLifecycleEvent(ctx context.Context, st *store.Store, sessionURI string, res *WatchResult, ev *ObservationEvidence) int64 {
+	if st == nil || res == nil || res.TimedOut || strings.TrimSpace(res.EventKind) == "" {
+		return 0
+	}
+	// Guard against impossible hybrid state: idle session with a stale "running" turn status.
+	if res.Session.Status == "idle" && res.TurnStatus == "running" {
+		res.TurnStatus = "completed"
+		res.EndReason = "peer_turn_done"
+		res.EventKind = deriveWatchEventKind("completed", res.WorkPending, res.ActiveChildren)
+		if ev != nil {
+			ev.EndReason = res.EndReason
+			ev.WorkPending = res.WorkPending
+		}
+	}
+	now := time.Now().UnixMilli()
+	if ev != nil && ev.ObservedAtMs > 0 {
+		now = ev.ObservedAtMs
+	}
+	evBytes := []byte("{}")
+	if ev != nil {
+		if b, err := json.Marshal(ev); err == nil {
+			evBytes = b
+		}
+	}
+	sum := sha1.Sum([]byte(sessionURI))
+	evID := fmt.Sprintf("ev-%x-t%d-%s", sum[:6], res.TurnSeq, res.EventKind)
+	if res.EventKind == "turn_paused" && ev != nil && ev.RawOffset > 0 {
+		evID = fmt.Sprintf("ev-%x-t%d-%s-o%d", sum[:6], res.TurnSeq, res.EventKind, ev.RawOffset)
+	}
+	method := "event.turn"
+	if res.EventKind == "session_stopped" || res.EventKind == "session_crashed" || res.EventKind == "session_blocked" || res.EventKind == "status_changed" || res.EventKind == "session_quiescent" {
+		method = "event.status"
+	}
+	_, seq, err := st.AppendLifecycleEvent(ctx, &store.LifecycleEvent{
+		EventID:       evID,
+		SessionURI:    sessionURI,
+		TurnID:        res.ObservedTurnID,
+		TurnSeq:       res.TurnSeq,
+		Method:        method,
+		Kind:          res.EventKind,
+		Status:        res.TurnStatus,
+		EndReason:     res.EndReason,
+		WorkPending:   res.WorkPending,
+		OutputSnippet: truncateOutput(res.LatestOutput, 500),
+		EvidenceJSON:  string(evBytes),
+		CreatedAt:     now,
+	})
+	if err == nil && seq > 0 {
+		res.LastEventSeq = seq
+		return seq
+	}
+	return res.LastEventSeq
+}
+
+func resolveManagedAntigravityCLIRoot() string {
+	if v := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CLI_HOME")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("LAP_ANTIGRAVITY_HOME")); v != "" {
+		return filepath.Join(v, "antigravity-cli")
+	}
+	if v := strings.TrimSpace(os.Getenv("LAP_GEMINI_HOME")); v != "" {
+		return filepath.Join(v, "antigravity-cli")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		home = strings.TrimSpace(os.Getenv("HOME"))
+	}
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".gemini", "antigravity-cli")
+}
+
+// discoverManagedAntigravityTranscript safely self-heals nativeConversationId and transcriptPath
+// for a live managed Antigravity CLI session whose PeerHost has not yet emitted a binding.
+// It only binds when exactly one unassigned newly-active CLI transcript matches.
+func discoverManagedAntigravityTranscript(ctx context.Context, st *store.Store, sess *store.Session) (string, string) {
+	if st == nil || sess == nil {
+		return "", ""
+	}
+	cliRoot := resolveManagedAntigravityCLIRoot()
+	if cliRoot == "" {
+		return "", ""
+	}
+	brainDir := filepath.Join(cliRoot, "brain")
+	entries, err := os.ReadDir(brainDir)
+	if err != nil {
+		return "", ""
+	}
+
+	// Compute lower-bound start time from earliest turn_started lifecycle event or session UpdatedAt.
+	minStartMs := sess.UpdatedAt - 120_000
+	if evs, eErr := st.ListLifecycleEvents(ctx, sess.SessionURI, 0, 50); eErr == nil {
+		for _, ev := range evs {
+			if ev.Kind == "turn_started" && ev.CreatedAt > 0 {
+				if ev.CreatedAt-5000 > minStartMs || minStartMs <= 0 {
+					minStartMs = ev.CreatedAt - 5000
+				}
+				break
+			}
+		}
+	}
+
+	// Collect nativeConversationIds already owned by OTHER sessions so we never hijack a sibling.
+	boundElsewhere := map[string]struct{}{}
+	if allSessions, lErr := st.ListSessions(ctx, true); lErr == nil {
+		for _, other := range allSessions {
+			if other.SessionURI == sess.SessionURI || !isAntigravityDriver(other.Driver) {
+				continue
+			}
+			_, otherNativeID, _ := extractNativeBindingFromCaps(other.CapabilitiesJSON)
+			if otherNativeID != "" {
+				boundElsewhere[otherNativeID] = struct{}{}
+			}
+		}
+	}
+
+	type candidate struct {
+		convID string
+		path   string
+		mtime  int64
+	}
+	var cands []candidate
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		convID := entry.Name()
+		if _, taken := boundElsewhere[convID]; taken {
+			continue
+		}
+		tp := filepath.Join(brainDir, convID, ".system_generated", "logs", "transcript.jsonl")
+		fi, sErr := os.Stat(tp)
+		if sErr != nil || fi.IsDir() || fi.Size() == 0 {
+			continue
+		}
+		mtimeMs := fi.ModTime().UnixMilli()
+		if minStartMs > 0 && mtimeMs < minStartMs {
+			continue
+		}
+		cands = append(cands, candidate{convID: convID, path: tp, mtime: mtimeMs})
+	}
+	if len(cands) == 1 {
+		return cands[0].convID, cands[0].path
+	}
+	return "", ""
+}
+
+func healManagedNativeTranscriptCaps(ctx context.Context, st *store.Store, sess *store.Session, nativeConvID, nativeURI, surface, transcriptPath string, now int64) {
+	if st == nil || sess == nil {
+		return
+	}
+	caps := map[string]any{}
+	if strings.TrimSpace(sess.CapabilitiesJSON) != "" {
+		_ = json.Unmarshal([]byte(sess.CapabilitiesJSON), &caps)
+	}
+	if nativeConvID != "" {
+		caps["nativeConversationId"] = nativeConvID
+	}
+	if nativeURI != "" {
+		caps["nativeSessionUri"] = nativeURI
+	}
+	if surface != "" {
+		caps["surface"] = surface
+	}
+	if transcriptPath != "" {
+		caps["transcriptPath"] = transcriptPath
+	}
+	if b, err := json.Marshal(caps); err == nil {
+		sess.CapabilitiesJSON = string(b)
+		sess.UpdatedAt = now
+		_ = st.UpsertSession(ctx, sess)
 	}
 }

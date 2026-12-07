@@ -545,6 +545,11 @@ func (m *Manager) Adopt(ctx context.Context, req AdoptRequest) (*AdoptResult, er
 		if err := validateDirectTurnSupported(sess); err != nil {
 			return nil, err
 		}
+	} else if strings.EqualFold(driverName, "antigravity") || strings.EqualFold(driverName, "agy") {
+		_, convID := ParseSessionURI(req.SessionURI)
+		if diskSurf := detectAntigravitySurfaceOnDisk(convID); diskSurf == "app" || diskSurf == "ide" {
+			return nil, antigravitySurfaceUnsupportedError(req.SessionURI, diskSurf)
+		}
 	}
 
 	switch strings.ToLower(driverName) {
@@ -555,13 +560,40 @@ func (m *Manager) Adopt(ctx context.Context, req AdoptRequest) (*AdoptResult, er
 	case "opencode":
 		return OpenCodeAdopt(ctx, req)
 	case "antigravity", "agy":
-		return AntigravityAdopt(ctx, req)
+		nativeConvID := antigravityNativeConversationID(sess)
+		return antigravityAdoptWithConvID(ctx, req, nativeConvID)
 	default:
 		return nil, &rpc.Error{
 			Code:    rpc.ErrCapabilityUnsupported,
 			Message: fmt.Sprintf("adopt is not supported for driver %q", driverName),
 		}
 	}
+}
+
+// ValidateSendTurn checks upfront whether sessionURI supports direct turn execution
+// (rejecting observed Antigravity App/IDE and Claude Cowork GUI sessions before spawning
+// background workers or creating auto-subscriptions).
+func (m *Manager) ValidateSendTurn(ctx context.Context, sessionURI string) error {
+	if host, ok := m.getHost(sessionURI); ok && host != nil {
+		return nil
+	}
+	sess, err := m.st.GetSession(ctx, sessionURI)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			drv, convID := ParseSessionURI(sessionURI)
+			if strings.EqualFold(drv, "antigravity") || strings.EqualFold(drv, "agy") {
+				if diskSurf := detectAntigravitySurfaceOnDisk(convID); diskSurf == "app" || diskSurf == "ide" {
+					return antigravitySurfaceUnsupportedError(sessionURI, diskSurf)
+				}
+			}
+			return &rpc.Error{Code: rpc.ErrSessionNotFound, Message: fmt.Sprintf("session %q not found", sessionURI)}
+		}
+		return err
+	}
+	if _, ok := m.getHost(sess.SessionURI); ok {
+		return nil
+	}
+	return validateDirectTurnSupported(sess)
 }
 
 // CloseAll stops all in-process hosted peers cleanly.
@@ -593,11 +625,12 @@ func validateDirectTurnSupported(sess *store.Session) error {
 	if driver == "antigravity" || driver == "agy" {
 		surface := antigravitySurface(sess)
 		nativeID := antigravityNativeConversationID(sess)
+		if surface == "" && nativeID == "" {
+			_, convID := ParseSessionURI(sess.SessionURI)
+			surface = detectAntigravitySurfaceOnDisk(convID)
+		}
 		if (surface == "app" || surface == "ide") && nativeID == "" {
-			return &rpc.Error{
-				Code:    rpc.ErrCapabilityUnsupported,
-				Message: fmt.Sprintf("session %q is a Google Antigravity %s GUI session (~/.gemini/antigravity); headless `agy` CLI uses an isolated store (~/.gemini/antigravity-cli) and cannot execute turns inside an open App/IDE window. Use agent_send(mode='message') to queue a mailbox message, or session_handoff + agent_spawn to continue in a managed session", sess.SessionURI, surface),
-			}
+			return antigravitySurfaceUnsupportedError(sess.SessionURI, surface)
 		}
 	}
 	return nil

@@ -101,6 +101,9 @@ func newRunCmd() *cobra.Command {
 				callerURI, skipReason := resolveCLICallerURI(cmd.Context(), st, notifyURI, targetURI)
 
 				if bg {
+					if vErr := mgr.ValidateSendTurn(cmd.Context(), targetURI); vErr != nil {
+						return vErr
+					}
 					receipt, _ := engine.EnsureDelegatedAutoWatch(cmd.Context(), st, mgr, engine.AutoWatchRequest{
 						TargetURI:              targetURI,
 						SubscriberURI:          callerURI,
@@ -527,6 +530,9 @@ func newSendCmd() *cobra.Command {
 				callerURI, skipReason := resolveCLICallerURI(cmd.Context(), st, explicitCaller, targetURI)
 
 				if bg {
+					if vErr := mgr.ValidateSendTurn(cmd.Context(), targetURI); vErr != nil {
+						return vErr
+					}
 					receipt, _ := engine.EnsureDelegatedAutoWatch(cmd.Context(), st, mgr, engine.AutoWatchRequest{
 						TargetURI:              targetURI,
 						SubscriberURI:          callerURI,
@@ -862,6 +868,7 @@ func newWaitCmd() *cobra.Command {
 					normUntil = "quiescent"
 				}
 				lastEvSeq, _ := st.LatestLifecycleEventSeq(cmd.Context(), snap.Session.SessionURI)
+				effectiveScope, baselineTurnSeq, baselineEventSeq, initialSnapshot, initialNote := engine.ComputeSubscriptionBaseline(snap, lastEvSeq, normScope, !once)
 				var expiresAt int64
 				if timeout > 0 {
 					expiresAt = time.Now().Add(timeout).UnixMilli()
@@ -882,11 +889,11 @@ func newWaitCmd() *cobra.Command {
 					DedupKey:           engine.SubscriptionDedupKey(snap.Session.SessionURI, notifyURI, normScope, normUntil, turnID, once),
 					TargetURI:          snap.Session.SessionURI,
 					SubscriberURI:      notifyURI,
-					TurnScope:          normScope,
+					TurnScope:          effectiveScope,
 					WaitUntil:          normUntil,
 					TargetTurnID:       turnID,
-					BaselineTurnSeq:    snap.TurnSeq,
-					BaselineEventSeq:   lastEvSeq,
+					BaselineTurnSeq:    baselineTurnSeq,
+					BaselineEventSeq:   baselineEventSeq,
 					Once:               once,
 					IncludeProgress:    includeProgress,
 					ProgressIntervalMs: progressIntervalMs,
@@ -912,17 +919,28 @@ func newWaitCmd() *cobra.Command {
 					"continuous":           !sub.Once,
 					"targetUri":            sub.TargetURI,
 					"notifySessionUri":     sub.SubscriberURI,
+					"turnScope":            sub.TurnScope,
+					"baselineTurnSeq":      sub.BaselineTurnSeq,
+					"baselineEventSeq":     sub.BaselineEventSeq,
+					"initialSnapshot":      initialSnapshot,
+					"initialSessionStatus": snap.Session.Status,
 					"includeProgress":      sub.IncludeProgress,
 					"progressIntervalMs":   sub.ProgressIntervalMs,
 					"stallTimeoutMs":       sub.StallTimeoutMs,
 					"pid":                  child.Process.Pid,
 					"timeout":              timeout.String(),
 				}
+				if initialNote != "" {
+					out["initialSnapshotNote"] = initialNote
+				}
 				if wantsJSON(cmd, asJSON) {
 					return printJSON(out)
 				}
-				fmt.Printf("Watching %s in background (sub=%s, continuous=%t, pid=%d); will notify %s.\n",
-					sub.TargetURI, sub.ID, !sub.Once, child.Process.Pid, sub.SubscriberURI)
+				fmt.Printf("Watching %s in background (sub=%s, continuous=%t, scope=%s, baselineTurn=%d, baselineEvent=%d, pid=%d); will notify %s.\n",
+					sub.TargetURI, sub.ID, !sub.Once, sub.TurnScope, sub.BaselineTurnSeq, sub.BaselineEventSeq, child.Process.Pid, sub.SubscriberURI)
+				if initialNote != "" {
+					fmt.Printf("Initial snapshot: %s\n", initialNote)
+				}
 				return nil
 			}
 
