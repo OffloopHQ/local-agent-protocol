@@ -352,6 +352,22 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 					turns = turnsFromTranscriptEvents(events, sess.Status)
 				}
 				turns = reconcilePeerTurns(turns, info)
+				// Guard against status.get -> ListLifecycleEvents skew: if a newer turn
+				// started in SQLite right after status.get returned an earlier idle snapshot,
+				// advance info & snap forward so Turn #(N) is never prematurely marked completed
+				// or paired with Turn #(N-1)'s LastOutput.
+				if info.ActiveTurnID == "" && (info.Status == "idle" || info.Status == "completed") && len(turns) > 0 {
+					lt := turns[len(turns)-1]
+					if lt.Status == "running" && (info.TurnSeq == 0 || lt.TurnSeq > info.TurnSeq) {
+						info.ActiveTurnID = lt.TurnID
+						info.Status = "running"
+						info.TurnSeq = lt.TurnSeq
+						snap.ActiveTurnID = lt.TurnID
+						snap.TurnSeq = lt.TurnSeq
+						snap.LastTurnOutput = ""
+						sess.Status = "running"
+					}
+				}
 				if boundReadable && len(parsedFromRaw) > 0 {
 					lastRaw := parsedFromRaw[len(parsedFromRaw)-1]
 					rawMatchesManaged := true
@@ -401,12 +417,11 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 				if snap.TurnSeq == 0 && len(turns) > 0 {
 					snap.TurnSeq = turns[len(turns)-1].TurnSeq
 				}
-				if snap.LastTurnOutput == "" && len(turns) > 0 {
-					for i := len(turns) - 1; i >= 0; i-- {
-						if strings.TrimSpace(turns[i].Output) != "" {
-							snap.LastTurnOutput = truncateOutput(turns[i].Output, 2000)
-							break
-						}
+				if snap.ActiveTurnID == "" && snap.LastTurnOutput == "" && len(turns) > 0 {
+					last := turns[len(turns)-1]
+					if last.Status != "running" && strings.TrimSpace(last.Output) != "" &&
+						(snap.LastCompletedTurnID == "" || last.TurnID == "" || last.TurnID == snap.LastCompletedTurnID) {
+						snap.LastTurnOutput = truncateOutput(last.Output, 2000)
 					}
 				}
 
@@ -567,10 +582,19 @@ func reconcilePeerTurns(turns []TurnRecord, info runtime.PeerStatusInfo) []TurnR
 		}
 		for i := range turns {
 			if turns[i].Status == "running" {
+				// Never let an earlier idle status.get snapshot mark a newer running turn
+				// (started in lifecycle_events after status.get returned) as completed.
+				if info.TurnSeq > 0 && turns[i].TurnSeq > info.TurnSeq {
+					continue
+				}
+				if info.TurnSeq == 0 && info.LastTurnID != "" && turns[i].TurnID != "" && turns[i].TurnID != info.LastTurnID {
+					continue
+				}
 				turns[i].Status = resolvedStatus
 				turns[i].EndReason = endReasonForTurnStatus(resolvedStatus, "peer_turn_done")
 				turns[i].WorkPending = info.QueuedTurnCount > 0
-				if strings.TrimSpace(info.LastOutput) != "" && strings.TrimSpace(turns[i].Output) == "" {
+				if strings.TrimSpace(info.LastOutput) != "" && strings.TrimSpace(turns[i].Output) == "" &&
+					(info.LastTurnID == "" || turns[i].TurnID == "" || turns[i].TurnID == info.LastTurnID) {
 					turns[i].Output = truncateOutput(info.LastOutput, 2000)
 				}
 			}
@@ -729,11 +753,8 @@ func populateTurnsFromStore(ctx context.Context, st *store.Store, mgr *runtime.M
 				snap.LastCompletedTurnID = last.TurnID
 				snap.LastTurnStatus = last.Status
 			}
-			for i := len(snap.Turns) - 1; i >= 0; i-- {
-				if strings.TrimSpace(snap.Turns[i].Output) != "" {
-					snap.LastTurnOutput = truncateOutput(snap.Turns[i].Output, 2000)
-					break
-				}
+			if last.Status != "running" && strings.TrimSpace(last.Output) != "" {
+				snap.LastTurnOutput = truncateOutput(last.Output, 2000)
 			}
 		}
 	}

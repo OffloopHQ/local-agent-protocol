@@ -484,10 +484,18 @@ func buildWatchResultFromProbe(
 		workPending = false
 	}
 	if latestOut == "" {
-		latestOut = snap.LastTurnOutput
+		if matchedTurn == nil ||
+			((snap.LastCompletedTurnID == "" || matchedTurn.TurnID == "" || snap.LastCompletedTurnID == matchedTurn.TurnID) &&
+				(snap.TurnSeq == 0 || matchedTurn.TurnSeq == 0 || snap.TurnSeq == matchedTurn.TurnSeq)) {
+			latestOut = snap.LastTurnOutput
+		}
 	}
 	if latestOut == "" {
-		latestOut = LatestSessionOutput(ctx, st, mgr, sess.SessionURI)
+		if matchedTurn != nil && matchedTurn.TurnID != "" {
+			latestOut = latestTurnScopedOutput(ctx, st, mgr, sess.SessionURI, matchedTurn.TurnID, false)
+		} else {
+			latestOut = LatestSessionOutput(ctx, st, mgr, sess.SessionURI)
+		}
 	}
 
 	var wtSummary *worktree.InspectSummary
@@ -572,6 +580,39 @@ func deriveWatchEventKind(turnStatus string, workPending bool, activeChildren []
 	default:
 		return ""
 	}
+}
+
+// latestTurnScopedOutput returns the assistant output for a specific turnID when transcript
+// events carry explicit turnIDs, preventing Turn #(N-1)'s output from leaking into Turn #N.
+// When transcript events are unscoped (e.g. external observed transcripts with empty TurnID)
+// or allowUnscoped is true, it falls back to LatestSessionOutput.
+func latestTurnScopedOutput(ctx context.Context, st *store.Store, mgr *runtime.Manager, sessionURI, turnID string, allowUnscoped bool) string {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return LatestSessionOutput(ctx, st, mgr, sessionURI)
+	}
+	_ = indexer.EnsureSessionIndexed(ctx, st, sessionURI)
+	events, err := st.ListTranscriptEvents(ctx, sessionURI)
+	if err != nil {
+		return ""
+	}
+	sawScopedAssistant := false
+	for i := len(events) - 1; i >= 0; i-- {
+		if !strings.EqualFold(strings.TrimSpace(events[i].Role), "assistant") || strings.TrimSpace(events[i].TextSnippet) == "" {
+			continue
+		}
+		evTID := strings.TrimSpace(events[i].TurnID)
+		if evTID != "" {
+			sawScopedAssistant = true
+			if evTID == turnID {
+				return truncateOutput(events[i].TextSnippet, 2000)
+			}
+		}
+	}
+	if sawScopedAssistant && !allowUnscoped {
+		return ""
+	}
+	return LatestSessionOutput(ctx, st, mgr, sessionURI)
 }
 
 // LatestSessionOutput returns the most recent assistant output from an in-process PeerHost
