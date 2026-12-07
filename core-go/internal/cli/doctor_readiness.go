@@ -479,31 +479,50 @@ func collectDeliveryReadiness(ctx context.Context) DeliveryReadinessReport {
 	}
 
 	// 6. Claude Code (CLI & Desktop Code Tab).
-	_, claudeErr := exec.LookPath("claude")
+	claudeBin, claudeBinSource := lapruntime.ResolveClaudeBinaryDetail()
 	claudeSettings := claudeSettingsConfigPath()
 	claudeHooksOK := isClaudeHooksConfigured(claudeSettings)
+	claudeAuth := lapruntime.ClaudeAuthStatus{}
+	if claudeBin != "" && (strings.TrimSpace(os.Getenv("LAP_HOME")) == "" || strings.TrimSpace(os.Getenv("LAP_CLAUDE_BIN")) != "") {
+		claudeAuth = lapruntime.ProbeClaudeAuthStatus(ctx, claudeBin)
+	}
+	canSendClaudeTurn := claudeBin != "" && (!claudeAuth.Checked || claudeAuth.LoggedIn)
 	claudeReadiness := SurfaceReadiness{
 		ID:                  "claude-code",
 		Driver:              "claude-code",
 		Surface:             "cli+desktop",
-		CanSendTurn:         claudeErr == nil,
+		CanSendTurn:         canSendClaudeTurn,
 		BusyTurnAutoDeliver: claudeHooksOK,
 		ConfigPath:          claudeSettings,
 	}
+	binNote := ""
+	if claudeBinSource == "desktop_bundle" {
+		binNote = fmt.Sprintf(" (discovered Claude Desktop bundled binary at %s)", claudeBin)
+	}
 	switch {
+	case claudeHooksOK && claudeBin != "" && claudeAuth.Checked && !claudeAuth.LoggedIn:
+		claudeReadiness.Status = "hooks_only"
+		claudeReadiness.WakeupCapability = "claude_hook_next_turn"
+		claudeReadiness.Detail = "`~/.claude/settings.json` LAP hooks active for Claude Desktop & CLI (UserPromptSubmit/PreToolUse injection + Stop busy-turn continuation)" + binNote + "; standalone headless `claude -p` CLI auth is logged out (Desktop tabs use Desktop-injected session auth)."
+		claudeReadiness.NextAction = "Run `claude auth login` if you also want headless `agent_send(mode='turn')` / `agent_spawn(driver='claude-code')`."
 	case claudeHooksOK:
 		claudeReadiness.Status = "hooks_only"
 		claudeReadiness.WakeupCapability = "claude_hook_next_turn"
-		claudeReadiness.Detail = "`~/.claude/settings.json` LAP hooks active (UserPromptSubmit/PreToolUse injection + Stop busy-turn continuation); idle sessions cannot be woken externally without `agent_send(mode='turn')`."
-	case claudeErr == nil:
+		claudeReadiness.Detail = "`~/.claude/settings.json` LAP hooks active for Claude Desktop & CLI (UserPromptSubmit/PreToolUse injection + Stop busy-turn continuation)" + binNote + "; idle sessions cannot be woken externally without `agent_send(mode='turn')` or `agents adopt --desktop`."
+	case claudeBin != "" && claudeAuth.Checked && !claudeAuth.LoggedIn:
 		claudeReadiness.Status = "not_configured"
 		claudeReadiness.WakeupCapability = "none"
-		claudeReadiness.Detail = "`claude` CLI installed (`agent_send(mode='turn')` works), but LAP hooks are not installed in `~/.claude/settings.json`."
+		claudeReadiness.Detail = "Claude binary found" + binNote + ", but LAP hooks are not installed in `~/.claude/settings.json` and standalone CLI auth is logged out."
+		claudeReadiness.NextAction = "Run `agents setup --claude` for Desktop & CLI hook delivery (and `claude auth login` for headless `claude -p` turns)."
+	case claudeBin != "":
+		claudeReadiness.Status = "not_configured"
+		claudeReadiness.WakeupCapability = "none"
+		claudeReadiness.Detail = "`claude` CLI installed" + binNote + " (`agent_send(mode='turn')` works), but LAP hooks are not installed in `~/.claude/settings.json`."
 		claudeReadiness.NextAction = "Run `agents setup --claude` to install zero-UI hook injection and Stop continuation."
 	default:
 		claudeReadiness.Status = "missing_cli"
 		claudeReadiness.WakeupCapability = "none"
-		claudeReadiness.Detail = "`claude` CLI not found on PATH."
+		claudeReadiness.Detail = "`claude` CLI not found on PATH or in Claude Desktop bundled runtime."
 	}
 	surfaces = append(surfaces, claudeReadiness)
 

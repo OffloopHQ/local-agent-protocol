@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -22,12 +23,17 @@ import (
 )
 
 func syncClaude(ctx context.Context, st *store.Store, opts SyncOptions, rep *SyncReport) {
+	home := ClaudeHome()
+	if home != "" {
+		// Always sync real-time ~/.claude/sessions/*.json live descriptors (<1ms, zero subprocess).
+		syncClaudeSessionDescriptors(ctx, st, home, rep)
+	}
 	if !LiveCLIProbesDisabled() {
 		syncClaudeLiveAgents(ctx, st, opts, rep)
 	}
 
 	maxFiles := effectiveMaxFiles(opts)
-	if home := ClaudeHome(); home != "" {
+	if home != "" {
 		syncClaudeProjectJSONL(ctx, st, home, opts, maxFiles, rep)
 	}
 
@@ -36,6 +42,344 @@ func syncClaude(ctx context.Context, st *store.Store, opts SyncOptions, rep *Syn
 		syncClaudeDesktopMetadata(ctx, st, appSupport, "claude-cowork", "lap://claude-cowork/", "local-agent-mode-sessions", "claude-cowork-meta:watermark", opts, rep)
 		syncClaudeCoworkJSONL(ctx, st, appSupport, opts, maxFiles, rep)
 	}
+}
+
+type claudeSessionDescriptor struct {
+	PID             int    `json:"pid"`
+	SessionID       string `json:"sessionId"`
+	Cwd             string `json:"cwd"`
+	StartedAt       int64  `json:"startedAt"`
+	Version         string `json:"version"`
+	Kind            string `json:"kind"`
+	Entrypoint      string `json:"entrypoint"`
+	HostSessionID   string `json:"hostSessionId"`
+	Name            string `json:"name"`
+	Status          string `json:"status"`
+	UpdatedAt       int64  `json:"updatedAt"`
+	StatusUpdatedAt int64  `json:"statusUpdatedAt"`
+}
+
+// syncClaudeSessionDescriptors reads public ~/.claude/sessions/<pid>.json metadata files
+// written by active Claude Desktop Code Tab and Claude Code CLI processes.
+// Security invariant: strictly reads regular *.json files ONLY — NEVER opens or inspects
+// *.key files or internal messagingSocketPath sockets.
+func syncClaudeSessionDescriptors(ctx context.Context, st *store.Store, claudeHome string, rep *SyncReport) {
+	sessionsDir := filepath.Join(claudeHome, "sessions")
+	entries, err := os.ReadDir(sessionsDir)
+	if err != nil {
+		return
+	}
+
+	liveURIs := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		lower := strings.ToLower(name)
+		// Security boundary: strictly .json only; explicitly skip .key, .sock, and anything else.
+		if !strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".key") {
+			continue
+		}
+		data, rErr := os.ReadFile(filepath.Join(sessionsDir, name))
+		if rErr != nil || len(data) == 0 {
+			continue
+		}
+		var desc claudeSessionDescriptor
+		if json.Unmarshal(data, &desc) != nil {
+			continue
+		}
+		sid := strings.TrimSpace(desc.SessionID)
+		if sid == "" || desc.PID <= 0 {
+			continue
+		}
+		if !store.IsPIDAlive(desc.PID) {
+			continue
+		}
+
+		uri := "lap://claude-code/" + sid
+		liveURIs[uri] = struct{}{}
+		rep.SourcesScanned++
+
+		caps := map[string]any{}
+		if existing, getErr := st.GetSession(ctx, uri); getErr == nil && existing != nil {
+			caps = parseCapsMap(existing.CapabilitiesJSON)
+		}
+		transcriptPath := stringFromMap(caps, "transcriptPath")
+		if transcriptPath != "" {
+			if fi, sErr := os.Stat(transcriptPath); sErr != nil || fi.IsDir() {
+				transcriptPath = ""
+			}
+		}
+		if transcriptPath == "" {
+			transcriptPath = resolveClaudeTopLevelTranscriptPath(claudeHome, sid)
+		}
+		status, lifecycleState, statusSource := resolveClaudeLiveStatus(desc.Status, transcriptPath)
+
+		surface := "cli"
+		if strings.Contains(strings.ToLower(strings.TrimSpace(desc.Entrypoint)), "desktop") {
+			surface = "desktop"
+		}
+		caps["surface"] = surface
+		if ep := strings.TrimSpace(desc.Entrypoint); ep != "" {
+			caps["entrypoint"] = ep
+		}
+		if kind := strings.TrimSpace(desc.Kind); kind != "" {
+			caps["kind"] = kind
+		}
+		if hs := strings.TrimSpace(desc.HostSessionID); hs != "" {
+			caps["hostSessionId"] = hs
+		}
+		if ver := strings.TrimSpace(desc.Version); ver != "" {
+			caps["claudeVersion"] = ver
+		}
+		if t := strings.TrimSpace(desc.Name); t != "" && stringFromMap(caps, "title") == "" {
+			caps["title"] = t
+		}
+		if transcriptPath != "" {
+			caps["transcriptPath"] = transcriptPath
+		}
+		caps["lifecycleState"] = lifecycleState
+		caps["statusSource"] = statusSource
+
+		updatedAt := desc.StatusUpdatedAt
+		if desc.UpdatedAt > updatedAt {
+			updatedAt = desc.UpdatedAt
+		}
+		if updatedAt == 0 {
+			updatedAt = desc.StartedAt
+		}
+		if updatedAt == 0 {
+			updatedAt = time.Now().UnixMilli()
+		}
+
+		sess := &store.Session{
+			SessionURI:       uri,
+			Driver:           "claude-code",
+			Ownership:        "attached",
+			Cwd:              strings.TrimSpace(desc.Cwd),
+			PID:              desc.PID,
+			ProcStartMs:      desc.StartedAt,
+			Status:           status,
+			CapabilitiesJSON: marshalCapsMap(caps),
+			UpdatedAt:        updatedAt,
+		}
+		if upserted, uErr := upsertSessionPreserving(ctx, st, sess, true); uErr != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("claude descriptor upsert %s: %v", uri, uErr))
+		} else if upserted {
+			rep.SessionsUpserted++
+		}
+	}
+
+	// Reconcile previously attached Claude sessions whose OS PID exited.
+	activeRows, _, _, listErr := st.ListSessionsFiltered(ctx, store.SessionFilter{
+		IncludeAll:       false,
+		IncludeSubagents: true,
+		Driver:           "claude-code",
+	})
+	if listErr == nil {
+		reconcileNow := time.Now().UnixMilli()
+		for i := range activeRows {
+			row := &activeRows[i]
+			if row.Ownership != "attached" || strings.TrimSpace(row.SocketPath) != "" {
+				continue
+			}
+			if _, ok := liveURIs[row.SessionURI]; ok {
+				continue
+			}
+			// Only demote when PID is known-dead or descriptor-backed session vanished.
+			caps := parseCapsMap(row.CapabilitiesJSON)
+			if isSub, _ := caps["isSubagent"].(bool); isSub {
+				continue
+			}
+			src := stringFromMap(caps, "statusSource")
+			isDescBacked := strings.HasPrefix(src, "claude_session_descriptor")
+			if (row.PID > 0 && !store.IsPIDAlive(row.PID)) || (isDescBacked && row.PID == 0) {
+				row.Ownership = "observed"
+				row.Status = "stopped"
+				row.PID = 0
+				row.CapabilitiesJSON = mergeLifecycleCaps(row.CapabilitiesJSON, "terminal", "claude_pid_exited")
+				row.UpdatedAt = reconcileNow
+				if st.UpsertSession(ctx, row) == nil {
+					rep.SessionsUpserted++
+				}
+			}
+		}
+	}
+}
+
+func resolveClaudeLiveStatus(descStatus, transcriptPath string) (status, lifecycleState, statusSource string) {
+	mappedDesc := "idle"
+	switch strings.ToLower(strings.TrimSpace(descStatus)) {
+	case "running", "working", "busy", "executing", "in_progress", "active":
+		mappedDesc = "running"
+	case "starting":
+		mappedDesc = "starting"
+	case "blocked", "waiting", "waiting_for_approval", "waiting_for_input":
+		mappedDesc = "blocked"
+	}
+
+	tailState, _ := InspectClaudeJSONLTailState(transcriptPath)
+	switch {
+	case tailState == "blocked" || mappedDesc == "blocked":
+		return "blocked", "running", "claude_session_descriptor+jsonl_tail"
+	case tailState == "running":
+		return "running", "running", "claude_session_descriptor+jsonl_tail"
+	case mappedDesc == "running" || mappedDesc == "starting":
+		return mappedDesc, "running", "claude_session_descriptor"
+	default:
+		return "idle", "idle", "claude_session_descriptor"
+	}
+}
+
+// InspectClaudeJSONLTailState performs an O(1) seek over the last 64 KiB of a Claude Code/Desktop
+// JSONL transcript to detect whether a turn is currently mid-flight ("running"), waiting on a
+// user question ("blocked"), or finished ("idle"). Returns "" if unreadable or empty.
+func InspectClaudeJSONLTailState(filePath string) (string, int64) {
+	filePath = strings.TrimSpace(filePath)
+	if filePath == "" {
+		return "", 0
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", 0
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		return "", 0
+	}
+	mtimeMs := fi.ModTime().UnixMilli()
+	const tailWindow int64 = 64 * 1024
+	if fi.Size() > tailWindow {
+		if _, sErr := f.Seek(-tailWindow, io.SeekEnd); sErr == nil {
+			// Discard partial first line after mid-file seek.
+			r := bufio.NewReaderSize(f, 32*1024)
+			_, _ = r.ReadBytes('\n')
+			return scanClaudeTailReader(r), mtimeMs
+		}
+	}
+	return scanClaudeTailReader(bufio.NewReaderSize(f, 32*1024)), mtimeMs
+}
+
+func scanClaudeTailReader(r *bufio.Reader) string {
+	state := ""
+	for {
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := bytesTrimRightCRLF(line)
+			if len(trimmed) > 0 && trimmed[0] == '{' {
+				var row struct {
+					Type       string          `json:"type"`
+					Subtype    string          `json:"subtype"`
+					StopReason string          `json:"stop_reason"`
+					Content    json.RawMessage `json:"content"`
+					Message    struct {
+						StopReason string          `json:"stop_reason"`
+						Content    json.RawMessage `json:"content"`
+					} `json:"message"`
+				}
+				if json.Unmarshal(trimmed, &row) == nil {
+					rawContent := row.Message.Content
+					if len(rawContent) == 0 {
+						rawContent = row.Content
+					}
+					switch row.Type {
+					case "user", "api-request":
+						state = "running"
+					case "assistant":
+						sr := strings.TrimSpace(row.Message.StopReason)
+						if sr == "" {
+							sr = strings.TrimSpace(row.StopReason)
+						}
+						if claudeContentHasAskQuestion(rawContent) {
+							state = "blocked"
+						} else if sr == "tool_use" || claudeContentHasToolUse(rawContent) {
+							state = "running"
+						} else if sr == "end_turn" || sr == "stop_sequence" || sr == "max_tokens" || sr == "refusal" || claudeContentHasText(rawContent) {
+							state = "idle"
+						}
+					case "system":
+						if row.Subtype == "stop_hook_summary" {
+							state = "idle"
+						}
+					case "error":
+						state = "idle"
+					}
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return state
+}
+
+func claudeContentHasToolUse(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return false
+	}
+	for _, b := range blocks {
+		if b.Type == "tool_use" {
+			return true
+		}
+	}
+	return false
+}
+
+func claudeContentHasText(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s) != ""
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return false
+	}
+	for _, b := range blocks {
+		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func claudeContentHasAskQuestion(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return false
+	}
+	for _, b := range blocks {
+		if b.Type == "tool_use" {
+			lower := strings.ToLower(strings.TrimSpace(b.Name))
+			if lower == "ask_question" || lower == "askuserquestion" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func syncClaudeLiveAgents(ctx context.Context, st *store.Store, opts SyncOptions, rep *SyncReport) {
@@ -73,14 +417,12 @@ func syncClaudeLiveAgents(ctx context.Context, st *store.Store, opts SyncOptions
 	rep.SourcesScanned++
 
 	items := extractJSONObjectList(out, "agents", "sessions", "items", "data")
-	liveURIs := make(map[string]struct{}, len(items))
 	for _, item := range items {
 		id := stringFromMap(item, "sessionId", "session_id", "id")
 		if id == "" {
 			continue
 		}
 		uri := "lap://claude-code/" + id
-		liveURIs[uri] = struct{}{}
 
 		rawStatus := stringFromMap(item, "status", "state")
 		status := "stopped"
@@ -144,31 +486,9 @@ func syncClaudeLiveAgents(ctx context.Context, st *store.Store, opts SyncOptions
 		}
 	}
 
-	// Reconcile previously attached non-managed Claude sessions absent from the live probe snapshot.
-	activeRows, _, _, listErr := st.ListSessionsFiltered(ctx, store.SessionFilter{
-		IncludeAll:       false,
-		IncludeSubagents: true,
-		Driver:           "claude-code",
-	})
-	if listErr == nil {
-		reconcileNow := time.Now().UnixMilli()
-		for i := range activeRows {
-			row := &activeRows[i]
-			if row.Ownership != "attached" || strings.TrimSpace(row.SocketPath) != "" {
-				continue
-			}
-			if _, ok := liveURIs[row.SessionURI]; ok {
-				continue
-			}
-			row.Ownership = "observed"
-			row.Status = "stopped"
-			row.CapabilitiesJSON = mergeLifecycleCaps(row.CapabilitiesJSON, "terminal", "claude_live_probe_absent")
-			row.UpdatedAt = reconcileNow
-			if st.UpsertSession(ctx, row) == nil {
-				rep.SessionsUpserted++
-			}
-		}
-	}
+	// Note: `claude agents --json --all` lists configured agent definitions on many Claude Code versions
+	// rather than active OS processes; live session demotion is governed strictly by OS PID liveness in
+	// syncClaudeSessionDescriptors, never by absence from `claude agents`.
 }
 
 type fileWithMtime struct {
@@ -217,6 +537,112 @@ func walkFilesWithMtimePruned(root, suffix string, skipFile func(name string) bo
 	return out
 }
 
+// isClaudeParentSessionLive reports whether a subagent's parent (or ancestor up to 4 levels)
+// is currently live and attached/managed (with a living OS PID when PID > 0).
+func isClaudeParentSessionLive(ctx context.Context, st *store.Store, uriPrefix, parentSessionID string) bool {
+	if st == nil || strings.TrimSpace(parentSessionID) == "" {
+		return false
+	}
+	curURI := uriPrefix + strings.TrimSpace(parentSessionID)
+	for depth := 0; depth < 4 && curURI != ""; depth++ {
+		parent, err := st.GetSession(ctx, curURI)
+		if err != nil || parent == nil {
+			return false
+		}
+		if (parent.Ownership == "attached" || parent.Ownership == "managed" || parent.Ownership == "hosted") &&
+			(parent.Status == "starting" || parent.Status == "idle" || parent.Status == "running" || parent.Status == "blocked") {
+			if parent.PID == 0 || store.IsPIDAlive(parent.PID) {
+				return true
+			}
+			return false
+		}
+		caps := parseCapsMap(parent.CapabilitiesJSON)
+		nextParent := stringFromMap(caps, "parentUri", "parentSessionUri")
+		if nextParent == "" || nextParent == curURI {
+			return false
+		}
+		curURI = nextParent
+	}
+	return false
+}
+
+// resolveClaudeSubagentLineage determines whether a Claude JSONL file represents a nested/subagent
+// session (supporting single- and multi-level `/subagents/` hierarchies as well as `isSidechain` lines),
+// returning its collision-free subagent session ID, immediate parent session ID, and topology path.
+func resolveClaudeSubagentLineage(filePath, lineSessionID, lineParentID, agentName string, isSidechain bool) (isSubagent bool, subagentID, parentSessionID, agentPath string) {
+	normPath := filepath.ToSlash(filePath)
+	parts := strings.Split(normPath, "/")
+	baseID := deriveSessionIDFromFilename(filePath)
+
+	// Walk all `/subagents/` segments to support both single-level
+	// (`.../<parent-uuid>/subagents/agent-<id>.jsonl`) and multi-level nested subagents
+	// (`.../<root-uuid>/subagents/agent-<p1>/subagents/agent-<c2>.jsonl`).
+	var subagentIdx []int
+	for i, seg := range parts {
+		if seg == "subagents" && i > 0 && i < len(parts)-1 {
+			subagentIdx = append(subagentIdx, i)
+		}
+	}
+	if len(subagentIdx) > 0 {
+		isSubagent = true
+		lastIdx := subagentIdx[len(subagentIdx)-1]
+		// Only treat parts[lastIdx-1] as parentSessionID when it is NOT the project slug
+		// directly under `projects/` (e.g. `projects/-tmp-demo/subagents/agent.jsonl`).
+		if lastIdx < 2 || parts[lastIdx-2] != "projects" {
+			parentSessionID = strings.TrimSpace(parts[lastIdx-1])
+		}
+	}
+	if isSidechain {
+		isSubagent = true
+	}
+
+	if lp := strings.TrimSpace(lineParentID); lp != "" {
+		lp = strings.TrimPrefix(lp, "lap://claude-code/")
+		lp = strings.TrimPrefix(lp, "lap://claude-cowork/")
+		lp = strings.TrimPrefix(lp, "lap://claude/")
+		if lp != "" && lp != baseID {
+			parentSessionID = lp
+		}
+	}
+	if isSubagent && parentSessionID == "" {
+		if ls := strings.TrimSpace(lineSessionID); ls != "" && ls != baseID {
+			parentSessionID = ls
+		}
+	}
+
+	if !isSubagent {
+		return false, "", "", ""
+	}
+
+	subagentID = baseID
+	if parentSessionID != "" && subagentID == parentSessionID {
+		subagentID = parentSessionID + "__subagent"
+	}
+
+	leafLabel := strings.TrimSpace(agentName)
+	if leafLabel == "" {
+		leafLabel = strings.TrimPrefix(subagentID, "agent-")
+		if leafLabel == "" {
+			leafLabel = subagentID
+		}
+	}
+	if len(subagentIdx) > 1 {
+		var ancestors []string
+		for _, idx := range subagentIdx[1:] {
+			anc := strings.TrimSpace(parts[idx-1])
+			if anc != "" {
+				ancestors = append(ancestors, anc)
+			}
+		}
+		if len(ancestors) > 0 {
+			agentPath = "/root/" + strings.Join(ancestors, "/") + "/" + leafLabel
+			return true, subagentID, parentSessionID, agentPath
+		}
+	}
+	agentPath = "/root/" + leafLabel
+	return true, subagentID, parentSessionID, agentPath
+}
+
 func readClaudeJSONLHeaderMeta(filePath string, mtimeMs int64) *store.Session {
 	f, err := os.Open(filePath)
 	if err != nil {
@@ -224,8 +650,8 @@ func readClaudeJSONLHeaderMeta(filePath string, mtimeMs int64) *store.Session {
 	}
 	defer f.Close()
 
-	var sessionID, cwd, gitBranch, agentPath string
-	isSubagent := strings.Contains(filePath, string(filepath.Separator)+"subagents"+string(filepath.Separator))
+	var lineSessionID, lineParentID, cwd, gitBranch, agentName string
+	isSidechain := false
 
 	r := bufio.NewReaderSize(f, 8*1024)
 	for i := 0; i < 6; i++ {
@@ -234,6 +660,9 @@ func readClaudeJSONLHeaderMeta(filePath string, mtimeMs int64) *store.Session {
 			var hdr struct {
 				SessionID        string `json:"sessionId"`
 				SessionIDSnake   string `json:"session_id"`
+				ParentSessionID  string `json:"parentSessionId"`
+				ParentSessionSnk string `json:"parent_session_id"`
+				ParentURI        string `json:"parentUri"`
 				Cwd              string `json:"cwd"`
 				ProjectPath      string `json:"projectPath"`
 				WorkingDirectory string `json:"workingDirectory"`
@@ -244,8 +673,11 @@ func readClaudeJSONLHeaderMeta(filePath string, mtimeMs int64) *store.Session {
 				AgentNameSnake   string `json:"agent_name"`
 			}
 			if json.Unmarshal(line, &hdr) == nil {
-				if sessionID == "" {
-					sessionID = firstNonEmpty(hdr.SessionID, hdr.SessionIDSnake)
+				if lineSessionID == "" {
+					lineSessionID = firstNonEmpty(hdr.SessionID, hdr.SessionIDSnake)
+				}
+				if lineParentID == "" {
+					lineParentID = firstNonEmpty(hdr.ParentSessionID, hdr.ParentSessionSnk, hdr.ParentURI)
 				}
 				if cwd == "" {
 					cwd = firstNonEmpty(hdr.Cwd, hdr.ProjectPath, hdr.WorkingDirectory)
@@ -254,12 +686,12 @@ func readClaudeJSONLHeaderMeta(filePath string, mtimeMs int64) *store.Session {
 					gitBranch = firstNonEmpty(hdr.GitBranch, hdr.GitBranchSnake)
 				}
 				if hdr.IsSidechain {
-					isSubagent = true
-					if name := firstNonEmpty(hdr.AgentName, hdr.AgentNameSnake); name != "" && agentPath == "" {
-						agentPath = "/root/" + name
-					}
+					isSidechain = true
 				}
-				if sessionID != "" && cwd != "" {
+				if agentName == "" {
+					agentName = firstNonEmpty(hdr.AgentName, hdr.AgentNameSnake)
+				}
+				if lineSessionID != "" && cwd != "" && (!isSidechain || agentName != "") {
 					break
 				}
 			}
@@ -269,22 +701,29 @@ func readClaudeJSONLHeaderMeta(filePath string, mtimeMs int64) *store.Session {
 		}
 	}
 
-	if sessionID == "" || isSubagent {
-		// For subagents, derive a distinct URI from filename so subagents never overwrite parent session URI.
-		if isSubagent {
-			sessionID = deriveSessionIDFromFilename(filePath)
-		} else {
-			sessionID = deriveSessionIDFromFilename(filePath)
-		}
+	isSubagent, subagentID, parentSessionID, agentPath := resolveClaudeSubagentLineage(filePath, lineSessionID, lineParentID, agentName, isSidechain)
+	sessionID := lineSessionID
+	if isSubagent {
+		sessionID = subagentID
+	} else if sessionID == "" {
+		sessionID = deriveSessionIDFromFilename(filePath)
 	}
+
+	status := "stopped"
+	ownership := "observed"
+	lifecycleState := "terminal"
+	statusSource := "claude_jsonl_historical"
 
 	caps := map[string]any{
 		"transcriptPath": filePath,
-		"lifecycleState": "terminal",
-		"statusSource":   "claude_jsonl_historical",
+		"lifecycleState": lifecycleState,
+		"statusSource":   statusSource,
 	}
 	if isSubagent {
 		caps["isSubagent"] = true
+		if parentSessionID != "" {
+			caps["parentUri"] = "lap://claude-code/" + parentSessionID
+		}
 	}
 	capsJSON := "{}"
 	if b, err := json.Marshal(caps); err == nil {
@@ -295,10 +734,10 @@ func readClaudeJSONLHeaderMeta(filePath string, mtimeMs int64) *store.Session {
 		SessionURI:       "lap://claude-code/" + sessionID,
 		Driver:           "claude-code",
 		Path:             agentPath,
-		Ownership:        "observed",
+		Ownership:        ownership,
 		Cwd:              cwd,
 		GitBranch:        gitBranch,
-		Status:           "stopped",
+		Status:           status,
 		CapabilitiesJSON: capsJSON,
 		UpdatedAt:        mtimeMs,
 	}
@@ -535,7 +974,8 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 		sessionID = strings.TrimPrefix(existingSrc.SessionURI, uriPrefix)
 	}
 
-	var cwd, gitBranch, agentPath string
+	var lineSessionID, lineParentID, cwd, gitBranch, agentName string
+	isSidechain := false
 	var events []claudeParsedEvent
 
 	for _, ln := range lines {
@@ -545,7 +985,10 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 		}
 
 		if sid := stringFromMap(obj, "sessionId", "session_id"); sid != "" {
-			sessionID = sid
+			lineSessionID = sid
+		}
+		if pid := stringFromMap(obj, "parentSessionId", "parent_session_id", "parentUri"); pid != "" {
+			lineParentID = pid
 		}
 		if c := stringFromMap(obj, "cwd", "projectPath", "workingDirectory"); c != "" {
 			cwd = c
@@ -553,10 +996,11 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 		if b := stringFromMap(obj, "gitBranch", "git_branch"); b != "" {
 			gitBranch = b
 		}
-		isSidechain, _ := obj["isSidechain"].(bool)
-		agentName := stringFromMap(obj, "agentName", "agent_name")
-		if isSidechain && agentName != "" {
-			agentPath = "/root/" + agentName
+		if sc, _ := obj["isSidechain"].(bool); sc {
+			isSidechain = true
+		}
+		if an := stringFromMap(obj, "agentName", "agent_name"); an != "" {
+			agentName = an
 		}
 
 		ts := parseTimestampMs(obj["timestamp"], parseTimestampMs(obj["created_at"], mtimeMs))
@@ -567,24 +1011,66 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 		events = append(events, parsed...)
 	}
 
-	if sessionID == "" {
-		sessionID = deriveSessionIDFromFilename(filePath)
+	isSubagent, subagentID, parentSessionID, agentPath := resolveClaudeSubagentLineage(filePath, lineSessionID, lineParentID, agentName, isSidechain)
+	if isSubagent {
+		// Critical: NEVER let a subagent JSONL line's `sessionId` (which carries the parent UUID)
+		// overwrite the subagent's own session URI or dump subagent events into the parent session!
+		sessionID = subagentID
+	} else {
+		if lineSessionID != "" {
+			sessionID = lineSessionID
+		}
+		if sessionID == "" {
+			sessionID = deriveSessionIDFromFilename(filePath)
+		}
 	}
 	sessionURI := uriPrefix + sessionID
 
 	existingSess, _ := st.GetSession(ctx, sessionURI)
-	if existingSess == nil || cwd != "" || gitBranch != "" || agentPath != "" {
-		sess := &store.Session{
-			SessionURI: sessionURI,
-			Driver:     driver,
-			Path:       agentPath,
-			Ownership:  "observed",
-			Cwd:        cwd,
-			GitBranch:  gitBranch,
-			Status:     "stopped",
-			UpdatedAt:  mtimeMs,
+	caps := map[string]any{}
+	if existingSess != nil {
+		caps = parseCapsMap(existingSess.CapabilitiesJSON)
+	}
+	caps["transcriptPath"] = filePath
+	status := "stopped"
+	ownership := "observed"
+	forceStatus := false
+	if isSubagent {
+		caps["isSubagent"] = true
+		if parentSessionID != "" {
+			caps["parentUri"] = uriPrefix + parentSessionID
 		}
-		if upserted, err := upsertSessionPreserving(ctx, st, sess, false); err != nil {
+		tailState, _ := InspectClaudeJSONLTailState(filePath)
+		parentLive := parentSessionID != "" && isClaudeParentSessionLive(ctx, st, uriPrefix, parentSessionID)
+		if parentLive && (tailState == "running" || tailState == "blocked") && time.Now().UnixMilli()-mtimeMs < 10*60*1000 {
+			status = tailState
+			ownership = "attached"
+			caps["lifecycleState"] = "running"
+			caps["statusSource"] = "claude_subagent_jsonl_live"
+			forceStatus = true
+		} else {
+			status = "stopped"
+			ownership = "observed"
+			caps["lifecycleState"] = "terminal"
+			caps["statusSource"] = "claude_subagent_jsonl_done"
+			if existingSess != nil && existingSess.Status != "stopped" {
+				forceStatus = true
+			}
+		}
+	}
+	if existingSess == nil || cwd != "" || gitBranch != "" || agentPath != "" || isSubagent || stringFromMap(caps, "transcriptPath") != filePath {
+		sess := &store.Session{
+			SessionURI:       sessionURI,
+			Driver:           driver,
+			Path:             agentPath,
+			Ownership:        ownership,
+			Cwd:              cwd,
+			GitBranch:        gitBranch,
+			Status:           status,
+			CapabilitiesJSON: marshalCapsMap(caps),
+			UpdatedAt:        mtimeMs,
+		}
+		if upserted, err := upsertSessionPreserving(ctx, st, sess, forceStatus); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s upsert session %s: %v", driver, sessionURI, err))
 		} else if upserted && existingSess == nil {
 			rep.SessionsUpserted++
@@ -966,7 +1452,19 @@ func syncClaudeDesktopMetadata(ctx context.Context, st *store.Store, appSupport,
 				}
 				if len(meta.SpawnedFrom) > 0 && string(meta.SpawnedFrom) != "null" && string(meta.SpawnedFrom) != "\"\"" {
 					caps["isSubagent"] = true
+					var parentStr string
+					if json.Unmarshal(meta.SpawnedFrom, &parentStr) == nil && strings.TrimSpace(parentStr) != "" {
+						caps["parentUri"] = uriPrefix + strings.TrimSpace(parentStr)
+					} else {
+						var parentObj map[string]any
+						if json.Unmarshal(meta.SpawnedFrom, &parentObj) == nil {
+							if pid := stringFromMap(parentObj, "cliSessionId", "sessionId", "session_id", "id"); pid != "" {
+								caps["parentUri"] = uriPrefix + pid
+							}
+						}
+					}
 				}
+				caps["statusSource"] = "claude_desktop_meta"
 				capsJSON := "{}"
 				if b, err := json.Marshal(caps); err == nil {
 					capsJSON = string(b)
@@ -1009,6 +1507,20 @@ func syncClaudeDesktopMetadata(ctx context.Context, st *store.Store, appSupport,
 	})
 }
 
+func resolveClaudeTopLevelTranscriptPath(claudeHome, sid string) string {
+	if claudeHome == "" || sid == "" {
+		return ""
+	}
+	if matches, _ := filepath.Glob(filepath.Join(claudeHome, "projects", "*", sid+".jsonl")); len(matches) > 0 {
+		for _, p := range matches {
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
 // ResolveClaudeTranscriptPath locates a Claude Code or Claude Cowork JSONL transcript on disk
 // from a session URI or raw session ID.
 func ResolveClaudeTranscriptPath(driver, uriOrID string) string {
@@ -1040,11 +1552,33 @@ func ResolveClaudeTranscriptPath(driver, uriOrID string) string {
 		}
 	}
 	if home := ClaudeHome(); home != "" {
-		if matches, _ := filepath.Glob(filepath.Join(home, "projects", "*", sid+".jsonl")); len(matches) > 0 {
-			for _, p := range matches {
+		if p := resolveClaudeTopLevelTranscriptPath(home, sid); p != "" {
+			return p
+		}
+		projectsRoot := filepath.Join(home, "projects")
+		if subMatches, _ := filepath.Glob(filepath.Join(projectsRoot, "*", "*", "subagents", sid+".jsonl")); len(subMatches) > 0 {
+			for _, p := range subMatches {
 				if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
 					return p
 				}
+			}
+		}
+		// Multi-level nested subagent fallback walk (bounded strictly to subagent IDs so
+		// arbitrary non-existent UUIDs never trigger a full projects tree walk).
+		if strings.HasPrefix(sid, "agent-") {
+			var found string
+			_ = filepath.WalkDir(projectsRoot, func(p string, d fs.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return nil
+				}
+				if strings.EqualFold(d.Name(), sid+".jsonl") {
+					found = p
+					return fs.SkipAll
+				}
+				return nil
+			})
+			if found != "" {
+				return found
 			}
 		}
 	}

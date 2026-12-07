@@ -592,11 +592,19 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 
 		// 4. Codex live queue push: automatic on delivery=="auto" (when Codex CLI is available in
 		// the active environment) and always attempted on explicit delivery=="push".
+		// Watch notifications (`channel == "watch"`) inject the payload as `role: "developer"` via
+		// `thread/inject_items` on the Codex app-server control socket before waking the thread.
 		wantCodexPush := req.Delivery == "push" || (req.Delivery == "auto" && shouldAutoNegotiateCodexPush())
 		if wantCodexPush && driverName == "codex" && threadID != "" {
-			formatted := fmt.Sprintf("[LAP Peer Message %s from %s]\n%s\n\n(After handling, acknowledge via agent_send({sessionUri: %q, mode: \"ack\", messageIds: [%q]}))",
-				msgID, req.FromURI, req.Body, req.ToURI, msgID)
-			receipt, qErr := CodexQueueDetailed(ctx, threadID, formatted, true)
+			var receipt *CodexQueueReceipt
+			var qErr error
+			if strings.EqualFold(strings.TrimSpace(req.Channel), "watch") {
+				receipt, _, qErr = CodexDeliverWatchNotificationDetailed(ctx, threadID, req.Body, true)
+			} else {
+				formatted := fmt.Sprintf("[LAP Peer Message %s from %s]\n%s\n\n(After handling, acknowledge via agent_send({sessionUri: %q, mode: \"ack\", messageIds: [%q]}))",
+					msgID, req.FromURI, req.Body, req.ToURI, msgID)
+				receipt, qErr = CodexQueueDetailed(ctx, threadID, formatted, true)
+			}
 			if qErr == nil && receipt != nil && receipt.Resumed {
 				now := time.Now().UnixMilli()
 				_, _ = m.st.SendMessageIdempotent(ctx, &store.Message{

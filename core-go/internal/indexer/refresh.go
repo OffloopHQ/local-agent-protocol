@@ -125,7 +125,8 @@ func refreshCodexSession(ctx context.Context, st *store.Store, sess *store.Sessi
 
 // refreshClaudeSession performs a targeted refresh for Claude Code and Claude Cowork sessions:
 // runs lightweight Claude sync, self-heals missing transcriptPath across both Code & Cowork roots,
-// and incrementally syncs the session's JSONL transcript.
+// incrementally syncs the session's JSONL transcript (and sibling subagent JSONLs for parent sessions),
+// and reconciles live descriptor / JSONL tail status.
 func refreshClaudeSession(ctx context.Context, st *store.Store, sess *store.Session, opts SyncOptions, rep *SyncReport) {
 	syncClaude(ctx, st, opts, rep)
 	if fresh, err := st.GetSession(ctx, sess.SessionURI); err == nil && fresh != nil {
@@ -151,8 +152,47 @@ func refreshClaudeSession(ctx context.Context, st *store.Store, sess *store.Sess
 			_ = st.UpsertSession(ctx, sess)
 		}
 	}
+	subSep := string(filepath.Separator) + "subagents" + string(filepath.Separator)
+	isSubagentPath := strings.Contains(transcriptPath, subSep)
 	if transcriptPath != "" {
+		// Self-heal pre-v0.1.7 polluted parent sessions whose transcript_events contained /subagents/ rows.
+		if !isSubagentPath {
+			_ = st.PurgeSessionTranscriptEventsByRawSubstr(ctx, sess.SessionURI, subSep)
+		}
 		syncClaudeJSONLFile(ctx, st, transcriptPath, drv, uriPrefix, rep)
+	}
+
+	// If this is a parent session with a sibling `<sessionId>/subagents/` directory, refresh its
+	// child subagent JSONLs so ListActiveChildSessions reflects live nested subagents immediately.
+	if transcriptPath != "" && !isSubagentPath {
+		sid := strings.TrimSuffix(filepath.Base(transcriptPath), filepath.Ext(transcriptPath))
+		subDir := filepath.Join(filepath.Dir(transcriptPath), sid, "subagents")
+		if fi, err := os.Stat(subDir); err == nil && fi.IsDir() {
+			subFiles := walkFilesWithMtime(subDir, ".jsonl", nil)
+			for _, sf := range subFiles {
+				if ctx.Err() != nil {
+					break
+				}
+				syncClaudeJSONLFile(ctx, st, sf.path, drv, uriPrefix, rep)
+			}
+		}
+	}
+
+	// Re-apply authoritative live descriptor + JSONL tail state on the session row.
+	if fresh, err := st.GetSession(ctx, sess.SessionURI); err == nil && fresh != nil {
+		sess = fresh
+		if sess.Ownership == "attached" && sess.PID > 0 && store.IsPIDAlive(sess.PID) && transcriptPath != "" {
+			caps = parseCapsMap(sess.CapabilitiesJSON)
+			status, lifecycleState, statusSource := resolveClaudeLiveStatus(sess.Status, transcriptPath)
+			if status != sess.Status || stringFromMap(caps, "lifecycleState") != lifecycleState || stringFromMap(caps, "statusSource") != statusSource {
+				sess.Status = status
+				caps["lifecycleState"] = lifecycleState
+				caps["statusSource"] = statusSource
+				sess.CapabilitiesJSON = marshalCapsMap(caps)
+				sess.UpdatedAt = time.Now().UnixMilli()
+				_ = st.UpsertSession(ctx, sess)
+			}
+		}
 	}
 }
 

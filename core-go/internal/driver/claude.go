@@ -2,7 +2,8 @@ package driver
 
 import (
 	"context"
-	"os/exec"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
 )
 
 // ClaudeDriver adapts Claude Code CLI and Claude Desktop App (Code Tab + Cowork) strictly via official interfaces.
@@ -19,7 +20,7 @@ func (ClaudeDriver) Probe(ctx context.Context) ProbeResult {
 		OutputSchema: "native",
 		Channels:     []string{"claude agents --json", "stream-json", "hooks", "mcp-channels", "--desktop --resume"},
 	}
-	if bin, err := exec.LookPath("claude"); err == nil {
+	if bin := runtime.ResolveClaudeBinary(); bin != "" {
 		res.Installed = true
 		res.BinaryPath = bin
 		res.Version = runVersion(ctx, bin, "--version")

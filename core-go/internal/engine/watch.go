@@ -814,9 +814,11 @@ func DeliverWatchNotificationForSub(
 		}
 	}
 
-	// 3. OpenAI Codex thread: queue + resume via `codex queue --resume` with honest receipt inspection.
+	// 3. OpenAI Codex thread: inject `[LAP Lifecycle]` as a `role: "developer"` Responses API item
+	// via the official Codex app-server control socket (`thread/inject_items`) when available, then
+	// wake/resume via `codex queue --resume` with honest receipt inspection and full fallback.
 	if strings.EqualFold(drv, "codex") && threadID != "" {
-		receipt, qErr := runtime.CodexQueueDetailed(ctx, threadID, body, true)
+		receipt, _, qErr := runtime.CodexDeliverWatchNotificationDetailed(ctx, threadID, body, true)
 		if qErr == nil && receipt != nil {
 			if receipt.Resumed {
 				_, _ = st.SendMessageIdempotent(ctx, &store.Message{
@@ -1068,7 +1070,7 @@ func DescribeNotifyChannel(ctx context.Context, st *store.Store, recipientURI st
 	}
 	switch strings.ToLower(strings.TrimSpace(drv)) {
 	case "codex":
-		return "codex_queue_resume", "Will deliver via `codex queue --thread <id> --resume` (waking the Codex thread automatically) with SQLite mailbox fallback."
+		return "codex_queue_resume", "Will inject `[LAP Lifecycle]` as a `developer` role item via Codex app-server `thread/inject_items` and wake via `codex queue --thread <id> --resume` (with `codex queue` + SQLite mailbox fallback)."
 	case "claude-code", "claude":
 		return "hook_or_mailbox", "Will write to LAP mailbox; injected automatically if Claude hooks (`agents hook-check`) are enabled, or readable via session_read(view='inbox')."
 	case "antigravity", "agy":

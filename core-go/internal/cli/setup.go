@@ -18,6 +18,7 @@ import (
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/driver"
 	mcpserver "github.com/OffloopHQ/local-agent-protocol/core-go/internal/mcp"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/paths"
+	lapruntime "github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/skill"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/substrate"
@@ -382,18 +383,22 @@ func newSetupCmd() *cobra.Command {
 					}
 					actions = append(actions, map[string]any{"target": "claude-skill", "path": claudeStub, "applied": !dryRun})
 				}
-				claudeMCPCmd := []string{"claude", "mcp", "add", "-s", "user", "lap", "--", exe, "mcp"}
+				claudeBin := lapruntime.ResolveClaudeBinary()
+				claudeMCPCmd := []string{claudeBin, "mcp", "add", "-s", "user", "lap", "--", exe, "mcp"}
+				if claudeBin == "" {
+					claudeMCPCmd[0] = "claude"
+				}
 				applied := false
 				var errMsg string
 				if !dryRun {
-					if _, lookErr := exec.LookPath("claude"); lookErr == nil {
+					if claudeBin != "" {
 						if out, runErr := exec.CommandContext(cmd.Context(), claudeMCPCmd[0], claudeMCPCmd[1:]...).CombinedOutput(); runErr != nil {
 							errMsg = strings.TrimSpace(string(out))
 						} else {
 							applied = true
 						}
 					} else {
-						errMsg = "claude CLI not found in PATH"
+						errMsg = "claude CLI not found in PATH or Claude Desktop bundle"
 					}
 				}
 				actions = append(actions, map[string]any{

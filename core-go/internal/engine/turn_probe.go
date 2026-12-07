@@ -1296,7 +1296,7 @@ func isUnverifiedStoppedStatusSource(capsJSON string) bool {
 		return false
 	}
 	switch strings.TrimSpace(caps.StatusSource) {
-	case "antigravity_db_unverified", "antigravity_db_idle":
+	case "antigravity_db_unverified", "antigravity_db_idle", "claude_jsonl_historical", "claude_desktop_meta", "claude_live_probe_absent":
 		return true
 	default:
 		return false
@@ -1588,6 +1588,21 @@ func parseClaudeJSONL(r io.Reader) ([]TurnRecord, int64, error) {
 		}
 
 		switch row.Type {
+		case "api-request":
+			if len(turns) == 0 || turns[len(turns)-1].Status != "running" {
+				seq := int64(len(turns) + 1)
+				tid := strings.TrimSpace(row.UUID)
+				if tid == "" {
+					tid = fmt.Sprintf("turn-%d", seq)
+				}
+				turns = append(turns, TurnRecord{
+					TurnSeq:   seq,
+					TurnID:    tid,
+					Status:    "running",
+					StartedAt: ts,
+				})
+			}
+
 		case "user":
 			if isPureToolResultContent(rawContent) {
 				// Tool result belongs to the active turn; keep it running.

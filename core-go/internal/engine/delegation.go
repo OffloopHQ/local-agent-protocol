@@ -131,6 +131,11 @@ func InferCallerSessionURIFromEnv(ctx context.Context, st *store.Store, excludeT
 			return r
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID")); v != "" {
+		if r := resolve("lap://claude-code/" + v); r != "" {
+			return r
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("CODEX_THREAD_ID")); v != "" {
 		if r := resolve("lap://codex/" + v); r != "" {
 			return r
