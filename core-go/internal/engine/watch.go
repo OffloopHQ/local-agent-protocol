@@ -116,9 +116,16 @@ func ComputeSubscriptionBaseline(
 		return normScope, 0, baselineEventSeq, false, ""
 	}
 	baselineTurnSeq = snap.TurnSeq
+	for _, t := range snap.Turns {
+		if t.TurnSeq > baselineTurnSeq {
+			baselineTurnSeq = t.TurnSeq
+		}
+	}
 	inFlight := snap.TurnState == "running" || snap.WorkPending || len(snap.ActiveChildren) > 0
 	if inFlight {
-		if snap.TurnState == "running" && baselineTurnSeq > 0 {
+		// Explicit --scope next MUST strictly wait for turns AFTER the current in-flight turn
+		// (never decrementing baselineTurnSeq to include the current turn!).
+		if normScope != "next" && snap.TurnState == "running" && baselineTurnSeq > 0 {
 			baselineTurnSeq--
 		}
 		return normScope, baselineTurnSeq, baselineEventSeq, false, ""
@@ -253,6 +260,19 @@ func WaitForCompletion(ctx context.Context, st *store.Store, mgr *runtime.Manage
 	}
 }
 
+func isTurnActivelyRunningOnSnap(snap *TurnProbeSnapshot, t *TurnRecord) bool {
+	if snap == nil || t == nil {
+		return false
+	}
+	if t.Status == "running" {
+		return true
+	}
+	if snap.TurnState == "running" && snap.ActiveTurnID != "" && t.TurnID == snap.ActiveTurnID {
+		return true
+	}
+	return false
+}
+
 func evaluateWatchMatch(
 	snap *TurnProbeSnapshot,
 	opts WatchOptions,
@@ -277,9 +297,9 @@ func evaluateWatchMatch(
 	// 2. Explicit TurnID targeting: match that exact turn's terminal state even if Turn N+1 is running.
 	if strings.TrimSpace(opts.TurnID) != "" {
 		if t := findTurnByID(snap.Turns, opts.TurnID); t != nil {
-			if isTurnTerminalOrBlocked(t.Status) {
+			if !isTurnActivelyRunningOnSnap(snap, t) && isTurnTerminalOrBlocked(t.Status) {
 				if opts.WaitUntil == "quiescent" && t.Status == "completed" {
-					if t.TurnSeq == snap.TurnSeq && (t.WorkPending || snap.WorkPending || len(snap.ActiveChildren) > 0) {
+					if t.WorkPending || ((t.TurnSeq == snap.TurnSeq || (snap.ActiveTurnID != "" && t.TurnID == snap.ActiveTurnID)) && (snap.WorkPending || len(snap.ActiveChildren) > 0 || snap.TurnState == "running")) {
 						return false, false, nil
 					}
 				}
@@ -299,12 +319,12 @@ func evaluateWatchMatch(
 			if t.TurnSeq <= baselineTurnSeq {
 				continue
 			}
-			if !isTurnTerminalOrBlocked(t.Status) {
+			if isTurnActivelyRunningOnSnap(snap, t) || !isTurnTerminalOrBlocked(t.Status) {
 				continue
 			}
 			if opts.WaitUntil == "quiescent" && t.Status == "completed" {
-				// If this turn is the latest turn and still has pending work or active children, wait.
-				if t.TurnSeq == snap.TurnSeq && (t.WorkPending || snap.WorkPending || len(snap.ActiveChildren) > 0) {
+				// If this turn is the latest/active turn and still has pending work or active children, wait.
+				if t.WorkPending || ((t.TurnSeq == snap.TurnSeq || (snap.ActiveTurnID != "" && t.TurnID == snap.ActiveTurnID)) && (snap.WorkPending || len(snap.ActiveChildren) > 0 || snap.TurnState == "running")) {
 					continue
 				}
 			}
@@ -344,20 +364,24 @@ func evaluateWatchMatch(
 	}
 
 	if bt != nil {
-		if opts.WaitUntil == "turn" {
-			if isTurnTerminalOrBlocked(bt.Status) {
+		if !isTurnActivelyRunningOnSnap(snap, bt) {
+			if opts.WaitUntil == "turn" {
+				if isTurnTerminalOrBlocked(bt.Status) {
+					return true, false, bt
+				}
+				return false, false, nil
+			}
+			// WaitUntil == "quiescent":
+			if bt.Status == "failed" || bt.Status == "interrupted" || bt.Status == "crashed" || bt.Status == "blocked" {
 				return true, false, bt
 			}
+			if bt.Status == "completed" && !bt.WorkPending && len(snap.ActiveChildren) == 0 && !(snap.TurnState == "running" && snap.ActiveTurnID == bt.TurnID) {
+				// Bound turn completed cleanly with no pending work of its own — return it immediately
+				// even if a consecutive Turn N+1 has already started!
+				return true, false, bt
+			}
+		} else if opts.WaitUntil == "turn" {
 			return false, false, nil
-		}
-		// WaitUntil == "quiescent":
-		if bt.Status == "failed" || bt.Status == "interrupted" || bt.Status == "crashed" || bt.Status == "blocked" {
-			return true, false, bt
-		}
-		if bt.Status == "completed" && !bt.WorkPending && len(snap.ActiveChildren) == 0 {
-			// Bound turn completed cleanly with no pending work of its own — return it immediately
-			// even if a consecutive Turn N+1 has already started!
-			return true, false, bt
 		}
 		// Bound turn had WorkPending (e.g. invoke_subagent, exit_plan_mode handoff, or background task):
 		// Wait until a subsequent turn (or this turn) resolves with !WorkPending && no active children.
@@ -1320,6 +1344,20 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 		if evSeq <= 0 {
 			evSeq = res.TurnSeq
 		}
+		// Guard 0: Strict next-scope baseline enforcement — a `--scope next` watch MUST NEVER
+		// re-deliver a turn <= currentBaseline or a pre-baseline historical event <= BaselineEventSeq.
+		if currentScope == "next" && res.TurnStatus != "crashed" && waitUntil != "stopped" {
+			if res.TurnSeq <= currentBaseline || (sub.BaselineEventSeq > 0 && evSeq > 0 && evSeq <= sub.BaselineEventSeq) {
+				targetTurnID = ""
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(150 * time.Millisecond):
+				}
+				continue
+			}
+		}
+
 		// Guard 1: Never fire a false async completion wakeup for a pre-baseline historical event
 		// when arming a continuous/auto subscription on an already-quiescent or stopped session.
 		preBaselineHistorical := sub.LastEventSeq == 0 &&

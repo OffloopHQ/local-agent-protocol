@@ -344,6 +344,7 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 				// raw driver-indexed transcript steps (e.g. Antigravity "step-0") NEVER shadow or
 				// duplicate the managed PeerHost's logical turnId ("turn-<hex>").
 				lifecycleEvs, _ := st.ListLifecycleEvents(ctx, sess.SessionURI, 0, 200)
+				lifecycleEvs = filterManagedLifecycleEvents(sess.SessionURI, lifecycleEvs)
 				events, _ := st.ListTranscriptEvents(ctx, sess.SessionURI)
 				turns := turnsFromLifecycleEvents(lifecycleEvs)
 				if len(turns) > 0 {
@@ -368,6 +369,7 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 						sess.Status = "running"
 					}
 				}
+				var rawPendingEndReason string
 				if boundReadable && len(parsedFromRaw) > 0 {
 					lastRaw := parsedFromRaw[len(parsedFromRaw)-1]
 					rawMatchesManaged := true
@@ -378,8 +380,11 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 						if lastManaged.Status == "running" {
 							// Guard against Turn #(N-1)'s completed raw transcript entry bleeding
 							// onto newly started Turn #N before Turn #N flushes its first raw step.
-							rawMatchesManaged = int64(len(parsedFromRaw)) >= lastManaged.TurnSeq &&
-								lastRaw.Status == "running" &&
+							// Note: when an Antigravity turn finishes its planner text to wait on a
+							// background task, lastRaw.Status is "completed" with lastRaw.WorkPending=true.
+							rawSeqOK := int64(len(parsedFromRaw)) >= lastManaged.TurnSeq || info.TurnSeq == 0
+							rawMatchesManaged = rawSeqOK &&
+								(lastRaw.Status == "running" || lastRaw.WorkPending) &&
 								!(lastRaw.EndedAt > 0 && lastManaged.StartedAt > 0 && lastRaw.EndedAt <= lastManaged.StartedAt)
 						} else {
 							rawMatchesManaged = int64(len(parsedFromRaw)) == lastManaged.TurnSeq
@@ -391,6 +396,12 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 							snap.MilestoneSummary = lastRaw.MilestoneSummary
 							if lastRaw.MilestoneFP != "" {
 								snap.MilestoneFP = scopeMilestoneFP(managedTurnSeq, lastRaw.MilestoneFP)
+							}
+						}
+						if lastRaw.WorkPending && (info.ActiveTurnID != "" || info.Status == "running" || info.Status == "starting") {
+							snap.WorkPending = true
+							if lastRaw.EndReason != "" {
+								rawPendingEndReason = lastRaw.EndReason
 							}
 						}
 						snap.KnownIdleWait = lastRaw.KnownIdleWait
@@ -405,6 +416,12 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 							}
 							if lastRaw.MilestoneFP != "" {
 								lastManaged.MilestoneFP = scopeMilestoneFP(lastManaged.TurnSeq, lastRaw.MilestoneFP)
+							}
+							if lastRaw.WorkPending && (lastManaged.Status == "running" || info.ActiveTurnID != "" || info.Status == "running") {
+								lastManaged.WorkPending = true
+								if lastRaw.EndReason != "" {
+									lastManaged.EndReason = lastRaw.EndReason
+								}
 							}
 							lastManaged.KnownIdleWait = lastRaw.KnownIdleWait
 							if lastManaged.Status != "running" && strings.TrimSpace(lastManaged.Output) == "" && strings.TrimSpace(lastRaw.Output) != "" {
@@ -442,7 +459,11 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 					}
 				case info.ActiveTurnID != "" || info.Status == "running" || info.Status == "starting":
 					snap.TurnState = "running"
-					snap.EndReason = "turn_running"
+					if snap.WorkPending && rawPendingEndReason != "" {
+						snap.EndReason = rawPendingEndReason
+					} else {
+						snap.EndReason = "turn_running"
+					}
 				case info.LastTurnStatus != "":
 					snap.TurnState = info.LastTurnStatus
 					snap.EndReason = endReasonForTurnStatus(info.LastTurnStatus, "peer_turn_done")
@@ -606,15 +627,47 @@ func reconcilePeerTurns(turns []TurnRecord, info runtime.PeerStatusInfo) []TurnR
 			seq = int64(len(turns) + 1)
 		}
 		found := false
+		// Mark ALL entries matching ActiveTurnID as running (do not stop at the first duplicate),
+		// and coalesce duplicate TurnRecord entries sharing the same ActiveTurnID (keeping max TurnSeq).
+		var maxActiveSeq int64
+		var mergedActive *TurnRecord
+		deduped := make([]TurnRecord, 0, len(turns))
 		for i := range turns {
-			if turns[i].TurnID == info.ActiveTurnID || (seq > 0 && turns[i].TurnSeq == seq) {
+			if turns[i].TurnID == info.ActiveTurnID || (info.TurnSeq > 0 && turns[i].TurnSeq == info.TurnSeq) {
 				turns[i].TurnID = info.ActiveTurnID
 				turns[i].Status = "running"
+				if turns[i].EndReason == "" || turns[i].EndReason == "planner_turn_done" || turns[i].EndReason == "peer_turn_done" {
+					turns[i].EndReason = "turn_running"
+				}
 				found = true
-				break
+				if turns[i].TurnSeq > maxActiveSeq {
+					maxActiveSeq = turns[i].TurnSeq
+				}
+				if mergedActive == nil {
+					cp := turns[i]
+					mergedActive = &cp
+				} else {
+					if turns[i].TurnSeq > mergedActive.TurnSeq {
+						mergedActive.TurnSeq = turns[i].TurnSeq
+					}
+					if turns[i].StartedAt > 0 && (mergedActive.StartedAt == 0 || turns[i].StartedAt < mergedActive.StartedAt) {
+						mergedActive.StartedAt = turns[i].StartedAt
+					}
+					if turns[i].WorkPending {
+						mergedActive.WorkPending = true
+					}
+				}
+				continue
 			}
+			deduped = append(deduped, turns[i])
 		}
-		if !found {
+		if found && mergedActive != nil {
+			if info.TurnSeq > mergedActive.TurnSeq {
+				mergedActive.TurnSeq = info.TurnSeq
+			}
+			deduped = append(deduped, *mergedActive)
+			turns = deduped
+		} else if !found {
 			turns = append(turns, TurnRecord{
 				TurnSeq: seq,
 				TurnID:  info.ActiveTurnID,
@@ -623,6 +676,27 @@ func reconcilePeerTurns(turns []TurnRecord, info runtime.PeerStatusInfo) []TurnR
 		}
 	}
 	return turns
+}
+
+// filterManagedLifecycleEvents removes aliased external raw-step lifecycle events (e.g. Antigravity
+// observed "step:579" rows from a bound nativeConversationId) when building canonical turns for a
+// managed PeerHost session so external step numbers never shadow or prematurely complete managed turns.
+func filterManagedLifecycleEvents(managedURI string, events []store.LifecycleEvent) []store.LifecycleEvent {
+	if len(events) == 0 {
+		return events
+	}
+	out := make([]store.LifecycleEvent, 0, len(events))
+	for _, ev := range events {
+		tid := strings.TrimSpace(ev.TurnID)
+		if ev.SessionURI != managedURI && strings.HasPrefix(tid, "step:") {
+			continue
+		}
+		if strings.HasPrefix(tid, "step:") {
+			continue
+		}
+		out = append(out, ev)
+	}
+	return out
 }
 
 func turnsFromLifecycleEvents(events []store.LifecycleEvent) []TurnRecord {
@@ -735,6 +809,9 @@ func enrichTurnsOutputFromTranscriptEvents(turns []TurnRecord, events []store.Tr
 
 func populateTurnsFromStore(ctx context.Context, st *store.Store, mgr *runtime.Manager, sess *store.Session, snap *TurnProbeSnapshot) {
 	lifecycleEvs, _ := st.ListLifecycleEvents(ctx, sess.SessionURI, 0, 200)
+	if sess != nil && (sess.Ownership == "managed" || strings.TrimSpace(sess.SocketPath) != "") {
+		lifecycleEvs = filterManagedLifecycleEvents(sess.SessionURI, lifecycleEvs)
+	}
 	events, _ := st.ListTranscriptEvents(ctx, sess.SessionURI)
 	turns := turnsFromLifecycleEvents(lifecycleEvs)
 	if len(turns) > 0 {
@@ -1621,9 +1698,10 @@ func parseClaudeJSONL(r io.Reader) ([]TurnRecord, int64, error) {
 }
 
 var (
-	agBgTaskStartRe  = regexp.MustCompile(`(?im)^Tool is running as a background task with task id:\s*([^\s]+)`)
-	agBgTaskDoneRe   = regexp.MustCompile(`Task id "([^"]+)" (?:finished|was canceled|was killed)`)
-	agSysMsgSenderRe = regexp.MustCompile(`\[Message\][^\n]*\bsender=([^\s]+)`)
+	agBgTaskStartRe   = regexp.MustCompile(`(?im)^Tool is running as a background task with task id:\s*([^\s]+)`)
+	agBgTaskDoneRe    = regexp.MustCompile(`Task id "([^"]+)" (?:finished|was canceled|was killed)`)
+	agManageTaskStRe  = regexp.MustCompile(`(?im)^Task:\s*([^\s]+)\s*\nStatus:\s*([A-Z_]+)`)
+	agSysMsgSenderRe  = regexp.MustCompile(`\[Message\][^\n]*\bsender=([^\s]+)`)
 )
 
 // isKnownExternalWaitCommand returns true when a tool invocation or background task description
@@ -1932,6 +2010,25 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 					for _, m := range agBgTaskStartRe.FindAllStringSubmatch(header, -1) {
 						if len(m) > 1 && strings.TrimSpace(m[1]) != "" {
 							activeBgTasks[strings.TrimSpace(m[1])] = isWaitTask
+						}
+					}
+				}
+			} else if statusUpper == "DONE" {
+				// Reconcile explicit manage_task status snapshots (`Task: <id>\nStatus: RUNNING|COMPLETED|...`).
+				for _, m := range agManageTaskStRe.FindAllStringSubmatch(row.Content, -1) {
+					if len(m) > 2 {
+						tid := strings.TrimSpace(m[1])
+						stName := strings.ToUpper(strings.TrimSpace(m[2]))
+						if tid == "" {
+							continue
+						}
+						switch stName {
+						case "RUNNING", "PENDING", "STARTING":
+							if _, exists := activeBgTasks[tid]; !exists {
+								activeBgTasks[tid] = false
+							}
+						case "COMPLETED", "FINISHED", "DONE", "FAILED", "ERROR", "CANCELED", "CANCELLED", "KILLED":
+							delete(activeBgTasks, tid)
 						}
 					}
 				}

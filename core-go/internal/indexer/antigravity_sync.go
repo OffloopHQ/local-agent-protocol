@@ -430,6 +430,13 @@ func syncAntigravitySQLite(
 						statusSource = ss
 					}
 				}
+				// Also preserve active status when this observed native conversation is bound to a
+				// live running managed PeerHost session (e.g. `agy -p` still executing a background task).
+				if status == "stopped" && existing.Ownership == "managed" && (existing.Status == "running" || existing.Status == "starting") && (existing.PID <= 0 || store.IsPIDAlive(existing.PID)) {
+					status = existing.Status
+					lifecycleState = "running"
+					statusSource = "managed_peer_active"
+				}
 			}
 		}
 
