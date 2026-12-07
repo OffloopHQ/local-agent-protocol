@@ -303,7 +303,7 @@ func TestWatchLifecycle_CodexBackToBackTurnsAndFastNextTurn(t *testing.T) {
 	done1 := make(chan struct{})
 	go func() {
 		defer close(done1)
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(300 * time.Millisecond)
 		appendLine(t, rolloutPath, `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"T1","last_agent_message":"Turn 1 exact output"}}`)
 		appendLine(t, rolloutPath, `{"type":"event_msg","payload":{"type":"task_started","turn_id":"T2"}}`)
 	}()

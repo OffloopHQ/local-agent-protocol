@@ -99,13 +99,15 @@ func TestManagedCodexMidTurnIdentityCoalesceAndProgress(t *testing.T) {
 	gateFile := filepath.Join(tmp, "codex-finish.gate")
 
 	fakeCodex := filepath.Join(tmp, "fake-codex")
+	rolloutTmp := rolloutPath + ".tmp"
 	script := `#!/bin/sh
 echo '{"type":"thread.started","thread_id":"` + threadID + `"}'
-cat <<'EOF' > "` + rolloutPath + `"
+cat <<'EOF' > "` + rolloutTmp + `"
 {"timestamp":"2026-12-07T09:00:00Z","type":"session_meta","payload":{"id":"` + threadID + `","cwd":"` + tmp + `"}}
 {"timestamp":"2026-12-07T09:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
 {"timestamp":"2026-12-07T09:00:02Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"c1","arguments":"{\"cmd\":\"go test ./...\"}"}}
 EOF
+mv "` + rolloutTmp + `" "` + rolloutPath + `"
 while [ ! -f "` + gateFile + `" ]; do
   sleep 0.05
 done
@@ -139,7 +141,9 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"codex ok"}
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		snap, pErr := ProbeSessionTurnState(ctx, st, mgr, spawned.SessionURI)
-		if pErr == nil && snap != nil && snap.ProgressObservable && snap.NativeSessionURI == "lap://codex/"+threadID {
+		if pErr == nil && snap != nil && snap.ProgressObservable &&
+			snap.NativeSessionURI == "lap://codex/"+threadID &&
+			snap.Evidence.RawOffset > 0 && snap.Evidence.StepCount > 0 {
 			boundSnap = snap
 			break
 		}
