@@ -33,7 +33,7 @@ func RefreshSession(ctx context.Context, st *store.Store, uriOrID string) (*stor
 	// but if bound to a native transcript, still run incremental transcript sync.
 	if sess.Ownership == "managed" || strings.TrimSpace(sess.SocketPath) != "" {
 		caps := parseCapsMap(sess.CapabilitiesJSON)
-		if stringFromMap(caps, "nativeConversationId", "nativeSessionUri", "transcriptPath", "rolloutPath") != "" {
+		if stringFromMap(caps, "nativeConversationId", "nativeThreadId", "nativeSessionId", "nativeSessionUri", "transcriptPath", "rolloutPath") != "" {
 			_ = EnsureSessionIndexed(ctx, st, sess.SessionURI)
 			if updated, getErr := st.GetSession(ctx, sess.SessionURI); getErr == nil && updated != nil {
 				return updated, nil
@@ -52,7 +52,7 @@ func RefreshSession(ctx context.Context, st *store.Store, uriOrID string) (*stor
 	case "codex":
 		refreshCodexSession(ctx, st, sess, rep)
 	case "claude-code", "claude", "claude-cowork":
-		syncClaude(ctx, st, opts, rep)
+		refreshClaudeSession(ctx, st, sess, opts, rep)
 	case "opencode":
 		syncOpenCode(ctx, st, opts, rep)
 	case "gemini-cli", "gemini":
@@ -73,7 +73,15 @@ func refreshCodexSession(ctx context.Context, st *store.Store, sess *store.Sessi
 	codexHome := CodexHome()
 	threadID := strings.TrimPrefix(sess.SessionURI, "lap://codex/")
 	caps := parseCapsMap(sess.CapabilitiesJSON)
-	rolloutPath := stringFromMap(caps, "rolloutPath")
+	rolloutPath := stringFromMap(caps, "rolloutPath", "transcriptPath")
+	capsHealed := false
+	if rolloutPath == "" {
+		if resolved := ResolveCodexRolloutPath(threadID); resolved != "" {
+			rolloutPath = resolved
+			caps["rolloutPath"] = resolved
+			capsHealed = true
+		}
+	}
 
 	if rolloutPath != "" {
 		if fi, err := os.Stat(rolloutPath); err == nil && !fi.IsDir() {
@@ -94,7 +102,7 @@ func refreshCodexSession(ctx context.Context, st *store.Store, sess *store.Sessi
 
 	prevLifecycle := stringFromMap(caps, "lifecycleState")
 	prevSource := stringFromMap(caps, "statusSource")
-	if status != sess.Status || ownership != sess.Ownership || prevLifecycle != lifecycleState || prevSource != statusSource {
+	if capsHealed || status != sess.Status || ownership != sess.Ownership || prevLifecycle != lifecycleState || prevSource != statusSource {
 		caps["lifecycleState"] = lifecycleState
 		caps["statusSource"] = statusSource
 		sess.Status = status
@@ -111,6 +119,39 @@ func refreshCodexSession(ctx context.Context, st *store.Store, sess *store.Sessi
 				syncCodexJSONLFile(ctx, st, rolloutPath, rep)
 			}
 		}
+	}
+}
+
+// refreshClaudeSession performs a targeted refresh for Claude Code and Claude Cowork sessions:
+// runs lightweight Claude sync, self-heals missing transcriptPath across both Code & Cowork roots,
+// and incrementally syncs the session's JSONL transcript.
+func refreshClaudeSession(ctx context.Context, st *store.Store, sess *store.Session, opts SyncOptions, rep *SyncReport) {
+	syncClaude(ctx, st, opts, rep)
+	if fresh, err := st.GetSession(ctx, sess.SessionURI); err == nil && fresh != nil {
+		sess = fresh
+	}
+	drv := sess.Driver
+	if drv == "claude" {
+		drv = "claude-code"
+	}
+	uriPrefix := "lap://" + drv + "/"
+	caps := parseCapsMap(sess.CapabilitiesJSON)
+	transcriptPath := stringFromMap(caps, "transcriptPath")
+	if transcriptPath != "" {
+		if fi, err := os.Stat(transcriptPath); err != nil || fi.IsDir() {
+			transcriptPath = ""
+		}
+	}
+	if transcriptPath == "" {
+		if resolved := ResolveClaudeTranscriptPath(drv, sess.SessionURI); resolved != "" {
+			transcriptPath = resolved
+			caps["transcriptPath"] = resolved
+			sess.CapabilitiesJSON = marshalCapsMap(caps)
+			_ = st.UpsertSession(ctx, sess)
+		}
+	}
+	if transcriptPath != "" {
+		syncClaudeJSONLFile(ctx, st, transcriptPath, drv, uriPrefix, rep)
 	}
 }
 

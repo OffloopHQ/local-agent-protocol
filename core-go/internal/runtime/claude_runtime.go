@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
@@ -41,13 +42,20 @@ func (c ClaudeBackend) RunTurn(ctx context.Context, session *store.Session, prom
 		}
 		args = append(args, "--json-schema", string(b))
 	}
+	var resumeID string
 	if session != nil {
-		resumeID := claudeNativeSessionID(session)
+		resumeID = claudeNativeSessionID(session)
 		if resumeID == "" && session.Ownership == "attached" {
 			_, resumeID = ParseSessionURI(session.SessionURI)
 		}
 		if resumeID != "" {
 			args = append(args, "--resume", resumeID)
+			NotifyNativeSessionBinding(ctx, NativeSessionBinding{
+				NativeID:       resumeID,
+				NativeURI:      "lap://claude-code/" + resumeID,
+				Surface:        "cli",
+				TranscriptPath: findClaudeTranscriptForSession(resumeID),
+			})
 		}
 	}
 	args = append(args, prompt)
@@ -77,8 +85,17 @@ func (c ClaudeBackend) RunTurn(ctx context.Context, session *store.Session, prom
 		IsError          bool   `json:"is_error"`
 	}
 	if err := json.Unmarshal([]byte(raw), &payload); err == nil {
-		if payload.SessionID != "" && session != nil {
-			storeClaudeNativeSessionID(session, payload.SessionID)
+		if payload.SessionID != "" {
+			tp := findClaudeTranscriptForSession(payload.SessionID)
+			if session != nil {
+				storeClaudeNativeSessionID(session, payload.SessionID, tp)
+			}
+			NotifyNativeSessionBinding(ctx, NativeSessionBinding{
+				NativeID:       payload.SessionID,
+				NativeURI:      "lap://claude-code/" + payload.SessionID,
+				Surface:        "cli",
+				TranscriptPath: tp,
+			})
 		}
 		if payload.Result != "" {
 			res.Output = payload.Result
@@ -121,25 +138,64 @@ func filteredClaudeEnv() []string {
 	return out
 }
 
+func resolveClaudeHomeDir() string {
+	if v := strings.TrimSpace(os.Getenv("LAP_CLAUDE_HOME")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".claude")
+}
+
+func findClaudeTranscriptForSession(sessionID string) string {
+	sessionID = strings.TrimSpace(sessionID)
+	home := resolveClaudeHomeDir()
+	if home == "" || sessionID == "" {
+		return ""
+	}
+	matches, _ := filepath.Glob(filepath.Join(home, "projects", "*", sessionID+".jsonl"))
+	for _, p := range matches {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
 func claudeNativeSessionID(session *store.Session) string {
 	if session == nil || strings.TrimSpace(session.CapabilitiesJSON) == "" {
 		return ""
 	}
 	var caps struct {
-		NativeSessionID string `json:"nativeSessionId"`
+		NativeSessionID      string `json:"nativeSessionId"`
+		NativeConversationID string `json:"nativeConversationId"`
 	}
 	if json.Unmarshal([]byte(session.CapabilitiesJSON), &caps) == nil {
-		return strings.TrimSpace(caps.NativeSessionID)
+		if strings.TrimSpace(caps.NativeSessionID) != "" {
+			return strings.TrimSpace(caps.NativeSessionID)
+		}
+		if strings.TrimSpace(caps.NativeConversationID) != "" {
+			return strings.TrimSpace(caps.NativeConversationID)
+		}
 	}
 	return ""
 }
 
-func storeClaudeNativeSessionID(session *store.Session, id string) {
+func storeClaudeNativeSessionID(session *store.Session, id, transcriptPath string) {
 	caps := map[string]any{}
 	if session.CapabilitiesJSON != "" {
 		_ = json.Unmarshal([]byte(session.CapabilitiesJSON), &caps)
 	}
 	caps["nativeSessionId"] = id
+	caps["nativeSessionUri"] = "lap://claude-code/" + id
+	if strings.TrimSpace(transcriptPath) != "" {
+		caps["transcriptPath"] = strings.TrimSpace(transcriptPath)
+	}
 	if b, err := json.Marshal(caps); err == nil {
 		session.CapabilitiesJSON = string(b)
 	}

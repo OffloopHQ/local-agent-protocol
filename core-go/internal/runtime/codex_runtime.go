@@ -6,9 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/rpc"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
@@ -34,19 +39,67 @@ func codexNativeThreadID(session *store.Session) string {
 		return ""
 	}
 	var caps struct {
-		NativeThreadID string `json:"nativeThreadId"`
+		NativeThreadID       string `json:"nativeThreadId"`
+		NativeConversationID string `json:"nativeConversationId"`
 	}
 	if json.Unmarshal([]byte(session.CapabilitiesJSON), &caps) == nil {
-		return strings.TrimSpace(caps.NativeThreadID)
+		if strings.TrimSpace(caps.NativeThreadID) != "" {
+			return strings.TrimSpace(caps.NativeThreadID)
+		}
+		if strings.TrimSpace(caps.NativeConversationID) != "" {
+			return strings.TrimSpace(caps.NativeConversationID)
+		}
 	}
 	return ""
 }
 
+func resolveCodexHomeDir() string {
+	if v := strings.TrimSpace(os.Getenv("CODEX_HOME")); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".codex")
+}
+
+func findCodexRolloutForThread(codexHome, threadID string) string {
+	threadID = strings.TrimSpace(threadID)
+	if codexHome == "" || threadID == "" {
+		return ""
+	}
+	sessionsDir := filepath.Join(codexHome, "sessions")
+	if fi, err := os.Stat(sessionsDir); err != nil || !fi.IsDir() {
+		return ""
+	}
+	var bestPath string
+	var bestMtime int64
+	_ = filepath.WalkDir(sessionsDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(strings.ToLower(name), ".jsonl") || !strings.Contains(name, threadID) {
+			return nil
+		}
+		if fi, sErr := d.Info(); sErr == nil {
+			if mt := fi.ModTime().UnixNano(); bestPath == "" || mt > bestMtime {
+				bestPath = p
+				bestMtime = mt
+			}
+		}
+		return nil
+	})
+	return bestPath
+}
+
 func (c CodexBackend) RunTurn(ctx context.Context, session *store.Session, prompt string, outputSchema map[string]any, _ <-chan string) (*TurnResult, error) {
 	var args []string
-	if nativeID := codexNativeThreadID(session); nativeID != "" {
+	resumeThreadID := codexNativeThreadID(session)
+	if resumeThreadID != "" {
 		// Turn 2+: resume the existing native Codex thread so prior turn context is preserved.
-		args = []string{"exec", "resume", nativeID, "--json", "--full-auto", "--skip-git-repo-check"}
+		args = []string{"exec", "resume", resumeThreadID, "--json", "--full-auto", "--skip-git-repo-check"}
 	} else {
 		args = []string{"exec", "--json", "--skip-git-repo-check", "-s", "workspace-write"}
 	}
@@ -81,23 +134,143 @@ func (c CodexBackend) RunTurn(ctx context.Context, session *store.Session, promp
 	args = append(args, prompt)
 
 	cmd := exec.CommandContext(ctx, c.bin(), args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("codex stdout pipe: %w", err)
+	}
+	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("codex exec failed: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 
+	codexHome := resolveCodexHomeDir()
+	bindCtx, cancelBind := context.WithCancel(ctx)
+	defer cancelBind()
+
+	var boundMu sync.Mutex
+	var boundID, boundPath string
+	emitBinding := func(tid, rolloutPath string) {
+		tid = strings.TrimSpace(tid)
+		rolloutPath = strings.TrimSpace(rolloutPath)
+		if tid == "" && rolloutPath == "" {
+			return
+		}
+		boundMu.Lock()
+		if boundID == tid && (rolloutPath == "" || boundPath == rolloutPath) {
+			boundMu.Unlock()
+			return
+		}
+		if tid != "" {
+			boundID = tid
+		}
+		if rolloutPath != "" {
+			boundPath = rolloutPath
+		}
+		finalID := boundID
+		finalPath := boundPath
+		boundMu.Unlock()
+
+		uri := ""
+		if finalID != "" {
+			uri = "lap://codex/" + finalID
+		}
+		NotifyNativeSessionBinding(ctx, NativeSessionBinding{
+			NativeID:       finalID,
+			NativeURI:      uri,
+			Surface:        "cli",
+			TranscriptPath: finalPath,
+		})
+	}
+
+	if resumeThreadID != "" {
+		emitBinding(resumeThreadID, findCodexRolloutForThread(codexHome, resumeThreadID))
+	}
+
+	rolloutDone := make(chan struct{})
+	go func() {
+		defer close(rolloutDone)
+		if codexHome == "" {
+			return
+		}
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			boundMu.Lock()
+			tid := boundID
+			havePath := boundPath != ""
+			boundMu.Unlock()
+			if tid != "" && !havePath {
+				if p := findCodexRolloutForThread(codexHome, tid); p != "" {
+					emitBinding(tid, p)
+					return
+				}
+			} else if havePath {
+				return
+			}
+			select {
+			case <-bindCtx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+
+	// Stream stdout line-by-line so thread_id is bound mid-turn as soon as Codex emits it.
+	var stdout bytes.Buffer
+	reader := bufio.NewReaderSize(stdoutPipe, 64*1024)
+	for {
+		chunk, readErr := reader.ReadBytes('\n')
+		if len(chunk) > 0 {
+			stdout.Write(chunk)
+			trimmed := bytes.TrimSpace(chunk)
+			if len(trimmed) > 0 && trimmed[0] == '{' {
+				var ev struct {
+					ThreadID string `json:"thread_id"`
+				}
+				if json.Unmarshal(trimmed, &ev) == nil && strings.TrimSpace(ev.ThreadID) != "" {
+					tid := strings.TrimSpace(ev.ThreadID)
+					emitBinding(tid, findCodexRolloutForThread(codexHome, tid))
+				}
+			}
+		}
+		if readErr != nil {
+			if readErr != io.EOF {
+				break
+			}
+			break
+		}
+	}
+
+	waitErr := cmd.Wait()
+	cancelBind()
+	<-rolloutDone
+	if waitErr != nil {
+		return nil, fmt.Errorf("codex exec failed: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
+	}
+
 	output, nativeThreadID := parseCodexExecJSONL(stdout.Bytes())
-	if nativeThreadID != "" && session != nil {
-		caps := map[string]any{}
-		if session.CapabilitiesJSON != "" {
-			_ = json.Unmarshal([]byte(session.CapabilitiesJSON), &caps)
+	if nativeThreadID == "" {
+		nativeThreadID = resumeThreadID
+	}
+	if nativeThreadID != "" {
+		rolloutPath := findCodexRolloutForThread(codexHome, nativeThreadID)
+		if session != nil {
+			caps := map[string]any{}
+			if session.CapabilitiesJSON != "" {
+				_ = json.Unmarshal([]byte(session.CapabilitiesJSON), &caps)
+			}
+			caps["nativeThreadId"] = nativeThreadID
+			caps["nativeSessionUri"] = "lap://codex/" + nativeThreadID
+			if rolloutPath != "" {
+				caps["rolloutPath"] = rolloutPath
+				caps["transcriptPath"] = rolloutPath
+			}
+			if b, err := json.Marshal(caps); err == nil {
+				session.CapabilitiesJSON = string(b)
+			}
 		}
-		caps["nativeThreadId"] = nativeThreadID
-		if b, err := json.Marshal(caps); err == nil {
-			session.CapabilitiesJSON = string(b)
-		}
+		emitBinding(nativeThreadID, rolloutPath)
 	}
 	res := &TurnResult{
 		Status: "completed",

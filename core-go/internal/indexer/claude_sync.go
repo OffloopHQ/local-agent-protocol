@@ -388,7 +388,7 @@ func syncClaudeProjectJSONL(ctx context.Context, st *store.Store, claudeHome str
 		wg.Wait()
 
 		if len(batch) > 0 {
-			if err := st.UpsertSessionsBatch(ctx, batch); err != nil {
+			if err := st.UpsertSessionsBatchPassive(ctx, batch); err != nil {
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("claude projects batch upsert: %v", err))
 			} else {
 				rep.SessionsUpserted += len(batch)
@@ -992,7 +992,7 @@ func syncClaudeDesktopMetadata(ctx context.Context, st *store.Store, appSupport,
 	wg.Wait()
 
 	if len(batch) > 0 {
-		if err := st.UpsertSessionsBatch(ctx, batch); err != nil {
+		if err := st.UpsertSessionsBatchPassive(ctx, batch); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s desktop batch upsert: %v", driver, err))
 		} else {
 			rep.SessionsUpserted += len(batch)
@@ -1007,4 +1007,46 @@ func syncClaudeDesktopMetadata(ctx context.Context, st *store.Store, appSupport,
 		CursorToken: strconv.FormatInt(maxMtime, 10),
 		MtimeMs:     maxMtime,
 	})
+}
+
+// ResolveClaudeTranscriptPath locates a Claude Code or Claude Cowork JSONL transcript on disk
+// from a session URI or raw session ID.
+func ResolveClaudeTranscriptPath(driver, uriOrID string) string {
+	sid := strings.TrimSpace(uriOrID)
+	sid = strings.TrimPrefix(sid, "lap://claude-code/")
+	sid = strings.TrimPrefix(sid, "lap://claude-cowork/")
+	sid = strings.TrimPrefix(sid, "lap://claude/")
+	if sid == "" {
+		return ""
+	}
+	drv := strings.ToLower(strings.TrimSpace(driver))
+	if drv == "claude-cowork" {
+		if appSupport := ClaudeAppSupport(); appSupport != "" {
+			root := filepath.Join(appSupport, "local-agent-mode-sessions")
+			var found string
+			_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return nil
+				}
+				if strings.EqualFold(d.Name(), sid+".jsonl") {
+					found = p
+					return fs.SkipAll
+				}
+				return nil
+			})
+			if found != "" {
+				return found
+			}
+		}
+	}
+	if home := ClaudeHome(); home != "" {
+		if matches, _ := filepath.Glob(filepath.Join(home, "projects", "*", sid+".jsonl")); len(matches) > 0 {
+			for _, p := range matches {
+				if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+					return p
+				}
+			}
+		}
+	}
+	return ""
 }

@@ -115,11 +115,12 @@ type AdoptResult struct {
 }
 
 type RouteMessageRequest struct {
-	FromURI  string `json:"fromUri"`
-	ToURI    string `json:"toUri"`
-	Channel  string `json:"channel,omitempty"`
-	Body     string `json:"body"`
-	Delivery string `json:"delivery,omitempty"`
+	MessageID string `json:"messageId,omitempty"`
+	FromURI   string `json:"fromUri"`
+	ToURI     string `json:"toUri"`
+	Channel   string `json:"channel,omitempty"`
+	Body      string `json:"body"`
+	Delivery  string `json:"delivery,omitempty"`
 }
 
 type RouteMessageResult struct {

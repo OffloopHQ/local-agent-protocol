@@ -412,9 +412,11 @@ func inspectCodexRolloutTail(rolloutPath string) (turnState string, ok bool) {
 				continue
 			}
 			switch payloadType {
-			case "task_complete", "turn_complete", "turn_aborted", "turn_cancelled", "thread_closed":
+			case "task_complete", "turn_complete", "task_aborted", "turn_aborted", "turn_cancelled", "thread_closed", "error":
 				return "idle", true
-			case "task_started", "turn_started", "user_message", "agent_reasoning":
+			case "task_started", "turn_started", "user_message", "agent_reasoning",
+				"exec_command_begin", "exec_command_end", "mcp_tool_call_begin", "mcp_tool_call_end",
+				"patch_apply_begin", "patch_apply_end":
 				return "running", true
 			default:
 				return "unknown", false
@@ -1145,6 +1147,56 @@ func deriveSessionIDFromFilename(filePath string) string {
 		return "unknown"
 	}
 	return base
+}
+
+// ResolveCodexRolloutPath locates the JSONL rollout file on disk for a Codex thread ID or URI
+// via read-only state_*.sqlite lookup or a scan of $CODEX_HOME/sessions.
+func ResolveCodexRolloutPath(uriOrID string) string {
+	threadID := strings.TrimSpace(uriOrID)
+	threadID = strings.TrimPrefix(threadID, "lap://codex/")
+	if threadID == "" {
+		return ""
+	}
+	codexHome := CodexHome()
+	if codexHome == "" {
+		return ""
+	}
+	if dbPath := findNewestCodexStateDB(codexHome); dbPath != "" {
+		dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(1500)", dbPath)
+		if db, err := sql.Open("sqlite", dsn); err == nil {
+			var rp sql.NullString
+			if db.QueryRow("SELECT rollout_path FROM threads WHERE id = ? LIMIT 1", threadID).Scan(&rp) == nil && strings.TrimSpace(rp.String) != "" {
+				if fi, sErr := os.Stat(strings.TrimSpace(rp.String)); sErr == nil && !fi.IsDir() {
+					_ = db.Close()
+					return strings.TrimSpace(rp.String)
+				}
+			}
+			_ = db.Close()
+		}
+	}
+	sessionsDir := filepath.Join(codexHome, "sessions")
+	if fi, err := os.Stat(sessionsDir); err != nil || !fi.IsDir() {
+		return ""
+	}
+	var bestPath string
+	var bestMtime int64
+	_ = filepath.WalkDir(sessionsDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(strings.ToLower(name), ".jsonl") || !strings.Contains(name, threadID) {
+			return nil
+		}
+		if fi, sErr := d.Info(); sErr == nil {
+			if mt := fi.ModTime().UnixNano(); bestPath == "" || mt > bestMtime {
+				bestPath = p
+				bestMtime = mt
+			}
+		}
+		return nil
+	})
+	return bestPath
 }
 
 func syncCodexCloud(ctx context.Context, st *store.Store, rep *SyncReport) {

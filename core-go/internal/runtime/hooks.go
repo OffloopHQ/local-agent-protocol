@@ -126,21 +126,55 @@ func HandleHookCheckWithEvent(ctx context.Context, st *store.Store, fallbackEven
 
 func handleClaudeHookCheck(ctx context.Context, st *store.Store, input ClaudeHookInput, stdout io.Writer) error {
 	uri := "lap://claude-code/" + strings.TrimSpace(input.SessionID)
-	sess := &store.Session{
-		SessionURI: uri,
-		Driver:     "claude-code",
-		Ownership:  "attached",
-		Cwd:        input.Cwd,
-		Status:     "idle",
-		UpdatedAt:  time.Now().UnixMilli(),
+	now := time.Now().UnixMilli()
+
+	// Preserve existing session metadata (transcriptPath, title, preview, desktopSource,
+	// PID, GitBranch, and live running status) while marking ownership=attached and hookAttached=true.
+	existing, gErr := st.GetSession(ctx, uri)
+	caps := map[string]any{}
+	var sess *store.Session
+	if gErr == nil && existing != nil {
+		if existing.CapabilitiesJSON != "" && existing.CapabilitiesJSON != "{}" {
+			_ = json.Unmarshal([]byte(existing.CapabilitiesJSON), &caps)
+		}
+		caps["hookAttached"] = true
+		capsBytes, _ := json.Marshal(caps)
+		sessCopy := *existing
+		if sessCopy.Ownership != "managed" && strings.TrimSpace(sessCopy.SocketPath) == "" {
+			sessCopy.Ownership = "attached"
+		}
+		if strings.TrimSpace(input.Cwd) != "" && sessCopy.Cwd == "" {
+			sessCopy.Cwd = strings.TrimSpace(input.Cwd)
+		}
+		if sessCopy.Status == "" || sessCopy.Status == "stopped" {
+			sessCopy.Status = "idle"
+		}
+		sessCopy.CapabilitiesJSON = string(capsBytes)
+		sessCopy.UpdatedAt = now
+		sess = &sessCopy
+	} else {
+		caps["hookAttached"] = true
+		capsBytes, _ := json.Marshal(caps)
+		sess = &store.Session{
+			SessionURI:       uri,
+			Driver:           "claude-code",
+			Ownership:        "attached",
+			Cwd:              strings.TrimSpace(input.Cwd),
+			Status:           "idle",
+			CapabilitiesJSON: string(capsBytes),
+			UpdatedAt:        now,
+		}
 	}
 	if err := st.UpsertSession(ctx, sess); err != nil {
 		return fmt.Errorf("upsert attached claude session: %w", err)
 	}
 
-	msgs, err := st.InboxMessages(ctx, uri, 20)
+	// Deliver each queued message once via hook injection without faking read_acked:
+	// set delivered_at (`delivered_unacked`) and keep acked_at NULL (`recipientRead=false`)
+	// until the recipient explicitly acknowledges via agent_send(mode="ack").
+	msgs, err := st.UndeliveredInboxMessages(ctx, uri, 20)
 	if err != nil {
-		return fmt.Errorf("read inbox messages: %w", err)
+		return fmt.Errorf("read undelivered inbox messages: %w", err)
 	}
 	if len(msgs) == 0 {
 		_, err := io.WriteString(stdout, "{}\n")
@@ -153,14 +187,15 @@ func handleClaudeHookCheck(ctx context.Context, st *store.Store, input ClaudeHoo
 	for _, m := range msgs {
 		ids = append(ids, m.ID)
 		if m.Channel != "" {
-			fmt.Fprintf(&sb, "- [%s #%s] %s\n", m.FromURI, m.Channel, m.Body)
+			fmt.Fprintf(&sb, "- [%s from %s #%s] %s\n", m.ID, m.FromURI, m.Channel, m.Body)
 		} else {
-			fmt.Fprintf(&sb, "- [%s] %s\n", m.FromURI, m.Body)
+			fmt.Fprintf(&sb, "- [%s from %s] %s\n", m.ID, m.FromURI, m.Body)
 		}
 	}
+	fmt.Fprintf(&sb, "After processing, acknowledge with agent_send({sessionUri: %q, mode: \"ack\", messageIds: %s}).", uri, mustJSONStringArray(ids))
 
-	if _, err := st.AckMessages(ctx, ids); err != nil {
-		return fmt.Errorf("ack inbox messages: %w", err)
+	if _, err := st.MarkMessagesDelivered(ctx, ids, now); err != nil {
+		return fmt.Errorf("mark inbox messages delivered: %w", err)
 	}
 
 	eventName := input.HookEventName

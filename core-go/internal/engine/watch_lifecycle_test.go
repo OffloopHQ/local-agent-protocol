@@ -711,7 +711,8 @@ func TestWatchLifecycle_HonestWakeupVsMailboxAndClaudeHookCheck(t *testing.T) {
 		t.Fatalf("expected honest queued_mailbox/queued_unread/wakeupTriggered=false, got %+v", rep)
 	}
 
-	// 7c. Claude hook-check transitions queued_unread -> read_acked!
+	// 7c. Claude hook-check transitions queued_unread -> delivered_unacked (never faking read_acked),
+	// and explicit AckMessages transitions delivered_unacked -> read_acked!
 	var hookOut bytes.Buffer
 	hookIn := strings.NewReader(`{"session_id":"` + claudeSessID + `","cwd":"` + tmp + `","hook_event_name":"UserPromptSubmit"}`)
 	if err := runtime.HandleHookCheck(ctx, st, hookIn, &hookOut); err != nil {
@@ -721,8 +722,15 @@ func TestWatchLifecycle_HonestWakeupVsMailboxAndClaudeHookCheck(t *testing.T) {
 		t.Fatalf("expected hook output to inject notification, got %s", hookOut.String())
 	}
 	msgs, err := st.ListMessages(ctx, claudeURI, true, rep.MessageID, 1)
-	if err != nil || len(msgs) != 1 || msgs[0].AckedAt == nil {
-		t.Fatalf("expected Claude hook-check to ack message (read_acked), got %+v err=%v", msgs, err)
+	if err != nil || len(msgs) != 1 || msgs[0].DeliveredAt == nil || msgs[0].AckedAt != nil {
+		t.Fatalf("expected Claude hook-check to mark delivered_unacked (delivered_at!=nil, acked_at==nil), got %+v err=%v", msgs, err)
+	}
+	if _, err := st.AckMessages(ctx, []string{rep.MessageID}); err != nil {
+		t.Fatalf("AckMessages: %v", err)
+	}
+	msgsAfterAck, err := st.ListMessages(ctx, claudeURI, true, rep.MessageID, 1)
+	if err != nil || len(msgsAfterAck) != 1 || msgsAfterAck[0].AckedAt == nil {
+		t.Fatalf("expected explicit AckMessages to transition to read_acked, got %+v err=%v", msgsAfterAck, err)
 	}
 
 	// 7d. Codex queue warning -> codex_queued_only, wakeupTriggered=false, deliveryState="queued_unread".

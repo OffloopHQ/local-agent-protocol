@@ -126,26 +126,64 @@ func EnsureSessionIndexed(ctx context.Context, st *store.Store, sessionURI strin
 
 	switch strings.ToLower(strings.TrimSpace(sess.Driver)) {
 	case "codex":
-		if p := stringFromMap(caps, "rolloutPath"); p != "" {
-			if fi, statErr := os.Stat(p); statErr == nil && !fi.IsDir() {
-				syncCodexJSONLFile(ctx, st, p, rep)
+		rolloutPath := stringFromMap(caps, "rolloutPath", "transcriptPath")
+		if rolloutPath != "" {
+			if fi, statErr := os.Stat(rolloutPath); statErr != nil || fi.IsDir() {
+				rolloutPath = ""
 			}
 		}
-	case "claude-code", "claude-cowork":
-		uriPrefix := "lap://" + sess.Driver + "/"
+		if rolloutPath == "" {
+			if nativeID := stringFromMap(caps, "nativeThreadId", "nativeConversationId", "nativeSessionUri"); nativeID != "" {
+				rolloutPath = ResolveCodexRolloutPath(nativeID)
+			}
+		}
+		if rolloutPath == "" {
+			rolloutPath = ResolveCodexRolloutPath(sess.SessionURI)
+		}
+		if rolloutPath != "" {
+			if stringFromMap(caps, "rolloutPath") != rolloutPath {
+				caps["rolloutPath"] = rolloutPath
+				sess.CapabilitiesJSON = marshalCapsMap(caps)
+				_ = st.UpsertSession(ctx, sess)
+			}
+			syncCodexJSONLFile(ctx, st, rolloutPath, rep)
+		}
+	case "claude-code", "claude", "claude-cowork":
+		drv := sess.Driver
+		if drv == "claude" {
+			drv = "claude-code"
+		}
+		uriPrefix := "lap://" + drv + "/"
+		transcriptPath := stringFromMap(caps, "transcriptPath")
+		if transcriptPath != "" {
+			if fi, statErr := os.Stat(transcriptPath); statErr != nil || fi.IsDir() {
+				transcriptPath = ""
+			}
+		}
+		if transcriptPath == "" {
+			if nativeID := stringFromMap(caps, "nativeSessionId", "nativeConversationId", "nativeSessionUri"); nativeID != "" {
+				transcriptPath = ResolveClaudeTranscriptPath(drv, nativeID)
+			}
+		}
+		if transcriptPath == "" {
+			transcriptPath = ResolveClaudeTranscriptPath(drv, sess.SessionURI)
+		}
+		if transcriptPath != "" {
+			if stringFromMap(caps, "transcriptPath") != transcriptPath {
+				caps["transcriptPath"] = transcriptPath
+				sess.CapabilitiesJSON = marshalCapsMap(caps)
+				_ = st.UpsertSession(ctx, sess)
+			}
+			syncClaudeJSONLFile(ctx, st, transcriptPath, drv, uriPrefix, rep)
+		}
+	case "gemini-cli", "gemini":
 		if p := stringFromMap(caps, "transcriptPath"); p != "" {
 			if fi, statErr := os.Stat(p); statErr == nil && !fi.IsDir() {
-				syncClaudeJSONLFile(ctx, st, p, sess.Driver, uriPrefix, rep)
-				return nil
+				syncGeminiChatFile(ctx, st, p, fi.ModTime().UnixMilli(), rep)
 			}
 		}
-		// Fallback: locate ~/.claude/projects/*/<sessionID>.jsonl by session ID.
-		if home := ClaudeHome(); home != "" && strings.HasPrefix(sess.SessionURI, uriPrefix) {
-			sid := strings.TrimPrefix(sess.SessionURI, uriPrefix)
-			if matches, _ := filepath.Glob(filepath.Join(home, "projects", "*", sid+".jsonl")); len(matches) > 0 {
-				syncClaudeJSONLFile(ctx, st, matches[0], sess.Driver, uriPrefix, rep)
-			}
-		}
+	case "opencode":
+		syncOpenCode(ctx, st, SyncOptions{MaxFilesPerDriver: 5}, rep)
 	case "antigravity", "agy":
 		var resolvedPath, resolvedSurface string
 		if p := stringFromMap(caps, "transcriptPath"); p != "" {

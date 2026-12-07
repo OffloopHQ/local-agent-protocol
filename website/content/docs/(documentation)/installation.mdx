@@ -23,15 +23,15 @@ description: Install the agents binary on macOS, Linux, or Windows, wire the loc
 
     ```bash
     # Debian / Ubuntu (replace amd64 with arm64 on ARM machines)
-    curl -fsSLO https://github.com/OffloopHQ/local-agent-protocol/releases/download/v0.1.0/agents_0.1.0_linux_amd64.deb
-    sudo dpkg -i agents_0.1.0_linux_amd64.deb
+    curl -fsSLO https://github.com/OffloopHQ/local-agent-protocol/releases/download/v0.1.1/agents_0.1.1_linux_amd64.deb
+    sudo dpkg -i agents_0.1.1_linux_amd64.deb
 
     # Fedora / RHEL
-    sudo rpm -Uvh https://github.com/OffloopHQ/local-agent-protocol/releases/download/v0.1.0/agents_0.1.0_linux_amd64.rpm
+    sudo rpm -Uvh https://github.com/OffloopHQ/local-agent-protocol/releases/download/v0.1.1/agents_0.1.1_linux_amd64.rpm
 
     # Alpine Linux
-    curl -fsSLO https://github.com/OffloopHQ/local-agent-protocol/releases/download/v0.1.0/agents_0.1.0_linux_amd64.apk
-    sudo apk add --allow-untrusted agents_0.1.0_linux_amd64.apk
+    curl -fsSLO https://github.com/OffloopHQ/local-agent-protocol/releases/download/v0.1.1/agents_0.1.1_linux_amd64.apk
+    sudo apk add --allow-untrusted agents_0.1.1_linux_amd64.apk
     ```
   </Tab>
 
@@ -46,7 +46,7 @@ description: Install the agents binary on macOS, Linux, or Windows, wire the loc
 
     ```bash
     # Pin a specific release or custom install directory
-    LAP_VERSION=v0.1.0 LAP_INSTALL_DIR="$HOME/bin" sh install.sh
+    LAP_VERSION=v0.1.1 LAP_INSTALL_DIR="$HOME/bin" sh install.sh
 
     # Skip automatic PATH updates in ~/.zshrc, ~/.bashrc, or fish
     LAP_NO_MODIFY_PATH=1 sh install.sh
@@ -135,7 +135,7 @@ Running `agents setup` with no flags in an interactive terminal launches a guide
 | **Shared Skill Stub** | `~/.agents/skills/agents/SKILL.md` | Installs a ~20-line progressive discovery stub (also via `npx skills add OffloopHQ/local-agent-protocol`) |
 | **Claude Code** | `~/.claude.json` & `~/.claude/skills/agents/SKILL.md` | Runs `claude mcp add -s user lap -- <agents> mcp` and writes Claude Skill stub |
 | **OpenAI Codex** | `~/.codex/config.toml` | Runs `codex mcp add lap -- <agents> mcp` (shared by Codex CLI & Codex Desktop) |
-| **Google Antigravity** | `~/.gemini/antigravity/mcp_config.json` / `~/.gemini/config/mcp_config.json` | Runs `agy mcp add lap -- <agents> mcp` (or safely merges `mcpServers.lap` JSON) |
+| **Google Antigravity** | `~/.gemini/config/mcp_config.json`, `~/.gemini/config/hooks.json`, `~/.gemini/config/sidecars/lap-bridge/sidecar.json` | Runs `agy mcp add lap -- <agents> mcp` (or merges `mcpServers.lap`), installs `SessionStart`/`PreInvocation`/`Stop` inbox hooks, and stages the optional App Sidecar (disabled by default; user opts in inside Antigravity App) |
 | **Claude Desktop / OpenCode / Gemini CLI** | Host MCP JSON config | Add `mcpServers.lap` pointing to `~/.local/bin/agents mcp` (see [Connecting Coding Agents](/docs/integrations)) |
 
 <Callout title="Existing Config Entries Are Preserved">

@@ -242,7 +242,7 @@ func syncAntigravity(ctx context.Context, st *store.Store, opts SyncOptions, rep
 			})
 		}
 		if len(fallbackBatch) > 0 {
-			if err := st.UpsertSessionsBatch(ctx, fallbackBatch); err != nil {
+			if err := st.UpsertSessionsBatchPassive(ctx, fallbackBatch); err != nil {
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity fallback batch upsert: %v", err))
 			} else {
 				rep.SessionsUpserted += len(fallbackBatch)

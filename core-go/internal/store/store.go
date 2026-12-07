@@ -200,8 +200,50 @@ func (s *Store) UpsertSession(ctx context.Context, sess *Session) error {
 }
 
 // UpsertSessionsBatch upserts many observed/attached sessions in a single SQLite transaction.
-// It preserves existing hosted/attached ownership, status, pid, and socket_path when the incoming row is observed.
+// It preserves existing hosted/managed ownership, status, pid, and socket_path when the incoming row is observed,
+// and merges capabilities_json keys via SQLite json_patch so multi-source syncs do not clobber metadata such as
+// transcriptPath or hookAttached.
 func (s *Store) UpsertSessionsBatch(ctx context.Context, sessions []*Session) error {
+	return s.upsertSessionsBatch(ctx, sessions, false)
+}
+
+// UpsertSessionsBatchPassive upserts passively discovered historical metadata (e.g. JSONL headers,
+// desktop metadata JSONs, or brain directory fallbacks) without demoting existing attached/managed
+// live ownership or status, while still enriching cwd, git metadata, and missing capabilities_json keys.
+func (s *Store) UpsertSessionsBatchPassive(ctx context.Context, sessions []*Session) error {
+	return s.upsertSessionsBatch(ctx, sessions, true)
+}
+
+func mergeCapsJSON(baseJSON, overlayJSON string) string {
+	baseEmpty := baseJSON == "" || baseJSON == "{}"
+	overlayEmpty := overlayJSON == "" || overlayJSON == "{}"
+	if baseEmpty {
+		if overlayEmpty {
+			return "{}"
+		}
+		return overlayJSON
+	}
+	if overlayEmpty {
+		return baseJSON
+	}
+	var baseMap, overlayMap map[string]any
+	if json.Unmarshal([]byte(baseJSON), &baseMap) != nil || baseMap == nil {
+		return overlayJSON
+	}
+	if json.Unmarshal([]byte(overlayJSON), &overlayMap) != nil || overlayMap == nil {
+		return baseJSON
+	}
+	for k, v := range overlayMap {
+		baseMap[k] = v
+	}
+	b, err := json.Marshal(baseMap)
+	if err != nil {
+		return overlayJSON
+	}
+	return string(b)
+}
+
+func (s *Store) upsertSessionsBatch(ctx context.Context, sessions []*Session, preserveAttached bool) error {
 	if len(sessions) == 0 {
 		return nil
 	}
@@ -239,10 +281,10 @@ func (s *Store) UpsertSessionsBatch(ctx context.Context, sessions []*Session) er
 				if sess.Path == "" {
 					sess.Path = prev.Path
 				}
-				if sess.CapabilitiesJSON == "{}" && prev.CapabilitiesJSON != "{}" {
-					sess.CapabilitiesJSON = prev.CapabilitiesJSON
-				}
+				sess.CapabilitiesJSON = mergeCapsJSON(prev.CapabilitiesJSON, sess.CapabilitiesJSON)
 				dedup[sess.SessionURI] = sess
+			} else {
+				prev.CapabilitiesJSON = mergeCapsJSON(sess.CapabilitiesJSON, prev.CapabilitiesJSON)
 			}
 			continue
 		}
@@ -252,6 +294,30 @@ func (s *Store) UpsertSessionsBatch(ctx context.Context, sessions []*Session) er
 	if len(order) == 0 {
 		return nil
 	}
+
+	protectedOwners := `('hosted','managed')`
+	if preserveAttached {
+		protectedOwners = `('hosted','managed','attached')`
+	}
+	conflictClause := fmt.Sprintf(` ON CONFLICT(session_uri) DO UPDATE SET
+				driver = CASE WHEN excluded.driver != '' THEN excluded.driver ELSE sessions.driver END,
+				path = CASE WHEN excluded.path != '' THEN excluded.path ELSE sessions.path END,
+				ownership = CASE WHEN (sessions.ownership IN %s OR sessions.socket_path != '') AND excluded.ownership = 'observed' THEN sessions.ownership ELSE excluded.ownership END,
+				cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE sessions.cwd END,
+				git_repo = CASE WHEN excluded.git_repo != '' THEN excluded.git_repo ELSE sessions.git_repo END,
+				git_branch = CASE WHEN excluded.git_branch != '' THEN excluded.git_branch ELSE sessions.git_branch END,
+				pid = CASE WHEN (sessions.ownership IN %s OR sessions.socket_path != '') AND excluded.ownership = 'observed' THEN sessions.pid WHEN excluded.pid > 0 THEN excluded.pid ELSE sessions.pid END,
+				socket_path = CASE WHEN (sessions.ownership IN %s OR sessions.socket_path != '') AND excluded.ownership = 'observed' THEN sessions.socket_path WHEN excluded.socket_path != '' THEN excluded.socket_path ELSE sessions.socket_path END,
+				capabilities_json = CASE
+					WHEN (sessions.ownership IN ('hosted','managed') OR sessions.socket_path != '') AND excluded.ownership = 'observed' AND sessions.capabilities_json != '{}' THEN sessions.capabilities_json
+					WHEN sessions.ownership = 'attached' AND excluded.ownership = 'observed' AND %t AND sessions.capabilities_json != '{}' AND excluded.capabilities_json != '{}' AND json_valid(sessions.capabilities_json) AND json_valid(excluded.capabilities_json) THEN json_patch(excluded.capabilities_json, sessions.capabilities_json)
+					WHEN excluded.capabilities_json != '{}' AND sessions.capabilities_json != '{}' AND json_valid(sessions.capabilities_json) AND json_valid(excluded.capabilities_json) THEN json_patch(sessions.capabilities_json, excluded.capabilities_json)
+					WHEN excluded.capabilities_json != '{}' THEN excluded.capabilities_json
+					ELSE sessions.capabilities_json
+				END,
+				status = CASE WHEN (sessions.ownership IN %s OR sessions.socket_path != '') AND excluded.ownership = 'observed' THEN sessions.status ELSE excluded.status END,
+				updated_at = MAX(sessions.updated_at, excluded.updated_at)`,
+		protectedOwners, protectedOwners, protectedOwners, preserveAttached, protectedOwners)
 
 	const chunkSize = 80 // 80 * 12 = 960 bind vars (< 999 SQLite limit)
 	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -285,18 +351,7 @@ func (s *Store) UpsertSessionsBatch(ctx context.Context, sessions []*Session) er
 					sess.UpdatedAt,
 				)
 			}
-			b.WriteString(` ON CONFLICT(session_uri) DO UPDATE SET
-				driver = CASE WHEN excluded.driver != '' THEN excluded.driver ELSE sessions.driver END,
-				path = CASE WHEN excluded.path != '' THEN excluded.path ELSE sessions.path END,
-				ownership = CASE WHEN (sessions.ownership IN ('hosted','managed') OR sessions.socket_path != '') AND excluded.ownership = 'observed' THEN sessions.ownership ELSE excluded.ownership END,
-				cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE sessions.cwd END,
-				git_repo = CASE WHEN excluded.git_repo != '' THEN excluded.git_repo ELSE sessions.git_repo END,
-				git_branch = CASE WHEN excluded.git_branch != '' THEN excluded.git_branch ELSE sessions.git_branch END,
-				pid = CASE WHEN (sessions.ownership IN ('hosted','managed') OR sessions.socket_path != '') AND excluded.ownership = 'observed' THEN sessions.pid WHEN excluded.pid > 0 THEN excluded.pid ELSE sessions.pid END,
-				socket_path = CASE WHEN (sessions.ownership IN ('hosted','managed') OR sessions.socket_path != '') AND excluded.ownership = 'observed' THEN sessions.socket_path WHEN excluded.socket_path != '' THEN excluded.socket_path ELSE sessions.socket_path END,
-				capabilities_json = CASE WHEN (sessions.ownership IN ('hosted','managed') OR sessions.socket_path != '') AND excluded.ownership = 'observed' AND sessions.capabilities_json != '{}' THEN sessions.capabilities_json WHEN excluded.capabilities_json != '{}' THEN excluded.capabilities_json ELSE sessions.capabilities_json END,
-				status = CASE WHEN (sessions.ownership IN ('hosted','managed') OR sessions.socket_path != '') AND excluded.ownership = 'observed' THEN sessions.status ELSE excluded.status END,
-				updated_at = MAX(sessions.updated_at, excluded.updated_at)`)
+			b.WriteString(conflictClause)
 			if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
 				return err
 			}

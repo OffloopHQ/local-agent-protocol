@@ -77,11 +77,17 @@ func NewPeerHost(ctx context.Context, st *store.Store, sess *store.Session, back
 			if v, ok := caps["nativeSessionUri"].(string); ok {
 				h.nativeSessionURI = strings.TrimSpace(v)
 			}
-			if v, ok := caps["nativeConversationId"].(string); ok {
-				h.nativeConversationID = strings.TrimSpace(v)
+			for _, k := range []string{"nativeConversationId", "nativeThreadId", "nativeSessionId"} {
+				if v, ok := caps[k].(string); ok && strings.TrimSpace(v) != "" {
+					h.nativeConversationID = strings.TrimSpace(v)
+					break
+				}
 			}
-			if v, ok := caps["transcriptPath"].(string); ok {
-				h.transcriptPath = strings.TrimSpace(v)
+			for _, k := range []string{"transcriptPath", "rolloutPath"} {
+				if v, ok := caps[k].(string); ok && strings.TrimSpace(v) != "" {
+					h.transcriptPath = strings.TrimSpace(v)
+					break
+				}
 			}
 		}
 	}
@@ -180,9 +186,18 @@ func (h *PeerHost) BindNativeSession(b NativeSessionBinding) {
 	}
 	if h.nativeConversationID != "" {
 		caps["nativeConversationId"] = h.nativeConversationID
+		switch strings.ToLower(strings.TrimSpace(h.session.Driver)) {
+		case "codex":
+			caps["nativeThreadId"] = h.nativeConversationID
+		case "claude-code", "claude", "opencode", "gemini-cli", "acp-generic":
+			caps["nativeSessionId"] = h.nativeConversationID
+		}
 	}
 	if h.transcriptPath != "" {
 		caps["transcriptPath"] = h.transcriptPath
+		if strings.EqualFold(strings.TrimSpace(h.session.Driver), "codex") {
+			caps["rolloutPath"] = h.transcriptPath
+		}
 	}
 	if surface != "" {
 		caps["nativeSurface"] = surface
@@ -544,9 +559,14 @@ func (h *PeerHost) Interrupt(_ context.Context, turnID string) error {
 }
 
 // PushMessage persists an incoming peer message to store and marks it delivered immediately.
+// If req.MessageID is provided, persistence is idempotent on that message ID.
 func (h *PeerHost) PushMessage(ctx context.Context, req RouteMessageRequest) (*RouteMessageResult, error) {
 	now := time.Now().UnixMilli()
-	msgID := newID("msg")
+	msgID := strings.TrimSpace(req.MessageID)
+	idempotent := msgID != ""
+	if msgID == "" {
+		msgID = newID("msg")
+	}
 
 	h.mu.Lock()
 	toURI := req.ToURI
@@ -569,8 +589,14 @@ func (h *PeerHost) PushMessage(ctx context.Context, req RouteMessageRequest) (*R
 		DeliveredAt: &now,
 		CreatedAt:   now,
 	}
-	if err := h.st.SendMessage(ctx, msg); err != nil {
-		return nil, err
+	if idempotent {
+		if _, err := h.st.SendMessageIdempotent(ctx, msg); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := h.st.SendMessage(ctx, msg); err != nil {
+			return nil, err
+		}
 	}
 	return &RouteMessageResult{
 		MessageID:       msgID,
@@ -721,7 +747,7 @@ func (h *PeerHost) handleRPC(ctx context.Context, req rpc.Request) (any, *rpc.Er
 		}
 		return map[string]any{"stopped": true}, nil
 
-	case "message.push":
+	case "message.push", "message.deliver":
 		var params RouteMessageRequest
 		if len(req.Params) > 0 {
 			if err := json.Unmarshal(req.Params, &params); err != nil {

@@ -195,6 +195,13 @@ func (a ACPBackend) RunTurn(ctx context.Context, session *store.Session, prompt 
 		SessionID string `json:"sessionId"`
 	}
 	_ = json.Unmarshal(newResRaw, &newRes)
+	if sid := strings.TrimSpace(newRes.SessionID); sid != "" {
+		NotifyNativeSessionBinding(ctx, NativeSessionBinding{
+			NativeID:  sid,
+			NativeURI: fmt.Sprintf("lap://%s/%s", a.Name(), sid),
+			Surface:   "acp",
+		})
+	}
 
 	// 3. Bridge steerCh -> _session/steering and ctx.Done() -> session/cancel while session/prompt runs.
 	done := make(chan struct{})

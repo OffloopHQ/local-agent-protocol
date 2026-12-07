@@ -133,12 +133,25 @@ func syncOpenCodeSQLite(ctx context.Context, st *store.Store, dbPath string, opt
 		})
 	}
 	if len(batch) > 0 {
-		if err := st.UpsertSessionsBatch(ctx, batch); err != nil {
+		if err := st.UpsertSessionsBatchPassive(ctx, batch); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("opencode sqlite batch upsert: %v", err))
 		} else {
 			rep.SessionsUpserted += len(batch)
 		}
 	}
+
+	// Always save SQLite signature watermark after scanning session_v2.
+	defer func() {
+		_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+			SourceID:    sigSourceID,
+			Driver:      "opencode",
+			SessionURI:  "lap://opencode/_sqlite_sig",
+			SourceKind:  "sqlite_sig",
+			Locator:     dbPath,
+			CursorToken: sig,
+			MtimeMs:     time.Now().UnixMilli(),
+		})
+	}()
 
 	// Incrementally index session_message rows using max time_created watermark.
 	msgCols, err := sqliteTableColumns(ctx, db, "session_message")
@@ -211,15 +224,6 @@ func syncOpenCodeSQLite(ctx context.Context, st *store.Store, dbPath string, opt
 			MtimeMs:     maxTS,
 		})
 	}
-	_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
-		SourceID:    sigSourceID,
-		Driver:      "opencode",
-		SessionURI:  "lap://opencode/_sqlite_sig",
-		SourceKind:  "sqlite_sig",
-		Locator:     dbPath,
-		CursorToken: sig,
-		MtimeMs:     time.Now().UnixMilli(),
-	})
 }
 
 func extractOpenCodeMessageText(raw string) string {
@@ -333,7 +337,7 @@ func syncOpenCodeStorageJSON(ctx context.Context, st *store.Store, root string, 
 		})
 	}
 	if len(batch) > 0 {
-		if err := st.UpsertSessionsBatch(ctx, batch); err != nil {
+		if err := st.UpsertSessionsBatchPassive(ctx, batch); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("opencode json batch upsert: %v", err))
 		} else {
 			rep.SessionsUpserted += len(batch)

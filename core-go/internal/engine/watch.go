@@ -607,22 +607,28 @@ func DeliverWatchNotificationForSub(
 	if recipientSess != nil && strings.TrimSpace(recipientSess.SocketPath) != "" {
 		if sub == nil && mgr != nil {
 			if rRes, rErr := mgr.RouteMessage(ctx, runtime.RouteMessageRequest{
-				FromURI:  fromURI,
-				ToURI:    recipientURI,
-				Channel:  "watch",
-				Body:     body,
-				Delivery: "push",
+				MessageID: msgID,
+				FromURI:   fromURI,
+				ToURI:     recipientURI,
+				Channel:   "watch",
+				Body:      body,
+				Delivery:  "push",
 			}); rErr == nil && rRes != nil {
+				delivState := "queued_unread"
+				if rRes.WakeupTriggered {
+					delivState = "transport_delivered"
+				}
 				return &DeliveryReport{
 					DeliveryChannel: rRes.DeliveryActual,
-					DeliveryState:   "transport_delivered",
-					WakeupTriggered: rRes.DeliveryActual == "pushed_live",
+					DeliveryState:   delivState,
+					WakeupTriggered: rRes.WakeupTriggered,
 					MessageID:       rRes.MessageID,
+					Warning:         rRes.DeliveryWarning,
 				}, nil
 			}
 		} else {
 			pushCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			_, pErr := rpc.CallUnix(pushCtx, recipientSess.SocketPath, "message.deliver", map[string]any{
+			_, pErr := rpc.CallUnix(pushCtx, recipientSess.SocketPath, "message.push", map[string]any{
 				"messageId": msgID,
 				"fromUri":   fromURI,
 				"toUri":     recipientURI,

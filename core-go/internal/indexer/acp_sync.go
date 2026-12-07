@@ -106,13 +106,25 @@ func syncGeminiChatFile(ctx context.Context, st *store.Store, filePath string, m
 	sessionURI := "lap://gemini-cli/" + sessionID
 
 	existingSess, _ := st.GetSession(ctx, sessionURI)
+	caps := map[string]any{}
+	if existingSess != nil && existingSess.CapabilitiesJSON != "" && existingSess.CapabilitiesJSON != "{}" {
+		caps = parseCapsMap(existingSess.CapabilitiesJSON)
+	}
+	caps["transcriptPath"] = filePath
+	if _, hasLS := caps["lifecycleState"]; !hasLS {
+		caps["lifecycleState"] = "terminal"
+	}
+	if _, hasSS := caps["statusSource"]; !hasSS {
+		caps["statusSource"] = "gemini_chat_json"
+	}
 	sess := &store.Session{
-		SessionURI: sessionURI,
-		Driver:     "gemini-cli",
-		Ownership:  "observed",
-		Cwd:        cwd,
-		Status:     "stopped",
-		UpdatedAt:  mtimeMs,
+		SessionURI:       sessionURI,
+		Driver:           "gemini-cli",
+		Ownership:        "observed",
+		Cwd:              cwd,
+		Status:           "stopped",
+		CapabilitiesJSON: marshalCapsMap(caps),
+		UpdatedAt:        mtimeMs,
 	}
 	if upserted, err := upsertSessionPreserving(ctx, st, sess, false); err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("gemini upsert session %s: %v", sessionURI, err))

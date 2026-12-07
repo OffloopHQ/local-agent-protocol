@@ -1479,16 +1479,31 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			deliveryNote = "Message pushed live over Peer UDS (.sock) (wakeupTriggered=true). recipientRead remains false until acknowledged."
 		default:
 			deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox). Recipient has NOT read it yet and is not woken automatically from idle; check read state later via session_read({sessionUri, view: \"inbox\", messageId, includeAcked: true})."
-			if targetSummary != nil && targetSummary.Driver == "antigravity" {
-				switch targetSummary.Surface {
-				case "app":
-					if targetSummary.WakeupCapability == "antigravity_hook_next_turn" {
-						deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Antigravity hooks (`hooks.json`) will inject this message on the next model invocation or pre-stop, but cannot wake an already-idle App window. For external idle wakeup, enable the optional `LAP Peer Wakeup Bridge` Sidecar (`agents setup --antigravity`) in Antigravity App, or continue headlessly via session_read(view='handoff') + agent_spawn."
-					} else {
-						deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). No active Antigravity App Sidecar bridge is enabled, so an idle App GUI window cannot be woken externally. Run `agents setup --antigravity` to install `hooks.json` (next-invocation/pre-stop injection) and stage the opt-in `LAP Peer Wakeup Bridge` Sidecar (enable it in Antigravity App for idle wakeup), or use session_read(view='handoff') + agent_spawn."
+			if targetSummary != nil {
+				switch strings.ToLower(strings.TrimSpace(targetSummary.Driver)) {
+				case "antigravity", "agy":
+					switch targetSummary.Surface {
+					case "app":
+						if targetSummary.WakeupCapability == "antigravity_hook_next_turn" {
+							deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Antigravity hooks (`hooks.json`) will inject this message on the next model invocation or pre-stop, but cannot wake an already-idle App window. For external idle wakeup, enable the optional `LAP Peer Wakeup Bridge` Sidecar (`agents setup --antigravity`) in Antigravity App, or continue headlessly via session_read(view='handoff') + agent_spawn."
+						} else {
+							deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). No active Antigravity App Sidecar bridge is enabled, so an idle App GUI window cannot be woken externally. Run `agents setup --antigravity` to install `hooks.json` (next-invocation/pre-stop injection) and stage the opt-in `LAP Peer Wakeup Bridge` Sidecar (enable it in Antigravity App for idle wakeup), or use session_read(view='handoff') + agent_spawn."
+						}
+					case "ide":
+						deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Antigravity IDE does not support Sidecars and cannot be woken externally from idle; install `hooks.json` (`agents setup --antigravity`) for next-invocation/pre-stop injection, or continue headlessly via session_read(view='handoff') + agent_spawn."
 					}
-				case "ide":
-					deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Antigravity IDE does not support Sidecars and cannot be woken externally from idle; install `hooks.json` (`agents setup --antigravity`) for next-invocation/pre-stop injection, or continue headlessly via session_read(view='handoff') + agent_spawn."
+				case "claude-code", "claude":
+					deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Claude Code hooks (`agents hook-check`) inject pending mail on the next `UserPromptSubmit`/`PreToolUse` boundary, but cannot wake an already-idle Claude session externally. To run a headless follow-up turn, use agent_send({sessionUri, mode: \"turn\"}) or session_read(view='handoff') + agent_spawn."
+				case "claude-cowork":
+					deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Claude Cowork desktop sessions are observed-only and cannot be woken externally; inspect or continue via session_read(view='handoff') + agent_spawn."
+				case "codex":
+					if res.DeliveryWarning != "" {
+						deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). `codex queue --resume` could not wake the thread automatically (see deliveryWarning); run a direct turn via agent_send({sessionUri, mode: \"turn\"}) or check inbox later."
+					} else {
+						deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Pass delivery='push' to attempt `codex queue --resume` wakeup, or mode='turn' for direct headless resume."
+					}
+				case "opencode", "gemini-cli", "gemini":
+					deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Observed " + targetSummary.Driver + " sessions do not expose an external idle-wakeup transport; inspect via session_read(view='inbox') or continue headlessly via agent_spawn."
 				}
 			}
 		}

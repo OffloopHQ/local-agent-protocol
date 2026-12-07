@@ -234,20 +234,48 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 				if transcriptPath == "" {
 					transcriptPath = capsTranscriptPath
 				}
-				if nativeURI == "" && nativeConvID != "" && isAntigravityDriver(sess.Driver) {
-					nativeURI = "lap://antigravity/" + nativeConvID
+				if nativeURI == "" && nativeConvID != "" {
+					switch strings.ToLower(strings.TrimSpace(sess.Driver)) {
+					case "antigravity", "agy":
+						nativeURI = "lap://antigravity/" + nativeConvID
+					case "codex":
+						nativeURI = "lap://codex/" + nativeConvID
+					case "claude-code", "claude":
+						nativeURI = "lap://claude-code/" + nativeConvID
+					case "opencode":
+						nativeURI = "lap://opencode/" + nativeConvID
+					case "gemini-cli", "gemini":
+						nativeURI = "lap://gemini-cli/" + nativeConvID
+					}
 				}
 				snap.NativeSessionURI = nativeURI
 
-				if transcriptPath == "" && isAntigravityDriver(sess.Driver) {
-					if nativeConvID != "" {
-						if p, _ := indexer.ResolveAntigravityTranscriptPath(nativeConvID); p != "" {
-							transcriptPath = p
+				if transcriptPath == "" {
+					switch strings.ToLower(strings.TrimSpace(sess.Driver)) {
+					case "antigravity", "agy":
+						if nativeConvID != "" {
+							if p, _ := indexer.ResolveAntigravityTranscriptPath(nativeConvID); p != "" {
+								transcriptPath = p
+							}
 						}
-					}
-					if transcriptPath == "" && nativeURI != "" {
-						if p, _ := indexer.ResolveAntigravityTranscriptPath(nativeURI); p != "" {
-							transcriptPath = p
+						if transcriptPath == "" && nativeURI != "" {
+							if p, _ := indexer.ResolveAntigravityTranscriptPath(nativeURI); p != "" {
+								transcriptPath = p
+							}
+						}
+					case "codex":
+						if nativeConvID != "" {
+							transcriptPath = indexer.ResolveCodexRolloutPath(nativeConvID)
+						}
+						if transcriptPath == "" && nativeURI != "" {
+							transcriptPath = indexer.ResolveCodexRolloutPath(nativeURI)
+						}
+					case "claude-code", "claude":
+						if nativeConvID != "" {
+							transcriptPath = indexer.ResolveClaudeTranscriptPath("claude-code", nativeConvID)
+						}
+						if transcriptPath == "" && nativeURI != "" {
+							transcriptPath = indexer.ResolveClaudeTranscriptPath("claude-code", nativeURI)
 						}
 					}
 				}
@@ -678,7 +706,11 @@ func probeExternalSession(ctx context.Context, st *store.Store, sess *store.Sess
 	if len(events) > 0 {
 		snap.Freshness = "fresh"
 		snap.ProgressObservable = false
-		snap.Evidence.SourceKind = "transcript_events"
+		if strings.EqualFold(strings.TrimSpace(sess.Driver), "opencode") {
+			snap.Evidence.SourceKind = "opencode_sqlite"
+		} else {
+			snap.Evidence.SourceKind = "transcript_events"
+		}
 		snap.Turns = turnsFromTranscriptEvents(events, sess.Status)
 		applyParsedTurnsToSnapshot(sess, snap, now, false)
 		return
@@ -829,6 +861,10 @@ func driverSourceKind(driver string) string {
 		return "claude_jsonl"
 	case "antigravity", "agy":
 		return "antigravity_transcript"
+	case "gemini-cli", "gemini":
+		return "gemini_chat_json"
+	case "opencode":
+		return "opencode_sqlite"
 	default:
 		return "raw_jsonl"
 	}
@@ -866,6 +902,7 @@ func extractNativeBindingFromCaps(capsJSON string) (nativeURI, nativeConvID, tra
 	var caps struct {
 		NativeSessionURI     string `json:"nativeSessionUri"`
 		NativeConversationID string `json:"nativeConversationId"`
+		NativeThreadID       string `json:"nativeThreadId"`
 		NativeSessionID      string `json:"nativeSessionId"`
 		TranscriptPath       string `json:"transcriptPath"`
 		RolloutPath          string `json:"rolloutPath"`
@@ -875,9 +912,11 @@ func extractNativeBindingFromCaps(capsJSON string) (nativeURI, nativeConvID, tra
 		return "", "", ""
 	}
 	nativeURI = strings.TrimSpace(caps.NativeSessionURI)
-	nativeConvID = strings.TrimSpace(caps.NativeConversationID)
-	if nativeConvID == "" {
-		nativeConvID = strings.TrimSpace(caps.NativeSessionID)
+	for _, candidate := range []string{caps.NativeConversationID, caps.NativeThreadID, caps.NativeSessionID} {
+		if t := strings.TrimSpace(candidate); t != "" {
+			nativeConvID = t
+			break
+		}
 	}
 	for _, p := range []string{caps.TranscriptPath, caps.RolloutPath, caps.RawFile} {
 		if t := strings.TrimSpace(p); t != "" {
@@ -923,6 +962,11 @@ func healSessionTranscriptCaps(ctx context.Context, st *store.Store, sess *store
 	}
 }
 
+func isBinaryDatabasePath(path string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(path)))
+	return ext == ".db" || ext == ".sqlite" || ext == ".sqlite3"
+}
+
 func findExistingRawFileFromEvents(ctx context.Context, st *store.Store, sessionURI, excludePath string) string {
 	events, err := st.ListTranscriptEvents(ctx, sessionURI)
 	if err != nil {
@@ -930,7 +974,7 @@ func findExistingRawFileFromEvents(ctx context.Context, st *store.Store, session
 	}
 	for i := len(events) - 1; i >= 0; i-- {
 		p := strings.TrimSpace(events[i].RawFile)
-		if p == "" || p == excludePath {
+		if p == "" || p == excludePath || isBinaryDatabasePath(p) {
 			continue
 		}
 		if fi, sErr := os.Stat(p); sErr == nil && !fi.IsDir() {
@@ -966,6 +1010,8 @@ func parseDriverRawFile(driver string, r io.Reader) ([]TurnRecord, int64, error)
 		return parseClaudeJSONL(r)
 	case "antigravity", "agy":
 		return parseAntigravityTranscript(r)
+	case "gemini-cli", "gemini":
+		return parseGeminiChatJSON(r)
 	default:
 		return parseGenericJSONL(r)
 	}
@@ -1033,7 +1079,7 @@ func parseCodexRollout(r io.Reader) ([]TurnRecord, int64, error) {
 				tid = strings.TrimSpace(p.RootTurnID)
 			}
 			switch p.Type {
-			case "task_started":
+			case "task_started", "turn_started":
 				sawExplicitTaskEvents = true
 				seq := int64(len(turns) + 1)
 				if tid == "" {
@@ -1068,7 +1114,7 @@ func parseCodexRollout(r io.Reader) ([]TurnRecord, int64, error) {
 					setCodexKnownIdleWait(turns, isWait)
 					setCodexKnownIdleWait(fallbackTurns, isWait)
 				}
-			case "task_complete":
+			case "task_complete", "turn_complete":
 				sawExplicitTaskEvents = true
 				idx := findTurnIndex(turns, tid)
 				if idx < 0 {
@@ -1088,7 +1134,7 @@ func parseCodexRollout(r io.Reader) ([]TurnRecord, int64, error) {
 				} else if msg := strings.TrimSpace(p.Message); msg != "" {
 					turns[idx].Output = truncateOutput(msg, 2000)
 				}
-			case "task_aborted", "turn_aborted":
+			case "task_aborted", "turn_aborted", "turn_cancelled":
 				sawExplicitTaskEvents = true
 				idx := findTurnIndex(turns, tid)
 				if idx < 0 {
@@ -1733,6 +1779,128 @@ func parseAntigravityTranscript(r io.Reader) ([]TurnRecord, int64, error) {
 		}
 	})
 	return turns, offset, err
+}
+
+// parseGeminiChatJSON parses Gemini CLI pretty-printed JSON chat files
+// (`~/.gemini/tmp/*/chats/*.json`, either `{"messages":[...]}` or a top-level `[...]`).
+func parseGeminiChatJSON(r io.Reader) ([]TurnRecord, int64, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, int64(len(data)), err
+	}
+	offset := int64(len(data))
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" {
+		return nil, offset, nil
+	}
+
+	type geminiMsg struct {
+		ID        string            `json:"id"`
+		TurnID    string            `json:"turnId"`
+		Role      string            `json:"role"`
+		Type      string            `json:"type"`
+		Content   json.RawMessage   `json:"content"`
+		Text      string            `json:"text"`
+		Message   string            `json:"message"`
+		Timestamp string            `json:"timestamp"`
+		ToolCalls []json.RawMessage `json:"toolCalls"`
+	}
+	var rawMsgs []geminiMsg
+	var doc struct {
+		Messages []geminiMsg `json:"messages"`
+	}
+	if json.Unmarshal([]byte(trimmed), &doc) == nil && len(doc.Messages) > 0 {
+		rawMsgs = doc.Messages
+	} else {
+		var arr []geminiMsg
+		if json.Unmarshal([]byte(trimmed), &arr) == nil && len(arr) > 0 {
+			rawMsgs = arr
+		} else {
+			// Fallback to generic JSONL if a test seeded a line-delimited Gemini fixture.
+			return parseGenericJSONL(strings.NewReader(trimmed))
+		}
+	}
+
+	var turns []TurnRecord
+	for _, m := range rawMsgs {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role == "" {
+			role = strings.ToLower(strings.TrimSpace(m.Type))
+		}
+		ts := parseTimestampMs(m.Timestamp)
+		tid := strings.TrimSpace(m.ID)
+		if tid == "" {
+			tid = strings.TrimSpace(m.TurnID)
+		}
+		text := strings.TrimSpace(m.Text)
+		if text == "" {
+			text = extractTextFromContent(m.Content)
+		}
+		if text == "" {
+			text = strings.TrimSpace(m.Message)
+		}
+
+		switch role {
+		case "user":
+			seq := int64(len(turns) + 1)
+			if tid == "" {
+				tid = fmt.Sprintf("turn-%d", seq)
+			}
+			turns = append(turns, TurnRecord{
+				TurnSeq:   seq,
+				TurnID:    tid,
+				Status:    "running",
+				StartedAt: ts,
+			})
+		case "assistant", "model", "gemini":
+			if len(turns) == 0 || turns[len(turns)-1].Status != "running" {
+				seq := int64(len(turns) + 1)
+				if tid == "" {
+					tid = fmt.Sprintf("turn-%d", seq)
+				}
+				turns = append(turns, TurnRecord{
+					TurnSeq:   seq,
+					TurnID:    tid,
+					Status:    "running",
+					StartedAt: ts,
+				})
+			}
+			last := &turns[len(turns)-1]
+			if text != "" {
+				last.Output = truncateOutput(text, 2000)
+			}
+			if len(m.ToolCalls) > 0 {
+				last.StepCount += len(m.ToolCalls)
+				if names := extractToolCallNames(m.ToolCalls); len(names) > 0 {
+					last.MilestoneSummary = fmt.Sprintf("step %d: %s", last.StepCount, strings.Join(names, ","))
+					last.MilestoneFP = fmt.Sprintf("s%d-%s", last.StepCount/5, names[0])
+				}
+				if text == "" {
+					last.Status = "running"
+					last.EndReason = "tool_running"
+					continue
+				}
+			}
+			last.Status = "completed"
+			last.EndReason = "gemini_turn_done"
+			last.EndedAt = ts
+		case "error":
+			if len(turns) == 0 {
+				if tid == "" {
+					tid = "turn-1"
+				}
+				turns = append(turns, TurnRecord{TurnSeq: 1, TurnID: tid})
+			}
+			last := &turns[len(turns)-1]
+			last.Status = "failed"
+			last.EndReason = "turn_error"
+			last.EndedAt = ts
+			if text != "" {
+				last.Output = truncateOutput(text, 2000)
+			}
+		}
+	}
+	return turns, offset, nil
 }
 
 func parseGenericJSONL(r io.Reader) ([]TurnRecord, int64, error) {

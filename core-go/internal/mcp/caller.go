@@ -154,7 +154,11 @@ func inferDriverHint(req *mcp.CallToolRequest) string {
 				return "codex"
 			case strings.Contains(name, "claude"):
 				return "claude-code"
-			case strings.Contains(name, "antigravity"), strings.Contains(name, "agy"), strings.Contains(name, "gemini"):
+			case strings.Contains(name, "antigravity"), strings.Contains(name, "agy"):
+				return "antigravity"
+			case strings.Contains(name, "gemini-cli"), name == "gemini":
+				return "gemini-cli"
+			case strings.Contains(name, "gemini"):
 				return "antigravity"
 			case strings.Contains(name, "opencode"):
 				return "opencode"
