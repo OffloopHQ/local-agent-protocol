@@ -187,7 +187,8 @@ echo '{"thread_id":"thr_native_99","item":{"type":"agent_message","text":"ok"}}'
 		t.Fatalf("expected nativeThreadId stored in CapabilitiesJSON, got %s", sess.CapabilitiesJSON)
 	}
 
-	// Turn 2: must use `exec resume thr_native_99 --json --full-auto --skip-git-repo-check`.
+	// Turn 2: must use `exec resume --json --skip-git-repo-check ... thr_native_99 second prompt`
+	// without unsupported `--full-auto` or `-C` flags.
 	if _, err := b.RunTurn(context.Background(), sess, "second prompt", nil, nil); err != nil {
 		t.Fatalf("turn 2: %v", err)
 	}
@@ -199,8 +200,11 @@ echo '{"thread_id":"thr_native_99","item":{"type":"agent_message","text":"ok"}}'
 	if len(lines) != 2 {
 		t.Fatalf("expected 2 invocations, got %d: %s", len(lines), string(logged))
 	}
-	if !strings.HasPrefix(lines[1], "exec resume thr_native_99 --json --full-auto --skip-git-repo-check") {
-		t.Fatalf("turn 2 did not resume native thread properly: %s", lines[1])
+	if !strings.HasPrefix(lines[1], "exec resume --json --skip-git-repo-check") ||
+		!strings.Contains(lines[1], "thr_native_99") ||
+		strings.Contains(lines[1], "--full-auto") ||
+		strings.Contains(lines[1], " -C ") {
+		t.Fatalf("turn 2 did not resume native thread with valid codex exec resume flags: %s", lines[1])
 	}
 }
 

@@ -327,7 +327,7 @@ LAP strictly separates **mailbox persistence** (`queued_unread`), **transport wa
 
 Spawns a LAP-managed subagent session (`PeerHost` + `.sock`) with optional Git worktree isolation, JSON Schema validation, deterministic shell gate auto-repair, and bounded `waitSec` timeout immunity.
 
-#### Parameters (12)
+#### Parameters (15)
 
 | Parameter | Type | Required | Default / Bounds | Normative Semantics |
 | --- | --- | --- | --- | --- |
@@ -340,31 +340,38 @@ Spawns a LAP-managed subagent session (`PeerHost` + `.sock`) with optional Git w
 | `worktree` | `boolean` | No | `false` | Boolean shorthand for `workspace: "git_worktree"`. **Conflict rule**: combining `worktree: true` with `workspace: "readonly"` is mutually exclusive and `MUST` be rejected with `isError: true`. |
 | `background` | `boolean` | No | `false` | Forces `waitSec = 0` and returns `status: "running"` immediately while the initial turn executes asynchronously. |
 | `waitSec` | `integer` | No | `25` (max `50`) | Max seconds to wait (with 3s progress heartbeats) before returning `status: "running"`. Values `<= 0` default to `25` (unless `background: true`); values `> 50` clamp to `50`. |
+| `autoSubscribe` | `boolean` | No | `true` | Automatically persists caller->target delegation association and creates/reuses a deduplicated durable watch subscription pushing results, progress, and blockers back to the calling session. Pass `false` to opt out. |
+| `notifySessionUri` | `string` | No | *(auto-inferred)* | Optional explicit caller session URI for auto-subscribe notifications. |
+| `fromUri` | `string` | No | *(auto-inferred)* | Optional originating caller session URI. |
 | `outputSchema` | `object` | No | `nil` | JSON Schema enforced natively where supported + host-side validation with 1 automatic schema-repair retry. |
 | `gateCommand` | `string` | No | `""` | Deterministic shell verification gate (`GateSpec{Command, MaxRetries: 2}`) executed in-place in the same session/worktree. |
 | `format` | `string` | No | `"markdown"` | `"markdown"` or `"json"`. |
 
 #### JSON Output (`format: "json"`)
 
-Returns `{ status: "idle"|"running"|"completed", sessionUri, driver, ownership, workspaceDir, socketPath, turnId, background, output, structuredOutput?, worktree?, worktreeArtifact?, nextStep? }`.
+Returns `{ status: "idle"|"running"|"completed", sessionUri, driver, ownership, workspaceDir, socketPath, turnId, background, output, autoSubscribed, subscriptionId?, subscriptionStatus?, subscriptionReused?, continuous?, notifySessionUri?, notifyDelivery?, wakeupCapability?, deliveryState?, autoSubscribeOptedOut?, autoSubscribeSkipReason?, structuredOutput?, worktree?, worktreeArtifact?, nextStep? }`.
 
 ---
 
 ### 6. `agent_send`
 
-Unified coordination tool supporting four modes: peer messaging (`message`), follow-up turn execution (`turn`), optimistic-locked mid-turn steering (`steer`), and mailbox acknowledgement (`ack`).
+Unified coordination tool supporting four modes: peer messaging (`message`, delivery/read tracking only — never auto-subscribes), follow-up turn execution (`turn`, auto-subscribes by default unless `autoSubscribe: false`), optimistic-locked mid-turn steering (`steer`), and mailbox acknowledgement (`ack`).
 
-#### Parameters (9)
+#### Parameters (13)
 
 | Parameter | Type | Required | Default / Bounds | Normative Semantics |
 | --- | --- | --- | --- | --- |
 | `sessionUri` | `string` | Conditional | — | Target session URI, full ID, or unambiguous `>= 4`-char prefix/suffix. Required for `message`, `turn`, `steer`; required for `ack` unless `messageIds` is provided. |
-| `fromUri` | `string` | No | `"lap://mcp/client"` | Sender session URI recorded on `messages.from_uri`. |
+| `fromUri` | `string` | No | `"lap://mcp/client"` | Sender session URI recorded on `messages.from_uri` (also used as caller fallback for `mode="turn"` auto-subscribe when non-synthetic). |
 | `message` | `string` | Conditional | — | Body, turn prompt, or steering instruction. Required for `message`, `turn`, and `steer`; ignored for `ack`. |
 | `mode` | `string` | No | `"message"` | Enum: `message`, `turn`, `steer`, `ack`. |
 | `delivery` | `string` | No | `"auto"` | Routing hint for `mode="message"`: `auto` (live UDS push if available, else SQLite mailbox), `push` (live UDS or `codex queue`), or `queue` (alias `mailbox`; force durable SQLite mailbox). |
 | `strategy` | `string` | No | `"inject"` | Steering strategy for `mode="steer"`: `inject` (alias `in_turn`; auto-degrades to `queue_next` on one-shot CLI drivers), `queue_next`, or `interrupt_and_replace`. |
 | `expectedTurnId` | `string` | No | `""` | Optimistic concurrency lock for `mode="steer"`. Mismatch fails with `-32002` (`TURN_MISMATCH_OR_ENDED`). |
+| `background` | `boolean` | No | `false` | For `mode="turn"`: forces `waitSec = 0` and returns `status: "running"` immediately with an active auto-subscribed watch. |
+| `waitSec` | `integer` | No | `25` (max `50`) | For `mode="turn"`: max seconds to wait before seamlessly returning `status: "running"` with an active auto-subscribed watch. |
+| `autoSubscribe` | `boolean` | No | `true` | For `mode="turn"`: automatically creates/reuses a deduplicated durable watch pushing results back to the calling session (pass `false` to opt out; ignored for `mode="message"`). |
+| `notifySessionUri` | `string` | No | *(auto-inferred)* | For `mode="turn"`: optional explicit caller session URI for auto-subscribe notifications. |
 | `messageIds` | `string[]` | No | *(all unread)* | Specific message IDs to acknowledge for `mode="ack"`. When omitted, acknowledges up to `100` unread messages for `sessionUri`. |
 | `format` | `string` | No | `"markdown"` | `"markdown"` or `"json"`. |
 
@@ -372,8 +379,8 @@ Unified coordination tool supporting four modes: peer messaging (`message`), fol
 
 | `mode` | Required Fields & Capability Gate | JSON Output (`format: "json"`) |
 | --- | --- | --- |
-| `message` | `sessionUri`, `message` | `{ messageId, sessionUri, deliveryActual ("pushed_live"\|"antigravity_sidecar_push"\|"codex_queue_resume"\|"queued_mailbox"), livePushSupported, wakeupCapability, wakeupTriggered, recipientRead: false, deliveryWarning?, deliveryNote, activeSubscriptionId? \| followUpHint? }` — never claims a queued mailbox message was read or woke an idle GUI session; surfaces `activeSubscriptionId` if a patrol watch already exists or `followUpHint` otherwise. |
-| `turn` | `sessionUri`, `message`; requires `canSendTurn == true` | `{ sessionUri, turnId, status, output, structuredOutput, activeSubscriptionId? \| followUpHint? }` |
+| `message` | `sessionUri`, `message` | `{ messageId, sessionUri, deliveryActual ("pushed_live"\|"antigravity_sidecar_push"\|"codex_queue_resume"\|"queued_mailbox"), livePushSupported, wakeupCapability, wakeupTriggered, recipientRead: false, deliveryWarning?, deliveryNote, activeSubscriptionId? \| followUpHint? }` — tracks delivery/read state only (never auto-subscribes); never claims a queued mailbox message was read or woke an idle GUI session; surfaces `activeSubscriptionId` if a patrol watch already exists or `followUpHint` otherwise. |
+| `turn` | `sessionUri`, `message`; requires `canSendTurn == true` | `{ sessionUri, turnId, status, background, output, structuredOutput, autoSubscribed, subscriptionId?, subscriptionStatus?, subscriptionReused?, notifySessionUri?, notifyDelivery?, wakeupCapability?, deliveryState?, autoSubscribeOptedOut?, autoSubscribeSkipReason?, nextStep? }` |
 | `steer` | `sessionUri`, `message`; requires `canSteer == true` | `{ turnId, deliveryStatus, effectiveStrategy, messageId }` |
 | `ack` | `sessionUri` or `messageIds` | `{ sessionUri, acked, messageIds }` |
 

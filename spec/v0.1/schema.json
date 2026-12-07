@@ -963,6 +963,9 @@
         "worktree": { "type": "boolean", "default": false },
         "background": { "type": "boolean", "default": false },
         "waitSec": { "type": "integer", "minimum": 0, "maximum": 50, "default": 25 },
+        "autoSubscribe": { "type": "boolean", "default": true },
+        "notifySessionUri": { "$ref": "#/$defs/SessionSelector" },
+        "fromUri": { "$ref": "#/$defs/SessionSelector" },
         "outputSchema": { "type": "object" },
         "gateCommand": { "type": "string" },
         "format": { "$ref": "#/$defs/OutputFormat", "default": "markdown" }
@@ -975,12 +978,16 @@
       "required": ["sessionUri"],
       "properties": {
         "sessionUri": { "$ref": "#/$defs/SessionSelector" },
-        "fromUri": { "$ref": "#/$defs/SessionUri" },
+        "fromUri": { "$ref": "#/$defs/SessionSelector" },
         "message": { "type": "string" },
         "mode": { "$ref": "#/$defs/SendMode", "default": "message" },
         "delivery": { "$ref": "#/$defs/MessageDeliveryPolicy", "default": "auto" },
         "strategy": { "$ref": "#/$defs/SteerStrategy", "default": "inject" },
         "expectedTurnId": { "type": "string" },
+        "background": { "type": "boolean", "default": false },
+        "waitSec": { "type": "integer", "minimum": 0, "maximum": 50, "default": 25 },
+        "autoSubscribe": { "type": "boolean", "default": true },
+        "notifySessionUri": { "$ref": "#/$defs/SessionSelector" },
         "messageIds": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }

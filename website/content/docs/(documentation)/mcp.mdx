@@ -123,25 +123,32 @@ Wait (up to `50s`) for a managed or external session to reach `quiescent`, `turn
 | `worktree` | `boolean` | `false` | Shorthand for `workspace: "git_worktree"` |
 | `background` | `boolean` | `false` | Return immediately (`waitSec: 0`) while the turn runs in background |
 | `waitSec` | `integer` | `25` (max `50`) | Bounded wait before seamlessly returning `status: "running"` so MCP clients never hit 60s tool timeouts |
+| `autoSubscribe` | `boolean` | `true` | Automatically persist caller->target association and create/reuse a deduplicated durable watch subscription pushing results, progress, and blockers back to the calling session (pass `false` to opt out) |
+| `notifySessionUri` | `string` | *(auto-inferred)* | Optional explicit caller session URI for auto-subscribe notifications |
+| `fromUri` | `string` | *(auto-inferred)* | Optional originating caller session URI |
 | `outputSchema` | `object` | — | JSON Schema object for validated `structuredOutput` |
 | `gateCommand` | `string` | — | Deterministic shell gate command (auto-retries up to 2 times in-place in the same worktree/session) |
 | `format` | `string` | `"markdown"` | `"markdown"` or `"json"` |
 
 ### 6. `agent_send`
 
-Unified session communication, follow-up turn, mid-turn steering, and mailbox acknowledgement tool. In `mode: "message"` and `mode: "turn"`, responses also include `activeSubscriptionId` (if an active patrol subscription already watches the target) or a concise `followUpHint` guiding proactive subscription. Never auto-reply via `agent_send` to automated `[LAP Lifecycle]` `channel="watch"` notifications.
+Unified session communication, follow-up turn, mid-turn steering, and mailbox acknowledgement tool. Delegated `mode: "turn"` calls automatically create/reuse a deduplicated durable watch (`autoSubscribe: true` by default; pass `autoSubscribe: false` to opt out) and return real `subscriptionId` / delivery state directly in the launch receipt. Ordinary `mode: "message"` calls track delivery/read state only (`queued_unread` / `delivered_unacked` / `read_acked`) and never auto-subscribe, surfacing `activeSubscriptionId` if a watch already exists or a concise `followUpHint` otherwise. Never auto-reply via `agent_send` to automated `[LAP Lifecycle]` `channel="watch"` notifications.
 
 *Annotations:* `ReadOnlyHint: false`, `DestructiveHint: false`, `IdempotentHint: false`, `OpenWorldHint: false`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `sessionUri` | `string` *(required)* | — | Target session URI, full ID, or unambiguous `>= 4`-char prefix/suffix |
-| `mode` | `string` | `"message"` | `"message"` (live push or SQLite mailbox), `"turn"` (requires `canSendTurn=true`), `"steer"` (requires `canSteer=true`), or `"ack"` (mark unread mailbox `read_acked`) |
+| `mode` | `string` | `"message"` | `"message"` (live push or SQLite mailbox; delivery/read tracking only), `"turn"` (requires `canSendTurn=true`; auto-subscribes by default), `"steer"` (requires `canSteer=true`), or `"ack"` (mark unread mailbox `read_acked`) |
 | `message` | `string` | — | Message body, turn prompt, or steering instruction (required unless `mode: "ack"`) |
 | `fromUri` | `string` | `"lap://mcp/client"` | Sender session URI |
 | `delivery` | `string` | `"auto"` | Mailbox routing for `mode: "message"`: `"auto"`, `"push"`, or `"queue"` |
 | `strategy` | `string` | `"inject"` | Steering strategy for `mode: "steer"`: `"inject"`, `"queue_next"`, or `"interrupt_and_replace"` |
 | `expectedTurnId` | `string` | — | Optimistic concurrency guard for `mode: "steer"` |
+| `background` | `boolean` | `false` | For `mode: "turn"`: start turn asynchronously (`waitSec: 0`) with auto-subscribed watch |
+| `waitSec` | `integer` | `25` (max `50`) | For `mode: "turn"`: bounded wait before returning `status: "running"` with active auto-subscribe receipt |
+| `autoSubscribe` | `boolean` | `true` | For `mode: "turn"`: automatically create/reuse a durable watch pushing results back to the calling session (pass `false` to opt out; ignored for `mode: "message"`) |
+| `notifySessionUri` | `string` | *(auto-inferred)* | For `mode: "turn"`: optional explicit caller session URI for auto-subscribe notifications |
 | `messageIds` | `string[]` | all unread | Specific message IDs to acknowledge for `mode: "ack"` |
 | `format` | `string` | `"markdown"` | `"markdown"` or `"json"` |
 

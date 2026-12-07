@@ -131,8 +131,8 @@ func (s *Store) AppendLifecycleEvent(ctx context.Context, ev *LifecycleEvent) (i
 	return n > 0, seq, nil
 }
 
-// ListLifecycleEvents returns lifecycle events for a session with seq > afterSeq, ordered by seq ASC.
-// Defaults to limit 50 and caps at 200.
+// ListLifecycleEvents returns lifecycle events for a session (including coalesced native/managed
+// identity aliases) with seq > afterSeq, ordered by seq ASC. Defaults to limit 50 and caps at 200.
 func (s *Store) ListLifecycleEvents(ctx context.Context, sessionURI string, afterSeq int64, limit int) ([]LifecycleEvent, error) {
 	if limit <= 0 {
 		limit = 50
@@ -143,7 +143,12 @@ func (s *Store) ListLifecycleEvents(ctx context.Context, sessionURI string, afte
 	var events []LifecycleEvent
 	q := s.db.NewSelect().Model(&events).Where("seq > ?", afterSeq)
 	if u := strings.TrimSpace(sessionURI); u != "" {
-		q = q.Where("session_uri = ?", u)
+		_, aliases := s.SessionIdentityAliases(ctx, u)
+		if len(aliases) > 1 {
+			q = q.Where("session_uri IN (?)", bun.In(aliases))
+		} else {
+			q = q.Where("session_uri = ?", u)
+		}
 	}
 	err := q.Order("seq ASC").Limit(int64(limit)).Scan(ctx)
 	if events == nil {
@@ -152,9 +157,25 @@ func (s *Store) ListLifecycleEvents(ctx context.Context, sessionURI string, afte
 	return events, err
 }
 
-// LatestLifecycleEventSeq returns the highest lifecycle_events.seq for sessionURI, or 0 if none exist.
+// LatestLifecycleEventSeq returns the highest lifecycle_events.seq for sessionURI (or its
+// coalesced identity aliases), or 0 if none exist.
 func (s *Store) LatestLifecycleEventSeq(ctx context.Context, sessionURI string) (int64, error) {
+	_, aliases := s.SessionIdentityAliases(ctx, sessionURI)
 	var maxSeq sql.NullInt64
+	if len(aliases) > 1 {
+		var maxVal sql.NullInt64
+		if err := s.db.NewSelect().
+			TableExpr("lifecycle_events").
+			ColumnExpr("MAX(seq)").
+			Where("session_uri IN (?)", bun.In(aliases)).
+			Scan(ctx, &maxVal); err != nil {
+			return 0, err
+		}
+		if !maxVal.Valid {
+			return 0, nil
+		}
+		return maxVal.Int64, nil
+	}
 	err := s.sqldb.QueryRowContext(ctx, `SELECT MAX(seq) FROM lifecycle_events WHERE session_uri = ?`, sessionURI).Scan(&maxSeq)
 	if err != nil {
 		return 0, err
@@ -166,8 +187,19 @@ func (s *Store) LatestLifecycleEventSeq(ctx context.Context, sessionURI string) 
 }
 
 // CreateOrReuseSubscription inserts a new WatchSubscription, or reuses an existing active row
-// matching sub.DedupKey when DedupKey is non-empty.
+// matching sub.DedupKey or the same continuous (target, subscriber, waitUntil) owner across
+// coalesced managed/native identity aliases.
 func (s *Store) CreateOrReuseSubscription(ctx context.Context, sub *WatchSubscription) (*WatchSubscription, bool, error) {
+	canonicalTarget, targetAliases := s.SessionIdentityAliases(ctx, sub.TargetURI)
+	if canonicalTarget != "" && strings.Contains(sub.TargetURI, "://") {
+		// Only canonicalize when an alias resolved cleanly.
+		sub.TargetURI = canonicalTarget
+	}
+	canonicalSub, subAliases := s.SessionIdentityAliases(ctx, sub.SubscriberURI)
+	if canonicalSub != "" && strings.Contains(sub.SubscriberURI, "://") {
+		sub.SubscriberURI = canonicalSub
+	}
+
 	var out *WatchSubscription
 	var reused bool
 	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -202,6 +234,35 @@ func (s *Store) CreateOrReuseSubscription(ctx context.Context, sub *WatchSubscri
 			sub.UpdatedAt = now
 		}
 
+		reuseExisting := func(existing *WatchSubscription) error {
+			// Extend expiration if the caller requested a later TTL without disturbing active cursors.
+			if sub.ExpiresAtMs > existing.ExpiresAtMs {
+				existing.ExpiresAtMs = sub.ExpiresAtMs
+				existing.UpdatedAt = now
+				_, _ = tx.NewUpdate().
+					Model((*WatchSubscription)(nil)).
+					Set("expires_at_ms = ?", existing.ExpiresAtMs).
+					Set("updated_at = ?", now).
+					Where("id = ?", existing.ID).
+					Exec(ctx)
+			}
+			// If canonical target moved from observed native URI to managed URI, re-point TargetURI
+			// so the single owner keeps following the coalesced session.
+			if canonicalTarget != "" && existing.TargetURI != canonicalTarget {
+				existing.TargetURI = canonicalTarget
+				existing.UpdatedAt = now
+				_, _ = tx.NewUpdate().
+					Model((*WatchSubscription)(nil)).
+					Set("target_uri = ?", canonicalTarget).
+					Set("updated_at = ?", now).
+					Where("id = ?", existing.ID).
+					Exec(ctx)
+			}
+			out = existing
+			reused = true
+			return nil
+		}
+
 		if dk := strings.TrimSpace(sub.DedupKey); dk != "" {
 			var existing WatchSubscription
 			err := tx.NewSelect().
@@ -211,9 +272,30 @@ func (s *Store) CreateOrReuseSubscription(ctx context.Context, sub *WatchSubscri
 				Limit(1).
 				Scan(ctx)
 			if err == nil {
-				out = &existing
-				reused = true
-				return nil
+				return reuseExisting(&existing)
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+
+		// Single-owner deduplication for continuous watches across turn_scope ('auto'|'next')
+		// and managed/native identity aliases.
+		if !sub.Once && strings.TrimSpace(sub.TargetTurnID) == "" && len(targetAliases) > 0 && len(subAliases) > 0 {
+			var existing WatchSubscription
+			err := tx.NewSelect().
+				Model(&existing).
+				Where("status = 'active'").
+				Where("once = 0").
+				Where("COALESCE(target_turn_id, '') = ''").
+				Where("wait_until = ?", sub.WaitUntil).
+				Where("target_uri IN (?)", bun.In(targetAliases)).
+				Where("subscriber_uri IN (?)", bun.In(subAliases)).
+				Order("created_at ASC").
+				Limit(1).
+				Scan(ctx)
+			if err == nil {
+				return reuseExisting(&existing)
 			}
 			if !errors.Is(err, sql.ErrNoRows) {
 				return err
@@ -241,7 +323,8 @@ func (s *Store) GetSubscription(ctx context.Context, id string) (*WatchSubscript
 	return &sub, nil
 }
 
-// ListSubscriptions lists watch subscriptions filtered by optional targetURI, subscriberURI, and status.
+// ListSubscriptions lists watch subscriptions filtered by optional targetURI, subscriberURI, and status,
+// matching across coalesced managed/native identity aliases.
 func (s *Store) ListSubscriptions(ctx context.Context, targetURI, subscriberURI, status string, limit int) ([]WatchSubscription, error) {
 	if limit <= 0 {
 		limit = 50
@@ -252,10 +335,20 @@ func (s *Store) ListSubscriptions(ctx context.Context, targetURI, subscriberURI,
 	var subs []WatchSubscription
 	q := s.db.NewSelect().Model(&subs)
 	if u := strings.TrimSpace(targetURI); u != "" {
-		q = q.Where("target_uri = ?", u)
+		_, aliases := s.SessionIdentityAliases(ctx, u)
+		if len(aliases) > 1 {
+			q = q.Where("target_uri IN (?)", bun.In(aliases))
+		} else {
+			q = q.Where("target_uri = ?", u)
+		}
 	}
 	if u := strings.TrimSpace(subscriberURI); u != "" {
-		q = q.Where("subscriber_uri = ?", u)
+		_, aliases := s.SessionIdentityAliases(ctx, u)
+		if len(aliases) > 1 {
+			q = q.Where("subscriber_uri IN (?)", bun.In(aliases))
+		} else {
+			q = q.Where("subscriber_uri = ?", u)
+		}
 	}
 	if st := strings.TrimSpace(status); st != "" {
 		q = q.Where("status = ?", st)
@@ -497,8 +590,52 @@ func (s *Store) UpdateSubscriptionPatrolState(
 	return err
 }
 
-// ListDirectRepliesSince returns direct peer messages from fromURI to toURI with
-// channel != 'watch' and created_at >= createdAfterMs, ordered by created_at ASC, id ASC.
+// AdvanceSubscriptionBaseline monotonically advances a subscription's baseline cursors after
+// a turn has already been returned inline to the caller so the background watcher does not emit
+// a duplicate notification for that same turn while continuing to watch subsequent turns.
+func (s *Store) AdvanceSubscriptionBaseline(ctx context.Context, id string, baselineTurnSeq, lastEventSeq int64, turnID, turnStatus string) error {
+	now := time.Now().UnixMilli()
+	q := s.db.NewUpdate().
+		Model((*WatchSubscription)(nil)).
+		Set("baseline_turn_seq = MAX(baseline_turn_seq, ?)", baselineTurnSeq).
+		Set("last_event_seq = MAX(last_event_seq, ?)", lastEventSeq).
+		Set("turn_scope = ?", "next").
+		Set("updated_at = ?", now).
+		Where("id = ? AND status = 'active'", id)
+	if strings.TrimSpace(turnID) != "" {
+		q = q.Set("result_turn_id = ?", strings.TrimSpace(turnID))
+	}
+	if strings.TrimSpace(turnStatus) != "" {
+		q = q.Set("result_status = ?", strings.TrimSpace(turnStatus))
+	}
+	_, err := q.Exec(ctx)
+	return err
+}
+
+// CloseSubscription transitions an active subscription to finalStatus ('delivered'|'cancelled'|'failed'|'timed_out')
+// and clears its watcher lease so no orphan worker remains active.
+func (s *Store) CloseSubscription(ctx context.Context, id, finalStatus, lastErr string) error {
+	if strings.TrimSpace(finalStatus) == "" {
+		finalStatus = "cancelled"
+	}
+	now := time.Now().UnixMilli()
+	q := s.db.NewUpdate().
+		Model((*WatchSubscription)(nil)).
+		Set("status = ?", finalStatus).
+		Set("lease_until_ms = 0").
+		Set("watcher_pid = 0").
+		Set("updated_at = ?", now).
+		Where("id = ? AND status = 'active'", id)
+	if strings.TrimSpace(lastErr) != "" {
+		q = q.Set("last_error = ?", strings.TrimSpace(lastErr))
+	}
+	_, err := q.Exec(ctx)
+	return err
+}
+
+// ListDirectRepliesSince returns direct peer messages from fromURI (including coalesced native/managed
+// identity aliases) to toURI (including aliases) with channel != 'watch' and created_at >= createdAfterMs,
+// ordered by created_at ASC, id ASC.
 // If afterMsgID is non-empty and appears in the result set, all messages up to and including
 // afterMsgID are skipped so every direct peer reply is processed at most once.
 func (s *Store) ListDirectRepliesSince(
@@ -519,11 +656,19 @@ func (s *Store) ListDirectRepliesSince(
 	if limit > 200 {
 		limit = 200
 	}
+	_, fromAliases := s.SessionIdentityAliases(ctx, fromURI)
+	if len(fromAliases) == 0 {
+		fromAliases = []string{fromURI}
+	}
+	_, toAliases := s.SessionIdentityAliases(ctx, toURI)
+	if len(toAliases) == 0 {
+		toAliases = []string{toURI}
+	}
 	var all []Message
 	err := s.db.NewSelect().
 		Model(&all).
-		Where("from_uri = ?", fromURI).
-		Where("to_uri = ?", toURI).
+		Where("from_uri IN (?)", bun.In(fromAliases)).
+		Where("to_uri IN (?)", bun.In(toAliases)).
 		Where("COALESCE(channel, '') != 'watch'").
 		Where("created_at >= ?", createdAfterMs).
 		Order("created_at ASC", "id ASC").

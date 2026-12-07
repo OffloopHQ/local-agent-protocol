@@ -99,12 +99,14 @@ func (c CodexBackend) RunTurn(ctx context.Context, session *store.Session, promp
 	resumeThreadID := codexNativeThreadID(session)
 	if resumeThreadID != "" {
 		// Turn 2+: resume the existing native Codex thread so prior turn context is preserved.
-		args = []string{"exec", "resume", resumeThreadID, "--json", "--full-auto", "--skip-git-repo-check"}
+		// Note: `codex exec resume` does not accept `--full-auto` or `-C`; working directory is
+		// inherited via cmd.Dir and options precede positional [SESSION_ID] [PROMPT].
+		args = []string{"exec", "resume", "--json", "--skip-git-repo-check"}
 	} else {
 		args = []string{"exec", "--json", "--skip-git-repo-check", "-s", "workspace-write"}
-	}
-	if session != nil && strings.TrimSpace(session.Cwd) != "" {
-		args = append(args, "-C", session.Cwd)
+		if session != nil && strings.TrimSpace(session.Cwd) != "" {
+			args = append(args, "-C", session.Cwd)
+		}
 	}
 	if strings.TrimSpace(c.Model) != "" {
 		args = append(args, "-m", c.Model)
@@ -131,9 +133,15 @@ func (c CodexBackend) RunTurn(ctx context.Context, session *store.Session, promp
 		args = append(args, "--output-schema", tmpSchemaPath)
 	}
 
+	if resumeThreadID != "" {
+		args = append(args, resumeThreadID)
+	}
 	args = append(args, prompt)
 
 	cmd := exec.CommandContext(ctx, c.bin(), args...)
+	if session != nil && strings.TrimSpace(session.Cwd) != "" {
+		cmd.Dir = session.Cwd
+	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("codex stdout pipe: %w", err)

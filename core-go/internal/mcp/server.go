@@ -182,30 +182,37 @@ type adoptInput struct {
 }
 
 type spawnInput struct {
-	Driver       string         `json:"driver" jsonschema:"Target driver: codex|claude-code|opencode|antigravity|acp-generic|mock"`
-	Prompt       string         `json:"prompt,omitempty" jsonschema:"Initial turn prompt"`
-	Role         string         `json:"role,omitempty" jsonschema:"Optional logical role name"`
-	Cwd          string         `json:"cwd,omitempty" jsonschema:"Working directory (defaults to current directory)"`
-	Model        string         `json:"model,omitempty" jsonschema:"Optional model override"`
-	Workspace    string         `json:"workspace,omitempty" jsonschema:"Workspace mode: shared | git_worktree | readonly"`
-	Worktree     bool           `json:"worktree,omitempty" jsonschema:"Isolate session in a dedicated Git worktree"`
-	Background   bool           `json:"background,omitempty" jsonschema:"Run initial prompt asynchronously without waiting"`
-	WaitSec      int            `json:"waitSec,omitempty" jsonschema:"Max seconds to wait for initial prompt before returning running handle (default 25, max 50; 0 when background=true)"`
-	OutputSchema map[string]any `json:"outputSchema,omitempty" jsonschema:"Optional JSON Schema for structured output validation"`
-	GateCommand  string         `json:"gateCommand,omitempty" jsonschema:"Optional deterministic shell gate command"`
-	Format       string         `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+	Driver           string         `json:"driver" jsonschema:"Target driver: codex|claude-code|opencode|antigravity|acp-generic|mock"`
+	Prompt           string         `json:"prompt,omitempty" jsonschema:"Initial turn prompt"`
+	Role             string         `json:"role,omitempty" jsonschema:"Optional logical role name"`
+	Cwd              string         `json:"cwd,omitempty" jsonschema:"Working directory (defaults to current directory)"`
+	Model            string         `json:"model,omitempty" jsonschema:"Optional model override"`
+	Workspace        string         `json:"workspace,omitempty" jsonschema:"Workspace mode: shared | git_worktree | readonly"`
+	Worktree         bool           `json:"worktree,omitempty" jsonschema:"Isolate session in a dedicated Git worktree"`
+	Background       bool           `json:"background,omitempty" jsonschema:"Run initial prompt asynchronously without waiting"`
+	WaitSec          int            `json:"waitSec,omitempty" jsonschema:"Max seconds to wait for initial prompt before returning running handle (default 25, max 50; 0 when background=true)"`
+	AutoSubscribe    *bool          `json:"autoSubscribe,omitempty" jsonschema:"Automatically create/reuse a durable watch subscription pushing results, progress, and blockers back to the calling session (default true; pass false to opt out)"`
+	NotifySessionURI string         `json:"notifySessionUri,omitempty" jsonschema:"Optional explicit caller session URI for auto-subscribe notifications (auto-inferred when omitted)"`
+	FromURI          string         `json:"fromUri,omitempty" jsonschema:"Optional originating caller session URI"`
+	OutputSchema     map[string]any `json:"outputSchema,omitempty" jsonschema:"Optional JSON Schema for structured output validation"`
+	GateCommand      string         `json:"gateCommand,omitempty" jsonschema:"Optional deterministic shell gate command"`
+	Format           string         `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
 }
 
 type sendInput struct {
-	SessionURI     string   `json:"sessionUri" jsonschema:"Target session URI, full ID, or unambiguous >=4-char ID prefix/suffix"`
-	FromURI        string   `json:"fromUri,omitempty" jsonschema:"Sender session URI"`
-	Message        string   `json:"message,omitempty" jsonschema:"Message body, turn prompt, or steering instruction (required unless mode='ack')"`
-	Mode           string   `json:"mode,omitempty" jsonschema:"Action mode: message (default) | turn (canSendTurn=true) | steer (canSteer=true) | ack (ack unread inbox)"`
-	Delivery       string   `json:"delivery,omitempty" jsonschema:"Mailbox routing for mode='message': auto (default) | push | queue"`
-	Strategy       string   `json:"strategy,omitempty" jsonschema:"Steering strategy for mode='steer': inject (default) | queue_next | interrupt_and_replace"`
-	ExpectedTurnID string   `json:"expectedTurnId,omitempty" jsonschema:"Optimistic lock on active turnId for mode='steer'"`
-	MessageIDs     []string `json:"messageIds,omitempty" jsonschema:"Specific message IDs to acknowledge for mode='ack' (defaults to all unread for sessionUri)"`
-	Format         string   `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+	SessionURI       string   `json:"sessionUri" jsonschema:"Target session URI, full ID, or unambiguous >=4-char ID prefix/suffix"`
+	FromURI          string   `json:"fromUri,omitempty" jsonschema:"Sender session URI"`
+	Message          string   `json:"message,omitempty" jsonschema:"Message body, turn prompt, or steering instruction (required unless mode='ack')"`
+	Mode             string   `json:"mode,omitempty" jsonschema:"Action mode: message (default, delivery/read tracking only) | turn (canSendTurn=true, auto-subscribes by default) | steer (canSteer=true) | ack (ack unread inbox)"`
+	Delivery         string   `json:"delivery,omitempty" jsonschema:"Mailbox routing for mode='message': auto (default) | push | queue"`
+	Strategy         string   `json:"strategy,omitempty" jsonschema:"Steering strategy for mode='steer': inject (default) | queue_next | interrupt_and_replace"`
+	ExpectedTurnID   string   `json:"expectedTurnId,omitempty" jsonschema:"Optimistic lock on active turnId for mode='steer'"`
+	Background       bool     `json:"background,omitempty" jsonschema:"For mode='turn': start turn asynchronously without waiting (returns immediately with auto-subscribed watch)"`
+	WaitSec          int      `json:"waitSec,omitempty" jsonschema:"For mode='turn': max seconds to wait before returning running handle (default 25, max 50; 0 when background=true)"`
+	AutoSubscribe    *bool    `json:"autoSubscribe,omitempty" jsonschema:"For mode='turn': automatically create/reuse a durable watch subscription pushing results back to the calling session (default true; pass false to opt out; ignored for mode='message')"`
+	NotifySessionURI string   `json:"notifySessionUri,omitempty" jsonschema:"For mode='turn': optional explicit caller session URI for auto-subscribe notifications (auto-inferred when omitted)"`
+	MessageIDs       []string `json:"messageIds,omitempty" jsonschema:"Specific message IDs to acknowledge for mode='ack' (defaults to all unread for sessionUri)"`
+	Format           string   `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
 }
 
 type steerInput struct {
@@ -1088,7 +1095,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 	// 6. agent_spawn
 	mcp.AddTool[spawnInput, any](srv, &mcp.Tool{
 		Name:        "agent_spawn",
-		Description: "Spawn a managed subagent session with optional Git worktree isolation, schema/gate controls, and bounded waitSec timeout immunity. When authorized for ongoing follow-up, pair with agent_wait({sessionUri, notifyOnComplete: true, continuous: true, includeProgress: true}) and verify deliverables before agent_stop.",
+		Description: "Spawn a managed subagent session with optional Git worktree isolation, schema/gate controls, bounded waitSec timeout immunity, and automatic durable task subscription (autoSubscribe=true by default; pass autoSubscribe=false to opt out). Results, progress, and blockers are pushed back to the calling session without manual agent_wait; verify deliverables before agent_stop.",
 		Annotations: writeAnnotations("Spawn Managed Subagent", false, false),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in spawnInput) (*mcp.CallToolResult, any, error) {
 		if r, o, e, ok := validateFormat(in.Format); !ok {
@@ -1103,6 +1110,16 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		if r, o, e, ok := validateNonNegInt("waitSec", in.WaitSec); !ok {
 			return r, o, e
 		}
+		if r, o, e, ok := validateSessionSelector("notifySessionUri", in.NotifySessionURI, false); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateSessionSelector("fromUri", in.FromURI, false); !ok {
+			return r, o, e
+		}
+		engine.ReconcileSubscriptions(ctx, st, mgr, func(subID string) {
+			startBackgroundSubscriptionWorker(st, mgr, subID)
+		})
+		wantAutoSubscribe := in.AutoSubscribe == nil || *in.AutoSubscribe
 		wsMode := strings.ToLower(strings.TrimSpace(in.Workspace))
 		if in.Worktree && wsMode == "readonly" {
 			return toolError("conflicting options: worktree=true cannot be combined with workspace='readonly'", false, "Set worktree=false with workspace='readonly', or use workspace='git_worktree'.")
@@ -1223,7 +1240,39 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		var turnID, output string
 		var structured any
 
+		matchTokens := []string{in.Driver}
+		if strings.TrimSpace(in.Role) != "" {
+			matchTokens = append(matchTokens, strings.TrimSpace(in.Role))
+		}
+		if p := strings.TrimSpace(in.Prompt); p != "" {
+			if len(p) > 40 {
+				p = p[:40]
+			}
+			matchTokens = append(matchTokens, p)
+		}
+		callerURI, callerSkipReason := resolveDelegationCaller(ctx, req, st, "agent_spawn", in.NotifySessionURI, in.FromURI, matchTokens, res.SessionURI)
+		startWorker := func(subID string) {
+			startBackgroundSubscriptionWorker(st, mgr, subID)
+		}
+
+		var watchReceipt *engine.AutoWatchReceipt
+
 		if strings.TrimSpace(in.Prompt) != "" {
+			// When running asynchronously (background=true or waitSec==0), arm auto-subscribe BEFORE
+			// launching the turn goroutine so fast turns can never race ahead of the subscription baseline.
+			if waitSec == 0 {
+				watchReceipt, _ = engine.EnsureDelegatedAutoWatch(ctx, st, mgr, engine.AutoWatchRequest{
+					TargetURI:              res.SessionURI,
+					SubscriberURI:          callerURI,
+					TurnStatus:             "running",
+					TurnSeq:                0,
+					AlreadyCompletedInline: false,
+					AutoSubscribe:          wantAutoSubscribe,
+					SkipReason:             callerSkipReason,
+					StartWorker:            startWorker,
+				})
+			}
+
 			type turnOut struct {
 				tr  *runtime.TurnResult
 				err error
@@ -1242,6 +1291,17 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 				// Give the goroutine a brief moment to register activeTurnId.
 				time.Sleep(25 * time.Millisecond)
 				turnID = mgr.ActiveTurnID(res.SessionURI)
+				if turnID != "" && callerURI != "" {
+					subID := ""
+					if watchReceipt != nil {
+						subID = watchReceipt.SubscriptionID
+					}
+					_ = engine.PersistDelegationMeta(ctx, st, res.SessionURI, engine.DelegationMeta{
+						DelegatedBy:     callerURI,
+						DelegatedTurnID: turnID,
+						SubscriptionID:  subID,
+					})
+				}
 			} else {
 				tRes, completed := waitWithHeartbeats(ctx, req, time.Duration(waitSec)*time.Second, "Waiting for subagent "+res.SessionURI, doneCh)
 				if completed {
@@ -1254,11 +1314,44 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 						output = tRes.tr.Output
 						structured = tRes.tr.StructuredOutput
 					}
+					watchReceipt, _ = engine.EnsureDelegatedAutoWatch(ctx, st, mgr, engine.AutoWatchRequest{
+						TargetURI:              res.SessionURI,
+						SubscriberURI:          callerURI,
+						TargetTurnID:           turnID,
+						TurnStatus:             status,
+						TurnSeq:                1,
+						AlreadyCompletedInline: true,
+						AutoSubscribe:          wantAutoSubscribe,
+						SkipReason:             callerSkipReason,
+						StartWorker:            startWorker,
+					})
 				} else {
 					status = "running"
 					turnID = mgr.ActiveTurnID(res.SessionURI)
+					watchReceipt, _ = engine.EnsureDelegatedAutoWatch(ctx, st, mgr, engine.AutoWatchRequest{
+						TargetURI:              res.SessionURI,
+						SubscriberURI:          callerURI,
+						TargetTurnID:           turnID,
+						TurnStatus:             "running",
+						TurnSeq:                0,
+						AlreadyCompletedInline: false,
+						AutoSubscribe:          wantAutoSubscribe,
+						SkipReason:             callerSkipReason,
+						StartWorker:            startWorker,
+					})
 				}
 			}
+		} else {
+			watchReceipt, _ = engine.EnsureDelegatedAutoWatch(ctx, st, mgr, engine.AutoWatchRequest{
+				TargetURI:              res.SessionURI,
+				SubscriberURI:          callerURI,
+				TurnStatus:             "idle",
+				TurnSeq:                0,
+				AlreadyCompletedInline: false,
+				AutoSubscribe:          wantAutoSubscribe,
+				SkipReason:             callerSkipReason,
+				StartWorker:            startWorker,
+			})
 		}
 
 		var wtInspect *worktree.InspectSummary
@@ -1277,6 +1370,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			"background":   in.Background,
 			"output":       output,
 		}
+		engine.ApplyAutoWatchReceiptToMap(payload, watchReceipt)
 		if structured != nil {
 			payload["structuredOutput"] = structured
 		}
@@ -1284,7 +1378,11 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			payload["worktree"] = wtInspect
 		}
 		if status == "running" {
-			payload["nextStep"] = fmt.Sprintf("Subagent is running asynchronously. Call agent_wait({sessionUri: %q}) to wait for completion or agent_steer({sessionUri: %q, expectedTurnId: %q, message: \"...\"}) to steer.", res.SessionURI, res.SessionURI, turnID)
+			if watchReceipt != nil && watchReceipt.AutoSubscribed {
+				payload["nextStep"] = fmt.Sprintf("Subagent is running asynchronously and is ALREADY auto-subscribed (subscriptionId=%q -> notifies %s via %s). Final results, progress, and blockers will be delivered automatically without manual agent_wait; use agent_send({sessionUri: %q, mode: \"steer\", expectedTurnId: %q, message: \"...\"}) if mid-flight redirection is needed.", watchReceipt.SubscriptionID, watchReceipt.NotifySessionURI, watchReceipt.NotifyDelivery, res.SessionURI, turnID)
+			} else {
+				payload["nextStep"] = fmt.Sprintf("Subagent is running asynchronously. Call agent_wait({sessionUri: %q}) to wait for completion or agent_send({sessionUri: %q, mode: \"steer\", expectedTurnId: %q, message: \"...\"}) to steer.", res.SessionURI, res.SessionURI, turnID)
+			}
 		}
 		if wantsJSONFormat(in.Format) {
 			return jsonResult(payload)
@@ -1296,11 +1394,18 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		if turnID != "" {
 			fmt.Fprintf(&b, "- **Turn ID:** `%s`\n", turnID)
 		}
+		if watchMD := engine.FormatAutoWatchMarkdown(watchReceipt); watchMD != "" {
+			b.WriteString(watchMD)
+		}
 		if wtInspect != nil {
 			fmt.Fprintf(&b, "- **Worktree:** `%s` (dirty=%t, commitsAhead=%d, changedFiles=%d)\n", wtInspect.Branch, wtInspect.Dirty, wtInspect.CommitsAhead, len(wtInspect.ChangedFiles))
 		}
 		if status == "running" {
-			fmt.Fprintf(&b, "\n_Running asynchronously (exceeded %ds waitSec or background=true). Call `agent_wait({sessionUri: %q})` or `agent_steer({sessionUri: %q, expectedTurnId: %q, message: \"...\"})`._\n", waitSec, res.SessionURI, res.SessionURI, turnID)
+			if watchReceipt != nil && watchReceipt.AutoSubscribed {
+				fmt.Fprintf(&b, "\n_Running asynchronously and auto-subscribed (`%s` -> `%s` via `%s`); no manual `agent_wait` required._\n", watchReceipt.SubscriptionID, watchReceipt.NotifySessionURI, watchReceipt.NotifyDelivery)
+			} else {
+				fmt.Fprintf(&b, "\n_Running asynchronously (exceeded %ds waitSec or background=true). Call `agent_wait({sessionUri: %q})` or `agent_send({sessionUri: %q, mode: \"steer\", expectedTurnId: %q, message: \"...\"})`._\n", waitSec, res.SessionURI, res.SessionURI, turnID)
+			}
 		} else if strings.TrimSpace(output) != "" {
 			fmt.Fprintf(&b, "\n%s\n", output)
 		}
@@ -1310,9 +1415,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 	// 5. agent_send (unified: message | turn | steer | ack)
 	mcp.AddTool[sendInput, any](srv, &mcp.Tool{
 		Name:        "agent_send",
-		Description: "Send a peer message (default), run a follow-up turn (mode='turn'), steer a running turn (mode='steer'), or acknowledge unread inbox messages (mode='ack'). Never auto-reply to automated [LAP Lifecycle] channel='watch' notifications; ack processed mail once and pair authorized delegation with agent_wait(notifyOnComplete=true, continuous=true, includeProgress=true).",
+		Description: "Send a peer message (default, delivery/read tracking only — never auto-subscribes), run a delegated turn (mode='turn', auto-subscribes by default unless autoSubscribe=false), steer a running turn (mode='steer'), or acknowledge unread inbox messages (mode='ack'). Never auto-reply to automated [LAP Lifecycle] channel='watch' notifications; ack processed mail once.",
 		Annotations: writeAnnotations("Send Message, Turn, Steer, or Ack", false, false),
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sendInput) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in sendInput) (*mcp.CallToolResult, any, error) {
 		if r, o, e, ok := validateFormat(in.Format); !ok {
 			return r, o, e
 		}
@@ -1329,6 +1434,12 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			return r, o, e
 		}
 		if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, false); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateSessionSelector("notifySessionUri", in.NotifySessionURI, false); !ok {
+			return r, o, e
+		}
+		if r, o, e, ok := validateNonNegInt("waitSec", in.WaitSec); !ok {
 			return r, o, e
 		}
 		mode := strings.ToLower(strings.TrimSpace(in.Mode))
@@ -1397,16 +1508,19 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			return textResult(fmt.Sprintf("Steer `%s`: **%s** (effectiveStrategy: `%s`, turnId: `%s`).", in.SessionURI, receipt.DeliveryStatus, receipt.EffectiveStrategy, receipt.TurnID))
 		}
 		if mode == "turn" {
-			sess, _ := st.GetSession(ctx, in.SessionURI)
+			engine.ReconcileSubscriptions(ctx, st, mgr, func(subID string) {
+				startBackgroundSubscriptionWorker(st, mgr, subID)
+			})
+			canonicalURI, _ := st.SessionIdentityAliases(ctx, in.SessionURI)
 			targetURI := in.SessionURI
+			if canonicalURI != "" {
+				targetURI = canonicalURI
+			}
+			sess, _ := st.GetSession(ctx, targetURI)
 			if sess != nil {
 				targetURI = sess.SessionURI
 			}
-			res, err := mgr.SendTurn(ctx, runtime.TurnRequest{
-				SessionURI: in.SessionURI,
-				Prompt:     in.Message,
-			})
-			if err != nil {
+			sendTurnErr := func(err error) (*mcp.CallToolResult, any, error) {
 				if sess != nil {
 					sum := store.SummarizeSession(*sess)
 					if !sum.CanSendTurn {
@@ -1419,28 +1533,192 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 				}
 				return toolError(fmt.Sprintf("send turn: %v", err), true, "Verify the target session supports mode='turn' (canSendTurn=true in session_read) or use agent_send(mode='message').")
 			}
-			activeSubID, followUpHint := followUpSubscriptionHint(ctx, st, targetURI)
-			if wantsJSONFormat(in.Format) {
-				payload := map[string]any{
-					"sessionUri":       targetURI,
-					"turnId":           res.TurnID,
-					"status":           res.Status,
-					"output":           res.Output,
-					"structuredOutput": res.StructuredOutput,
+
+			// Fail fast synchronously if session is missing or does not support headless mode='turn'
+			// (without creating any watch subscription).
+			if sess == nil || (strings.TrimSpace(sess.SocketPath) == "" && !store.SummarizeSession(*sess).CanSendTurn) {
+				_, err := mgr.SendTurn(ctx, runtime.TurnRequest{
+					SessionURI: targetURI,
+					Prompt:     in.Message,
+				})
+				if err != nil {
+					return sendTurnErr(err)
 				}
-				if activeSubID != "" {
-					payload["activeSubscriptionId"] = activeSubID
+			}
+
+			var preTurnSeq int64
+			if preSnap, pErr := engine.ProbeSessionTurnState(ctx, st, mgr, targetURI); pErr == nil && preSnap != nil {
+				preTurnSeq = preSnap.TurnSeq
+			}
+
+			wantAutoSubscribe := in.AutoSubscribe == nil || *in.AutoSubscribe
+			_, targetID := runtime.ParseSessionURI(targetURI)
+			matchTokens := []string{in.SessionURI, targetURI}
+			if targetID != "" {
+				matchTokens = append(matchTokens, targetID)
+			}
+			callerURI, callerSkipReason := resolveDelegationCaller(ctx, req, st, "agent_send", in.NotifySessionURI, in.FromURI, matchTokens, targetURI)
+			startWorker := func(subID string) {
+				startBackgroundSubscriptionWorker(st, mgr, subID)
+			}
+
+			waitSec := in.WaitSec
+			if in.Background {
+				waitSec = 0
+			} else if waitSec <= 0 {
+				waitSec = 25
+			} else if waitSec > 50 {
+				waitSec = 50
+			}
+
+			isHosted := sess != nil && strings.TrimSpace(sess.SocketPath) != ""
+			var watchReceipt *engine.AutoWatchReceipt
+			if waitSec == 0 {
+				watchReceipt, _ = engine.EnsureDelegatedAutoWatch(ctx, st, mgr, engine.AutoWatchRequest{
+					TargetURI:              targetURI,
+					SubscriberURI:          callerURI,
+					TurnStatus:             "running",
+					TurnSeq:                preTurnSeq,
+					AlreadyCompletedInline: false,
+					AutoSubscribe:          wantAutoSubscribe,
+					SkipReason:             callerSkipReason,
+					StartWorker:            startWorker,
+				})
+			}
+
+			type turnOut struct {
+				tr  *runtime.TurnResult
+				err error
+			}
+			doneCh := make(chan turnOut, 1)
+			go func(uri, prompt string) {
+				tr, tErr := mgr.SendTurn(context.Background(), runtime.TurnRequest{
+					SessionURI: uri,
+					Prompt:     prompt,
+				})
+				doneCh <- turnOut{tr: tr, err: tErr}
+			}(targetURI, in.Message)
+
+			var turnID, turnStatus, output string
+			var structured any
+			if waitSec == 0 {
+				turnStatus = "running"
+				time.Sleep(25 * time.Millisecond)
+				turnID = mgr.ActiveTurnID(targetURI)
+				if turnID != "" && callerURI != "" {
+					subID := ""
+					if watchReceipt != nil {
+						subID = watchReceipt.SubscriptionID
+					}
+					_ = engine.PersistDelegationMeta(ctx, st, targetURI, engine.DelegationMeta{
+						DelegatedBy:     callerURI,
+						DelegatedTurnID: turnID,
+						SubscriptionID:  subID,
+					})
+				}
+				if !isHosted {
+					go func(tURI string, seq int64) {
+						tRes := <-doneCh
+						if tRes.err != nil {
+							tid := ""
+							if tRes.tr != nil {
+								tid = tRes.tr.TurnID
+							}
+							engine.NotifyDelegatedTurnFailure(context.Background(), st, mgr, tURI, tid, seq, tRes.err)
+						}
+					}(targetURI, preTurnSeq+1)
+				}
+			} else {
+				tRes, completed := waitWithHeartbeats(ctx, req, time.Duration(waitSec)*time.Second, "Running turn on "+targetURI, doneCh)
+				if completed {
+					if tRes.err != nil {
+						return sendTurnErr(tRes.err)
+					}
+					if tRes.tr != nil {
+						turnID = tRes.tr.TurnID
+						turnStatus = tRes.tr.Status
+						output = tRes.tr.Output
+						structured = tRes.tr.StructuredOutput
+					}
+					if turnStatus == "" {
+						turnStatus = "completed"
+					}
+					postTurnSeq := preTurnSeq + 1
+					if postSnap, pErr := engine.ProbeSessionTurnState(ctx, st, mgr, targetURI); pErr == nil && postSnap != nil && postSnap.TurnSeq > postTurnSeq {
+						postTurnSeq = postSnap.TurnSeq
+					}
+					watchReceipt, _ = engine.EnsureDelegatedAutoWatch(ctx, st, mgr, engine.AutoWatchRequest{
+						TargetURI:              targetURI,
+						SubscriberURI:          callerURI,
+						TargetTurnID:           turnID,
+						TurnStatus:             turnStatus,
+						TurnSeq:                postTurnSeq,
+						AlreadyCompletedInline: true,
+						AutoSubscribe:          wantAutoSubscribe,
+						SkipReason:             callerSkipReason,
+						StartWorker:            startWorker,
+					})
 				} else {
-					payload["followUpHint"] = followUpHint
+					turnStatus = "running"
+					turnID = mgr.ActiveTurnID(targetURI)
+					watchReceipt, _ = engine.EnsureDelegatedAutoWatch(ctx, st, mgr, engine.AutoWatchRequest{
+						TargetURI:              targetURI,
+						SubscriberURI:          callerURI,
+						TargetTurnID:           turnID,
+						TurnStatus:             "running",
+						TurnSeq:                preTurnSeq,
+						AlreadyCompletedInline: false,
+						AutoSubscribe:          wantAutoSubscribe,
+						SkipReason:             callerSkipReason,
+						StartWorker:            startWorker,
+					})
+					if !isHosted {
+						go func(tURI string, seq int64) {
+							bgRes := <-doneCh
+							if bgRes.err != nil {
+								tid := ""
+								if bgRes.tr != nil {
+									tid = bgRes.tr.TurnID
+								}
+								engine.NotifyDelegatedTurnFailure(context.Background(), st, mgr, tURI, tid, seq, bgRes.err)
+							}
+						}(targetURI, preTurnSeq+1)
+					}
 				}
+			}
+
+			payload := map[string]any{
+				"sessionUri":       targetURI,
+				"turnId":           turnID,
+				"status":           turnStatus,
+				"background":       in.Background,
+				"output":           output,
+				"structuredOutput": structured,
+			}
+			engine.ApplyAutoWatchReceiptToMap(payload, watchReceipt)
+			if turnStatus == "running" {
+				if watchReceipt != nil && watchReceipt.AutoSubscribed {
+					payload["nextStep"] = fmt.Sprintf("Turn is running asynchronously and is ALREADY auto-subscribed (subscriptionId=%q -> notifies %s via %s). Final results will be delivered automatically without manual agent_wait.", watchReceipt.SubscriptionID, watchReceipt.NotifySessionURI, watchReceipt.NotifyDelivery)
+				} else {
+					payload["nextStep"] = fmt.Sprintf("Turn is running asynchronously. Call agent_wait({sessionUri: %q}) to wait for completion.", targetURI)
+				}
+			}
+			if wantsJSONFormat(in.Format) {
 				return jsonResult(payload)
 			}
 			var b strings.Builder
-			fmt.Fprintf(&b, "## Turn `%s` (%s)\n\n%s\n", res.TurnID, res.Status, res.Output)
-			if activeSubID != "" {
-				fmt.Fprintf(&b, "\n_Active watch subscription: `%s`._\n", activeSubID)
-			} else {
-				fmt.Fprintf(&b, "\n_%s_\n", followUpHint)
+			fmt.Fprintf(&b, "## Turn `%s` (%s)\n", turnID, turnStatus)
+			if watchMD := engine.FormatAutoWatchMarkdown(watchReceipt); watchMD != "" {
+				b.WriteString(watchMD)
+			}
+			if turnStatus == "running" {
+				if watchReceipt != nil && watchReceipt.AutoSubscribed {
+					fmt.Fprintf(&b, "\n_Running asynchronously and auto-subscribed (`%s` -> `%s` via `%s`); no manual `agent_wait` required._\n", watchReceipt.SubscriptionID, watchReceipt.NotifySessionURI, watchReceipt.NotifyDelivery)
+				} else {
+					fmt.Fprintf(&b, "\n_Running asynchronously. Call `agent_wait({sessionUri: %q})` to check completion._\n", targetURI)
+				}
+			} else if strings.TrimSpace(output) != "" {
+				fmt.Fprintf(&b, "\n%s\n", output)
 			}
 			return textResult(b.String())
 		}
@@ -1758,8 +2036,12 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			timeoutMs = 50000
 		}
 
-		// Resolve target session first (also refreshes external sessions if newly created).
-		targetSess, err := indexer.RefreshSession(ctx, st, in.SessionURI)
+		// Resolve target session first (preferring coalesced managed owner if a native URI was passed).
+		waitTarget := in.SessionURI
+		if canonical, _ := st.SessionIdentityAliases(ctx, in.SessionURI); canonical != "" {
+			waitTarget = canonical
+		}
+		targetSess, err := indexer.RefreshSession(ctx, st, waitTarget)
 		if err != nil {
 			return sessionLookupError(in.SessionURI, err)
 		}
@@ -1918,10 +2200,15 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			return r, o, e
 		}
 		sess, _ := st.GetSession(ctx, in.SessionURI)
+		canonicalURI := in.SessionURI
+		if sess != nil {
+			canonicalURI = sess.SessionURI
+		}
 		wt := engine.ExtractWorktreeMeta(sess)
 		if err := mgr.Stop(ctx, in.SessionURI); err != nil {
 			return toolError(fmt.Sprintf("stop session: %v", err), true, "Verify the session is managed via agents_list.")
 		}
+		closedSubs := engine.CloseSubscriptionsForStoppedManagedSession(ctx, st, mgr, canonicalURI)
 		var art *worktree.Artifact
 		var pruned bool
 		if wt != nil {
@@ -1932,12 +2219,16 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			}
 		}
 		if wantsJSONFormat(in.Format) {
-			return jsonResult(map[string]any{
+			out := map[string]any{
 				"stopped":          true,
-				"sessionUri":       in.SessionURI,
+				"sessionUri":       canonicalURI,
 				"pruned":           pruned,
 				"worktreeArtifact": art,
-			})
+			}
+			if closedSubs > 0 {
+				out["closedSubscriptions"] = closedSubs
+			}
+			return jsonResult(out)
 		}
 		if art != nil {
 			return textResult(fmt.Sprintf("Stopped `%s` (preserved dirty worktree `%s` on branch `%s`, %d changed files).", in.SessionURI, art.Path, art.Branch, len(art.ChangedFiles)))

@@ -22,9 +22,10 @@ import (
 type WatchOptions struct {
 	SessionURI      string
 	TurnID          string
-	TurnScope       string // "auto" (default) | "current" | "next"
-	WaitUntil       string // "quiescent" (default) | "turn" | "stopped"
-	BaselineTurnSeq int64  // optional pre-captured baseline for background workers
+	TurnScope        string // "auto" (default) | "current" | "next"
+	WaitUntil        string // "quiescent" (default) | "turn" | "stopped"
+	BaselineTurnSeq  int64  // optional pre-captured baseline for background workers
+	BaselineCaptured bool   // true when BaselineTurnSeq was already captured (including 0 before Turn 1)
 	Timeout         time.Duration
 	PollInterval    time.Duration
 	RefreshInterval time.Duration
@@ -131,7 +132,7 @@ func WaitForCompletion(ctx context.Context, st *store.Store, mgr *runtime.Manage
 			return
 		}
 		boundInitialized = true
-		if opts.TurnScope == "next" && baselineTurnSeq == 0 {
+		if opts.TurnScope == "next" && !opts.BaselineCaptured && baselineTurnSeq == 0 {
 			baselineTurnSeq = s.TurnSeq
 		}
 		if boundTurnID == "" && (opts.TurnScope == "auto" || opts.TurnScope == "current") {
@@ -1002,6 +1003,12 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 		if sub.Status != "active" {
 			return nil
 		}
+		if sub.BaselineTurnSeq > currentBaseline {
+			currentBaseline = sub.BaselineTurnSeq
+			if normalizeTurnScope(sub.TurnScope) == "next" {
+				currentScope = "next"
+			}
+		}
 
 		now := time.Now().UnixMilli()
 		expired := sub.ExpiresAtMs > 0 && now >= sub.ExpiresAtMs
@@ -1034,14 +1041,15 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 		}
 
 		res, wErr := WaitForCompletion(ctx, st, mgr, WatchOptions{
-			SessionURI:      sub.TargetURI,
-			TurnID:          targetTurnID,
-			TurnScope:       currentScope,
-			WaitUntil:       waitUntil,
-			BaselineTurnSeq: currentBaseline,
-			Timeout:         sliceTimeout,
-			PollInterval:    pollInterval,
-			RefreshInterval: 250 * time.Millisecond,
+			SessionURI:       sub.TargetURI,
+			TurnID:           targetTurnID,
+			TurnScope:        currentScope,
+			WaitUntil:        waitUntil,
+			BaselineTurnSeq:  currentBaseline,
+			BaselineCaptured: true,
+			Timeout:          sliceTimeout,
+			PollInterval:     pollInterval,
+			RefreshInterval:  250 * time.Millisecond,
 		})
 		if wErr != nil {
 			if ctx.Err() != nil {
@@ -1069,6 +1077,16 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 				return nil
 			}
 			if snap, pErr := ProbeSessionTurnState(ctx, st, mgr, sub.TargetURI); pErr == nil && snap != nil && snap.Freshness == "fresh" {
+				if snap.Session != nil && snap.Session.Ownership == "managed" &&
+					(snap.Session.Status == "stopped" || snap.TurnState == "stopped") &&
+					currentScope == "next" && snap.TurnSeq <= currentBaseline {
+					finalStatus := "cancelled"
+					if sub.LastEventSeq > 0 || sub.ResultStatus != "" {
+						finalStatus = "delivered"
+					}
+					_ = st.CloseSubscription(ctx, subID, finalStatus, "")
+					return nil
+				}
 				patrolSubscriptionMidFlight(ctx, st, mgr, sub, snap, &patrolState, currentBaseline)
 			}
 			continue
@@ -1487,13 +1505,14 @@ func ReconcileSubscriptions(ctx context.Context, st *store.Store, mgr *runtime.M
 
 		// One fast fresh probe to catch any completion that happened while watcher was offline.
 		res, wErr := WaitForCompletion(ctx, st, mgr, WatchOptions{
-			SessionURI:      sub.TargetURI,
-			TurnID:          sub.TargetTurnID,
-			TurnScope:       normalizeTurnScope(sub.TurnScope),
-			WaitUntil:       normalizeWaitUntil(sub.WaitUntil),
-			BaselineTurnSeq: sub.BaselineTurnSeq,
-			Timeout:         10 * time.Millisecond,
-			PollInterval:    10 * time.Millisecond,
+			SessionURI:       sub.TargetURI,
+			TurnID:           sub.TargetTurnID,
+			TurnScope:        normalizeTurnScope(sub.TurnScope),
+			WaitUntil:        normalizeWaitUntil(sub.WaitUntil),
+			BaselineTurnSeq:  sub.BaselineTurnSeq,
+			BaselineCaptured: true,
+			Timeout:          10 * time.Millisecond,
+			PollInterval:     10 * time.Millisecond,
 		})
 		if wErr == nil && res != nil && !res.TimedOut {
 			evSeq, _ := st.LatestLifecycleEventSeq(ctx, sub.TargetURI)
@@ -1526,6 +1545,18 @@ func ReconcileSubscriptions(ctx context.Context, st *store.Store, mgr *runtime.M
 					}
 				}
 			}
+		}
+
+		if wErr == nil && res != nil && res.TimedOut &&
+			res.Session.Ownership == "managed" && res.Session.Status == "stopped" &&
+			normalizeTurnScope(sub.TurnScope) == "next" && res.TurnSeq <= sub.BaselineTurnSeq {
+			finalStatus := "cancelled"
+			if sub.LastEventSeq > 0 || sub.ResultStatus != "" {
+				finalStatus = "delivered"
+			}
+			_ = st.CloseSubscription(ctx, sub.ID, finalStatus, "")
+			reconciled++
+			continue
 		}
 
 		if sub.ExpiresAtMs > 0 && now >= sub.ExpiresAtMs {

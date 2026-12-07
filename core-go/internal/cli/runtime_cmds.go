@@ -25,12 +25,39 @@ import (
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/worktree"
 )
 
+func startDetachedWatchWorker(subID string) {
+	if strings.TrimSpace(subID) == "" {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return
+	}
+	child := exec.Command(exe, "__internal", "watch-session", "--sub", subID)
+	child.Env = os.Environ()
+	configureDetached(child)
+	_ = child.Start()
+}
+
+func resolveCLICallerURI(ctx context.Context, st *store.Store, explicitNotify, targetURI string) (string, string) {
+	if explicit := strings.TrimSpace(explicitNotify); explicit != "" && !engine.IsSyntheticCallerURI(explicit) {
+		if canonical, _ := st.SessionIdentityAliases(ctx, explicit); canonical != "" {
+			return canonical, ""
+		}
+		return explicit, ""
+	}
+	if fromEnv := engine.InferCallerSessionURIFromEnv(ctx, st, targetURI); fromEnv != "" {
+		return fromEnv, ""
+	}
+	return "", "no caller session set (pass --notify <session-uri> or set LAP_CALLER_SESSION_URI to enable automatic pushback)"
+}
+
 func newRunCmd() *cobra.Command {
-	var driverName, sessionURI, workspaceMode, role, model, schemaStr, gateStr, cwd string
-	var asJSON bool
+	var driverName, sessionURI, workspaceMode, role, model, schemaStr, gateStr, cwd, notifyURI string
+	var autoSubscribe, bg, asJSON bool
 	cmd := &cobra.Command{
 		Use:   "run <prompt>",
-		Short: "Execute a single turn (optionally with worktree, JSON Schema validation, and deterministic gate)",
+		Short: "Execute a single turn (optionally with worktree, JSON Schema validation, deterministic gate, and automatic task subscription)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			switch strings.ToLower(strings.TrimSpace(workspaceMode)) {
@@ -46,6 +73,8 @@ func newRunCmd() *cobra.Command {
 			mgr := runtime.NewManager(st)
 			defer mgr.CloseAll(context.Background())
 
+			engine.ReconcileSubscriptions(cmd.Context(), st, mgr, startDetachedWatchWorker)
+
 			schema, err := engine.ParseSchemaArg(schemaStr)
 			if err != nil {
 				return err
@@ -56,28 +85,108 @@ func newRunCmd() *cobra.Command {
 			}
 
 			if sessionURI != "" {
+				canonicalURI, _ := st.SessionIdentityAliases(cmd.Context(), sessionURI)
+				targetURI := sessionURI
+				if canonicalURI != "" {
+					targetURI = canonicalURI
+				}
+				sess, _ := st.GetSession(cmd.Context(), targetURI)
+				if sess != nil {
+					targetURI = sess.SessionURI
+				}
+				var preTurnSeq int64
+				if preSnap, pErr := engine.ProbeSessionTurnState(cmd.Context(), st, mgr, targetURI); pErr == nil && preSnap != nil {
+					preTurnSeq = preSnap.TurnSeq
+				}
+				callerURI, skipReason := resolveCLICallerURI(cmd.Context(), st, notifyURI, targetURI)
+
+				if bg {
+					receipt, _ := engine.EnsureDelegatedAutoWatch(cmd.Context(), st, mgr, engine.AutoWatchRequest{
+						TargetURI:              targetURI,
+						SubscriberURI:          callerURI,
+						TurnStatus:             "running",
+						TurnSeq:                preTurnSeq,
+						AlreadyCompletedInline: false,
+						AutoSubscribe:          autoSubscribe,
+						SkipReason:             skipReason,
+						StartWorker:            startDetachedWatchWorker,
+					})
+					exe, eErr := os.Executable()
+					if eErr != nil {
+						return eErr
+					}
+					childArgs := []string{"__internal", "send-turn", "--session", targetURI, "--prompt", args[0]}
+					if schemaStr != "" {
+						childArgs = append(childArgs, "--output-schema", schemaStr)
+					}
+					child := exec.Command(exe, childArgs...)
+					child.Env = os.Environ()
+					configureDetached(child)
+					if err := child.Start(); err != nil {
+						return fmt.Errorf("start background turn: %w", err)
+					}
+					out := map[string]any{
+						"sessionUri": targetURI,
+						"status":     "running",
+						"background": true,
+						"pid":        child.Process.Pid,
+					}
+					engine.ApplyAutoWatchReceiptToMap(out, receipt)
+					if wantsJSON(cmd, asJSON) {
+						return printJSON(out)
+					}
+					fmt.Printf("Started background turn on %s (pid=%d)\n", targetURI, child.Process.Pid)
+					if receipt != nil && receipt.AutoSubscribed {
+						fmt.Printf("Auto-subscribed: %s (status=%s -> notifies %s via %s)\n", receipt.SubscriptionID, receipt.SubscriptionStatus, receipt.NotifySessionURI, receipt.NotifyDelivery)
+					}
+					return nil
+				}
+
 				res, err := mgr.SendTurn(cmd.Context(), runtime.TurnRequest{
-					SessionURI:   sessionURI,
+					SessionURI:   targetURI,
 					Prompt:       args[0],
 					OutputSchema: schema,
 				})
 				if err != nil {
 					return err
 				}
+				postTurnSeq := preTurnSeq + 1
+				if postSnap, pErr := engine.ProbeSessionTurnState(cmd.Context(), st, mgr, targetURI); pErr == nil && postSnap != nil && postSnap.TurnSeq > postTurnSeq {
+					postTurnSeq = postSnap.TurnSeq
+				}
+				sessionTerminal := false
+				if latestSess, gErr := st.GetSession(cmd.Context(), targetURI); gErr == nil && latestSess != nil && latestSess.Status == "stopped" {
+					sessionTerminal = true
+				}
+				receipt, _ := engine.EnsureDelegatedAutoWatch(cmd.Context(), st, mgr, engine.AutoWatchRequest{
+					TargetURI:              targetURI,
+					SubscriberURI:          callerURI,
+					TargetTurnID:           res.TurnID,
+					TurnStatus:             res.Status,
+					TurnSeq:                postTurnSeq,
+					AlreadyCompletedInline: true,
+					SessionTerminal:        sessionTerminal,
+					AutoSubscribe:          autoSubscribe,
+					SkipReason:             skipReason,
+					StartWorker:            startDetachedWatchWorker,
+				})
 				if wantsJSON(cmd, asJSON) {
-					return printJSON(map[string]any{
-						"sessionUri":       sessionURI,
+					out := map[string]any{
+						"sessionUri":       targetURI,
 						"turnId":           res.TurnID,
+						"status":           res.Status,
 						"output":           res.Output,
 						"structuredOutput": res.StructuredOutput,
-					})
+					}
+					engine.ApplyAutoWatchReceiptToMap(out, receipt)
+					return printJSON(out)
 				}
 				fmt.Println(res.Output)
 				return nil
 			}
 
-			exec := &engine.StepExecutor{Store: st, Manager: mgr}
-			res, err := workflow.ExecuteWithControls(cmd.Context(), exec, workflow.StepRequest{
+			execStep := &engine.StepExecutor{Store: st, Manager: mgr}
+			res, err := workflow.ExecuteWithControls(cmd.Context(), execStep, workflow.StepRequest{
 				Driver:        driverName,
 				Role:          role,
 				Cwd:           cwd,
@@ -89,8 +198,23 @@ func newRunCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			callerURI, skipReason := resolveCLICallerURI(cmd.Context(), st, notifyURI, res.SessionURI)
+			receipt, _ := engine.EnsureDelegatedAutoWatch(cmd.Context(), st, mgr, engine.AutoWatchRequest{
+				TargetURI:              res.SessionURI,
+				SubscriberURI:          callerURI,
+				TurnStatus:             "completed",
+				TurnSeq:                1,
+				AlreadyCompletedInline: true,
+				SessionTerminal:        true,
+				AutoSubscribe:          autoSubscribe,
+				SkipReason:             skipReason,
+			})
 			if wantsJSON(cmd, asJSON) {
-				return printJSON(res)
+				raw, _ := json.Marshal(res)
+				out := map[string]any{}
+				_ = json.Unmarshal(raw, &out)
+				engine.ApplyAutoWatchReceiptToMap(out, receipt)
+				return printJSON(out)
 			}
 			fmt.Println(res.Output)
 			return nil
@@ -104,16 +228,19 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&schemaStr, "output-schema", "", "JSON Schema string for structured output validation")
 	cmd.Flags().StringVar(&gateStr, "gate", "", "Deterministic gate command or JSON GateSpec")
 	cmd.Flags().StringVar(&cwd, "cwd", "", "Working directory")
+	cmd.Flags().BoolVar(&autoSubscribe, "auto-subscribe", true, "Automatically subscribe the calling session to delegated task results (pass --auto-subscribe=false to opt out)")
+	cmd.Flags().StringVar(&notifyURI, "notify", "", "Optional caller session URI for auto-subscribe notifications (defaults to LAP_CALLER_SESSION_URI / host env)")
+	cmd.Flags().BoolVar(&bg, "bg", false, "With --session: run the follow-up turn asynchronously in background with auto-subscribe")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
 	return cmd
 }
 
 func newSpawnCmd() *cobra.Command {
-	var driverName, role, cwd, model, prompt, schemaStr, gateStr string
-	var useWorktree, bg, asJSON bool
+	var driverName, role, cwd, model, prompt, schemaStr, gateStr, notifyURI string
+	var useWorktree, bg, autoSubscribe, asJSON bool
 	cmd := &cobra.Command{
 		Use:   "spawn",
-		Short: "Spawn a managed session with optional git worktree isolation and background .sock Peer UDS hosting",
+		Short: "Spawn a managed session with optional git worktree isolation, background .sock Peer UDS hosting, and default auto-subscribe",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if cwd == "" {
 				var err error
@@ -204,10 +331,40 @@ func newSpawnCmd() *cobra.Command {
 					_ = child.Process.Kill()
 					return fmt.Errorf("timed out waiting for background session host readiness")
 				}
+
+				spawnedURI, _ := ready["sessionUri"].(string)
+				turnID, _ := ready["turnId"].(string)
+				turnStatus := "idle"
+				if strings.TrimSpace(prompt) != "" {
+					turnStatus = "running"
+				}
+				callerURI, skipReason := resolveCLICallerURI(cmd.Context(), st, notifyURI, spawnedURI)
+				mgr := runtime.NewManager(st)
+				defer mgr.CloseAll(context.Background())
+				engine.ReconcileSubscriptions(cmd.Context(), st, mgr, startDetachedWatchWorker)
+				receipt, _ := engine.EnsureDelegatedAutoWatch(cmd.Context(), st, mgr, engine.AutoWatchRequest{
+					TargetURI:              spawnedURI,
+					SubscriberURI:          callerURI,
+					TargetTurnID:           turnID,
+					TurnStatus:             turnStatus,
+					TurnSeq:                0,
+					AlreadyCompletedInline: false,
+					AutoSubscribe:          autoSubscribe,
+					SkipReason:             skipReason,
+					StartWorker:            startDetachedWatchWorker,
+				})
+				engine.ApplyAutoWatchReceiptToMap(ready, receipt)
+
 				if wantsJSON(cmd, asJSON) {
 					return printJSON(ready)
 				}
 				fmt.Printf("Spawned %s (sock=%s)\n", ready["sessionUri"], ready["socketPath"])
+				if receipt != nil && receipt.AutoSubscribed {
+					fmt.Printf("Auto-subscribed: %s (status=%s, continuous=%t -> notifies %s via %s)\n",
+						receipt.SubscriptionID, receipt.SubscriptionStatus, receipt.Continuous, receipt.NotifySessionURI, receipt.NotifyDelivery)
+				} else if receipt != nil && receipt.AutoSubscribeOptedOut {
+					fmt.Println("Auto-subscribed: no (opted out via --auto-subscribe=false)")
+				}
 				return nil
 			}
 
@@ -224,8 +381,8 @@ func newSpawnCmd() *cobra.Command {
 			}
 
 			if gate != nil || schema != nil {
-				exec := &engine.StepExecutor{Store: st, Manager: mgr}
-				res, err := workflow.ExecuteWithControls(cmd.Context(), exec, workflow.StepRequest{
+				execStep := &engine.StepExecutor{Store: st, Manager: mgr}
+				res, err := workflow.ExecuteWithControls(cmd.Context(), execStep, workflow.StepRequest{
 					Driver:        driverName,
 					Role:          role,
 					Cwd:           runCwd,
@@ -244,8 +401,23 @@ func newSpawnCmd() *cobra.Command {
 					art, _, _ := worktree.Finalize(cmd.Context(), wtHandle, "auto")
 					res.WorktreeArtifact = art
 				}
+				callerURI, skipReason := resolveCLICallerURI(cmd.Context(), st, notifyURI, res.SessionURI)
+				receipt, _ := engine.EnsureDelegatedAutoWatch(cmd.Context(), st, mgr, engine.AutoWatchRequest{
+					TargetURI:              res.SessionURI,
+					SubscriberURI:          callerURI,
+					TurnStatus:             "completed",
+					TurnSeq:                1,
+					AlreadyCompletedInline: true,
+					SessionTerminal:        true,
+					AutoSubscribe:          autoSubscribe,
+					SkipReason:             skipReason,
+				})
 				if wantsJSON(cmd, asJSON) {
-					return printJSON(res)
+					raw, _ := json.Marshal(res)
+					out := map[string]any{}
+					_ = json.Unmarshal(raw, &out)
+					engine.ApplyAutoWatchReceiptToMap(out, receipt)
+					return printJSON(out)
 				}
 				fmt.Println(res.Output)
 				return nil
@@ -267,8 +439,24 @@ func newSpawnCmd() *cobra.Command {
 			if wtHandle != nil {
 				_ = engine.AttachWorktreeMeta(cmd.Context(), st, res.SessionURI, wtHandle)
 			}
+			callerURI, skipReason := resolveCLICallerURI(cmd.Context(), st, notifyURI, res.SessionURI)
+			receipt, _ := engine.EnsureDelegatedAutoWatch(cmd.Context(), st, mgr, engine.AutoWatchRequest{
+				TargetURI:              res.SessionURI,
+				SubscriberURI:          callerURI,
+				TargetTurnID:           res.TurnID,
+				TurnStatus:             "completed",
+				TurnSeq:                1,
+				AlreadyCompletedInline: true,
+				SessionTerminal:        true,
+				AutoSubscribe:          autoSubscribe,
+				SkipReason:             skipReason,
+			})
 			if wantsJSON(cmd, asJSON) {
-				return printJSON(res)
+				raw, _ := json.Marshal(res)
+				out := map[string]any{}
+				_ = json.Unmarshal(raw, &out)
+				engine.ApplyAutoWatchReceiptToMap(out, receipt)
+				return printJSON(out)
 			}
 			fmt.Printf("%s\n%s\n", res.SessionURI, res.Output)
 			return nil
@@ -283,20 +471,31 @@ func newSpawnCmd() *cobra.Command {
 	cmd.Flags().StringVar(&gateStr, "gate", "", "Optional deterministic verification gate command or JSON")
 	cmd.Flags().BoolVar(&useWorktree, "worktree", false, "Isolate session inside a dedicated Git worktree")
 	cmd.Flags().BoolVar(&bg, "bg", false, "Host session in a detached per-session .sock Peer UDS process")
+	cmd.Flags().BoolVar(&autoSubscribe, "auto-subscribe", true, "Automatically subscribe the calling session to delegated task results (pass --auto-subscribe=false to opt out)")
+	cmd.Flags().StringVar(&notifyURI, "notify", "", "Optional caller session URI for auto-subscribe notifications (defaults to LAP_CALLER_SESSION_URI / host env)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
 	return cmd
 }
 
 func newSendCmd() *cobra.Command {
-	var fromURI, delivery, mode string
-	var asJSON bool
+	var fromURI, delivery, channel, sendMode, notifyURI string
+	var autoSubscribe, bg, asJSON bool
 	cmd := &cobra.Command{
 		Use:   "send <target-uri> <message>",
-		Short: "Send a peer message (pushed live over .sock UDS when reachable, or queued in SQLite mailbox)",
+		Short: "Send a peer message (default, delivery/read tracking only) or delegated turn (--mode turn, auto-subscribes by default)",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if _, err := runtime.NormalizeMessageDelivery(delivery); err != nil {
-				return err
+			mode := strings.ToLower(strings.TrimSpace(sendMode))
+			if mode == "" {
+				mode = "message"
+			}
+			if mode != "message" && mode != "turn" {
+				return fmt.Errorf("invalid --mode %q (expected message|turn)", sendMode)
+			}
+			if mode == "message" {
+				if _, err := runtime.NormalizeMessageDelivery(delivery); err != nil {
+					return err
+				}
 			}
 			st, err := openStore(cmd.Context())
 			if err != nil {
@@ -306,12 +505,112 @@ func newSendCmd() *cobra.Command {
 			mgr := runtime.NewManager(st)
 			defer mgr.CloseAll(context.Background())
 
+			if mode == "turn" {
+				engine.ReconcileSubscriptions(cmd.Context(), st, mgr, startDetachedWatchWorker)
+				canonicalURI, _ := st.SessionIdentityAliases(cmd.Context(), args[0])
+				targetURI := args[0]
+				if canonicalURI != "" {
+					targetURI = canonicalURI
+				}
+				sess, _ := st.GetSession(cmd.Context(), targetURI)
+				if sess != nil {
+					targetURI = sess.SessionURI
+				}
+				var preTurnSeq int64
+				if preSnap, pErr := engine.ProbeSessionTurnState(cmd.Context(), st, mgr, targetURI); pErr == nil && preSnap != nil {
+					preTurnSeq = preSnap.TurnSeq
+				}
+				explicitCaller := notifyURI
+				if strings.TrimSpace(explicitCaller) == "" && !engine.IsSyntheticCallerURI(fromURI) {
+					explicitCaller = fromURI
+				}
+				callerURI, skipReason := resolveCLICallerURI(cmd.Context(), st, explicitCaller, targetURI)
+
+				if bg {
+					receipt, _ := engine.EnsureDelegatedAutoWatch(cmd.Context(), st, mgr, engine.AutoWatchRequest{
+						TargetURI:              targetURI,
+						SubscriberURI:          callerURI,
+						TurnStatus:             "running",
+						TurnSeq:                preTurnSeq,
+						AlreadyCompletedInline: false,
+						AutoSubscribe:          autoSubscribe,
+						SkipReason:             skipReason,
+						StartWorker:            startDetachedWatchWorker,
+					})
+					exe, eErr := os.Executable()
+					if eErr != nil {
+						return eErr
+					}
+					child := exec.Command(exe, "__internal", "send-turn", "--session", targetURI, "--prompt", args[1])
+					child.Env = os.Environ()
+					configureDetached(child)
+					if err := child.Start(); err != nil {
+						return fmt.Errorf("start background turn: %w", err)
+					}
+					out := map[string]any{
+						"sessionUri": targetURI,
+						"status":     "running",
+						"background": true,
+						"pid":        child.Process.Pid,
+					}
+					engine.ApplyAutoWatchReceiptToMap(out, receipt)
+					if wantsJSON(cmd, asJSON) {
+						return printJSON(out)
+					}
+					fmt.Printf("Started background turn on %s (pid=%d)\n", targetURI, child.Process.Pid)
+					if receipt != nil && receipt.AutoSubscribed {
+						fmt.Printf("Auto-subscribed: %s (status=%s -> notifies %s via %s)\n", receipt.SubscriptionID, receipt.SubscriptionStatus, receipt.NotifySessionURI, receipt.NotifyDelivery)
+					}
+					return nil
+				}
+
+				res, err := mgr.SendTurn(cmd.Context(), runtime.TurnRequest{
+					SessionURI: targetURI,
+					Prompt:     args[1],
+				})
+				if err != nil {
+					return err
+				}
+				postTurnSeq := preTurnSeq + 1
+				if postSnap, pErr := engine.ProbeSessionTurnState(cmd.Context(), st, mgr, targetURI); pErr == nil && postSnap != nil && postSnap.TurnSeq > postTurnSeq {
+					postTurnSeq = postSnap.TurnSeq
+				}
+				receipt, _ := engine.EnsureDelegatedAutoWatch(cmd.Context(), st, mgr, engine.AutoWatchRequest{
+					TargetURI:              targetURI,
+					SubscriberURI:          callerURI,
+					TargetTurnID:           res.TurnID,
+					TurnStatus:             res.Status,
+					TurnSeq:                postTurnSeq,
+					AlreadyCompletedInline: true,
+					AutoSubscribe:          autoSubscribe,
+					SkipReason:             skipReason,
+					StartWorker:            startDetachedWatchWorker,
+				})
+				out := map[string]any{
+					"sessionUri":       targetURI,
+					"turnId":           res.TurnID,
+					"status":           res.Status,
+					"output":           res.Output,
+					"structuredOutput": res.StructuredOutput,
+				}
+				engine.ApplyAutoWatchReceiptToMap(out, receipt)
+				if wantsJSON(cmd, asJSON) {
+					return printJSON(out)
+				}
+				fmt.Println(res.Output)
+				if receipt != nil && receipt.AutoSubscribed {
+					fmt.Printf("Auto-subscribed: %s (status=%s -> notifies %s via %s)\n", receipt.SubscriptionID, receipt.SubscriptionStatus, receipt.NotifySessionURI, receipt.NotifyDelivery)
+				}
+				return nil
+			}
+
+			// Ordinary mode="message": delivery/read tracking only — NEVER auto-subscribes.
 			res, err := mgr.RouteMessage(cmd.Context(), runtime.RouteMessageRequest{
 				FromURI:  fromURI,
 				ToURI:    args[0],
 				Body:     args[1],
 				Delivery: delivery,
-				Channel:  mode,
+				Channel:  channel,
 			})
 			if err != nil {
 				return err
@@ -324,8 +623,12 @@ func newSendCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&fromURI, "from", "lap://cli/user", "Sender session URI")
-	cmd.Flags().StringVar(&delivery, "delivery", "auto", "Delivery mode: auto | push | queue")
-	cmd.Flags().StringVar(&mode, "channel", "direct", "Logical message channel")
+	cmd.Flags().StringVar(&sendMode, "mode", "message", "Send mode: message (default, delivery/read tracking only) | turn (delegated turn, auto-subscribes by default)")
+	cmd.Flags().StringVar(&delivery, "delivery", "auto", "Delivery mode for --mode message: auto | push | queue")
+	cmd.Flags().StringVar(&channel, "channel", "direct", "Logical message channel for --mode message")
+	cmd.Flags().BoolVar(&autoSubscribe, "auto-subscribe", true, "For --mode turn: automatically subscribe caller session to delegated task results (pass --auto-subscribe=false to opt out)")
+	cmd.Flags().StringVar(&notifyURI, "notify", "", "For --mode turn: optional caller session URI for auto-subscribe notifications")
+	cmd.Flags().BoolVar(&bg, "bg", false, "For --mode turn: run turn asynchronously in background with auto-subscribe")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
 	return cmd
 }
@@ -701,9 +1004,14 @@ func newStopCmd() *cobra.Command {
 			defer mgr.CloseAll(context.Background())
 
 			sess, _ := st.GetSession(cmd.Context(), args[0])
+			canonicalURI := args[0]
+			if sess != nil {
+				canonicalURI = sess.SessionURI
+			}
 			wt := engine.ExtractWorktreeMeta(sess)
 
 			_ = mgr.Stop(cmd.Context(), args[0])
+			closedSubs := engine.CloseSubscriptionsForStoppedManagedSession(cmd.Context(), st, mgr, canonicalURI)
 
 			var art *worktree.Artifact
 			var pruned bool
@@ -715,9 +1023,12 @@ func newStopCmd() *cobra.Command {
 			}
 			out := map[string]any{
 				"stopped":          true,
-				"sessionUri":       args[0],
+				"sessionUri":       canonicalURI,
 				"pruned":           pruned,
 				"worktreeArtifact": art,
+			}
+			if closedSubs > 0 {
+				out["closedSubscriptions"] = closedSubs
 			}
 			if wantsJSON(cmd, asJSON) {
 				return printJSON(out)
@@ -1114,6 +1425,51 @@ func newInternalCmd() *cobra.Command {
 	watchSessionCmd.Flags().StringVar(&watchNotify, "notify", "", "Recipient session URI to notify on completion (legacy)")
 	watchSessionCmd.Flags().StringVar(&watchTimeoutStr, "timeout", "2h", "Maximum watch duration (legacy)")
 
+	var bgTurnSession, bgTurnPrompt, bgTurnSchema string
+	sendTurnCmd := &cobra.Command{
+		Use:   "send-turn",
+		Short: "Execute a single delegated turn in a detached background process",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx, stopSig := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, syscall.SIGINT)
+			defer stopSig()
+
+			st, err := openStore(ctx)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			mgr := runtime.NewManager(st)
+			defer mgr.CloseAll(context.Background())
+
+			schema, err := engine.ParseSchemaArg(bgTurnSchema)
+			if err != nil {
+				return err
+			}
+			sess, _ := st.GetSession(ctx, bgTurnSession)
+			isHosted := sess != nil && strings.TrimSpace(sess.SocketPath) != ""
+			var preTurnSeq int64
+			if preSnap, pErr := engine.ProbeSessionTurnState(ctx, st, mgr, bgTurnSession); pErr == nil && preSnap != nil {
+				preTurnSeq = preSnap.TurnSeq
+			}
+			res, tErr := mgr.SendTurn(ctx, runtime.TurnRequest{
+				SessionURI:   bgTurnSession,
+				Prompt:       bgTurnPrompt,
+				OutputSchema: schema,
+			})
+			if tErr != nil && !isHosted {
+				tid := ""
+				if res != nil {
+					tid = res.TurnID
+				}
+				engine.NotifyDelegatedTurnFailure(context.Background(), st, mgr, bgTurnSession, tid, preTurnSeq+1, tErr)
+			}
+			return tErr
+		},
+	}
+	sendTurnCmd.Flags().StringVar(&bgTurnSession, "session", "", "Target session URI")
+	sendTurnCmd.Flags().StringVar(&bgTurnPrompt, "prompt", "", "Turn prompt")
+	sendTurnCmd.Flags().StringVar(&bgTurnSchema, "output-schema", "", "Optional JSON Schema")
+
 	antigravitySidecarCmd := &cobra.Command{
 		Use:   "antigravity-sidecar",
 		Short: "Run the opt-in Antigravity App Sidecar wakeup bridge over a local 0600 UDS (invokes official `agentapi send-message`)",
@@ -1124,6 +1480,6 @@ func newInternalCmd() *cobra.Command {
 		},
 	}
 
-	internalCmd.AddCommand(skillCmd, serveSessionCmd, watchSessionCmd, antigravitySidecarCmd)
+	internalCmd.AddCommand(skillCmd, serveSessionCmd, sendTurnCmd, watchSessionCmd, antigravitySidecarCmd)
 	return internalCmd
 }

@@ -393,12 +393,38 @@ func (s *Store) ListSessionsFiltered(ctx context.Context, f SessionFilter) ([]Se
 		}
 	}
 
+	// 1.5 Collect nativeSessionUri values already coalesced under a managed/hosted session so
+	// duplicate observed shadow rows are never listed alongside their canonical managed owner.
+	var boundNativeURIs []string
+	var managedBound []Session
+	if err := s.db.NewSelect().Model(&managedBound).
+		Column("session_uri", "capabilities_json").
+		Where("ownership IN ('managed', 'hosted')").
+		Where(`capabilities_json LIKE '%"nativeSessionUri"%'`).
+		Scan(ctx); err == nil && len(managedBound) > 0 {
+		seen := make(map[string]struct{}, len(managedBound))
+		for _, ms := range managedBound {
+			var caps map[string]any
+			if json.Unmarshal([]byte(ms.CapabilitiesJSON), &caps) == nil {
+				if nu := capString(caps, "nativeSessionUri"); nu != "" && nu != ms.SessionURI {
+					if _, dup := seen[nu]; !dup {
+						seen[nu] = struct{}{}
+						boundNativeURIs = append(boundNativeURIs, nu)
+					}
+				}
+			}
+		}
+	}
+
 	// 2. Build filtered query.
 	applyWhere := func(q *bun.SelectQuery) *bun.SelectQuery {
 		if !f.IncludeAll {
 			q = q.Where("status IN ('starting', 'idle', 'running', 'blocked')")
 		} else if !f.IncludeSubagents {
 			q = q.Where("(status IN ('starting', 'idle', 'running', 'blocked') OR capabilities_json NOT LIKE '%\"isSubagent\":true%')")
+		}
+		if len(boundNativeURIs) > 0 {
+			q = q.Where("(ownership IN ('managed', 'hosted') OR session_uri NOT IN (?))", bun.In(boundNativeURIs))
 		}
 		if d := strings.TrimSpace(f.Driver); d != "" {
 			q = q.Where("driver = ?", d)
@@ -971,7 +997,8 @@ func sessionIDSegment(uri string) string {
 
 // GetSession resolves a session by:
 //  1. Exact canonical session_uri (e.g. "lap://antigravity/1ce8f80f-..."),
-//  2. Exact full bare session ID after "/" (e.g. "1ce8f80f-42fb-4b0d-a0c4-658db7f1608d"),
+//  1.5 Coalesced managed/native identity alias in capabilities_json (nativeSessionUri),
+//  2. Exact full bare session ID after "/" (e.g. "1ce8f80f-42fb-4b0d-a0c4-658db7f1608d") or native ID binding,
 //  3. Unambiguous session ID prefix or suffix of >= 4 characters (e.g. "1ce8f80f" or "658db7f1608d").
 func (s *Store) GetSession(ctx context.Context, uriOrID string) (*Session, error) {
 	uriOrID = strings.TrimSpace(uriOrID)
@@ -987,6 +1014,15 @@ func (s *Store) GetSession(ctx context.Context, uriOrID string) (*Session, error
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
+	}
+
+	// Tier 1.5: exact nativeSessionUri binding inside capabilities_json (post managed/native coalescing).
+	if strings.Contains(uriOrID, "://") {
+		if bound, bErr := s.findSessionByNativeAlias(ctx, uriOrID, ""); bErr != nil {
+			return nil, bErr
+		} else if bound != nil {
+			return bound, nil
+		}
 	}
 
 	// Tier 2: exact full bare session ID match (%/<id>).
@@ -1007,6 +1043,15 @@ func (s *Store) GetSession(ctx context.Context, uriOrID string) (*Session, error
 			cands = append(cands, m.SessionURI)
 		}
 		return nil, &AmbiguousSessionError{Selector: uriOrID, Candidates: cands}
+	}
+
+	// Tier 2.5: exact native thread/conversation/session ID binding in capabilities_json.
+	if !strings.Contains(uriOrID, "/") {
+		if bound, bErr := s.findSessionByNativeAlias(ctx, "", uriOrID); bErr != nil {
+			return nil, bErr
+		} else if bound != nil {
+			return bound, nil
+		}
 	}
 
 	// Tier 3: unambiguous session ID prefix or suffix (>= 4 chars, no '/').
@@ -1048,6 +1093,115 @@ func (s *Store) GetSession(ctx context.Context, uriOrID string) (*Session, error
 		return nil, &AmbiguousSessionError{Selector: uriOrID, Candidates: cands}
 	}
 	return nil, sql.ErrNoRows
+}
+
+func (s *Store) findSessionByNativeAlias(ctx context.Context, nativeURI, nativeID string) (*Session, error) {
+	needle := strings.TrimSpace(nativeURI)
+	if needle == "" {
+		needle = strings.TrimSpace(nativeID)
+	}
+	if needle == "" {
+		return nil, nil
+	}
+	var candidates []Session
+	err := s.db.NewSelect().
+		Model(&candidates).
+		Where(`capabilities_json LIKE ? ESCAPE '\'`, "%"+escapeSQLiteLike(needle)+"%").
+		Order("updated_at DESC").
+		Limit(20).
+		Scan(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var fallback *Session
+	for i := range candidates {
+		sess := &candidates[i]
+		if sess.CapabilitiesJSON == "" || sess.CapabilitiesJSON == "{}" {
+			continue
+		}
+		var caps map[string]any
+		if json.Unmarshal([]byte(sess.CapabilitiesJSON), &caps) != nil {
+			continue
+		}
+		boundURI := capString(caps, "nativeSessionUri")
+		boundID := capString(caps, "nativeThreadId", "nativeConversationId", "nativeSessionId")
+		matched := false
+		if nativeURI != "" && boundURI == nativeURI {
+			matched = true
+		}
+		if nativeID != "" && (boundID == nativeID || (boundURI != "" && sessionIDSegment(boundURI) == nativeID)) {
+			matched = true
+		}
+		if !matched {
+			continue
+		}
+		if sess.Ownership == "managed" || sess.Ownership == "hosted" {
+			return sess, nil
+		}
+		if fallback == nil {
+			fallback = sess
+		}
+	}
+	return fallback, nil
+}
+
+// SessionIdentityAliases resolves uriOrID to its canonical session URI (preferring a managed
+// session when a native URI has been coalesced into one) and returns all known identity URIs
+// (canonical + nativeSessionUri + input) for alias-aware subscription, event, and reply matching.
+func (s *Store) SessionIdentityAliases(ctx context.Context, uriOrID string) (canonicalURI string, aliases []string) {
+	raw := strings.TrimSpace(uriOrID)
+	if raw == "" {
+		return "", nil
+	}
+	seen := make(map[string]struct{}, 4)
+	add := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			return
+		}
+		if _, ok := seen[u]; ok {
+			return
+		}
+		seen[u] = struct{}{}
+		aliases = append(aliases, u)
+	}
+
+	var canonicalSess *Session
+	// If raw is a native URI that has been bound to a managed session, prefer that managed session
+	// as canonical even if a stale observed row still exists under raw.
+	if strings.Contains(raw, "://") {
+		if bound, err := s.findSessionByNativeAlias(ctx, raw, ""); err == nil && bound != nil && (bound.Ownership == "managed" || bound.Ownership == "hosted") {
+			canonicalSess = bound
+		}
+	}
+	if canonicalSess == nil {
+		if sess, err := s.GetSession(ctx, raw); err == nil && sess != nil {
+			canonicalSess = sess
+		}
+	}
+	if canonicalSess == nil {
+		canonicalURI = raw
+		add(raw)
+		return canonicalURI, aliases
+	}
+
+	canonicalURI = canonicalSess.SessionURI
+	add(canonicalSess.SessionURI)
+	if canonicalSess.CapabilitiesJSON != "" && canonicalSess.CapabilitiesJSON != "{}" {
+		var caps map[string]any
+		if json.Unmarshal([]byte(canonicalSess.CapabilitiesJSON), &caps) == nil {
+			if nativeURI := capString(caps, "nativeSessionUri"); nativeURI != "" {
+				add(nativeURI)
+			}
+			if nativeID := capString(caps, "nativeThreadId", "nativeConversationId", "nativeSessionId"); nativeID != "" && canonicalSess.Driver != "" {
+				add("lap://" + canonicalSess.Driver + "/" + nativeID)
+			}
+		}
+	}
+	if strings.Contains(raw, "://") {
+		add(raw)
+	}
+	return canonicalURI, aliases
 }
 
 func (s *Store) GetTranscriptSource(ctx context.Context, sourceID string) (*TranscriptSource, error) {

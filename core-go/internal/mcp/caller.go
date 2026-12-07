@@ -20,7 +20,7 @@ import (
 
 // InferCallerSessionURI automatically identifies the calling agent's canonical session URI
 // without requiring the caller to pass notifySessionUri explicitly:
-//  1. Explicit host environment variables (LAP_CALLER_SESSION_URI, ANTIGRAVITY_CONVERSATION_ID, CLAUDE_SESSION_ID, CODEX_THREAD_ID).
+//  1. Explicit host environment variables (LAP_CALLER_SESSION_URI, ANTIGRAVITY_CONVERSATION_ID, CLAUDE_SESSION_ID, CODEX_THREAD_ID, OPENCODE_SESSION_ID).
 //  2. Client driver hint from MCP initialize clientInfo (or parent process name).
 //  3. Tail tool-call fingerprint match across active/recent JSONL transcripts of that driver
 //     (works even on multiplexed hosts like Codex Desktop app-server and Antigravity language_server!).
@@ -28,30 +28,26 @@ import (
 //
 // If zero or multiple ambiguous candidates remain, returns an explicit error instead of guessing.
 func InferCallerSessionURI(ctx context.Context, req *mcp.CallToolRequest, st *store.Store, rawTargetArg, canonicalTargetURI string) (string, error) {
+	_, targetID := runtime.ParseSessionURI(canonicalTargetURI)
+	tokens := make([]string, 0, 3)
+	if t := strings.TrimSpace(rawTargetArg); t != "" {
+		tokens = append(tokens, t)
+	}
+	if targetID != "" && targetID != rawTargetArg {
+		tokens = append(tokens, targetID)
+	}
+	if canonicalTargetURI != "" && canonicalTargetURI != rawTargetArg {
+		tokens = append(tokens, canonicalTargetURI)
+	}
+	return InferCallerSessionURIForTool(ctx, req, st, "agent_wait", tokens, canonicalTargetURI)
+}
+
+// InferCallerSessionURIForTool generalizes caller session auto-detection across agent_wait,
+// agent_spawn, and agent_send(mode="turn").
+func InferCallerSessionURIForTool(ctx context.Context, req *mcp.CallToolRequest, st *store.Store, toolName string, matchTokens []string, canonicalTargetURI string) (string, error) {
 	// 1. Direct environment variables (instant, deterministic).
-	if v := strings.TrimSpace(os.Getenv("LAP_CALLER_SESSION_URI")); v != "" {
-		if sess, err := st.GetSession(ctx, v); err == nil && sess != nil {
-			return sess.SessionURI, nil
-		}
+	if v := engine.InferCallerSessionURIFromEnv(ctx, st, canonicalTargetURI); v != "" {
 		return v, nil
-	}
-	if v := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); v != "" {
-		uri := "lap://antigravity/" + v
-		if uri != canonicalTargetURI {
-			return uri, nil
-		}
-	}
-	if v := strings.TrimSpace(os.Getenv("CLAUDE_SESSION_ID")); v != "" {
-		uri := "lap://claude-code/" + v
-		if uri != canonicalTargetURI {
-			return uri, nil
-		}
-	}
-	if v := strings.TrimSpace(os.Getenv("CODEX_THREAD_ID")); v != "" {
-		uri := "lap://codex/" + v
-		if uri != canonicalTargetURI {
-			return uri, nil
-		}
 	}
 
 	// 2. Determine calling harness driver from MCP clientInfo (with parent process fallback).
@@ -75,26 +71,36 @@ func InferCallerSessionURI(ctx context.Context, req *mcp.CallToolRequest, st *st
 		return "", fmt.Errorf("query caller candidates: %w", err)
 	}
 
-	// Exclude the watched target itself.
+	// Exclude the watched/delegated target and any of its coalesced identity aliases.
+	_, targetAliases := st.SessionIdentityAliases(ctx, canonicalTargetURI)
+	isTargetAlias := func(uri string) bool {
+		if uri == canonicalTargetURI {
+			return true
+		}
+		for _, a := range targetAliases {
+			if uri == a {
+				return true
+			}
+		}
+		return false
+	}
 	filtered := make([]store.Session, 0, len(candidates))
 	for _, c := range candidates {
-		if c.SessionURI == canonicalTargetURI {
+		if isTargetAlias(c.SessionURI) {
 			continue
 		}
 		filtered = append(filtered, c)
 	}
 
 	// 3. Layer A: Tail JSONL tool-call fingerprint match (handles Codex Desktop & Antigravity multiplexing).
-	_, targetID := runtime.ParseSessionURI(canonicalTargetURI)
-	tokens := make([]string, 0, 3)
-	if t := strings.TrimSpace(rawTargetArg); t != "" {
-		tokens = append(tokens, t)
+	tokens := make([]string, 0, len(matchTokens))
+	for _, tok := range matchTokens {
+		if t := strings.TrimSpace(tok); t != "" {
+			tokens = append(tokens, t)
+		}
 	}
-	if targetID != "" && targetID != rawTargetArg {
-		tokens = append(tokens, targetID)
-	}
-	if canonicalTargetURI != "" && canonicalTargetURI != rawTargetArg {
-		tokens = append(tokens, canonicalTargetURI)
+	if strings.TrimSpace(toolName) == "" {
+		toolName = "agent_wait"
 	}
 
 	if len(filtered) > 0 && len(tokens) > 0 {
@@ -105,7 +111,7 @@ func InferCallerSessionURI(ctx context.Context, req *mcp.CallToolRequest, st *st
 				if rawPath == "" {
 					continue
 				}
-				if tailMatchesAgentWaitCall(rawPath, tokens) {
+				if tailMatchesToolCall(rawPath, toolName, tokens) {
 					matched = append(matched, c.SessionURI)
 				}
 			}
@@ -113,7 +119,7 @@ func InferCallerSessionURI(ctx context.Context, req *mcp.CallToolRequest, st *st
 				return matched[0], nil
 			}
 			if len(matched) > 1 {
-				return "", fmt.Errorf("ambiguous calling session (%d active sessions simultaneously called agent_wait for %s: %s)", len(matched), rawTargetArg, strings.Join(matched, ", "))
+				return "", fmt.Errorf("ambiguous calling session (%d active sessions simultaneously called %s: %s)", len(matched), toolName, strings.Join(matched, ", "))
 			}
 			if attempt == 0 {
 				time.Sleep(80 * time.Millisecond)
@@ -143,6 +149,41 @@ func InferCallerSessionURI(ctx context.Context, req *mcp.CallToolRequest, st *st
 		return "", fmt.Errorf("could not uniquely infer calling session (%d active %s sessions: %s)", len(runningAll), driverHint, strings.Join(runningAll[:minInt(4, len(runningAll))], ", "))
 	}
 	return "", fmt.Errorf("could not infer calling session automatically (driverHint=%q, activeCandidates=0)", driverHint)
+}
+
+// resolveDelegationCaller resolves the originating caller session URI for auto-subscribe on
+// agent_spawn and agent_send(mode="turn"):
+//   notifySessionUri > non-synthetic fromUri > InferCallerSessionURIForTool.
+func resolveDelegationCaller(
+	ctx context.Context,
+	req *mcp.CallToolRequest,
+	st *store.Store,
+	toolName string,
+	explicitNotifyURI string,
+	fromURI string,
+	matchTokens []string,
+	canonicalTargetURI string,
+) (callerURI string, skipReason string) {
+	if explicit := strings.TrimSpace(explicitNotifyURI); explicit != "" && !engine.IsSyntheticCallerURI(explicit) {
+		if canonical, _ := st.SessionIdentityAliases(ctx, explicit); canonical != "" {
+			return canonical, ""
+		}
+		return explicit, ""
+	}
+	if from := strings.TrimSpace(fromURI); from != "" && !engine.IsSyntheticCallerURI(from) {
+		if canonical, _ := st.SessionIdentityAliases(ctx, from); canonical != "" {
+			return canonical, ""
+		}
+		return from, ""
+	}
+	inferred, err := InferCallerSessionURIForTool(ctx, req, st, toolName, matchTokens, canonicalTargetURI)
+	if err == nil && strings.TrimSpace(inferred) != "" {
+		return strings.TrimSpace(inferred), ""
+	}
+	if err != nil {
+		return "", fmt.Sprintf("caller session could not be inferred (%v); pass notifySessionUri/fromUri or set LAP_CALLER_SESSION_URI", err)
+	}
+	return "", "caller session could not be inferred; pass notifySessionUri/fromUri or set LAP_CALLER_SESSION_URI"
 }
 
 func inferDriverHint(req *mcp.CallToolRequest) string {
@@ -203,7 +244,7 @@ func extractRawTranscriptPath(capsJSON string) string {
 	return ""
 }
 
-func tailMatchesAgentWaitCall(filePath string, targetTokens []string) bool {
+func tailMatchesToolCall(filePath, toolName string, targetTokens []string) bool {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return false
@@ -230,7 +271,7 @@ func tailMatchesAgentWaitCall(filePath string, targetTokens []string) bool {
 		return false
 	}
 	tail := string(buf)
-	if !strings.Contains(tail, "agent_wait") {
+	if !strings.Contains(tail, toolName) {
 		return false
 	}
 	for _, tok := range targetTokens {

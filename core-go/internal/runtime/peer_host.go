@@ -299,7 +299,7 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 	sessCopy := h.session
 	h.mu.Unlock()
 
-	_ = h.st.UpsertSession(context.Background(), &sessCopy)
+	h.persistSessionPreservingCaps(context.Background(), &sessCopy)
 	_, _, _ = h.st.AppendLifecycleEvent(context.Background(), &store.LifecycleEvent{
 		EventID:    fmt.Sprintf("ev-%s-start", turnID),
 		SessionURI: sessCopy.SessionURI,
@@ -357,6 +357,9 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 		endKind = "turn_interrupted"
 	}
 	snippet := strings.TrimSpace(res.Output)
+	if snippet == "" && err != nil {
+		snippet = strings.TrimSpace(err.Error())
+	}
 	if len(snippet) > 512 {
 		snippet = snippet[:512]
 	}
@@ -367,6 +370,8 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 	}
 	if strings.TrimSpace(res.Output) != "" {
 		h.lastOutput = res.Output
+	} else if err != nil {
+		h.lastOutput = err.Error()
 	}
 	h.lastTurnID = res.TurnID
 	h.lastTurnStatus = res.Status
@@ -426,7 +431,7 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 		h.session.UpdatedAt = time.Now().UnixMilli()
 		idleCopy := h.session
 		h.mu.Unlock()
-		_ = h.st.UpsertSession(context.Background(), &idleCopy)
+		h.persistSessionPreservingCaps(context.Background(), &idleCopy)
 		h.emitStatus("idle", "turn finished")
 	} else {
 		h.mu.Unlock()
@@ -769,6 +774,20 @@ func (h *PeerHost) handleRPC(ctx context.Context, req rpc.Request) (any, *rpc.Er
 	default:
 		return nil, &rpc.Error{Code: -32601, Message: "method not found: " + req.Method}
 	}
+}
+
+func (h *PeerHost) persistSessionPreservingCaps(ctx context.Context, sess *store.Session) {
+	if h == nil || h.st == nil || sess == nil {
+		return
+	}
+	if existing, err := h.st.GetSession(ctx, sess.SessionURI); err == nil && existing != nil && existing.CapabilitiesJSON != "" && existing.CapabilitiesJSON != "{}" {
+		merged := mergeCapabilitiesJSON(existing.CapabilitiesJSON, sess.CapabilitiesJSON)
+		sess.CapabilitiesJSON = merged
+		h.mu.Lock()
+		h.session.CapabilitiesJSON = mergeCapabilitiesJSON(h.session.CapabilitiesJSON, merged)
+		h.mu.Unlock()
+	}
+	_ = h.st.UpsertSession(ctx, sess)
 }
 
 func toRPCError(err error) *rpc.Error {

@@ -123,11 +123,50 @@ test("agent multi-turn preserves sessionUri across turns", async () => {
   assert.match(String(first), /You are a TS reviewer\./);
   assert.match(String(first), /Check index\.ts/);
   assert.ok(reviewer.sessionUri && reviewer.sessionUri.startsWith("lap://mock/"));
+  assert.ok(reviewer.lastReceipt && "autoSubscribed" in reviewer.lastReceipt);
   const firstUri = reviewer.sessionUri;
 
   const second = await reviewer("Summarize findings");
   assert.match(String(second), /Summarize findings/);
   assert.equal(reviewer.sessionUri, firstUri);
+});
+
+test("agent exposes auto-subscribe receipt and supports explicit opt-out", async () => {
+  const coordUri = "lap://antigravity/ts-sdk-coord-1";
+  const optedOut = agent("TS opt-out task", {
+    driver: "mock",
+    cwd: tmpDir,
+    autoSubscribe: false,
+    notifySessionUri: coordUri,
+  });
+  const out = await optedOut;
+  assert.match(String(out), /TS opt-out task/);
+  assert.equal(optedOut.autoSubscribed, false);
+  assert.equal(optedOut.lastReceipt?.autoSubscribeOptedOut, true);
+  assert.equal(optedOut.lastReceipt?.subscriptionStatus, "opted_out");
+
+  // Continuing a background-hosted session via TS SDK auto-subscribes and exposes subscriptionId.
+  const spawnProc = spawnSync(
+    agentsBin(),
+    ["spawn", "--driver", "mock", "--bg", "--cwd", tmpDir, "--auto-subscribe=false", "--json"],
+    { env: process.env, encoding: "utf8" },
+  );
+  assert.equal(spawnProc.status, 0, `spawn bg failed: ${spawnProc.stderr}`);
+  const bgUri = JSON.parse(spawnProc.stdout).sessionUri;
+  try {
+    const handle = agent(undefined, {
+      driver: "mock",
+      cwd: tmpDir,
+      sessionUri: bgUri,
+      notifySessionUri: coordUri,
+    });
+    const res = await handle("Continue hosted session via TS SDK");
+    assert.match(String(res), /Continue hosted session via TS SDK/);
+    assert.equal(handle.autoSubscribed, true);
+    assert.ok(typeof handle.subscriptionId === "string" && handle.subscriptionId.startsWith("sub-"));
+  } finally {
+    spawnSync(agentsBin(), ["stop", bgUri, "--json"], { env: process.env, encoding: "utf8" });
+  }
 });
 
 test("parallel preserves order, bounds concurrency, and respects failFast", async () => {

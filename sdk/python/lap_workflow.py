@@ -115,6 +115,8 @@ class AgentHandle:
         model: str | None = None,
         gate: dict[str, Any] | str | None = None,
         cwd: str | None = None,
+        auto_subscribe: bool = True,
+        notify_session_uri: str | None = None,
     ) -> None:
         self.initial_prompt = prompt
         self.schema = schema
@@ -124,7 +126,12 @@ class AgentHandle:
         self.model = model
         self.gate = gate
         self.cwd = cwd
+        self.auto_subscribe = auto_subscribe
+        self.notify_session_uri = notify_session_uri
         self.session_uri: str | None = None
+        self.subscription_id: str | None = None
+        self.auto_subscribed: bool = False
+        self.last_receipt: dict[str, Any] | None = None
         self._turns: int = 0
 
     def _build_args(
@@ -133,9 +140,13 @@ class AgentHandle:
         *,
         schema: dict[str, Any] | None = None,
         gate: dict[str, Any] | str | None = None,
+        auto_subscribe: bool | None = None,
+        notify_session_uri: str | None = None,
     ) -> list[str]:
         effective_schema = schema if schema is not None else self.schema
         effective_gate = gate if gate is not None else self.gate
+        effective_auto_sub = self.auto_subscribe if auto_subscribe is None else auto_subscribe
+        effective_notify = notify_session_uri if notify_session_uri is not None else self.notify_session_uri
 
         cli_args: list[str] = ["run", "--json", "--driver", self.driver]
         if self.session_uri:
@@ -147,6 +158,10 @@ class AgentHandle:
                 cli_args.extend(["--role", self.role])
             if self.model:
                 cli_args.extend(["--model", self.model])
+        if not effective_auto_sub:
+            cli_args.append("--auto-subscribe=false")
+        if effective_notify:
+            cli_args.extend(["--notify", effective_notify])
         if effective_schema is not None:
             cli_args.extend(["--output-schema", json.dumps(effective_schema)])
         if effective_gate is not None:
@@ -165,20 +180,34 @@ class AgentHandle:
         *,
         schema: dict[str, Any] | None = None,
         gate: dict[str, Any] | str | None = None,
+        auto_subscribe: bool | None = None,
+        notify_session_uri: str | None = None,
     ) -> Any:
         if self._turns == 0 and self.initial_prompt and prompt != self.initial_prompt:
             combined_prompt = f"{self.initial_prompt}\n\n{prompt}"
         else:
             combined_prompt = prompt
 
-        cli_args = self._build_args(combined_prompt, schema=schema, gate=gate)
+        cli_args = self._build_args(
+            combined_prompt,
+            schema=schema,
+            gate=gate,
+            auto_subscribe=auto_subscribe,
+            notify_session_uri=notify_session_uri,
+        )
         resp = await _run_cli(cli_args, cwd=self.cwd)
         self._turns += 1
 
         if isinstance(resp, dict):
+            self.last_receipt = resp
             uri = resp.get("sessionUri") or resp.get("session_uri")
             if isinstance(uri, str) and uri:
                 self.session_uri = uri
+            sub_id = resp.get("subscriptionId") or resp.get("activeSubscriptionId")
+            if isinstance(sub_id, str) and sub_id:
+                self.subscription_id = sub_id
+            if "autoSubscribed" in resp:
+                self.auto_subscribed = bool(resp.get("autoSubscribed"))
             if "structuredOutput" in resp and resp["structuredOutput"] is not None:
                 return resp["structuredOutput"]
             if "output" in resp:
@@ -196,8 +225,16 @@ class AgentHandle:
         *,
         schema: dict[str, Any] | None = None,
         gate: dict[str, Any] | str | None = None,
+        auto_subscribe: bool | None = None,
+        notify_session_uri: str | None = None,
     ) -> Any:
-        return await self._execute_turn(prompt, schema=schema, gate=gate)
+        return await self._execute_turn(
+            prompt,
+            schema=schema,
+            gate=gate,
+            auto_subscribe=auto_subscribe,
+            notify_session_uri=notify_session_uri,
+        )
 
 
 def agent(
@@ -210,6 +247,8 @@ def agent(
     model: str | None = None,
     gate: dict[str, Any] | str | None = None,
     cwd: str | None = None,
+    auto_subscribe: bool = True,
+    notify_session_uri: str | None = None,
 ) -> AgentHandle:
     """Create a lazy agent handle for single-turn ``await`` or stateful multi-turn calls."""
     return AgentHandle(
@@ -221,6 +260,8 @@ def agent(
         model=model,
         gate=gate,
         cwd=cwd,
+        auto_subscribe=auto_subscribe,
+        notify_session_uri=notify_session_uri,
     )
 
 

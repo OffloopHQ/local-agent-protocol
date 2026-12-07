@@ -15,6 +15,9 @@ export interface AgentOptions {
   model?: string;
   gate?: GateSpec | string;
   cwd?: string;
+  sessionUri?: string;
+  autoSubscribe?: boolean;
+  notifySessionUri?: string;
 }
 
 export interface ParallelOptions {
@@ -34,11 +37,16 @@ export interface FanoutOptions {
 export interface TurnOptions {
   schema?: Record<string, unknown>;
   gate?: GateSpec | string;
+  autoSubscribe?: boolean;
+  notifySessionUri?: string;
 }
 
 export interface AgentHandle extends PromiseLike<unknown> {
   (prompt: string, options?: TurnOptions): Promise<unknown>;
   sessionUri?: string;
+  subscriptionId?: string;
+  autoSubscribed?: boolean;
+  lastReceipt?: Record<string, unknown>;
 }
 
 export class LAPCommandError extends Error {
@@ -126,7 +134,7 @@ export function phase(name: string): { name: string; end: (ok?: boolean) => void
 export function agent(prompt?: string, options: AgentOptions = {}): AgentHandle {
   const driver = options.driver ?? "codex";
   const workspace = options.workspace ?? "shared";
-  let sessionUri: string | undefined;
+  let sessionUri: string | undefined = options.sessionUri;
   let turns = 0;
 
   const executeTurn = async (turnPrompt: string, turnOpts: TurnOptions = {}): Promise<unknown> => {
@@ -135,6 +143,8 @@ export function agent(prompt?: string, options: AgentOptions = {}): AgentHandle 
 
     const effectiveSchema = turnOpts.schema ?? options.schema;
     const effectiveGate = turnOpts.gate ?? options.gate;
+    const effectiveAutoSubscribe = turnOpts.autoSubscribe ?? options.autoSubscribe ?? true;
+    const effectiveNotifyUri = turnOpts.notifySessionUri ?? options.notifySessionUri;
 
     const cliArgs: string[] = ["run", "--json", "--driver", driver];
     if (sessionUri) {
@@ -149,6 +159,12 @@ export function agent(prompt?: string, options: AgentOptions = {}): AgentHandle 
       if (options.model) {
         cliArgs.push("--model", options.model);
       }
+    }
+    if (!effectiveAutoSubscribe) {
+      cliArgs.push("--auto-subscribe=false");
+    }
+    if (effectiveNotifyUri) {
+      cliArgs.push("--notify", effectiveNotifyUri);
     }
     if (effectiveSchema) {
       cliArgs.push("--output-schema", JSON.stringify(effectiveSchema));
@@ -167,10 +183,18 @@ export function agent(prompt?: string, options: AgentOptions = {}): AgentHandle 
 
     if (resp && typeof resp === "object" && !Array.isArray(resp)) {
       const record = resp as Record<string, unknown>;
+      handle.lastReceipt = record;
       const uri = record.sessionUri ?? record.session_uri;
       if (typeof uri === "string" && uri) {
         sessionUri = uri;
         handle.sessionUri = uri;
+      }
+      const subId = record.subscriptionId ?? record.activeSubscriptionId;
+      if (typeof subId === "string" && subId) {
+        handle.subscriptionId = subId;
+      }
+      if ("autoSubscribed" in record) {
+        handle.autoSubscribed = Boolean(record.autoSubscribed);
       }
       if (record.structuredOutput !== undefined && record.structuredOutput !== null) {
         return record.structuredOutput;

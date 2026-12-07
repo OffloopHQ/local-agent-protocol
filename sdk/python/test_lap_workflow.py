@@ -151,10 +151,47 @@ class TestLAPWorkflowSDK(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(first_uri)
         assert first_uri is not None
         self.assertTrue(first_uri.startswith("lap://mock/"))
+        self.assertIsInstance(reviewer.last_receipt, dict)
+        self.assertIn("autoSubscribed", reviewer.last_receipt or {})
 
         second = await reviewer("Propose minimal fix")
         self.assertIn("Propose minimal fix", second)
         self.assertEqual(reviewer.session_uri, first_uri)
+
+    async def test_agent_auto_subscribe_receipt_and_opt_out(self) -> None:
+        coord_uri = "lap://antigravity/py-sdk-coord-1"
+        opt_out_handle = agent(
+            "Opt out task",
+            driver="mock",
+            cwd=str(self.tmp_path),
+            auto_subscribe=False,
+            notify_session_uri=coord_uri,
+        )
+        out = await opt_out_handle
+        self.assertIn("Opt out task", out)
+        self.assertIsNotNone(opt_out_handle.last_receipt)
+        assert opt_out_handle.last_receipt is not None
+        self.assertFalse(opt_out_handle.auto_subscribed)
+        self.assertTrue(opt_out_handle.last_receipt.get("autoSubscribeOptedOut"))
+        self.assertEqual(opt_out_handle.last_receipt.get("subscriptionStatus"), "opted_out")
+
+        # Continuing a background-hosted session via SDK auto-subscribes and exposes subscription_id!
+        spawned = await lap_workflow._run_cli(
+            ["spawn", "--driver", "mock", "--bg", "--cwd", str(self.tmp_path), "--auto-subscribe=false", "--json"],
+            cwd=str(self.tmp_path),
+        )
+        bg_uri = spawned["sessionUri"]
+        try:
+            handle = agent(driver="mock", cwd=str(self.tmp_path), notify_session_uri=coord_uri)
+            handle.session_uri = bg_uri
+            res = await handle("Continue hosted session via Python SDK")
+            self.assertIn("Continue hosted session via Python SDK", res)
+            self.assertTrue(handle.auto_subscribed)
+            self.assertIsNotNone(handle.subscription_id)
+            assert handle.subscription_id is not None
+            self.assertTrue(handle.subscription_id.startswith("sub-"))
+        finally:
+            await lap_workflow._run_cli(["stop", bg_uri, "--json"], cwd=str(self.tmp_path))
 
     async def test_parallel_order_concurrency_and_fail_fast(self) -> None:
         active = 0
