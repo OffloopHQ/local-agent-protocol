@@ -931,6 +931,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			return textResult(pkt.MarkdownPrompt)
 		}
 		if view == "inbox" {
+			engine.ReconcileSubscriptions(ctx, st, mgr, func(subID string) {
+				startBackgroundSubscriptionWorker(st, mgr, subID)
+			})
 			targetURI := strings.TrimSpace(in.SessionURI)
 			if targetURI != "" {
 				if sess, sErr := st.GetSession(ctx, targetURI); sErr == nil && sess != nil {

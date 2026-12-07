@@ -1204,6 +1204,9 @@ func newInboxCmd() *cobra.Command {
 				return err
 			}
 			defer st.Close()
+			mgr := runtime.NewManager(st)
+			defer mgr.CloseAll(context.Background())
+			engine.ReconcileSubscriptions(cmd.Context(), st, mgr, startDetachedWatchWorker)
 			msgs, err := st.InboxMessages(cmd.Context(), args[0], limit)
 			if err != nil {
 				return err

@@ -1114,7 +1114,24 @@ func SubscriptionDedupKeyWithFilter(targetURI, subscriberURI, turnScope, waitUnt
 // cancellation checks, continuous multi-turn watching, and idempotent notification delivery.
 func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Manager, subID string) error {
 	pid := os.Getpid()
-	acquired, err := st.TryAcquireSubscriptionLease(ctx, subID, pid, 10*time.Second)
+	var acquired bool
+	var err error
+	for attempt := 0; attempt < 4; attempt++ {
+		acquired, err = st.TryAcquireSubscriptionLease(ctx, subID, pid, 10*time.Second)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if attempt < 3 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(30 * time.Millisecond):
+			}
+		}
+	}
 	if err != nil {
 		return err
 	}
