@@ -48,6 +48,11 @@ jobs:
           go-version-file: go.mod
       - name: Cross-compile release targets
         run: make cross-build
+      - name: Validate GoReleaser config
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          args: check
 
   website:
     runs-on: ubuntu-latest
