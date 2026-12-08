@@ -46,28 +46,40 @@ func (ClaudeDriver) Probe(ctx context.Context) ProbeResult {
 		}
 	}
 
-	appSupport := strings.TrimSpace(os.Getenv("LAP_CLAUDE_APP_SUPPORT"))
-	if appSupport == "" {
-		appSupport = strings.TrimSpace(os.Getenv("LAP_CLAUDE_APPSUPPORT"))
-	}
-	if appSupport == "" {
+	var appSupportDirs []string
+	if envDir := strings.TrimSpace(os.Getenv("LAP_CLAUDE_APP_SUPPORT")); envDir != "" {
+		appSupportDirs = append(appSupportDirs, envDir)
+	} else if envDir := strings.TrimSpace(os.Getenv("LAP_CLAUDE_APPSUPPORT")); envDir != "" {
+		appSupportDirs = append(appSupportDirs, envDir)
+	} else {
 		switch goruntime.GOOS {
 		case "darwin":
-			appSupport = expandHome("Library", "Application Support", "Claude")
+			appSupportDirs = append(appSupportDirs, expandHome("Library", "Application Support", "Claude"))
 		case "windows":
 			if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
-				appSupport = filepath.Join(appData, "Claude")
+				appSupportDirs = append(appSupportDirs, filepath.Join(appData, "Claude"))
 			} else {
-				appSupport = expandHome("AppData", "Roaming", "Claude")
+				appSupportDirs = append(appSupportDirs, expandHome("AppData", "Roaming", "Claude"))
 			}
+			appSupportDirs = append(appSupportDirs, expandHome("Library", "Application Support", "Claude"))
 		default:
-			appSupport = expandHome(".config", "Claude")
+			appSupportDirs = append(appSupportDirs,
+				expandHome(".config", "Claude"),
+				expandHome("Library", "Application Support", "Claude"),
+			)
 		}
 	}
-	if appSupport != "" {
+	seenTranscript := map[string]struct{}{}
+	for _, baseDir := range appSupportDirs {
+		if baseDir == "" {
+			continue
+		}
 		for _, sub := range []string{"claude-code-sessions", "local-agent-mode-sessions"} {
-			if p := filepath.Join(appSupport, sub); pathExists(p) {
-				res.Transcripts = append(res.Transcripts, p)
+			if p := filepath.Join(baseDir, sub); pathExists(p) {
+				if _, dup := seenTranscript[p]; !dup {
+					seenTranscript[p] = struct{}{}
+					res.Transcripts = append(res.Transcripts, p)
+				}
 			}
 		}
 	}
