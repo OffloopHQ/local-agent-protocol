@@ -11,7 +11,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/paths"
 )
 
 const (
@@ -19,11 +22,105 @@ const (
 	envMCPWatchBinary  = "LAP_MCP_WATCH_BINARY"
 )
 
+// hotReloadBackend wraps a hot-reloaded child MCP ClientSession with in-flight call reference
+// counting so a superseded child process is closed and reaped immediately once all in-flight
+// tool calls complete (or immediately if none are in flight).
+type hotReloadBackend struct {
+	cs       *mcp.ClientSession
+	pid      int
+	mu       sync.Mutex
+	inFlight int
+	retired  bool
+	closed   bool
+}
+
+func newHotReloadBackend(cs *mcp.ClientSession, pid int) *hotReloadBackend {
+	return &hotReloadBackend{cs: cs, pid: pid}
+}
+
+func (b *hotReloadBackend) acquire() *mcp.ClientSession {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.cs == nil {
+		return nil
+	}
+	b.inFlight++
+	return b.cs
+}
+
+func (b *hotReloadBackend) release(onClosed func(*hotReloadBackend)) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.inFlight > 0 {
+		b.inFlight--
+	}
+	shouldClose := b.retired && b.inFlight == 0 && !b.closed
+	if shouldClose {
+		b.closed = true
+	}
+	cs := b.cs
+	b.mu.Unlock()
+	if shouldClose {
+		if cs != nil {
+			_ = cs.Close()
+		}
+		if onClosed != nil {
+			onClosed(b)
+		}
+	}
+}
+
+func (b *hotReloadBackend) retire(onClosed func(*hotReloadBackend)) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.retired = true
+	shouldClose := b.inFlight == 0 && !b.closed
+	if shouldClose {
+		b.closed = true
+	}
+	cs := b.cs
+	b.mu.Unlock()
+	if shouldClose {
+		if cs != nil {
+			_ = cs.Close()
+		}
+		if onClosed != nil {
+			onClosed(b)
+		}
+	}
+}
+
+func (b *hotReloadBackend) forceClose() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.retired = true
+	b.closed = true
+	cs := b.cs
+	b.mu.Unlock()
+	if cs != nil {
+		_ = cs.Close()
+	}
+}
+
 // BinaryHotReloader watches the on-disk `agents` executable path and, whenever a newer binary
 // is installed (atomic replace / upgrade), starts an internal child MCP backend over stdio pipe,
 // updates all registered tools on the live `*mcp.Server` (emitting `notifications/tools/list_changed`),
-// and transparently proxies tool calls to the upgraded binary without disconnecting the host client
-// or interrupting active SQLite watch_subscriptions.
+// transparently proxies tool calls to the upgraded binary without disconnecting the host client
+// or interrupting active SQLite watch_subscriptions, and reaps the superseded child backend once
+// any in-flight tool calls drain.
 type BinaryHotReloader struct {
 	srv             *mcp.Server
 	watchedPath     string
@@ -34,10 +131,13 @@ type BinaryHotReloader struct {
 	activeInfo      os.FileInfo
 	lastCheck       time.Time
 	clientImpl      *mcp.Implementation
-	activeClient    *mcp.ClientSession
-	retiredClients  []*mcp.ClientSession
+	activeBackend   *hotReloadBackend
+	draining        map[*hotReloadBackend]struct{}
 	registeredTools map[string]struct{}
 	reloading       bool
+	closed          bool
+
+	closeWg sync.WaitGroup
 }
 
 // AttachBinaryHotReloader attaches on-disk binary upgrade detection and live tool/backend reload
@@ -62,6 +162,7 @@ func AttachBinaryHotReloader(ctx context.Context, srv *mcp.Server, includeAllToo
 		includeAllTools: includeAllTools,
 		minCheckGap:     2 * time.Second,
 		activeInfo:      fi,
+		draining:        make(map[*hotReloadBackend]struct{}),
 		registeredTools: make(map[string]struct{}),
 	}
 
@@ -80,26 +181,144 @@ func AttachBinaryHotReloader(ctx context.Context, srv *mcp.Server, includeAllToo
 		}
 	})
 
-	// Low-frequency background check so idle long-lived Desktop/IDE stdio servers proactively emit
-	// notifications/tools/list_changed shortly after an on-disk binary upgrade.
+	// Event-driven filesystem watch on the binary's parent directory so idle long-lived
+	// Desktop/IDE stdio servers proactively emit notifications/tools/list_changed shortly
+	// after an on-disk binary upgrade with zero periodic polling.
 	bgCtx, cancelBg := context.WithCancel(ctx)
+	watcherDone := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-bgCtx.Done():
-				return
-			case <-ticker.C:
-				r.CheckAndReload(bgCtx, false)
-			}
-		}
+		defer close(watcherDone)
+		r.watchBinaryEvents(bgCtx)
 	}()
 
 	return r, func() {
 		cancelBg()
+		<-watcherDone
 		r.Close()
 	}
+}
+
+// isSafeBinaryWatchDir guards against calling fsnotify.Add on any directory containing an open
+// SQLite database (such as LAP_HOME). On macOS kqueue, fsnotify opens and closes O_EVTONLY fds
+// for files in watched directories, which can drop POSIX fcntl locks held by SQLite in the same process.
+func isSafeBinaryWatchDir(dir string) bool {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" || clean == "." {
+		return false
+	}
+	if lapHome, err := paths.HomeDir(); err == nil && filepath.Clean(lapHome) == clean {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(clean, "state.db")); err == nil {
+		return false
+	}
+	return true
+}
+
+func (r *BinaryHotReloader) watchBinaryEvents(ctx context.Context) {
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		return
+	}
+	defer func() { _ = watcher.Close() }()
+
+	watchedDirs := make(map[string]struct{})
+	targetBases := make(map[string]struct{})
+	addWatchForPath := func(p string) {
+		dir := filepath.Clean(filepath.Dir(p))
+		base := filepath.Base(p)
+		if base == "" || base == "." || base == string(filepath.Separator) {
+			return
+		}
+		if !isSafeBinaryWatchDir(dir) {
+			return
+		}
+		if _, already := watchedDirs[dir]; !already {
+			if err := watcher.Add(dir); err != nil {
+				return
+			}
+			watchedDirs[dir] = struct{}{}
+		}
+		targetBases[base] = struct{}{}
+	}
+
+	addWatchForPath(r.watchedPath)
+	if resolved, err := filepath.EvalSymlinks(r.watchedPath); err == nil && resolved != "" {
+		addWatchForPath(resolved)
+	}
+	if len(watchedDirs) == 0 {
+		return
+	}
+
+	const debounceDelay = 50 * time.Millisecond
+	var debounceTimer *time.Timer
+	var debounceCh <-chan time.Time
+	resetDebounce := func() {
+		if debounceTimer == nil {
+			debounceTimer = time.NewTimer(debounceDelay)
+			debounceCh = debounceTimer.C
+			return
+		}
+		if !debounceTimer.Stop() {
+			select {
+			case <-debounceTimer.C:
+			default:
+			}
+		}
+		debounceTimer.Reset(debounceDelay)
+		debounceCh = debounceTimer.C
+	}
+	defer func() {
+		if debounceTimer != nil {
+			debounceTimer.Stop()
+		}
+	}()
+
+	const relevantOps = fsnotify.Create | fsnotify.Write | fsnotify.Rename | fsnotify.Remove | fsnotify.Chmod
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-watcher.Events:
+			if !ok {
+				return
+			}
+			if ev.Op&relevantOps == 0 {
+				continue
+			}
+			if _, match := targetBases[filepath.Base(ev.Name)]; match {
+				resetDebounce()
+			}
+		case _, ok := <-watcher.Errors:
+			if !ok {
+				return
+			}
+		case <-debounceCh:
+			debounceCh = nil
+			r.CheckAndReload(ctx, true)
+		}
+	}
+}
+
+func (r *BinaryHotReloader) removeDraining(b *hotReloadBackend) {
+	if r == nil || b == nil {
+		return
+	}
+	r.mu.Lock()
+	delete(r.draining, b)
+	r.mu.Unlock()
+}
+
+func (r *BinaryHotReloader) activeBackendPID() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.activeBackend == nil {
+		return 0
+	}
+	return r.activeBackend.pid
 }
 
 func (r *BinaryHotReloader) setClientInfo(info *mcp.Implementation) {
@@ -183,12 +402,26 @@ func (r *BinaryHotReloader) CheckAndReload(ctx context.Context, force bool) bool
 		return false
 	}
 
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+	nextBackend := newHotReloadBackend(cs, pid)
+
 	r.mu.Lock()
-	oldClient := r.activeClient
+	if r.closed {
+		r.mu.Unlock()
+		_ = cs.Close()
+		return false
+	}
+	oldBackend := r.activeBackend
 	oldTools := r.registeredTools
-	r.activeClient = cs
-	if oldClient != nil {
-		r.retiredClients = append(r.retiredClients, oldClient)
+	r.activeBackend = nextBackend
+	if oldBackend != nil {
+		if r.draining == nil {
+			r.draining = make(map[*hotReloadBackend]struct{})
+		}
+		r.draining[oldBackend] = struct{}{}
 	}
 	r.activeInfo = newInfo
 	nextTools := make(map[string]struct{}, len(listRes.Tools))
@@ -221,12 +454,23 @@ func (r *BinaryHotReloader) CheckAndReload(ctx context.Context, force bool) bool
 	if len(toRemove) > 0 {
 		r.srv.RemoveTools(toRemove...)
 	}
+
+	// Retire the superseded child backend asynchronously so any in-flight tool calls
+	// finish cleanly while idle superseded child processes are closed and reaped immediately.
+	if oldBackend != nil {
+		r.closeWg.Add(1)
+		go func(b *hotReloadBackend) {
+			defer r.closeWg.Done()
+			b.retire(r.removeDraining)
+		}(oldBackend)
+	}
 	return true
 }
 
 func (r *BinaryHotReloader) proxyCallTool(ctx context.Context, toolName string, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	r.mu.Lock()
-	cs := r.activeClient
+	b := r.activeBackend
+	cs := b.acquire()
 	r.mu.Unlock()
 	if cs == nil {
 		return &mcp.CallToolResult{
@@ -234,6 +478,8 @@ func (r *BinaryHotReloader) proxyCallTool(ctx context.Context, toolName string, 
 			Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("Error: hot-reloaded MCP backend for %q is not connected\nRetryable: true\nNext step: Retry the tool call.", toolName)}},
 		}, nil
 	}
+	defer b.release(r.removeDraining)
+
 	var args any
 	if req != nil && req.Params != nil && len(req.Params.Arguments) > 0 {
 		var decoded map[string]any
@@ -249,25 +495,31 @@ func (r *BinaryHotReloader) proxyCallTool(ctx context.Context, toolName string, 
 	})
 }
 
-// Close shuts down the active and any superseded hot-reloaded child MCP backends cleanly.
+// Close shuts down the active and any draining hot-reloaded child MCP backends cleanly.
 func (r *BinaryHotReloader) Close() {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
-	cs := r.activeClient
-	r.activeClient = nil
-	retired := r.retiredClients
-	r.retiredClients = nil
-	r.mu.Unlock()
-	if cs != nil {
-		_ = cs.Close()
+	r.closed = true
+	active := r.activeBackend
+	r.activeBackend = nil
+	draining := make([]*hotReloadBackend, 0, len(r.draining))
+	for b := range r.draining {
+		draining = append(draining, b)
 	}
-	for _, rc := range retired {
-		if rc != nil {
-			_ = rc.Close()
+	r.draining = nil
+	r.mu.Unlock()
+
+	if active != nil {
+		active.forceClose()
+	}
+	for _, b := range draining {
+		if b != nil {
+			b.forceClose()
 		}
 	}
+	r.closeWg.Wait()
 }
 
 func resolveWatchedExecutablePath() string {

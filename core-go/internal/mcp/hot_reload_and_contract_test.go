@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -200,5 +201,154 @@ func TestMCPBinaryUpgradeHotReloadPreservesActiveSubscriptions(t *testing.T) {
 	txt := firstText(t, res)
 	if !strings.Contains(txt, existingSub.ID) || !strings.Contains(txt, `"status":"active"`) {
 		t.Fatalf("expected existing active subscription %s preserved after hot-reload, got: %s", existingSub.ID, txt)
+	}
+}
+
+func isProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	return proc.Signal(syscall.Signal(0)) == nil
+}
+
+// TestMCPBinaryHotReloadReapsSupersededChildAndTriggersViaFsnotify verifies that:
+//  1. Atomic binary upgrades trigger hot-reload automatically via fsnotify (without manual CheckAndReload or polling).
+//  2. A subsequent upgrade closes and reaps the superseded child `agents mcp` process instead of leaking it.
+//  3. Closing the reloader also exits and reaps the active child backend cleanly.
+func TestMCPBinaryHotReloadReapsSupersededChildAndTriggersViaFsnotify(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping binary build hot-reload test in -short mode")
+	}
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir binDir: %v", err)
+	}
+	lapHome := filepath.Join(tmp, "lap-home")
+	t.Setenv("LAP_HOME", lapHome)
+	t.Setenv("CODEX_HOME", filepath.Join(tmp, "codex"))
+	t.Setenv("LAP_CLAUDE_HOME", filepath.Join(tmp, "claude"))
+	t.Setenv("LAP_GEMINI_HOME", filepath.Join(tmp, "gemini"))
+	t.Setenv("LAP_ANTIGRAVITY_HOME", filepath.Join(tmp, "agy"))
+	t.Setenv("LAP_OPENCODE_DATA_DIR", filepath.Join(tmp, "opencode"))
+	t.Setenv("LAP_DISABLE_LIVE_CLI_PROBE", "1")
+
+	binPath := filepath.Join(binDir, "agents")
+	buildCmd := exec.Command("go", "build", "-o", binPath, "../../cmd/agents")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build agents binary: %v\n%s", err, string(out))
+	}
+	binBytes, err := os.ReadFile(binPath)
+	if err != nil {
+		t.Fatalf("read bin: %v", err)
+	}
+	t.Setenv(envMCPWatchBinary, binPath)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(ctx, filepath.Join(lapHome, "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	mgr := runtime.NewManager(st)
+	defer mgr.CloseAll(context.Background())
+
+	srv := NewServer(st, mgr, "0.1.11-before-upgrade")
+	reloader, closeReloader := AttachBinaryHotReloader(ctx, srv, false)
+	defer closeReloader()
+	if reloader == nil {
+		t.Fatalf("expected non-nil BinaryHotReloader")
+	}
+
+	t1, t2 := mcp.NewInMemoryTransports()
+	go func() {
+		_ = srv.Run(ctx, t1)
+	}()
+
+	var listChangedCount atomic.Int32
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-host", Version: "1.0.0"}, &mcp.ClientOptions{
+		ToolListChangedHandler: func(_ context.Context, _ *mcp.ToolListChangedRequest) {
+			listChangedCount.Add(1)
+		},
+	})
+	cs, err := client.Connect(ctx, t2, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	atomicReplace := func(step int) {
+		t.Helper()
+		tmpPath := filepath.Join(binDir, "agents.new")
+		if err := os.WriteFile(tmpPath, binBytes, 0o755); err != nil {
+			t.Fatalf("write upgraded bin step %d: %v", step, err)
+		}
+		future := time.Now().Add(time.Duration(step*5) * time.Second)
+		_ = os.Chtimes(tmpPath, future, future)
+		if err := os.Rename(tmpPath, binPath); err != nil {
+			t.Fatalf("atomic rename step %d: %v", step, err)
+		}
+	}
+
+	// Upgrade #1: must fire automatically via fsnotify without calling CheckAndReload.
+	atomicReplace(1)
+	deadline := time.Now().Add(5 * time.Second)
+	for (reloader.activeBackendPID() == 0 || listChangedCount.Load() == 0) && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	pid1 := reloader.activeBackendPID()
+	if pid1 <= 0 || listChangedCount.Load() == 0 {
+		t.Fatalf("expected fsnotify-driven hot-reload #1 (pid1=%d, listChanged=%d)", pid1, listChangedCount.Load())
+	}
+	if !isProcessAlive(pid1) {
+		t.Fatalf("expected child backend pid1=%d to be alive after reload #1", pid1)
+	}
+
+	// Upgrade #2: must spawn a new child backend AND reap pid1 promptly.
+	atomicReplace(2)
+	deadline = time.Now().Add(5 * time.Second)
+	for (reloader.activeBackendPID() == pid1 || reloader.activeBackendPID() == 0) && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	pid2 := reloader.activeBackendPID()
+	if pid2 <= 0 || pid2 == pid1 {
+		t.Fatalf("expected new child backend pid after reload #2 (pid1=%d, pid2=%d)", pid1, pid2)
+	}
+	if !isProcessAlive(pid2) {
+		t.Fatalf("expected child backend pid2=%d to be alive after reload #2", pid2)
+	}
+
+	reapDeadline := time.Now().Add(5 * time.Second)
+	for isProcessAlive(pid1) && time.Now().Before(reapDeadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if isProcessAlive(pid1) {
+		t.Fatalf("expected superseded child backend pid1=%d to be closed and reaped after reload #2", pid1)
+	}
+
+	// Verify live tool execution through pid2.
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "agent_wait",
+		Arguments: map[string]any{"action": "list", "format": "json"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("hot-reloaded agent_wait(action=list) via pid2 failed: err=%v res=%+v", err, res)
+	}
+
+	// Closing reloader must also exit and reap pid2 cleanly.
+	closeReloader()
+	reapDeadline = time.Now().Add(5 * time.Second)
+	for isProcessAlive(pid2) && time.Now().Before(reapDeadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if isProcessAlive(pid2) {
+		t.Fatalf("expected active child backend pid2=%d to be reaped on Close()", pid2)
 	}
 }
