@@ -640,3 +640,84 @@ func TestMailboxLifecycleAndFTS5SpecialChars(t *testing.T) {
 		t.Fatalf("SearchTranscriptsRich dedup/enrichment failed: len=%d rich=%+v err=%v", len(rich), rich, err)
 	}
 }
+
+func TestUpsertSessionsBatch_SkipsNoOpUpdatesAndAppliesRealChanges(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Open a second read-only connection to observe SQLite PRAGMA data_version bumps on real writes.
+	observer, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open observer: %v", err)
+	}
+	defer observer.Close()
+
+	readDataVersion := func() int64 {
+		var v int64
+		if err := observer.sqldb.QueryRowContext(ctx, "PRAGMA data_version").Scan(&v); err != nil {
+			t.Fatalf("PRAGMA data_version: %v", err)
+		}
+		return v
+	}
+
+	ts := int64(1700000000000)
+	base := &Session{
+		SessionURI:       "lap://antigravity/conv-noop-1",
+		Driver:           "antigravity",
+		Ownership:        "observed",
+		Cwd:              "/tmp/repo",
+		Status:           "stopped",
+		CapabilitiesJSON: `{"surface":"app","title":"Stable"}`,
+		UpdatedAt:        ts,
+	}
+	if err := st.UpsertSessionsBatch(ctx, []*Session{base}); err != nil {
+		t.Fatalf("initial UpsertSessionsBatch: %v", err)
+	}
+	verAfterInsert := readDataVersion()
+
+	// Re-upserting the exact same row (or older timestamp) must execute 0 row updates.
+	same := &Session{
+		SessionURI:       base.SessionURI,
+		Driver:           base.Driver,
+		Ownership:        base.Ownership,
+		Cwd:              base.Cwd,
+		Status:           base.Status,
+		CapabilitiesJSON: base.CapabilitiesJSON,
+		UpdatedAt:        ts - 1000,
+	}
+	if err := st.UpsertSessionsBatch(ctx, []*Session{same}); err != nil {
+		t.Fatalf("no-op UpsertSessionsBatch: %v", err)
+	}
+	if verAfterNoOp := readDataVersion(); verAfterNoOp != verAfterInsert {
+		t.Fatalf("expected no-op UpsertSessionsBatch not to bump SQLite data_version (%d -> %d)", verAfterInsert, verAfterNoOp)
+	}
+
+	// Real status/timestamp change MUST update the row and bump data_version.
+	changed := &Session{
+		SessionURI:       base.SessionURI,
+		Driver:           base.Driver,
+		Ownership:        base.Ownership,
+		Cwd:              base.Cwd,
+		Status:           "running",
+		CapabilitiesJSON: `{"surface":"app","title":"Updated"}`,
+		UpdatedAt:        ts + 5000,
+	}
+	if err := st.UpsertSessionsBatch(ctx, []*Session{changed}); err != nil {
+		t.Fatalf("changed UpsertSessionsBatch: %v", err)
+	}
+	if verAfterChange := readDataVersion(); verAfterChange == verAfterInsert {
+		t.Fatalf("expected real UpsertSessionsBatch change to bump SQLite data_version")
+	}
+	got, err := st.GetSession(ctx, base.SessionURI)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if got.Status != "running" || got.UpdatedAt != ts+5000 {
+		t.Fatalf("unexpected updated session: %+v", got)
+	}
+}

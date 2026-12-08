@@ -122,6 +122,7 @@ func (s *Store) AppendLifecycleEvent(ctx context.Context, ev *LifecycleEvent) (i
 	}
 	n, _ := res.RowsAffected()
 	if n > 0 {
+		s.NotifyStoreChanged()
 		lastID, idErr := res.LastInsertId()
 		if idErr == nil && lastID > 0 {
 			ev.Seq = lastID
@@ -625,6 +626,86 @@ func (s *Store) RenewSubscriptionLease(ctx context.Context, id string, pid int, 
 	return n == 1, nil
 }
 
+// ReleaseSubscriptionLease clears watcher_pid and lease_until_ms when a watcher exits cleanly
+// while the subscription is still active and owned by pid.
+func (s *Store) ReleaseSubscriptionLease(ctx context.Context, id string, pid int) error {
+	now := time.Now().UnixMilli()
+	_, err := s.db.NewUpdate().
+		Model((*WatchSubscription)(nil)).
+		Set("watcher_pid = 0").
+		Set("lease_until_ms = 0").
+		Set("updated_at = ?", now).
+		Where("id = ? AND status = 'active' AND watcher_pid = ?", id, pid).
+		Exec(ctx)
+	return err
+}
+
+// WatchStoreSentinel computes a cheap, read-only SQLite fingerprint of the state relevant to
+// watching targetURI (and optional subscription subID). When state.db-wal changes due to
+// unrelated sessions, watchers compare this sentinel and immediately go back to sleeping
+// without re-probing transcripts or external databases.
+func (s *Store) WatchStoreSentinel(ctx context.Context, targetURI, subID string, includeReply bool) (string, error) {
+	if s == nil || s.sqldb == nil {
+		return "", nil
+	}
+	var b strings.Builder
+
+	if sid := strings.TrimSpace(subID); sid != "" {
+		var status string
+		var baseTurn, baseEv, expMs int64
+		err := s.sqldb.QueryRowContext(ctx,
+			`SELECT status, baseline_turn_seq, baseline_event_seq, expires_at_ms FROM watch_subscriptions WHERE id = ?`, sid,
+		).Scan(&status, &baseTurn, &baseEv, &expMs)
+		if errors.Is(err, sql.ErrNoRows) {
+			b.WriteString("sub:missing|")
+		} else if err != nil {
+			return "", err
+		} else {
+			fmt.Fprintf(&b, "sub:%s:%d:%d:%d|", status, baseTurn, baseEv, expMs)
+		}
+	}
+
+	if u := strings.TrimSpace(targetURI); u != "" {
+		canonical, aliases := s.SessionIdentityAliases(ctx, u)
+		if canonical == "" {
+			canonical = u
+		}
+		if len(aliases) == 0 {
+			aliases = []string{canonical}
+		}
+		for _, a := range aliases {
+			var status, ownership, sock, caps string
+			var updatedAt int64
+			err := s.sqldb.QueryRowContext(ctx,
+				`SELECT status, ownership, socket_path, updated_at, capabilities_json FROM sessions WHERE session_uri = ?`, a,
+			).Scan(&status, &ownership, &sock, &updatedAt, &caps)
+			if err == nil {
+				fmt.Fprintf(&b, "s:%s:%s:%s:%s:%d:%d|", a, status, ownership, sock, updatedAt, len(caps))
+			}
+		}
+		if maxSeq, err := s.LatestLifecycleEventSeq(ctx, canonical); err == nil {
+			fmt.Fprintf(&b, "le:%d|", maxSeq)
+		}
+		if children, err := s.ListActiveChildSessions(ctx, canonical); err == nil && len(children) > 0 {
+			fmt.Fprintf(&b, "ch:%d:", len(children))
+			for _, c := range children {
+				fmt.Fprintf(&b, "%s:%s:%d,", c.SessionURI, c.Status, c.UpdatedAt)
+			}
+			b.WriteByte('|')
+		}
+		if includeReply {
+			var maxMsg sql.NullInt64
+			if err := s.sqldb.QueryRowContext(ctx,
+				`SELECT MAX(created_at) FROM messages WHERE from_uri = ?`, canonical,
+			).Scan(&maxMsg); err == nil && maxMsg.Valid {
+				fmt.Fprintf(&b, "msg:%d|", maxMsg.Int64)
+			}
+		}
+	}
+
+	return b.String(), nil
+}
+
 // ListOrphanedOrExpiredSubscriptions returns active subscriptions whose expires_at_ms has passed,
 // whose lease_until_ms has expired, or whose watcher_pid is dead/unset.
 func (s *Store) ListOrphanedOrExpiredSubscriptions(ctx context.Context, nowMs int64, limit int) ([]WatchSubscription, error) {
@@ -690,6 +771,9 @@ func (s *Store) RecordSubscriptionNotification(
 			Set("watcher_pid = 0")
 	}
 	_, err := q.Exec(ctx)
+	if err == nil {
+		s.NotifyStoreChanged()
+	}
 	return err
 }
 
@@ -727,6 +811,7 @@ func (s *Store) CancelSubscription(ctx context.Context, id string) (*WatchSubscr
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, sql.ErrNoRows
 	}
+	s.NotifyStoreChanged()
 	return s.GetSubscription(ctx, id)
 }
 
@@ -743,6 +828,9 @@ func (s *Store) MarkSubscriptionTimedOut(ctx context.Context, id, lastErr string
 		Set("updated_at = ?", now).
 		Where("id = ? AND status = 'active'", id).
 		Exec(ctx)
+	if err == nil {
+		s.NotifyStoreChanged()
+	}
 	return err
 }
 
@@ -787,6 +875,9 @@ func (s *Store) AdvanceSubscriptionBaseline(ctx context.Context, id string, base
 		q = q.Set("result_status = ?", strings.TrimSpace(turnStatus))
 	}
 	_, err := q.Exec(ctx)
+	if err == nil {
+		s.NotifyStoreChanged()
+	}
 	return err
 }
 
@@ -816,6 +907,9 @@ func (s *Store) CloseSubscription(ctx context.Context, id, finalStatus, lastErr 
 		q = q.Set("task_outcome = ?", "failed")
 	}
 	_, err := q.Exec(ctx)
+	if err == nil {
+		s.NotifyStoreChanged()
+	}
 	return err
 }
 

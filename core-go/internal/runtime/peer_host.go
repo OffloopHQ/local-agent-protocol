@@ -42,6 +42,9 @@ type PeerHost struct {
 	nativeSessionURI     string
 	nativeConversationID string
 	transcriptPath       string
+	stateVersion         uint64
+	stateChanged         chan struct{}
+	stoppedCh            chan struct{}
 	stopped              bool
 }
 
@@ -64,12 +67,15 @@ func NewPeerHost(ctx context.Context, st *store.Store, sess *store.Session, back
 	sockPath := paths.SocketPath(sessionID)
 
 	h := &PeerHost{
-		st:          st,
-		backend:     backend,
-		emitOSC7501: emitOSC7501,
-		stderr:      os.Stderr,
-		session:     *sess,
-		socketPath:  sockPath,
+		st:           st,
+		backend:      backend,
+		emitOSC7501:  emitOSC7501,
+		stderr:       os.Stderr,
+		session:      *sess,
+		socketPath:   sockPath,
+		stateVersion: 1,
+		stateChanged: make(chan struct{}),
+		stoppedCh:    make(chan struct{}),
 	}
 	if strings.TrimSpace(sess.CapabilitiesJSON) != "" {
 		var caps map[string]any
@@ -206,6 +212,7 @@ func (h *PeerHost) BindNativeSession(b NativeSessionBinding) {
 		h.session.CapabilitiesJSON = string(encoded)
 	}
 	h.session.UpdatedAt = time.Now().UnixMilli()
+	h.notifyStateChangedLocked()
 	sessCopy := h.session
 	h.mu.Unlock()
 
@@ -296,6 +303,7 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 	h.cancelTurn = cancel
 	h.session.Status = "running"
 	h.session.UpdatedAt = time.Now().UnixMilli()
+	h.notifyStateChangedLocked()
 	sessCopy := h.session
 	h.mu.Unlock()
 
@@ -393,6 +401,7 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 		h.activeTurnID = nextTurnID
 		h.steerCh = nil
 		h.cancelTurn = nil
+		h.notifyStateChangedLocked()
 		h.mu.Unlock()
 		_, _, _ = h.st.AppendLifecycleEvent(context.Background(), &store.LifecycleEvent{
 			EventID:       fmt.Sprintf("ev-%s-end", res.TurnID),
@@ -429,11 +438,13 @@ func (h *PeerHost) runTurnLocked(ctx context.Context, turnID string, req TurnReq
 	if !h.stopped {
 		h.session.Status = "idle"
 		h.session.UpdatedAt = time.Now().UnixMilli()
+		h.notifyStateChangedLocked()
 		idleCopy := h.session
 		h.mu.Unlock()
 		h.persistSessionPreservingCaps(context.Background(), &idleCopy)
 		h.emitStatus("idle", "turn finished")
 	} else {
+		h.notifyStateChangedLocked()
 		h.mu.Unlock()
 	}
 
@@ -488,6 +499,7 @@ func (h *PeerHost) Steer(_ context.Context, req SteerRequest) (*SteerReceipt, er
 	switch strategy {
 	case "interrupt_and_replace":
 		h.replacePrompt = req.Message
+		h.notifyStateChangedLocked()
 		h.mu.Unlock()
 		if cancel != nil {
 			cancel()
@@ -500,6 +512,7 @@ func (h *PeerHost) Steer(_ context.Context, req SteerRequest) (*SteerReceipt, er
 
 	case "queue_next":
 		h.queuedTurns = append(h.queuedTurns, req.Message)
+		h.notifyStateChangedLocked()
 		h.mu.Unlock()
 		return &SteerReceipt{
 			TurnID:            active,
@@ -603,6 +616,9 @@ func (h *PeerHost) PushMessage(ctx context.Context, req RouteMessageRequest) (*R
 			return nil, err
 		}
 	}
+	h.mu.Lock()
+	h.notifyStateChangedLocked()
+	h.mu.Unlock()
 	return &RouteMessageResult{
 		MessageID:       msgID,
 		DeliveryActual:  "pushed_live",
@@ -611,10 +627,46 @@ func (h *PeerHost) PushMessage(ctx context.Context, req RouteMessageRequest) (*R
 	}, nil
 }
 
-// StatusInfo returns a structured live status snapshot for the hosted session.
-func (h *PeerHost) StatusInfo() PeerStatusInfo {
+func (h *PeerHost) notifyStateChangedLocked() {
+	h.stateVersion++
+	if h.stateChanged != nil {
+		close(h.stateChanged)
+		h.stateChanged = make(chan struct{})
+	}
+}
+
+// Done returns a channel that is closed when PeerHost.Stop completes its state transition.
+func (h *PeerHost) Done() <-chan struct{} {
+	return h.stoppedCh
+}
+
+// WaitForStateChange blocks until PeerHost's monotonic stateVersion exceeds afterVersion,
+// the host stops, ctx is cancelled, or timeout elapses, then returns the latest PeerStatusInfo.
+func (h *PeerHost) WaitForStateChange(ctx context.Context, afterVersion uint64, timeout time.Duration) PeerStatusInfo {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	if h.stopped || h.stateVersion > afterVersion {
+		info := h.statusInfoLocked()
+		h.mu.Unlock()
+		return info
+	}
+	ch := h.stateChanged
+	h.mu.Unlock()
+
+	var timerC <-chan time.Time
+	if timeout > 0 {
+		t := time.NewTimer(timeout)
+		defer t.Stop()
+		timerC = t.C
+	}
+	select {
+	case <-ch:
+	case <-ctx.Done():
+	case <-timerC:
+	}
+	return h.StatusInfo()
+}
+
+func (h *PeerHost) statusInfoLocked() PeerStatusInfo {
 	queued := len(h.queuedTurns)
 	if h.replacePrompt != "" {
 		queued++
@@ -631,7 +683,15 @@ func (h *PeerHost) StatusInfo() PeerStatusInfo {
 		NativeSessionURI:     h.nativeSessionURI,
 		NativeConversationID: h.nativeConversationID,
 		TranscriptPath:       h.transcriptPath,
+		StateVersion:         h.stateVersion,
 	}
+}
+
+// StatusInfo returns a structured live status snapshot for the hosted session.
+func (h *PeerHost) StatusInfo() PeerStatusInfo {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.statusInfoLocked()
 }
 
 // Status returns a live status snapshot for the hosted session.
@@ -682,6 +742,10 @@ func (h *PeerHost) Stop(ctx context.Context) error {
 	h.session.Status = "stopped"
 	h.session.SocketPath = ""
 	h.session.UpdatedAt = time.Now().UnixMilli()
+	h.notifyStateChangedLocked()
+	if h.stoppedCh != nil {
+		close(h.stoppedCh)
+	}
 	sessCopy := h.session
 	h.mu.Unlock()
 
@@ -770,6 +834,25 @@ func (h *PeerHost) handleRPC(ctx context.Context, req rpc.Request) (any, *rpc.Er
 
 	case "status.get":
 		return h.StatusInfo(), nil
+
+	case "status.wait":
+		var params struct {
+			AfterVersion uint64 `json:"afterVersion"`
+			TimeoutMs    int64  `json:"timeoutMs"`
+		}
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &params); err != nil {
+				return nil, &rpc.Error{Code: errInvalidParams, Message: "invalid params: " + err.Error()}
+			}
+		}
+		timeout := 30 * time.Second
+		if params.TimeoutMs > 0 {
+			timeout = time.Duration(params.TimeoutMs) * time.Millisecond
+			if timeout > 60*time.Second {
+				timeout = 60 * time.Second
+			}
+		}
+		return h.WaitForStateChange(ctx, params.AfterVersion, timeout), nil
 
 	default:
 		return nil, &rpc.Error{Code: -32601, Message: "method not found: " + req.Method}

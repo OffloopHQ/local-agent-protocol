@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 )
 
@@ -79,32 +80,51 @@ func ListenUnix(sockPath string, h Handler) (net.Listener, error) {
 
 func serveConn(conn net.Conn, h Handler) {
 	defer conn.Close()
+	connCtx, cancelConn := context.WithCancel(context.Background())
+	defer cancelConn()
+
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(conn)
+	var writeMu sync.Mutex
+	var wg sync.WaitGroup
+
 	for sc.Scan() {
-		line := sc.Bytes()
+		line := append([]byte(nil), sc.Bytes()...)
 		if len(line) == 0 {
 			continue
 		}
 		var req Request
 		if err := json.Unmarshal(line, &req); err != nil {
+			writeMu.Lock()
 			_ = enc.Encode(Response{JSONRPC: "2.0", ID: 0, Error: &Error{Code: -32700, Message: "parse error"}})
+			writeMu.Unlock()
 			continue
 		}
-		if req.ID == nil {
-			_, _ = h(context.Background(), req)
-			continue
-		}
-		res, rpcErr := h(context.Background(), req)
-		resp := Response{JSONRPC: "2.0", ID: req.ID}
-		if rpcErr != nil {
-			resp.Error = rpcErr
-		} else {
-			resp.Result = res
-		}
-		_ = enc.Encode(resp)
+		wg.Add(1)
+		go func(r Request) {
+			defer wg.Done()
+			if r.ID == nil {
+				_, _ = h(connCtx, r)
+				return
+			}
+			res, rpcErr := h(connCtx, r)
+			if connCtx.Err() != nil {
+				return
+			}
+			resp := Response{JSONRPC: "2.0", ID: r.ID}
+			if rpcErr != nil {
+				resp.Error = rpcErr
+			} else {
+				resp.Result = res
+			}
+			writeMu.Lock()
+			_ = enc.Encode(resp)
+			writeMu.Unlock()
+		}(req)
 	}
+	cancelConn()
+	wg.Wait()
 }
 
 // CallUnix sends a single JSON-RPC 2.0 NDJSON request over a Peer Unix Domain Socket.
@@ -115,6 +135,19 @@ func CallUnix(ctx context.Context, sockPath, method string, params any) (json.Ra
 		return nil, err
 	}
 	defer conn.Close()
+
+	done := make(chan struct{})
+	defer close(done)
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = conn.SetDeadline(time.Now())
+				_ = conn.Close()
+			case <-done:
+			}
+		}()
+	}
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)

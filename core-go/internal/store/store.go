@@ -109,7 +109,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create lap home dir: %w", err)
 	}
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(ON)&_txlock=immediate", dbPath)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(1000)&_pragma=journal_size_limit(67108864)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(ON)&_txlock=immediate", dbPath)
 	sqldb, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -144,6 +144,48 @@ func (s *Store) DBPath() string {
 		return ""
 	}
 	return s.dbPath
+}
+
+// NotifySignalPath returns the dedicated 1-byte sideband signal file path (`state.db-notify`)
+// used by OS file watchers (fsnotify) so watchers never open/close fds on state.db or LAP_HOME.
+func (s *Store) NotifySignalPath() string {
+	if s == nil || strings.TrimSpace(s.dbPath) == "" {
+		return ""
+	}
+	return s.dbPath + "-notify"
+}
+
+// EnsureNotifySignalFile ensures the dedicated 1-byte `state.db-notify` signal file exists on disk.
+func (s *Store) EnsureNotifySignalFile() (string, error) {
+	p := s.NotifySignalPath()
+	if p == "" {
+		return "", nil
+	}
+	if _, err := os.Stat(p); err == nil {
+		return p, nil
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	_, _ = f.WriteAt([]byte{'0'}, 0)
+	_ = f.Close()
+	return p, nil
+}
+
+// NotifyStoreChanged writes 1 byte in-place to `state.db-notify` (preserving inode & 1-byte size)
+// to wake any cross-process fsnotify watchers in <1ms without touching state.db or state.db-shm.
+func (s *Store) NotifyStoreChanged() {
+	p := s.NotifySignalPath()
+	if p == "" {
+		return
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteAt([]byte{'1'}, 0)
+	_ = f.Close()
 }
 
 // HasSessions reports whether at least one session row exists in state.db (<0.2ms).
@@ -196,6 +238,9 @@ func (s *Store) UpsertSession(ctx context.Context, sess *Session) error {
 		Set("capabilities_json = EXCLUDED.capabilities_json").
 		Set("updated_at = EXCLUDED.updated_at").
 		Exec(ctx)
+	if err == nil {
+		s.NotifyStoreChanged()
+	}
 	return err
 }
 
@@ -316,11 +361,31 @@ func (s *Store) upsertSessionsBatch(ctx context.Context, sessions []*Session, pr
 					ELSE sessions.capabilities_json
 				END,
 				status = CASE WHEN (sessions.ownership IN %s OR sessions.socket_path != '') AND excluded.ownership = 'observed' THEN sessions.status ELSE excluded.status END,
-				updated_at = MAX(sessions.updated_at, excluded.updated_at)`,
-		protectedOwners, protectedOwners, protectedOwners, preserveAttached, protectedOwners)
+				updated_at = MAX(sessions.updated_at, excluded.updated_at)
+			WHERE (
+				(excluded.driver != '' AND sessions.driver IS NOT excluded.driver) OR
+				(excluded.path != '' AND sessions.path IS NOT excluded.path) OR
+				(NOT ((sessions.ownership IN %s OR sessions.socket_path != '') AND excluded.ownership = 'observed') AND (
+					sessions.ownership IS NOT excluded.ownership OR
+					sessions.status IS NOT excluded.status OR
+					(excluded.pid > 0 AND sessions.pid IS NOT excluded.pid) OR
+					(excluded.socket_path != '' AND sessions.socket_path IS NOT excluded.socket_path)
+				)) OR
+				(excluded.cwd != '' AND sessions.cwd IS NOT excluded.cwd) OR
+				(excluded.git_repo != '' AND sessions.git_repo IS NOT excluded.git_repo) OR
+				(excluded.git_branch != '' AND sessions.git_branch IS NOT excluded.git_branch) OR
+				(excluded.updated_at > sessions.updated_at) OR
+				(excluded.capabilities_json != '{}' AND NOT ((sessions.ownership IN ('hosted','managed') OR sessions.socket_path != '') AND excluded.ownership = 'observed' AND sessions.capabilities_json != '{}') AND sessions.capabilities_json IS NOT (CASE
+					WHEN sessions.ownership = 'attached' AND excluded.ownership = 'observed' AND %t AND sessions.capabilities_json != '{}' AND json_valid(sessions.capabilities_json) AND json_valid(excluded.capabilities_json) THEN json_patch(excluded.capabilities_json, sessions.capabilities_json)
+					WHEN sessions.capabilities_json != '{}' AND json_valid(sessions.capabilities_json) AND json_valid(excluded.capabilities_json) THEN json_patch(sessions.capabilities_json, excluded.capabilities_json)
+					ELSE excluded.capabilities_json
+				END))
+			)`,
+		protectedOwners, protectedOwners, protectedOwners, preserveAttached, protectedOwners, protectedOwners, preserveAttached)
 
 	const chunkSize = 80 // 80 * 12 = 960 bind vars (< 999 SQLite limit)
-	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	var totalAffected int64
+	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		for i := 0; i < len(order); i += chunkSize {
 			end := i + chunkSize
 			if end > len(order) {
@@ -352,12 +417,20 @@ func (s *Store) upsertSessionsBatch(ctx context.Context, sessions []*Session, pr
 				)
 			}
 			b.WriteString(conflictClause)
-			if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+			res, err := tx.ExecContext(ctx, b.String(), args...)
+			if err != nil {
 				return err
+			}
+			if n, rErr := res.RowsAffected(); rErr == nil {
+				totalAffected += n
 			}
 		}
 		return nil
 	})
+	if err == nil && totalAffected > 0 {
+		s.NotifyStoreChanged()
+	}
+	return err
 }
 
 // SessionFilter controls session listing pagination and filtering.
@@ -488,8 +561,25 @@ func (s *Store) ListSessions(ctx context.Context, includeArchived bool) ([]Sessi
 	return out, err
 }
 
+// ListSessionsByDrivers returns sessions matching any of the given drivers without
+// running full-table active liveness sweeps or scanning unrelated drivers.
+func (s *Store) ListSessionsByDrivers(ctx context.Context, drivers ...string) ([]Session, error) {
+	if len(drivers) == 0 {
+		return []Session{}, nil
+	}
+	var out []Session
+	err := s.db.NewSelect().
+		Model(&out).
+		Where("driver IN (?)", bun.In(drivers)).
+		Scan(ctx)
+	if out == nil {
+		out = []Session{}
+	}
+	return out, err
+}
+
 func (s *Store) markSessionCrashed(ctx context.Context, uri string, now int64) error {
-	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.NewUpdate().Model((*Session)(nil)).
 			Set("status = ?", "crashed").
 			Set("updated_at = ?", now).
@@ -505,6 +595,10 @@ func (s *Store) markSessionCrashed(ctx context.Context, uri string, now int64) e
 			Exec(ctx)
 		return err
 	})
+	if err == nil {
+		s.NotifyStoreChanged()
+	}
+	return err
 }
 
 func isActiveStatus(st string) bool {
@@ -539,6 +633,9 @@ func (s *Store) SendMessage(ctx context.Context, msg *Message) error {
 		msg.CreatedAt = time.Now().UnixMilli()
 	}
 	_, err := s.db.NewInsert().Model(msg).Exec(ctx)
+	if err == nil {
+		s.NotifyStoreChanged()
+	}
 	return err
 }
 
@@ -553,6 +650,9 @@ func (s *Store) SendMessageIdempotent(ctx context.Context, m *Message) (inserted
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		s.NotifyStoreChanged()
+	}
 	return n > 0, nil
 }
 

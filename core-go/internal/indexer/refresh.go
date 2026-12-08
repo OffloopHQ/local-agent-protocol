@@ -62,7 +62,9 @@ func RefreshSession(ctx context.Context, st *store.Store, uriOrID string) (*stor
 		syncGrokBot(ctx, st, opts, rep)
 	}
 
-	_ = EnsureSessionIndexed(ctx, st, sess.SessionURI)
+	if drv != "antigravity" && drv != "agy" {
+		_ = EnsureSessionIndexed(ctx, st, sess.SessionURI)
+	}
 	updated, err := st.GetSession(ctx, sess.SessionURI)
 	if err != nil {
 		return sess, nil
@@ -198,19 +200,10 @@ func refreshClaudeSession(ctx context.Context, st *store.Store, sess *store.Sess
 	}
 }
 
-// refreshAntigravitySession reads the session's row from conversation_summaries.db and
-// inspects its transcript.jsonl tail directly (O(1) 16 KiB seek) so lifecycle transitions
-// are detected immediately even when SQLite signatures have not changed.
+// refreshAntigravitySession performs an O(1) single-session refresh for Antigravity:
+// inspects its transcript.jsonl incrementally, looks up its single row in conversation_summaries.db,
+// and refreshes only direct child subagents when the session is actively running.
 func refreshAntigravitySession(ctx context.Context, st *store.Store, sess *store.Session, rep *SyncReport) {
-	// First run lightweight Antigravity sync (watermark-guarded, <5ms when unchanged).
-	syncAntigravity(ctx, st, SyncOptions{MaxFilesPerDriver: 5}, rep)
-
-	// Re-fetch in case syncAntigravity already transitioned status.
-	fresh, err := st.GetSession(ctx, sess.SessionURI)
-	if err == nil && fresh != nil {
-		sess = fresh
-	}
-
 	caps := parseCapsMap(sess.CapabilitiesJSON)
 	surface := stringFromMap(caps, "surface")
 	transcriptPath := stringFromMap(caps, "transcriptPath")
@@ -313,6 +306,9 @@ func refreshAntigravitySession(ctx context.Context, st *store.Store, sess *store
 			syncAntigravityTranscriptFile(ctx, st, transcriptPath, sess.SessionURI, rep)
 		}
 	}
+	if rowState.found && matchedRoot.Dir != "" && (sess.Status == "running" || sess.Status == "starting") {
+		refreshAntigravityDirectChildren(ctx, st, matchedRoot, convID, rep)
+	}
 }
 
 type antigravityRefreshCandidate struct {
@@ -365,7 +361,10 @@ func lookupAntigravityRowForRefresh(ctx context.Context, surface, convID string)
 			_ = db.Close()
 			continue
 		}
-		parentMap := loadAntigravityParents(ctx, db)
+		var parentMap map[string]string
+		if pid := lookupAntigravityParent(ctx, db, convID); pid != "" {
+			parentMap = map[string]string{convID: pid}
+		}
 		rowState := queryAntigravityRowState(ctx, db, colSet, parentMap, convID)
 		_ = db.Close()
 		if !rowState.found {

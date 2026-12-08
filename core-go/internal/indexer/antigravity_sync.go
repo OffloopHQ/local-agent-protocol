@@ -525,6 +525,184 @@ func loadAntigravityParents(ctx context.Context, db *sql.DB) map[string]string {
 	return out
 }
 
+func lookupAntigravityParent(ctx context.Context, db *sql.DB, convID string) string {
+	if db == nil || strings.TrimSpace(convID) == "" {
+		return ""
+	}
+	cols, err := sqliteTableColumns(ctx, db, "conversation_parents")
+	if err != nil || !cols["conversation_id"] || !cols["parent_id"] {
+		return ""
+	}
+	var pid string
+	if err := db.QueryRowContext(ctx, "SELECT parent_id FROM conversation_parents WHERE conversation_id = ? LIMIT 1", convID).Scan(&pid); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(pid)
+}
+
+func lookupAntigravityRowMetaFromDB(ctx context.Context, db *sql.DB, colSet map[string]bool, convID string) (cwd string, status string, updatedAt int64, found bool) {
+	if db == nil || !colSet["conversation_id"] || strings.TrimSpace(convID) == "" {
+		return "", "", 0, false
+	}
+	desired := []string{"workspace_uris", "status", "killed", "not_fully_idle", "last_modified_time"}
+	var selectCols []string
+	for _, c := range desired {
+		if colSet[c] {
+			selectCols = append(selectCols, c)
+		}
+	}
+	if len(selectCols) == 0 {
+		return "", "", 0, false
+	}
+	q := "SELECT " + strings.Join(selectCols, ", ") + " FROM conversation_summaries WHERE conversation_id = ? LIMIT 1"
+	rawVals := make([]any, len(selectCols))
+	ptrs := make([]any, len(selectCols))
+	for i := range rawVals {
+		ptrs[i] = &rawVals[i]
+	}
+	if err := db.QueryRowContext(ctx, q, convID).Scan(ptrs...); err != nil {
+		return "", "", 0, false
+	}
+	rowMap := make(map[string]any, len(selectCols))
+	for i, c := range selectCols {
+		rowMap[c] = rawVals[i]
+	}
+	cwd = extractAntigravityCwd(sqliteAnyToString(rowMap["workspace_uris"]))
+	if v := rowMap["last_modified_time"]; v != nil && sqliteAnyToString(v) != "" {
+		updatedAt = parseAntigravityTime(v, 0)
+	}
+	killed := sqliteAnyToBool(rowMap["killed"])
+	notFullyIdle := sqliteAnyToBool(rowMap["not_fully_idle"])
+	rawStatus := strings.ToUpper(strings.TrimSpace(sqliteAnyToString(rowMap["status"])))
+	if killed || (!notFullyIdle && !strings.Contains(rawStatus, "RUNNING")) {
+		status = "stopped"
+	} else {
+		status = "running"
+	}
+	return cwd, status, updatedAt, true
+}
+
+func lookupAntigravityRowInRoot(ctx context.Context, rootDir, convID string) (cwd string, status string, updatedAt int64, found bool) {
+	if strings.TrimSpace(rootDir) == "" || strings.TrimSpace(convID) == "" {
+		return "", "", 0, false
+	}
+	dbPath := filepath.Join(rootDir, "conversation_summaries.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return "", "", 0, false
+	}
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(1500)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return "", "", 0, false
+	}
+	defer db.Close()
+	colSet, err := sqliteTableColumns(ctx, db, "conversation_summaries")
+	if err != nil || !colSet["conversation_id"] {
+		return "", "", 0, false
+	}
+	return lookupAntigravityRowMetaFromDB(ctx, db, colSet, convID)
+}
+
+func refreshAntigravityDirectChildren(ctx context.Context, st *store.Store, root AntigravityRoot, parentConvID string, rep *SyncReport) {
+	if st == nil || strings.TrimSpace(root.Dir) == "" || strings.TrimSpace(parentConvID) == "" {
+		return
+	}
+	dbPath := filepath.Join(root.Dir, "conversation_summaries.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return
+	}
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(1500)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return
+	}
+	defer db.Close()
+
+	colSet, err := sqliteTableColumns(ctx, db, "conversation_summaries")
+	if err != nil || !colSet["conversation_id"] {
+		return
+	}
+
+	childIDs := make(map[string]struct{})
+	if colSet["parent_conversation_id"] {
+		if rows, qErr := db.QueryContext(ctx, "SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id = ?", parentConvID); qErr == nil {
+			for rows.Next() {
+				var cid string
+				if rows.Scan(&cid) == nil && strings.TrimSpace(cid) != "" {
+					childIDs[strings.TrimSpace(cid)] = struct{}{}
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+	if pCols, pErr := sqliteTableColumns(ctx, db, "conversation_parents"); pErr == nil && pCols["conversation_id"] && pCols["parent_id"] {
+		if rows, qErr := db.QueryContext(ctx, "SELECT conversation_id FROM conversation_parents WHERE parent_id = ?", parentConvID); qErr == nil {
+			for rows.Next() {
+				var cid string
+				if rows.Scan(&cid) == nil && strings.TrimSpace(cid) != "" {
+					childIDs[strings.TrimSpace(cid)] = struct{}{}
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+	if len(childIDs) == 0 {
+		return
+	}
+
+	parentURI := "lap://antigravity/" + parentConvID
+	var batch []*store.Session
+	for cid := range childIDs {
+		if ctx.Err() != nil {
+			break
+		}
+		rowState := queryAntigravityRowState(ctx, db, colSet, map[string]string{cid: parentConvID}, cid)
+		if !rowState.found {
+			continue
+		}
+		transcriptPath := antigravityTranscriptPath(root, cid)
+		if _, ok := antigravityTranscriptFileInfo(transcriptPath); !ok {
+			if resolved, _ := ResolveAntigravityTranscriptPath(cid); resolved != "" {
+				transcriptPath = resolved
+			}
+		}
+		status, ownership, lifecycleState, statusSource := resolveAntigravityLifecycle(
+			root.Surface,
+			rowState.rawStatus,
+			rowState.killed,
+			rowState.notFullyIdle,
+			true,
+			transcriptPath,
+		)
+		caps := map[string]any{
+			"surface":        root.Surface,
+			"transcriptPath": transcriptPath,
+			"lifecycleState": lifecycleState,
+			"statusSource":   statusSource,
+			"isSubagent":     true,
+			"parentUri":      parentURI,
+		}
+		capsJSON := marshalCapsMap(caps)
+		updatedAt := rowState.updatedAt
+		if updatedAt == 0 {
+			updatedAt = time.Now().UnixMilli()
+		}
+		batch = append(batch, &store.Session{
+			SessionURI:       "lap://antigravity/" + cid,
+			Driver:           "antigravity",
+			Ownership:        ownership,
+			Status:           status,
+			CapabilitiesJSON: capsJSON,
+			UpdatedAt:        updatedAt,
+		})
+	}
+	if len(batch) > 0 {
+		if err := st.UpsertSessionsBatch(ctx, batch); err == nil && rep != nil {
+			rep.SessionsUpserted += len(batch)
+		}
+	}
+}
+
 func syncAntigravityTranscriptFile(ctx context.Context, st *store.Store, filePath, sessionURI string, rep *SyncReport) {
 	rep.SourcesScanned++
 	convID := antigravityConvIDFromTranscriptPath(filePath)
@@ -1284,10 +1462,6 @@ func ReconcileManagedAntigravityBinding(ctx context.Context, st *store.Store, se
 		return false
 	}
 
-	// Fast watermark-guarded metadata refresh so antigravity-cli/conversation_summaries.db rows
-	// (authoritative workspace_uris -> cwd and last_modified_time) are visible in sessions.
-	syncAntigravity(ctx, st, SyncOptions{MaxFilesPerDriver: 5}, &SyncReport{})
-
 	var cliRoot string
 	for _, r := range AntigravityRoots() {
 		if strings.EqualFold(r.Surface, "cli") {
@@ -1315,30 +1489,6 @@ func ReconcileManagedAntigravityBinding(ctx context.Context, st *store.Store, se
 		minStartMs = launchMs - 2000
 	}
 
-	// Build raw observed/attached map (bypassing managed alias redirect) and sibling managed bindings.
-	boundElsewhere := map[string]struct{}{}
-	nativeRows := map[string]store.Session{}
-	if allSessions, lErr := st.ListSessions(ctx, true); lErr == nil {
-		for _, other := range allSessions {
-			oDrv := strings.ToLower(strings.TrimSpace(other.Driver))
-			if oDrv != "antigravity" && oDrv != "agy" {
-				continue
-			}
-			if other.SessionURI != sess.SessionURI {
-				oCaps := parseCapsMap(other.CapabilitiesJSON)
-				if nid := stringFromMap(oCaps, "nativeConversationId"); nid != "" {
-					boundElsewhere[nid] = struct{}{}
-				}
-			}
-			if other.Ownership != "managed" && strings.TrimSpace(other.SocketPath) == "" {
-				cid := extractAntigravityConvID(other.SessionURI)
-				if cid != "" && !strings.HasPrefix(cid, "sess-") {
-					nativeRows[cid] = other
-				}
-			}
-		}
-	}
-
 	caps := parseCapsMap(sess.CapabilitiesJSON)
 	cachedConvID := stringFromMap(caps, "nativeConversationId")
 	if cachedConvID == "" {
@@ -1360,23 +1510,42 @@ func ReconcileManagedAntigravityBinding(ctx context.Context, st *store.Store, se
 	changed := false
 	var scrubbedConvID string
 	if cachedConvID != "" {
-		var nativeCwd string
-		var nativeModMs int64
-		if nr, ok := nativeRows[cachedConvID]; ok {
-			nativeCwd = strings.TrimSpace(nr.Cwd)
-			nativeModMs = nr.UpdatedAt
-		}
 		checkPath := cachedPath
 		if checkPath == "" {
 			checkPath, _ = ResolveAntigravityTranscriptPath(cachedConvID)
+		}
+		var checkFI os.FileInfo
+		var hasCheckFI bool
+		if checkPath != "" {
+			if fi, ok := antigravityTranscriptFileInfo(checkPath); ok {
+				checkFI = fi
+				hasCheckFI = true
+			}
+		}
+
+		var nativeCwd string
+		var nativeModMs int64
+		if nr, gErr := st.GetSession(ctx, "lap://antigravity/"+cachedConvID); gErr == nil && nr != nil && nr.Ownership != "managed" && strings.TrimSpace(nr.SocketPath) == "" {
+			nativeCwd = strings.TrimSpace(nr.Cwd)
+			nativeModMs = nr.UpdatedAt
+		}
+		if cliRoot != "" && (nativeCwd == "" || nativeModMs == 0) {
+			if dbCwd, _, dbUpdatedAt, found := lookupAntigravityRowInRoot(ctx, cliRoot, cachedConvID); found {
+				if nativeCwd == "" {
+					nativeCwd = strings.TrimSpace(dbCwd)
+				}
+				if nativeModMs == 0 {
+					nativeModMs = dbUpdatedAt
+				}
+			}
 		}
 		firstTsMs, hdrCwd, _ := InspectAntigravityTranscriptHeader(checkPath)
 		if nativeCwd == "" {
 			nativeCwd = hdrCwd
 		}
-		if nativeModMs == 0 && checkPath != "" {
-			if fi, ok := antigravityTranscriptFileInfo(checkPath); ok {
-				nativeModMs = fi.ModTime().UnixMilli()
+		if hasCheckFI {
+			if fiMod := checkFI.ModTime().UnixMilli(); fiMod > nativeModMs {
+				nativeModMs = fiMod
 			}
 		}
 
@@ -1398,34 +1567,57 @@ func ReconcileManagedAntigravityBinding(ctx context.Context, st *store.Store, se
 			cachedConvID = ""
 			cachedPath = ""
 			changed = true
-		} else if sess.Status == "crashed" && checkPath != "" {
+		} else if sess.Status == "crashed" && hasCheckFI {
 			// If a crashed managed PeerHost's bound native CLI conversation was resumed externally
 			// (e.g. `agy --conversation <id>`), its transcript mtime advances past sess.UpdatedAt.
 			// Heal the stale crashed status and clear the dead SocketPath so summary/probe reflect reality.
-			if fi, ok := antigravityTranscriptFileInfo(checkPath); ok {
-				modMs := fi.ModTime().UnixMilli()
-				if modMs > sess.UpdatedAt {
-					if sess.SocketPath != "" {
-						_ = os.Remove(sess.SocketPath)
-						sess.SocketPath = ""
-					}
-					sess.PID = 0
-					lastType, lastStatus, hasToolCalls, _, tailOK := inspectAntigravityTranscriptTail(checkPath)
-					if tailOK && (lastType == "USER_INPUT" || (lastType == "PLANNER_RESPONSE" && hasToolCalls) || lastType == "GENERIC" || lastStatus == "RUNNING" || lastStatus == "PENDING") {
-						sess.Status = "running"
-					} else {
-						sess.Status = "idle"
-					}
-					sess.UpdatedAt = modMs
-					_ = st.UpsertSession(ctx, sess)
-					changed = true
+			modMs := checkFI.ModTime().UnixMilli()
+			if modMs > sess.UpdatedAt {
+				if sess.SocketPath != "" {
+					_ = os.Remove(sess.SocketPath)
+					sess.SocketPath = ""
 				}
+				sess.PID = 0
+				lastType, lastStatus, hasToolCalls, _, tailOK := inspectAntigravityTranscriptTail(checkPath)
+				if tailOK && (lastType == "USER_INPUT" || (lastType == "PLANNER_RESPONSE" && hasToolCalls) || lastType == "GENERIC" || lastStatus == "RUNNING" || lastStatus == "PENDING") {
+					sess.Status = "running"
+				} else {
+					sess.Status = "idle"
+				}
+				sess.UpdatedAt = modMs
+				_ = st.UpsertSession(ctx, sess)
+				changed = true
 			}
+		}
+
+		if cachedConvID != "" {
+			return changed
 		}
 	}
 
-	if cachedConvID != "" || cliRoot == "" {
+	if cliRoot == "" {
 		return changed
+	}
+
+	// Slow path (unbound or just scrubbed): load ONLY Antigravity sessions to avoid scanning
+	// tens of thousands of unrelated driver rows in state.db.
+	boundElsewhere := map[string]struct{}{}
+	nativeRows := map[string]store.Session{}
+	if agySessions, lErr := st.ListSessionsByDrivers(ctx, "antigravity", "agy"); lErr == nil {
+		for _, other := range agySessions {
+			if other.SessionURI != sess.SessionURI {
+				oCaps := parseCapsMap(other.CapabilitiesJSON)
+				if nid := stringFromMap(oCaps, "nativeConversationId"); nid != "" {
+					boundElsewhere[nid] = struct{}{}
+				}
+			}
+			if other.Ownership != "managed" && strings.TrimSpace(other.SocketPath) == "" {
+				cid := extractAntigravityConvID(other.SessionURI)
+				if cid != "" && !strings.HasPrefix(cid, "sess-") {
+					nativeRows[cid] = other
+				}
+			}
+		}
 	}
 
 	// Discover the true native CLI conversation (fail-closed on cwd + launch time + optional PeerHost prompt).
@@ -1444,6 +1636,38 @@ func ReconcileManagedAntigravityBinding(ctx context.Context, st *store.Store, se
 	if err != nil {
 		return changed
 	}
+
+	// Lazily open antigravity-cli/conversation_summaries.db once for candidate metadata lookups.
+	var cliDB *sql.DB
+	var cliCols map[string]bool
+	cliDBTried := false
+	defer func() {
+		if cliDB != nil {
+			_ = cliDB.Close()
+		}
+	}()
+	lookupCLICandMeta := func(convID string) (string, string, int64, bool) {
+		if !cliDBTried {
+			cliDBTried = true
+			dbPath := filepath.Join(cliRoot, "conversation_summaries.db")
+			if _, sErr := os.Stat(dbPath); sErr == nil {
+				dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(1500)", dbPath)
+				if db, oErr := sql.Open("sqlite", dsn); oErr == nil {
+					if cols, cErr := sqliteTableColumns(ctx, db, "conversation_summaries"); cErr == nil && cols["conversation_id"] {
+						cliDB = db
+						cliCols = cols
+					} else {
+						_ = db.Close()
+					}
+				}
+			}
+		}
+		if cliDB == nil {
+			return "", "", 0, false
+		}
+		return lookupAntigravityRowMetaFromDB(ctx, cliDB, cliCols, convID)
+	}
+
 	type cand struct {
 		convID string
 		path   string
@@ -1479,6 +1703,13 @@ func ReconcileManagedAntigravityBinding(ctx context.Context, st *store.Store, se
 				candCwd = strings.TrimSpace(nr.Cwd)
 			}
 			if nr.Status == "stopped" && minStartMs > 0 && nr.UpdatedAt > 0 && nr.UpdatedAt < minStartMs {
+				continue
+			}
+		} else if dbCwd, dbStatus, dbUpdatedAt, found := lookupCLICandMeta(convID); found {
+			if candCwd == "" {
+				candCwd = strings.TrimSpace(dbCwd)
+			}
+			if dbStatus == "stopped" && minStartMs > 0 && dbUpdatedAt > 0 && dbUpdatedAt < minStartMs {
 				continue
 			}
 		}

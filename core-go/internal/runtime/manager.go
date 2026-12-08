@@ -875,6 +875,41 @@ func canResumeDeadManagedViaDirectTurn(sess *store.Session, hadDeadSocket bool) 
 	}
 }
 
+// SessionDone returns a channel that closes when the in-process hosted PeerHost stops.
+// If the session is not hosted in this Manager, returns an already-closed channel.
+func (m *Manager) SessionDone(sessionURI string) <-chan struct{} {
+	m.mu.Lock()
+	h := m.hosts[sessionURI]
+	m.mu.Unlock()
+	if h == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	return h.Done()
+}
+
+// WaitForActiveTurn waits event-driven on the hosted PeerHost until an active turn starts,
+// the host stops, ctx cancels, or timeout elapses.
+func (m *Manager) WaitForActiveTurn(ctx context.Context, sessionURI string, timeout time.Duration) string {
+	m.mu.Lock()
+	h := m.hosts[sessionURI]
+	m.mu.Unlock()
+	if h == nil {
+		return ""
+	}
+	deadline := time.Now().Add(timeout)
+	info := h.StatusInfo()
+	for info.ActiveTurnID == "" && info.Status != "stopped" {
+		rem := time.Until(deadline)
+		if rem <= 0 || ctx.Err() != nil {
+			break
+		}
+		info = h.WaitForStateChange(ctx, info.StateVersion, rem)
+	}
+	return info.ActiveTurnID
+}
+
 // CloseAll stops all in-process hosted peers cleanly.
 func (m *Manager) CloseAll(ctx context.Context) {
 	m.mu.Lock()

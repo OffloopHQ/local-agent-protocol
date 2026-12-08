@@ -382,3 +382,60 @@ VALUES (?, 'Heal Refresh', 'Running', '2026-12-07 08:00:02+00:00', '["file:///Us
 		t.Fatalf("expected 3 indexed events after RefreshSession self-heal, got %d", len(evsRefresh))
 	}
 }
+
+func TestRefreshAntigravitySession_DoesNotRescanUnrelatedSessions(t *testing.T) {
+	_, _, _, _, st := setupIsolatedEnv(t)
+	agyBase := t.TempDir()
+	t.Setenv("LAP_ANTIGRAVITY_HOME", agyBase)
+	ctx := context.Background()
+
+	appRoot := filepath.Join(agyBase, "antigravity")
+	targetConv := "conv-target-single"
+	unrelatedConv := "conv-unrelated-bulk"
+	targetURI := "lap://antigravity/" + targetConv
+	unrelatedURI := "lap://antigravity/" + unrelatedConv
+
+	targetTranscript := filepath.Join(appRoot, "brain", targetConv, ".system_generated", "logs", "transcript.jsonl")
+	writeAntigravityTranscriptLines(t, targetTranscript, []string{
+		`{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-08T10:00:01Z","content":"Target prompt"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-08T10:00:02Z","content":"Target reply"}`,
+	}, false)
+
+	appDB := createTestAntigravityDB(t, filepath.Join(appRoot, "conversation_summaries.db"))
+	_, err := appDB.Exec(`
+INSERT INTO conversation_summaries (conversation_id, title, preview, last_modified_time, workspace_uris, status, source, not_fully_idle, killed)
+VALUES
+  (?, 'Target', 'Done', '2026-12-08 10:00:02+00:00', '["file:///tmp/ws"]', 'CASCADE_RUN_STATUS_IDLE', 'CORTEX_TRAJECTORY_SOURCE_IDE', 0, 0),
+  (?, 'Unrelated', 'Running', '2026-12-08 10:00:02+00:00', '["file:///tmp/ws"]', 'CASCADE_RUN_STATUS_RUNNING', 'CORTEX_TRAJECTORY_SOURCE_IDE', 1, 0);
+`, targetConv, unrelatedConv)
+	if err != nil {
+		t.Fatalf("seed app db: %v", err)
+	}
+	_ = appDB.Close()
+
+	capsJSON, _ := json.Marshal(map[string]any{
+		"surface":        "app",
+		"transcriptPath": targetTranscript,
+	})
+	if err := st.UpsertSession(ctx, &store.Session{
+		SessionURI:       targetURI,
+		Driver:           "antigravity",
+		Ownership:        "observed",
+		Status:           "running",
+		CapabilitiesJSON: string(capsJSON),
+		UpdatedAt:        time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatalf("seed target session: %v", err)
+	}
+
+	refreshed, err := RefreshSession(ctx, st, targetURI)
+	if err != nil {
+		t.Fatalf("RefreshSession: %v", err)
+	}
+	if refreshed.Status != "stopped" {
+		t.Fatalf("expected target session refreshed to stopped, got %q", refreshed.Status)
+	}
+	if _, err := st.GetSession(ctx, unrelatedURI); err == nil {
+		t.Fatalf("RefreshSession(%s) must stay O(1) and not bulk-upsert unrelated session %s", targetURI, unrelatedURI)
+	}
+}

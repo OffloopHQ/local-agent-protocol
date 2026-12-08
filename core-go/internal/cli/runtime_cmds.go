@@ -17,7 +17,6 @@ import (
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/buildinfo"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/engine"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/paths"
-	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/rpc"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/skill"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
@@ -1432,19 +1431,7 @@ func newInternalCmd() *cobra.Command {
 						Prompt:     prompt,
 					})
 				}()
-				deadline := time.Now().Add(1 * time.Second)
-				for time.Now().Before(deadline) {
-					if raw, err := rpc.CallUnix(ctx, res.SocketPath, "status.get", nil); err == nil {
-						var stInfo struct {
-							ActiveTurnID string `json:"activeTurnId"`
-						}
-						if json.Unmarshal(raw, &stInfo) == nil && stInfo.ActiveTurnID != "" {
-							initialTurnID = stInfo.ActiveTurnID
-							break
-						}
-					}
-					time.Sleep(10 * time.Millisecond)
-				}
+				initialTurnID = mgr.WaitForActiveTurn(ctx, res.SessionURI, 1*time.Second)
 			} else {
 				close(turnDone)
 			}
@@ -1462,18 +1449,11 @@ func newInternalCmd() *cobra.Command {
 				_ = os.WriteFile(readyFile, payload, 0o600)
 			}
 
-			ticker := time.NewTicker(100 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return nil
-				case <-ticker.C:
-					if sess, err := st.GetSession(ctx, res.SessionURI); err == nil && sess.Status == "stopped" {
-						return nil
-					}
-				}
+			select {
+			case <-ctx.Done():
+			case <-mgr.SessionDone(res.SessionURI):
 			}
+			return nil
 		},
 	}
 	serveSessionCmd.Flags().StringVar(&driverName, "driver", "mock", "Driver name")

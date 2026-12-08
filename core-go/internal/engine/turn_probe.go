@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/indexer"
@@ -305,7 +306,7 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 					if f, oErr := os.Open(transcriptPath); oErr == nil {
 						fi, sErr := f.Stat()
 						if sErr == nil && !fi.IsDir() {
-							if turns, rawOffset, pErr := parseDriverRawFile(sess.Driver, f); pErr == nil {
+							if turns, rawOffset, pErr := parseDriverRawFileCached(sess.Driver, transcriptPath, f, fi); pErr == nil {
 								boundReadable = true
 								parsedFromRaw = turns
 								snap.ProgressObservable = true
@@ -507,9 +508,11 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 			return
 		}
 		if sess.Status == "crashed" || (sess.PID > 0 && !store.IsPIDAlive(sess.PID)) {
-			sess.Status = "crashed"
-			sess.UpdatedAt = now
-			_ = st.UpsertSession(ctx, sess)
+			if sess.Status != "crashed" {
+				sess.Status = "crashed"
+				sess.UpdatedAt = now
+				_ = st.UpsertSession(ctx, sess)
+			}
 			snap.Session = sess
 			snap.Freshness = "fresh"
 			snap.ObservationMode = "polled_degraded"
@@ -961,7 +964,7 @@ func probeExternalSession(ctx context.Context, st *store.Store, sess *store.Sess
 			return
 		}
 
-		turns, rawOffset, parseErr := parseDriverRawFile(sess.Driver, f)
+		turns, rawOffset, parseErr := parseDriverRawFileCached(sess.Driver, rawPath, f, fi)
 		if parseErr != nil {
 			snap.Freshness = "refresh_failed"
 			snap.ProgressObservable = false
@@ -1303,6 +1306,104 @@ func isUnverifiedStoppedStatusSource(capsJSON string) bool {
 	default:
 		return false
 	}
+}
+
+type rawFileParseCacheKey struct {
+	driver    string
+	path      string
+	size      int64
+	mtimeNano int64
+	fingerprint [sha1.Size]byte
+}
+
+type rawFileParseCacheEntry struct {
+	turns     []TurnRecord
+	rawOffset int64
+}
+
+var (
+	rawFileParseCacheMu sync.Mutex
+	rawFileParseCache   = make(map[rawFileParseCacheKey]rawFileParseCacheEntry)
+)
+
+func cloneTurnRecords(src []TurnRecord) []TurnRecord {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]TurnRecord, len(src))
+	copy(dst, src)
+	return dst
+}
+
+func computeRawFileFingerprint(f *os.File, size int64) ([sha1.Size]byte, bool) {
+	var zero [sha1.Size]byte
+	if f == nil || size < 0 {
+		return zero, false
+	}
+	h := sha1.New()
+	const sampleBytes = 64
+	var head [sampleBytes]byte
+	if size > 0 {
+		headLen := size
+		if headLen > sampleBytes {
+			headLen = sampleBytes
+		}
+		n, err := f.ReadAt(head[:headLen], 0)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return zero, false
+		}
+		_, _ = h.Write(head[:n])
+		if size > sampleBytes {
+			tailOff := size - sampleBytes
+			var tail [sampleBytes]byte
+			tn, tErr := f.ReadAt(tail[:], tailOff)
+			if tErr != nil && !errors.Is(tErr, io.EOF) {
+				return zero, false
+			}
+			_, _ = h.Write(tail[:tn])
+		}
+	}
+	var sum [sha1.Size]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, true
+}
+
+func parseDriverRawFileCached(driver, path string, f *os.File, fi os.FileInfo) ([]TurnRecord, int64, error) {
+	if f == nil || fi == nil || strings.TrimSpace(path) == "" {
+		return parseDriverRawFile(driver, f)
+	}
+	fp, ok := computeRawFileFingerprint(f, fi.Size())
+	normDriver := strings.ToLower(strings.TrimSpace(driver))
+	if ok {
+		key := rawFileParseCacheKey{
+			driver:      normDriver,
+			path:        path,
+			size:        fi.Size(),
+			mtimeNano:   fi.ModTime().UnixNano(),
+			fingerprint: fp,
+		}
+		rawFileParseCacheMu.Lock()
+		entry, hit := rawFileParseCache[key]
+		rawFileParseCacheMu.Unlock()
+		if hit {
+			return cloneTurnRecords(entry.turns), entry.rawOffset, nil
+		}
+		turns, rawOffset, err := parseDriverRawFile(driver, f)
+		if err != nil {
+			return nil, 0, err
+		}
+		rawFileParseCacheMu.Lock()
+		if len(rawFileParseCache) >= 128 {
+			rawFileParseCache = make(map[rawFileParseCacheKey]rawFileParseCacheEntry)
+		}
+		rawFileParseCache[key] = rawFileParseCacheEntry{
+			turns:     cloneTurnRecords(turns),
+			rawOffset: rawOffset,
+		}
+		rawFileParseCacheMu.Unlock()
+		return turns, rawOffset, nil
+	}
+	return parseDriverRawFile(driver, f)
 }
 
 func parseDriverRawFile(driver string, r io.Reader) ([]TurnRecord, int64, error) {

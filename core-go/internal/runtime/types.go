@@ -146,6 +146,7 @@ type PeerStatusInfo struct {
 	NativeSessionURI     string `json:"nativeSessionUri,omitempty"`
 	NativeConversationID string `json:"nativeConversationId,omitempty"`
 	TranscriptPath       string `json:"transcriptPath,omitempty"`
+	StateVersion         uint64 `json:"stateVersion,omitempty"`
 }
 
 // NativeSessionBinding records the underlying native runtime conversation/transcript

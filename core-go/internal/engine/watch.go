@@ -155,31 +155,54 @@ func ComputeSubscriptionBaseline(
 	return effectiveScope, baselineTurnSeq, baselineEventSeq, initialAlreadyTerminal, initialNote
 }
 
-// WaitForCompletion polls authoritative live session state via ProbeSessionTurnState until the
-// requested turn/quiescent/stopped condition is satisfied or opts.Timeout elapses.
-// It NEVER declares completion from stale or unreadable sources.
+// WaitForCompletion observes authoritative live session state via ProbeSessionTurnState using
+// OS-kernel filesystem notifications (kqueue/inotify/ReadDirectoryChangesW) and PeerHost UDS
+// `status.wait` push until the requested turn/quiescent/stopped condition is satisfied or
+// opts.Timeout elapses. It NEVER declares completion from stale or unreadable sources.
 func WaitForCompletion(ctx context.Context, st *store.Store, mgr *runtime.Manager, opts WatchOptions) (*WatchResult, error) {
-	pollInterval := opts.PollInterval
-	if pollInterval <= 0 {
-		pollInterval = 150 * time.Millisecond
-	}
+	res, _, err := waitForCompletionWithSnapshot(ctx, st, mgr, opts)
+	return res, err
+}
+
+func waitForCompletionWithSnapshot(ctx context.Context, st *store.Store, mgr *runtime.Manager, opts WatchOptions) (*WatchResult, *TurnProbeSnapshot, error) {
 	opts.TurnScope = normalizeTurnScope(opts.TurnScope)
 	opts.WaitUntil = normalizeWaitUntil(opts.WaitUntil)
+
+	// Arm event watcher BEFORE initial probe so no event between probe and watch-arm is missed.
+	watcher := newSessionEventWatcher(ctx, st, opts.PollInterval)
+	defer watcher.Close()
 
 	// Initial authoritative probe.
 	snap, err := ProbeSessionTurnState(ctx, st, mgr, opts.SessionURI)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	canonicalURI := snap.Session.SessionURI
+	if watcher.UpdateTargets(snap) {
+		// Re-probe once after attaching newly discovered file/UDS targets to close any startup race.
+		if freshSnap, pErr := ProbeSessionTurnState(ctx, st, mgr, canonicalURI); pErr == nil && freshSnap != nil {
+			snap = freshSnap
+			watcher.UpdateTargets(snap)
+		}
+	}
 
-	var deadline time.Time
+	var deadlineTimer *time.Timer
+	var deadlineCh <-chan time.Time
 	hasDeadline := opts.Timeout > 0
 	if hasDeadline {
-		deadline = time.Now().Add(opts.Timeout)
+		deadlineTimer = time.NewTimer(opts.Timeout)
+		defer deadlineTimer.Stop()
+		deadlineCh = deadlineTimer.C
 	}
-	lastBeat := time.Now()
+
+	var heartbeatTicker *time.Ticker
+	var heartbeatCh <-chan time.Time
 	beatCount := 0
+	if opts.OnHeartbeat != nil {
+		heartbeatTicker = time.NewTicker(3 * time.Second)
+		defer heartbeatTicker.Stop()
+		heartbeatCh = heartbeatTicker.C
+	}
 
 	// Capture initial binding / baseline on first fresh observation.
 	baselineTurnSeq := opts.BaselineTurnSeq
@@ -209,45 +232,41 @@ func WaitForCompletion(ctx context.Context, st *store.Store, mgr *runtime.Manage
 	initBinding(snap)
 	initialPoll := true
 	initialWasCrashed := snap != nil && snap.Freshness == "fresh" && (snap.TurnState == "crashed" || (snap.Session != nil && snap.Session.Status == "crashed"))
+	lastSentinel, _ := st.WatchStoreSentinel(ctx, canonicalURI, "", false)
 
 	for {
 		matched, alreadyTerminal, matchedTurn := evaluateWatchMatch(snap, opts, boundTurnID, boundTurnSeq, baselineTurnSeq, initialPoll, initialWasCrashed)
 		if matched {
-			return buildWatchResultFromProbe(ctx, st, mgr, snap, matchedTurn, false, alreadyTerminal), nil
+			return buildWatchResultFromProbe(ctx, st, mgr, snap, matchedTurn, false, alreadyTerminal), snap, nil
 		}
 		initialPoll = false
 
-		if hasDeadline && time.Now().After(deadline) {
-			return buildWatchResultFromProbe(ctx, st, mgr, snap, nil, true, false), nil
-		}
-		if opts.OnHeartbeat != nil && time.Since(lastBeat) >= 3*time.Second {
-			beatCount++
-			lastBeat = time.Now()
-			opts.OnHeartbeat(beatCount, canonicalURI)
-		}
-
-		waitDur := pollInterval
-		if hasDeadline {
-			rem := time.Until(deadline)
-			if rem <= 0 {
-				return buildWatchResultFromProbe(ctx, st, mgr, snap, nil, true, false), nil
-			}
-			if rem < waitDur {
-				waitDur = rem
-			}
-		}
-
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(waitDur):
+			return nil, snap, ctx.Err()
+		case <-deadlineCh:
+			return buildWatchResultFromProbe(ctx, st, mgr, snap, nil, true, false), snap, nil
+		case <-heartbeatCh:
+			beatCount++
+			opts.OnHeartbeat(beatCount, canonicalURI)
+			continue
+		case <-watcher.TargetWake():
+		case <-watcher.StoreWake():
+			curSentinel, sErr := st.WatchStoreSentinel(ctx, canonicalURI, "", false)
+			if sErr == nil && curSentinel == lastSentinel {
+				continue
+			}
+			if sErr == nil {
+				lastSentinel = curSentinel
+			}
+		case <-watcher.FallbackTick():
 		}
 
 		nextSnap, pErr := ProbeSessionTurnState(ctx, st, mgr, canonicalURI)
 		if pErr != nil {
 			// If session row itself disappeared, propagate error.
 			if _, gErr := st.GetSession(ctx, canonicalURI); gErr != nil {
-				return nil, pErr
+				return nil, snap, pErr
 			}
 			snap.Freshness = "refresh_failed"
 			snap.RefreshError = pErr.Error()
@@ -257,6 +276,10 @@ func WaitForCompletion(ctx context.Context, st *store.Store, mgr *runtime.Manage
 			continue
 		}
 		snap = nextSnap
+		watcher.UpdateTargets(snap)
+		if curSentinel, sErr := st.WatchStoreSentinel(ctx, canonicalURI, "", false); sErr == nil {
+			lastSentinel = curSentinel
+		}
 		initBinding(snap)
 	}
 }
@@ -1138,14 +1161,78 @@ func SubscriptionDedupKeyWithFilter(targetURI, subscriberURI, turnScope, waitUnt
 	)
 }
 
-// RunSubscriptionWorker executes a durable SQLite-backed watch subscription with lease renewal,
-// cancellation checks, continuous multi-turn watching, and idempotent notification delivery.
+func nextSubscriptionPatrolDelay(sub *store.WatchSubscription, snap *TurnProbeSnapshot, state *subscriptionPatrolState, currentBaseline int64) (time.Duration, bool) {
+	if sub == nil || snap == nil || snap.Freshness != "fresh" || state == nil {
+		return 0, false
+	}
+	_, cats := store.EffectiveEventCategories(sub)
+	now := time.Now().UnixMilli()
+	var earliest int64
+
+	if cats["milestone"] && sub.ProgressIntervalMs > 0 && shouldEmitTurnProgress(snap, currentBaseline) &&
+		snap.MilestoneFP != "" && snap.MilestoneFP != sub.LastMilestoneFP {
+		lastRef := sub.LastProgressAtMs
+		if sub.CreatedAt > lastRef {
+			lastRef = sub.CreatedAt
+		}
+		due := lastRef + sub.ProgressIntervalMs
+		if earliest == 0 || due < earliest {
+			earliest = due
+		}
+	}
+
+	if cats["stall"] && sub.StallTimeoutMs > 0 && shouldPatrolForStall(snap, currentBaseline) && sub.StallAlertCount < 3 {
+		window := sub.StallTimeoutMs << uint(sub.StallAlertCount)
+		due := state.lastActivityAtMs + window
+		if sub.LastStallAtMs > 0 {
+			minGap := sub.LastStallAtMs + sub.StallTimeoutMs
+			if minGap > due {
+				due = minGap
+			}
+		}
+		if earliest == 0 || due < earliest {
+			earliest = due
+		}
+	}
+
+	if earliest == 0 {
+		return 0, false
+	}
+	remMs := earliest - now
+	if remMs < 5 {
+		remMs = 5
+	}
+	return time.Duration(remMs) * time.Millisecond, true
+}
+
+// RunSubscriptionWorker executes a durable SQLite-backed watch subscription using event-driven
+// OS filesystem notifications (fsnotify) and PeerHost UDS `status.wait` push, with zero periodic
+// polling loops and zero periodic SQLite lease heartbeat writes.
 func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Manager, subID string) error {
 	pid := os.Getpid()
+	sub, err := st.GetSubscription(ctx, subID)
+	if err != nil {
+		return err
+	}
+	if sub.Status != "active" {
+		return nil
+	}
+
+	leaseTTL := 24 * time.Hour
+	if sub.ExpiresAtMs > 0 {
+		rem := time.Until(time.UnixMilli(sub.ExpiresAtMs)) + 5*time.Minute
+		if rem < 1*time.Minute {
+			rem = 1 * time.Minute
+		}
+		if rem > 48*time.Hour {
+			rem = 48 * time.Hour
+		}
+		leaseTTL = rem
+	}
+
 	var acquired bool
-	var err error
 	for attempt := 0; attempt < 4; attempt++ {
-		acquired, err = st.TryAcquireSubscriptionLease(ctx, subID, pid, 10*time.Second)
+		acquired, err = st.TryAcquireSubscriptionLease(ctx, subID, pid, leaseTTL)
 		if err == nil {
 			break
 		}
@@ -1166,33 +1253,25 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 	if !acquired {
 		return nil
 	}
-
-	leaseCtx, cancelLease := context.WithCancel(ctx)
-	defer cancelLease()
-	go func() {
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-leaseCtx.Done():
-				return
-			case <-ticker.C:
-				ok, rErr := st.RenewSubscriptionLease(leaseCtx, subID, pid, 10*time.Second)
-				if rErr != nil || !ok {
-					return
-				}
-			}
-		}
+	defer func() {
+		_ = st.ReleaseSubscriptionLease(context.Background(), subID, pid)
 	}()
 
-	sub, err := st.GetSubscription(ctx, subID)
+	sub, err = st.GetSubscription(ctx, subID)
 	if err != nil {
 		return err
 	}
+	if sub.Status != "active" {
+		return nil
+	}
+
 	currentScope := normalizeTurnScope(sub.TurnScope)
 	currentBaseline := sub.BaselineTurnSeq
 	targetTurnID := sub.TargetTurnID
 	waitUntil := normalizeWaitUntil(sub.WaitUntil)
+	_, initCats := store.EffectiveEventCategories(sub)
+	includeReply := initCats["reply"]
+
 	patrolState := subscriptionPatrolState{
 		lastActivityAtMs:        time.Now().UnixMilli(),
 		lastObservedOffset:      -1,
@@ -1200,6 +1279,59 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 		lastObservedTurnSeq:     currentBaseline,
 		lastObservedMilestoneFP: sub.LastMilestoneFP,
 		lastChildCount:          -1,
+	}
+
+	// Arm event watcher BEFORE initial probe so no filesystem/UDS/store event is missed.
+	watcher := newSessionEventWatcher(ctx, st, 0)
+	defer watcher.Close()
+
+	var boundTurnID string
+	var boundTurnSeq int64
+	boundInitialized := false
+	initialPoll := true
+	initialWasCrashed := false
+	initialCrashChecked := false
+
+	initBinding := func(s *TurnProbeSnapshot) {
+		if !initialCrashChecked && s != nil && s.Freshness == "fresh" {
+			initialCrashChecked = true
+			initialWasCrashed = s.TurnState == "crashed" || (s.Session != nil && s.Session.Status == "crashed")
+		}
+		if boundInitialized || s == nil || s.Freshness != "fresh" {
+			return
+		}
+		boundInitialized = true
+		if boundTurnID == "" && targetTurnID == "" && (currentScope == "auto" || currentScope == "current") {
+			if s.TurnState == "running" || s.WorkPending || len(s.ActiveChildren) > 0 {
+				boundTurnID = s.ActiveTurnID
+				boundTurnSeq = s.TurnSeq
+				if boundTurnSeq == 0 && len(s.Turns) > 0 {
+					boundTurnSeq = s.Turns[len(s.Turns)-1].TurnSeq
+				}
+			}
+		}
+	}
+
+	var lastSnap *TurnProbeSnapshot
+	lastSentinel := ""
+
+	probeAndSyncTargets := func() (*TurnProbeSnapshot, error) {
+		snap, pErr := ProbeSessionTurnState(ctx, st, mgr, sub.TargetURI)
+		if pErr != nil {
+			return nil, pErr
+		}
+		if watcher.UpdateTargets(snap) {
+			if freshSnap, pErr2 := ProbeSessionTurnState(ctx, st, mgr, snap.Session.SessionURI); pErr2 == nil && freshSnap != nil {
+				snap = freshSnap
+				watcher.UpdateTargets(snap)
+			}
+		}
+		lastSnap = snap
+		if s, sErr := st.WatchStoreSentinel(ctx, snap.Session.SessionURI, subID, includeReply); sErr == nil {
+			lastSentinel = s
+		}
+		initBinding(snap)
+		return snap, nil
 	}
 
 	for {
@@ -1219,190 +1351,23 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 			if normalizeTurnScope(sub.TurnScope) == "next" {
 				currentScope = "next"
 			}
+			boundInitialized = false
+			boundTurnID = ""
+			boundTurnSeq = 0
 		}
 
 		now := time.Now().UnixMilli()
 		expired := sub.ExpiresAtMs > 0 && now >= sub.ExpiresAtMs
 
-		sliceTimeout := 1 * time.Second
-		if sub.ProgressIntervalMs > 0 && time.Duration(sub.ProgressIntervalMs)*time.Millisecond < sliceTimeout {
-			sliceTimeout = time.Duration(sub.ProgressIntervalMs) * time.Millisecond
-		}
-		if sub.StallTimeoutMs > 0 && time.Duration(sub.StallTimeoutMs)*time.Millisecond < sliceTimeout {
-			sliceTimeout = time.Duration(sub.StallTimeoutMs) * time.Millisecond
-		}
-		if sliceTimeout < 50*time.Millisecond {
-			sliceTimeout = 50 * time.Millisecond
-		}
-		if expired {
-			sliceTimeout = 10 * time.Millisecond
-		} else if sub.ExpiresAtMs > 0 {
-			rem := time.Duration(sub.ExpiresAtMs-now) * time.Millisecond
-			if rem < sliceTimeout {
-				sliceTimeout = rem
-			}
-		}
-
-		pollInterval := 100 * time.Millisecond
-		if sliceTimeout < pollInterval {
-			pollInterval = sliceTimeout / 2
-			if pollInterval < 15*time.Millisecond {
-				pollInterval = 15 * time.Millisecond
-			}
-		}
-
-		res, wErr := WaitForCompletion(ctx, st, mgr, WatchOptions{
-			SessionURI:       sub.TargetURI,
-			TurnID:           targetTurnID,
-			TurnScope:        currentScope,
-			WaitUntil:        waitUntil,
-			BaselineTurnSeq:  currentBaseline,
-			BaselineCaptured: true,
-			Timeout:          sliceTimeout,
-			PollInterval:     pollInterval,
-			RefreshInterval:  250 * time.Millisecond,
-		})
-		if wErr != nil {
+		snap, pErr := probeAndSyncTargets()
+		if pErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			if expired {
-				handleSubscriptionTimeout(ctx, st, mgr, sub, nil, wErr.Error())
+				handleSubscriptionTimeout(ctx, st, mgr, sub, nil, pErr.Error())
 				return nil
 			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(200 * time.Millisecond):
-			}
-			continue
-		}
-
-		if res == nil || res.TimedOut {
-			if expired {
-				lastErr := "subscription expired before matching turn completed"
-				if res != nil && res.RefreshError != "" {
-					lastErr = res.RefreshError
-				}
-				handleSubscriptionTimeout(ctx, st, mgr, sub, res, lastErr)
-				return nil
-			}
-			if snap, pErr := ProbeSessionTurnState(ctx, st, mgr, sub.TargetURI); pErr == nil && snap != nil && snap.Freshness == "fresh" {
-				if snap.Session != nil && snap.Session.Ownership == "managed" &&
-					(snap.Session.Status == "stopped" || snap.TurnState == "stopped") &&
-					currentScope == "next" && snap.TurnSeq <= currentBaseline {
-					finalStatus := "cancelled"
-					if sub.LastEventSeq > 0 || sub.ResultStatus != "" {
-						finalStatus = "delivered"
-					}
-					_ = st.CloseSubscription(ctx, subID, finalStatus, "")
-					return nil
-				}
-				patrolSubscriptionMidFlight(ctx, st, mgr, sub, snap, &patrolState, currentBaseline)
-			}
-			continue
-		}
-
-		// Re-check cancellation right before delivering notification.
-		latestSub, gErr := st.GetSubscription(ctx, subID)
-		if gErr != nil || latestSub == nil || latestSub.Status != "active" {
-			return nil
-		}
-		sub = latestSub
-
-		_, subCats := store.EffectiveEventCategories(sub)
-
-		// Check any pending direct peer replies before delivering turn completion/blocker (opt-in "reply").
-		if subCats["reply"] {
-			if snap, pErr := ProbeSessionTurnState(ctx, st, mgr, sub.TargetURI); pErr == nil && snap != nil && snap.Freshness == "fresh" {
-				deliverDirectPeerReplies(ctx, st, mgr, sub, snap)
-			}
-		}
-
-		if res.EventKind == "session_blocked" {
-			if !subCats["blocker"] {
-				// Caller explicitly excluded blockers (e.g. --events final): keep waiting for final outcome.
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(150 * time.Millisecond):
-				}
-				continue
-			}
-			blockerKey := fmt.Sprintf("%d:%s:%s", res.TurnSeq, res.EndReason, res.BlockerDetail)
-			if blockerKey == patrolState.lastBlockedKey {
-				if res.TurnSeq > currentBaseline {
-					currentBaseline = res.TurnSeq
-				}
-				currentScope = "next"
-				targetTurnID = ""
-				continue
-			}
-			patrolState.lastBlockedKey = blockerKey
-		}
-
-		evSeq := res.LastEventSeq
-		if evSeq <= 0 {
-			evSeq, _ = st.LatestLifecycleEventSeq(ctx, sub.TargetURI)
-		}
-		if evSeq <= 0 {
-			evSeq = res.TurnSeq
-		}
-		// Guard 0: Strict next-scope baseline enforcement — a `--scope next` watch MUST NEVER
-		// re-deliver a turn <= currentBaseline or a pre-baseline historical event <= BaselineEventSeq
-		// (including a historical `crashed` event that already existed before the subscription was created).
-		if currentScope == "next" && waitUntil != "stopped" {
-			preBaselineEv := sub.BaselineEventSeq > 0 && evSeq > 0 && evSeq <= sub.BaselineEventSeq
-			if (res.TurnStatus != "crashed" && (res.TurnSeq <= currentBaseline || preBaselineEv)) ||
-				(res.TurnStatus == "crashed" && preBaselineEv && res.TurnSeq <= currentBaseline) {
-				targetTurnID = ""
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(150 * time.Millisecond):
-				}
-				continue
-			}
-		}
-
-		// Guard 1: Never fire a false async completion wakeup for a pre-baseline historical event
-		// when arming a continuous/auto subscription on an already-quiescent or stopped session.
-		preBaselineHistorical := sub.LastEventSeq == 0 &&
-			(res.AlreadyTerminal || (sub.BaselineEventSeq > 0 && evSeq > 0 && evSeq <= sub.BaselineEventSeq)) &&
-			res.TurnSeq <= currentBaseline &&
-			res.TurnStatus != "crashed" &&
-			waitUntil != "stopped" &&
-			!sub.Once &&
-			normalizeTurnScope(sub.TurnScope) != "current"
-		if preBaselineHistorical {
-			currentScope = "next"
-			targetTurnID = ""
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(150 * time.Millisecond):
-			}
-			continue
-		}
-
-		// Guard 2: Avoid duplicate delivery for the exact same already-recorded event.
-		if evSeq > 0 && evSeq <= sub.LastEventSeq && res.TurnSeq <= currentBaseline && res.TurnStatus != "crashed" && waitUntil != "stopped" {
-			if sub.Once {
-				return nil
-			}
-			currentScope = "next"
-			targetTurnID = ""
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(150 * time.Millisecond):
-			}
-			continue
-		}
-
-		rep, dErr := DeliverWatchNotificationForSub(ctx, st, mgr, res, sub.SubscriberURI, sub, evSeq)
-		if dErr != nil {
-			// Leave active so next iteration or reconcile can retry.
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -1411,41 +1376,257 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 			continue
 		}
 
-		isManagedStop := res.Session.Ownership == "managed" && res.TurnStatus == "stopped"
-		markDelivered := (sub.Once && res.EventKind != "session_blocked") || res.TurnStatus == "crashed" || waitUntil == "stopped" || isManagedStop
-		_ = st.RecordSubscriptionNotification(
-			ctx,
-			sub.ID,
-			evSeq,
-			res.TurnSeq,
-			res.ObservedTurnID,
-			res.TurnStatus,
-			res.EndReason,
-			rep.DeliveryChannel,
-			rep.DeliveryState,
-			rep.WakeupTriggered,
-			rep.MessageID,
-			markDelivered,
-		)
-		_ = st.SetSubscriptionTaskOutcome(ctx, sub.ID, DeriveTaskOutcome(res.EventKind, res.TurnStatus, res.TimedOut))
+		evalOpts := WatchOptions{
+			SessionURI:       sub.TargetURI,
+			TurnID:           targetTurnID,
+			TurnScope:        currentScope,
+			WaitUntil:        waitUntil,
+			BaselineTurnSeq:  currentBaseline,
+			BaselineCaptured: true,
+		}
+		matched, alreadyTerminal, matchedTurn := evaluateWatchMatch(snap, evalOpts, boundTurnID, boundTurnSeq, currentBaseline, initialPoll, initialWasCrashed)
+		initialPoll = false
 
-		if markDelivered {
+		if matched {
+			res := buildWatchResultFromProbe(ctx, st, mgr, snap, matchedTurn, false, alreadyTerminal)
+
+			// Re-check cancellation right before delivering notification.
+			latestSub, gErr := st.GetSubscription(ctx, subID)
+			if gErr != nil || latestSub == nil || latestSub.Status != "active" {
+				return nil
+			}
+			sub = latestSub
+			_, subCats := store.EffectiveEventCategories(sub)
+
+			// Check any pending direct peer replies before delivering turn completion/blocker (opt-in "reply").
+			if subCats["reply"] && snap.Freshness == "fresh" {
+				deliverDirectPeerReplies(ctx, st, mgr, sub, snap)
+			}
+
+			skipDeliver := false
+			if res.EventKind == "session_blocked" {
+				if !subCats["blocker"] {
+					skipDeliver = true
+				} else {
+					blockerKey := fmt.Sprintf("%d:%s:%s", res.TurnSeq, res.EndReason, res.BlockerDetail)
+					if blockerKey == patrolState.lastBlockedKey {
+						if res.TurnSeq > currentBaseline {
+							currentBaseline = res.TurnSeq
+						}
+						currentScope = "next"
+						targetTurnID = ""
+						boundInitialized = false
+						boundTurnID = ""
+						boundTurnSeq = 0
+						skipDeliver = true
+					} else {
+						patrolState.lastBlockedKey = blockerKey
+					}
+				}
+			}
+
+			evSeq := res.LastEventSeq
+			if evSeq <= 0 {
+				evSeq, _ = st.LatestLifecycleEventSeq(ctx, sub.TargetURI)
+			}
+			if evSeq <= 0 {
+				evSeq = res.TurnSeq
+			}
+
+			// Guard 0: Strict next-scope baseline enforcement — never re-deliver turns <= currentBaseline
+			// or pre-baseline historical events <= BaselineEventSeq (including pre-baseline crashes).
+			if !skipDeliver && currentScope == "next" && waitUntil != "stopped" {
+				preBaselineEv := sub.BaselineEventSeq > 0 && evSeq > 0 && evSeq <= sub.BaselineEventSeq
+				if (res.TurnStatus != "crashed" && (res.TurnSeq <= currentBaseline || preBaselineEv)) ||
+					(res.TurnStatus == "crashed" && preBaselineEv && res.TurnSeq <= currentBaseline) {
+					targetTurnID = ""
+					skipDeliver = true
+				}
+			}
+
+			// Guard 1: Never fire a false async completion wakeup for a pre-baseline historical event
+			// when arming a continuous/auto subscription on an already-quiescent or stopped session.
+			if !skipDeliver {
+				preBaselineHistorical := sub.LastEventSeq == 0 &&
+					(res.AlreadyTerminal || (sub.BaselineEventSeq > 0 && evSeq > 0 && evSeq <= sub.BaselineEventSeq)) &&
+					res.TurnSeq <= currentBaseline &&
+					res.TurnStatus != "crashed" &&
+					waitUntil != "stopped" &&
+					!sub.Once &&
+					normalizeTurnScope(sub.TurnScope) != "current"
+				if preBaselineHistorical {
+					currentScope = "next"
+					targetTurnID = ""
+					boundInitialized = false
+					boundTurnID = ""
+					boundTurnSeq = 0
+					skipDeliver = true
+				}
+			}
+
+			// Guard 2: Avoid duplicate delivery for the exact same already-recorded event.
+			if !skipDeliver && evSeq > 0 && evSeq <= sub.LastEventSeq && res.TurnSeq <= currentBaseline && res.TurnStatus != "crashed" && waitUntil != "stopped" {
+				if sub.Once {
+					return nil
+				}
+				currentScope = "next"
+				targetTurnID = ""
+				boundInitialized = false
+				boundTurnID = ""
+				boundTurnSeq = 0
+				skipDeliver = true
+			}
+
+			if !skipDeliver {
+				rep, dErr := DeliverWatchNotificationForSub(ctx, st, mgr, res, sub.SubscriberURI, sub, evSeq)
+				if dErr != nil {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(250 * time.Millisecond):
+					}
+					continue
+				}
+
+				isManagedStop := res.Session.Ownership == "managed" && res.TurnStatus == "stopped"
+				markDelivered := (sub.Once && res.EventKind != "session_blocked") || res.TurnStatus == "crashed" || waitUntil == "stopped" || isManagedStop
+				_ = st.RecordSubscriptionNotification(
+					ctx,
+					sub.ID,
+					evSeq,
+					res.TurnSeq,
+					res.ObservedTurnID,
+					res.TurnStatus,
+					res.EndReason,
+					rep.DeliveryChannel,
+					rep.DeliveryState,
+					rep.WakeupTriggered,
+					rep.MessageID,
+					markDelivered,
+				)
+				_ = st.SetSubscriptionTaskOutcome(ctx, sub.ID, DeriveTaskOutcome(res.EventKind, res.TurnStatus, res.TimedOut))
+
+				if markDelivered {
+					return nil
+				}
+
+				// Continuous mode (or resumed after session_blocked): advance baseline and keep watching subsequent turns!
+				if res.TurnSeq > currentBaseline {
+					currentBaseline = res.TurnSeq
+				} else {
+					currentBaseline++
+				}
+				currentScope = "next"
+				targetTurnID = ""
+				boundInitialized = false
+				boundTurnID = ""
+				boundTurnSeq = 0
+				patrolState.lastActivityAtMs = time.Now().UnixMilli()
+				if sub.StallAlertCount != 0 {
+					sub.StallAlertCount = 0
+					_ = st.UpdateSubscriptionPatrolState(ctx, sub.ID, sub.LastProgressAtMs, sub.LastStallAtMs, 0, sub.LastMilestoneFP, sub.LastReplyMsgID)
+				}
+				if s, sErr := st.WatchStoreSentinel(ctx, snap.Session.SessionURI, subID, includeReply); sErr == nil {
+					lastSentinel = s
+				}
+				// Re-evaluate immediately in case Turn N+1 already completed before we sleep.
+				continue
+			}
+		}
+
+		// Not matched (or skipped by Guard 0/1/2): handle expiry, managed-stop closure, and mid-flight patrol.
+		if expired {
+			res := buildWatchResultFromProbe(ctx, st, mgr, snap, nil, true, false)
+			lastErr := "subscription expired before matching turn completed"
+			if res != nil && res.RefreshError != "" {
+				lastErr = res.RefreshError
+			}
+			handleSubscriptionTimeout(ctx, st, mgr, sub, res, lastErr)
 			return nil
 		}
 
-		// Continuous mode (or resumed after session_blocked): advance baseline and keep watching subsequent turns!
-		if res.TurnSeq > currentBaseline {
-			currentBaseline = res.TurnSeq
-		} else {
-			currentBaseline++
+		if snap.Freshness == "fresh" {
+			if snap.Session != nil && snap.Session.Ownership == "managed" &&
+				(snap.Session.Status == "stopped" || snap.TurnState == "stopped") &&
+				currentScope == "next" && snap.TurnSeq <= currentBaseline {
+				finalStatus := "cancelled"
+				if sub.LastEventSeq > 0 || sub.ResultStatus != "" {
+					finalStatus = "delivered"
+				}
+				_ = st.CloseSubscription(ctx, subID, finalStatus, "")
+				return nil
+			}
+			patrolSubscriptionMidFlight(ctx, st, mgr, sub, snap, &patrolState, currentBaseline)
+			if s, sErr := st.WatchStoreSentinel(ctx, snap.Session.SessionURI, subID, includeReply); sErr == nil {
+				lastSentinel = s
+			}
 		}
-		currentScope = "next"
-		targetTurnID = ""
-		patrolState.lastActivityAtMs = time.Now().UnixMilli()
-		if sub.StallAlertCount != 0 {
-			sub.StallAlertCount = 0
-			_ = st.UpdateSubscriptionPatrolState(ctx, sub.ID, sub.LastProgressAtMs, sub.LastStallAtMs, 0, sub.LastMilestoneFP, sub.LastReplyMsgID)
+
+		// Block in the OS kernel until a real target event, relevant store change, exact patrol due time,
+		// or exact subscription expiry occurs (0% CPU while sleeping!).
+		var expireTimer *time.Timer
+		var expireCh <-chan time.Time
+		if sub.ExpiresAtMs > 0 {
+			rem := time.Until(time.UnixMilli(sub.ExpiresAtMs))
+			if rem <= 0 {
+				rem = 1 * time.Millisecond
+			}
+			expireTimer = time.NewTimer(rem)
+			expireCh = expireTimer.C
 		}
+
+		var patrolTimer *time.Timer
+		var patrolCh <-chan time.Time
+		if d, ok := nextSubscriptionPatrolDelay(sub, lastSnap, &patrolState, currentBaseline); ok {
+			patrolTimer = time.NewTimer(d)
+			patrolCh = patrolTimer.C
+		}
+
+		stopTimers := func() {
+			if expireTimer != nil {
+				expireTimer.Stop()
+			}
+			if patrolTimer != nil {
+				patrolTimer.Stop()
+			}
+		}
+
+		canonicalURI := sub.TargetURI
+		if lastSnap != nil && lastSnap.Session != nil && lastSnap.Session.SessionURI != "" {
+			canonicalURI = lastSnap.Session.SessionURI
+		}
+
+		// Inner wait loop ignores unrelated state.db-wal writes without re-probing or resetting timers.
+		for {
+			select {
+			case <-ctx.Done():
+				stopTimers()
+				return ctx.Err()
+			case <-expireCh:
+				stopTimers()
+				goto nextCycle
+			case <-patrolCh:
+				stopTimers()
+				goto nextCycle
+			case <-watcher.TargetWake():
+				stopTimers()
+				goto nextCycle
+			case <-watcher.StoreWake():
+				curSentinel, sErr := st.WatchStoreSentinel(ctx, canonicalURI, subID, includeReply)
+				if sErr == nil && curSentinel == lastSentinel {
+					continue
+				}
+				if sErr == nil {
+					lastSentinel = curSentinel
+				}
+				stopTimers()
+				goto nextCycle
+			case <-watcher.FallbackTick():
+				stopTimers()
+				goto nextCycle
+			}
+		}
+	nextCycle:
 	}
 }
 
