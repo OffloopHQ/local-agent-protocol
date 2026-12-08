@@ -96,8 +96,16 @@ func TestMCPAutoSubscribe_AgentSpawnBackgroundAndFollowUpTurn(t *testing.T) {
 	// 2. WITHOUT calling agent_wait, coordinator inbox automatically receives Turn 1 completion,
 	// and the default task-bound final-only subscription closes cleanly as "delivered"!
 	waitForInbox("delegated turn one", 4*time.Second)
-	sub1After, err := st.GetSubscription(ctx, spawnOut.SubscriptionID)
-	if err != nil || sub1After.Status != "delivered" || !sub1After.Once || sub1After.EventFilter != "final,blocker" {
+	var sub1After *store.WatchSubscription
+	subDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(subDeadline) {
+		sub1After, err = st.GetSubscription(ctx, spawnOut.SubscriptionID)
+		if err == nil && sub1After != nil && sub1After.Status == "delivered" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil || sub1After == nil || sub1After.Status != "delivered" || !sub1After.Once || sub1After.EventFilter != "final,blocker" {
 		t.Fatalf("expected task-bound final,blocker subscription closed as delivered, got %+v err=%v", sub1After, err)
 	}
 
