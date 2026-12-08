@@ -1166,6 +1166,8 @@ func driverSourceKind(driver string) string {
 		return "gemini_chat_json"
 	case "opencode":
 		return "opencode_sqlite"
+	case "grok-bot":
+		return "grokbot_client_replica"
 	default:
 		return "raw_jsonl"
 	}
@@ -1265,7 +1267,7 @@ func healSessionTranscriptCaps(ctx context.Context, st *store.Store, sess *store
 
 func isBinaryDatabasePath(path string) bool {
 	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(path)))
-	return ext == ".db" || ext == ".sqlite" || ext == ".sqlite3"
+	return ext == ".db" || ext == ".sqlite" || ext == ".sqlite3" || ext == ".blob"
 }
 
 func findExistingRawFileFromEvents(ctx context.Context, st *store.Store, sessionURI, excludePath string) string {

@@ -20,6 +20,7 @@ var (
 		"opencode",
 		"antigravity",
 		"gemini-cli",
+		"grok-bot",
 		"acp-generic",
 		"mock",
 	}

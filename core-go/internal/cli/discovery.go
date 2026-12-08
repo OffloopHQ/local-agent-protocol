@@ -58,7 +58,7 @@ func runSyncWithStderrProgress(ctx context.Context, st *store.Store, opts indexe
 		if lastDriver != "" {
 			fmt.Fprintf(os.Stderr, "⟳ Syncing local sessions (%s)...\n", lastDriver)
 		} else {
-			fmt.Fprintf(os.Stderr, "⟳ Syncing local sessions (codex, claude, antigravity)...\n")
+			fmt.Fprintf(os.Stderr, "⟳ Syncing local sessions (codex, claude, antigravity, grok-bot)...\n")
 		}
 	})
 	defer timer.Stop()
@@ -318,7 +318,7 @@ func newListCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&includeSubagents, "include-subagents", false, "Include child/subagent sessions when listing with --all")
 	cmd.Flags().BoolVar(&noSync, "no-sync", false, "Skip incremental host transcript discovery")
 	cmd.Flags().BoolVar(&includeCloud, "cloud", false, "Include Codex Cloud tasks")
-	cmd.Flags().StringVar(&driverFilter, "driver", "", "Filter by driver (codex | claude-code | claude-cowork | opencode | antigravity | gemini-cli)")
+	cmd.Flags().StringVar(&driverFilter, "driver", "", "Filter by driver (codex | claude-code | claude-cowork | opencode | antigravity | gemini-cli | grok-bot)")
 	cmd.Flags().StringVar(&cwdFilter, "cwd", "", "Filter sessions whose cwd contains this substring")
 	cmd.Flags().StringVar(&sinceFilter, "since", "", "Filter sessions updated since (e.g. 7d, 24h, 2026-11-30, RFC3339)")
 	cmd.Flags().IntVar(&limit, "limit", -1, "Maximum rows to return (default: 100 for text --all, 0/unlimited for --json)")

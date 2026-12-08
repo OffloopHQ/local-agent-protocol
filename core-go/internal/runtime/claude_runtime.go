@@ -88,6 +88,9 @@ func findClaudeDesktopBundledBinary() string {
 		filepath.Join(base, "claude-code", "*", "*", "claude.app", "Contents", "MacOS", "claude"),
 		filepath.Join(base, "claude-code", "*", "*", "claude"),
 		filepath.Join(base, "claude-code", "*", "*", "claude.exe"),
+		filepath.Join(base, "claude-code", "*", "claude.app", "Contents", "MacOS", "claude"),
+		filepath.Join(base, "claude-code", "*", "claude"),
+		filepath.Join(base, "claude-code", "*", "claude.exe"),
 	}
 	type cand struct {
 		path  string
@@ -269,6 +272,12 @@ func (c ClaudeBackend) RunTurn(ctx context.Context, session *store.Session, prom
 // host Claude Code nested-session guard/instance variables so nested `claude -p` / `agent_spawn`
 // invocations inside an active Claude Code or Claude Desktop session execute cleanly without
 // crashing or colliding with the parent session.
+// FilteredClaudeEnv returns os.Environ() with ANTHROPIC_API_KEY (unless opted in)
+// and nested Claude Code session guard variables removed.
+func FilteredClaudeEnv() []string {
+	return filteredClaudeEnv()
+}
+
 func filteredClaudeEnv() []string {
 	return filteredClaudeEnvForSession(nil)
 }

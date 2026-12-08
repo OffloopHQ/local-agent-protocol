@@ -76,15 +76,23 @@ func TestDriversProbeWithoutBinaries(t *testing.T) {
 	}
 	t.Setenv("HOME", tmp)
 	t.Setenv("PATH", emptyBin)
+	t.Setenv("CODEX_HOME", filepath.Join(tmp, "no-codex"))
+	t.Setenv("LAP_CLAUDE_HOME", filepath.Join(tmp, "no-claude"))
+	t.Setenv("LAP_CLAUDE_APP_SUPPORT", filepath.Join(tmp, "no-claude-app"))
 	t.Setenv("LAP_ANTIGRAVITY_HOME", filepath.Join(tmp, "no-agy"))
+	t.Setenv("LAP_GROKBOT_APP_SUPPORT", filepath.Join(tmp, "no-grokbot-app"))
+	t.Setenv("LAP_GROKBOT_HOME", filepath.Join(tmp, "no-grokbot"))
+	t.Setenv("LAP_CODEX_SKIP_APP_BUNDLE", "1")
+	t.Setenv("LAP_CLAUDE_SKIP_APP_BUNDLE", "1")
+	t.Setenv("LAP_GROKBOT_SKIP_APP_BUNDLE", "1")
 
 	ctx := context.Background()
 	probes := DefaultProbes(ctx)
-	if len(probes) != 5 {
-		t.Fatalf("expected 5 default probes, got %d", len(probes))
+	if len(probes) != 6 {
+		t.Fatalf("expected 6 default probes, got %d", len(probes))
 	}
 
-	wantIDs := []string{"codex", "claude-code", "opencode", "antigravity", "gemini-cli"}
+	wantIDs := []string{"codex", "claude-code", "opencode", "antigravity", "gemini-cli", "grok-bot"}
 	for i, want := range wantIDs {
 		if probes[i].ID != want {
 			t.Errorf("probe[%d].ID = %q, want %q", i, probes[i].ID, want)

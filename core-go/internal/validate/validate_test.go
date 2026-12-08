@@ -32,7 +32,7 @@ func TestValidateOutputFormat(t *testing.T) {
 }
 
 func TestValidateDriverSlug(t *testing.T) {
-	valid := []string{"codex", "claude-code", "claude-cowork", "opencode", "antigravity", "gemini-cli", "acp-generic", "mock", "a", "my_driver.v1", strings.Repeat("a", 64)}
+	valid := []string{"codex", "claude-code", "claude-cowork", "opencode", "antigravity", "gemini-cli", "grok-bot", "acp-generic", "mock", "a", "my_driver.v1", strings.Repeat("a", 64)}
 	for _, v := range valid {
 		got, err := ValidateDriverSlug(v)
 		if err != nil || got != v {

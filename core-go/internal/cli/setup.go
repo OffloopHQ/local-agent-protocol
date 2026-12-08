@@ -384,6 +384,7 @@ func newSetupCmd() *cobra.Command {
 					actions = append(actions, map[string]any{"target": "claude-skill", "path": claudeStub, "applied": !dryRun})
 				}
 				claudeBin := lapruntime.ResolveClaudeBinary()
+				claudeMCPPath := claudeUserMCPConfigPath()
 				claudeMCPCmd := []string{claudeBin, "mcp", "add", "-s", "user", "lap", "--", exe, "mcp"}
 				if claudeBin == "" {
 					claudeMCPCmd[0] = "claude"
@@ -392,21 +393,60 @@ func newSetupCmd() *cobra.Command {
 				var errMsg string
 				if !dryRun {
 					if claudeBin != "" {
-						if out, runErr := exec.CommandContext(cmd.Context(), claudeMCPCmd[0], claudeMCPCmd[1:]...).CombinedOutput(); runErr != nil {
-							errMsg = strings.TrimSpace(string(out))
+						cCmd := exec.CommandContext(cmd.Context(), claudeMCPCmd[0], claudeMCPCmd[1:]...)
+						cCmd.Env = lapruntime.FilteredClaudeEnv()
+						if out, runErr := cCmd.CombinedOutput(); runErr != nil {
+							// Fallback to idempotent direct merge into ~/.claude.json (handles already-exists,
+							// sandboxed Desktop bundles, or non-interactive auth prompts).
+							if mergeErr := mergeMCPServerJSON(claudeMCPPath, "lap", exe); mergeErr != nil {
+								errMsg = strings.TrimSpace(string(out)) + "; fallback merge failed: " + mergeErr.Error()
+							} else {
+								applied = true
+							}
 						} else {
 							applied = true
 						}
 					} else {
-						errMsg = "claude CLI not found in PATH or Claude Desktop bundle"
+						if mergeErr := mergeMCPServerJSON(claudeMCPPath, "lap", exe); mergeErr != nil {
+							errMsg = "claude CLI not found in PATH or Claude Desktop bundle; fallback merge failed: " + mergeErr.Error()
+						} else {
+							applied = true
+						}
 					}
 				}
-				actions = append(actions, map[string]any{
+				claudeMCPAction := map[string]any{
 					"target":  "claude-mcp",
-					"command": strings.Join(claudeMCPCmd, " "),
+					"path":    claudeMCPPath,
 					"applied": applied,
 					"note":    errMsg,
-				})
+				}
+				if claudeBin != "" {
+					claudeMCPAction["command"] = strings.Join(claudeMCPCmd, " ")
+				}
+				actions = append(actions, claudeMCPAction)
+
+				// Also register `lap` in Claude Desktop's claude_desktop_config.json when Desktop App Support exists.
+				claudeDesktopDir := claudeAppSupportDir()
+				claudeDesktopMCP := claudeDesktopMCPConfigPath()
+				if claudeDesktopDir != "" && claudeDesktopMCP != "" {
+					if fi, sErr := os.Stat(claudeDesktopDir); sErr == nil && fi.IsDir() {
+						desktopApplied := false
+						var desktopErr string
+						if !dryRun {
+							if err := mergeMCPServerJSON(claudeDesktopMCP, "lap", exe); err != nil {
+								desktopErr = err.Error()
+							} else {
+								desktopApplied = true
+							}
+						}
+						actions = append(actions, map[string]any{
+							"target":  "claude-desktop-mcp",
+							"path":    claudeDesktopMCP,
+							"applied": desktopApplied,
+							"note":    desktopErr,
+						})
+					}
+				}
 
 				claudeSettingsPath := claudeSettingsConfigPath()
 				claudeHooksApplied := false
@@ -427,26 +467,44 @@ func newSetupCmd() *cobra.Command {
 			}
 
 			if doCodex {
-				codexMCPCmd := []string{"codex", "mcp", "add", "lap", "--", exe, "mcp"}
+				codexBin := lapruntime.ResolveCodexBinary()
+				codexTOML := codexConfigTOMLPath()
+				codexMCPCmd := []string{codexBin, "mcp", "add", "lap", "--", exe, "mcp"}
+				if codexBin == "" {
+					codexMCPCmd[0] = "codex"
+				}
 				applied := false
 				var errMsg string
 				if !dryRun {
-					if _, lookErr := exec.LookPath("codex"); lookErr == nil {
+					if codexBin != "" {
 						if out, runErr := exec.CommandContext(cmd.Context(), codexMCPCmd[0], codexMCPCmd[1:]...).CombinedOutput(); runErr != nil {
-							errMsg = strings.TrimSpace(string(out))
+							// Fallback to idempotent direct merge into ~/.codex/config.toml.
+							if mergeErr := mergeCodexMCPConfigTOML(codexTOML, exe); mergeErr != nil {
+								errMsg = strings.TrimSpace(string(out)) + "; fallback merge failed: " + mergeErr.Error()
+							} else {
+								applied = true
+							}
 						} else {
 							applied = true
 						}
 					} else {
-						errMsg = "codex CLI not found in PATH"
+						if mergeErr := mergeCodexMCPConfigTOML(codexTOML, exe); mergeErr != nil {
+							errMsg = "codex CLI not found in PATH or ChatGPT/Codex app bundle; fallback merge failed: " + mergeErr.Error()
+						} else {
+							applied = true
+						}
 					}
 				}
-				actions = append(actions, map[string]any{
+				codexAction := map[string]any{
 					"target":  "codex-mcp",
-					"command": strings.Join(codexMCPCmd, " "),
+					"path":    codexTOML,
 					"applied": applied,
 					"note":    errMsg,
-				})
+				}
+				if codexBin != "" {
+					codexAction["command"] = strings.Join(codexMCPCmd, " ")
+				}
+				actions = append(actions, codexAction)
 			}
 
 			if doAntigravity {

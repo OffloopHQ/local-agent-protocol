@@ -64,6 +64,7 @@ func DefaultProbes(ctx context.Context) []ProbeResult {
 		OpenCodeDriver{},
 		AntigravityDriver{},
 		ACPDriver{id: "gemini-cli", displayName: "Gemini CLI (ACP)", binary: "gemini"},
+		GrokBotDriver{},
 	}
 	out := make([]ProbeResult, 0, len(drivers))
 	for _, d := range drivers {

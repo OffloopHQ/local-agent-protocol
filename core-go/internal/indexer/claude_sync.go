@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	lapruntime "github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 )
 
@@ -405,10 +406,15 @@ func syncClaudeLiveAgents(ctx context.Context, st *store.Store, opts SyncOptions
 		})
 	}()
 
+	claudeBin := lapruntime.ResolveClaudeBinary()
+	if claudeBin == "" {
+		return
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(probeCtx, "claude", "agents", "--json", "--all")
+	cmd := exec.CommandContext(probeCtx, claudeBin, "agents", "--json", "--all")
+	cmd.Env = lapruntime.FilteredClaudeEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("claude agents probe failed: %v", err))
@@ -525,18 +531,17 @@ func walkFilesWithMtimePruned(root, suffix string, skipFile func(name string) bo
 		return nil
 	}
 	lowerSuffix := strings.ToLower(suffix)
-	cutoffDir := dirWatermarkMs - 2000
+	cutoffMs := dirWatermarkMs - 2000
 	var out []fileWithMtime
+	// Never prune subdirectories by directory mtime: on POSIX/APFS, editing a file in place
+	// does not update parent dir mtime, and creating a file in a nested directory
+	// (e.g. claude-code-sessions/<org>/<acct>/local_*.json or projects/<slug>/<sid>/subagents/*.jsonl)
+	// does not update ancestor dir mtime. Filter individual files by file mtime instead.
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
 		}
 		if d.IsDir() {
-			if p != root && dirWatermarkMs > 0 {
-				if fi, err := d.Info(); err == nil && fi.ModTime().UnixMilli() < cutoffDir {
-					return filepath.SkipDir
-				}
-			}
 			return nil
 		}
 		name := d.Name()
@@ -550,7 +555,11 @@ func walkFilesWithMtimePruned(root, suffix string, skipFile func(name string) bo
 		if err != nil {
 			return nil
 		}
-		out = append(out, fileWithMtime{path: p, mtimeMs: fi.ModTime().UnixMilli()})
+		mtimeMs := fi.ModTime().UnixMilli()
+		if dirWatermarkMs > 0 && mtimeMs < cutoffMs {
+			return nil
+		}
+		out = append(out, fileWithMtime{path: p, mtimeMs: mtimeMs})
 		return nil
 	})
 	return out

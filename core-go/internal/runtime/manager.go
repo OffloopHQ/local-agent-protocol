@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -662,8 +661,7 @@ func shouldAutoNegotiateCodexPush() bool {
 	if strings.TrimSpace(os.Getenv("LAP_HOME")) != "" {
 		return false
 	}
-	_, err := exec.LookPath("codex")
-	return err == nil
+	return ResolveCodexBinary() != ""
 }
 
 func buildDeliveryRecoveryHint(driverName string, sess *store.Session, targetURI string) string {
@@ -687,6 +685,8 @@ func buildDeliveryRecoveryHint(driverName string, sess *store.Session, targetURI
 		return "Claude Code message queued in LAP mailbox. Run `agents setup --claude` to install SessionStart/UserPromptSubmit/PreToolUse/Stop hooks for automatic zero-UI injection, or use `agent_send(mode='turn')`."
 	case "opencode", "gemini-cli", "gemini":
 		return fmt.Sprintf("Message queued in LAP mailbox for %s. Observed sessions cannot be woken from idle; use `agent_send(mode='turn')` or spawn a managed PeerHost session (`agents spawn --driver %s --bg`) for live `.sock` push.", targetURI, drv)
+	case "grok-bot":
+		return "Grok Bot sessions are observed-only (remote box + desktop client replica) and cannot be woken externally; Grok Bot can invoke `agents` CLI via its local-exec-daemon to read inbox or coordinate peers."
 	default:
 		return "Message queued in durable LAP mailbox; recipient can read via `session_read(view='inbox')` and acknowledge via `agent_send(mode='ack')`."
 	}
@@ -899,6 +899,12 @@ func validateDirectTurnSupported(sess *store.Session) error {
 		return &rpc.Error{
 			Code:    rpc.ErrCapabilityUnsupported,
 			Message: fmt.Sprintf("session %q is an observed Claude Cowork desktop session and does not support headless turn execution; use agent_send(mode='message') to queue a mailbox message or session_handoff + agent_spawn", sess.SessionURI),
+		}
+	}
+	if driver == "grok-bot" {
+		return &rpc.Error{
+			Code:    rpc.ErrCapabilityUnsupported,
+			Message: fmt.Sprintf("session %q is an observed Grok Bot desktop session and does not support headless turn execution; use agent_send(mode='message') to queue a mailbox message or session_handoff + agent_spawn (Grok Bot agents can call `agents` CLI via local-exec-daemon)", sess.SessionURI),
 		}
 	}
 	if driver == "antigravity" || driver == "agy" {

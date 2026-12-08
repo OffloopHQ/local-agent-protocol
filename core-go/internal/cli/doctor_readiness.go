@@ -8,11 +8,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/indexer"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/paths"
 	lapruntime "github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/skill"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 )
 
 type PlatformReadiness struct {
@@ -62,6 +65,219 @@ func claudeSettingsConfigPath() string {
 		return ""
 	}
 	return filepath.Join(dir, "settings.json")
+}
+
+func claudeAppSupportDir() string {
+	if v := strings.TrimSpace(os.Getenv("LAP_CLAUDE_APP_SUPPORT")); v != "" {
+		return filepath.Clean(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("LAP_CLAUDE_APPSUPPORT")); v != "" {
+		return filepath.Clean(v)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	switch goruntime.GOOS {
+	case "darwin":
+		return filepath.Join(home, "Library", "Application Support", "Claude")
+	case "windows":
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			return filepath.Join(appData, "Claude")
+		}
+		return filepath.Join(home, "AppData", "Roaming", "Claude")
+	default:
+		return filepath.Join(home, ".config", "Claude")
+	}
+}
+
+func claudeUserMCPConfigPath() string {
+	if v := strings.TrimSpace(os.Getenv("LAP_CLAUDE_MCP_CONFIG")); v != "" {
+		return filepath.Clean(v)
+	}
+	if strings.TrimSpace(os.Getenv("LAP_CLAUDE_HOME")) != "" || strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")) != "" {
+		dir := claudeConfigDir()
+		if dir != "" {
+			return filepath.Join(dir, ".claude.json")
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".claude.json")
+}
+
+func claudeDesktopMCPConfigPath() string {
+	dir := claudeAppSupportDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "claude_desktop_config.json")
+}
+
+func hasClaudeDesktopPresent() bool {
+	if dir := claudeAppSupportDir(); dir != "" {
+		for _, sub := range []string{"claude-code-sessions", "local-agent-mode-sessions", "claude-code", "claude_desktop_config.json"} {
+			if _, err := os.Stat(filepath.Join(dir, sub)); err == nil {
+				return true
+			}
+		}
+	}
+	if goruntime.GOOS == "darwin" && os.Getenv("LAP_CLAUDE_SKIP_APP_BUNDLE") != "1" && strings.TrimSpace(os.Getenv("LAP_HOME")) == "" {
+		if _, err := os.Stat("/Applications/Claude.app"); err == nil {
+			return true
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if _, err := os.Stat(filepath.Join(home, "Applications", "Claude.app")); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isMCPServerRegisteredJSON(configPath, serverName string) bool {
+	if strings.TrimSpace(configPath) == "" {
+		return false
+	}
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return false
+	}
+	var root map[string]any
+	if json.Unmarshal(data, &root) != nil {
+		return false
+	}
+	servers, _ := root["mcpServers"].(map[string]any)
+	_, ok := servers[serverName]
+	return ok
+}
+
+func mergeMCPServerJSON(configPath, serverName, exe string) error {
+	if strings.TrimSpace(configPath) == "" {
+		return fmt.Errorf("cannot resolve MCP config path for %s", serverName)
+	}
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+		return err
+	}
+	root := map[string]any{}
+	if data, err := os.ReadFile(configPath); err == nil && len(strings.TrimSpace(string(data))) > 0 {
+		if err := json.Unmarshal(data, &root); err != nil {
+			return fmt.Errorf("parse existing %s: %w", configPath, err)
+		}
+	}
+	servers, _ := root["mcpServers"].(map[string]any)
+	if servers == nil {
+		servers = map[string]any{}
+	}
+	servers[serverName] = map[string]any{
+		"command": exe,
+		"args":    []string{"mcp"},
+	}
+	root["mcpServers"] = servers
+	encoded, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	return os.WriteFile(configPath, encoded, 0o644)
+}
+
+func codexConfigDir() string {
+	if v := strings.TrimSpace(os.Getenv("CODEX_HOME")); v != "" {
+		return filepath.Clean(v)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".codex")
+}
+
+func codexConfigTOMLPath() string {
+	dir := codexConfigDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "config.toml")
+}
+
+func isCodexMCPRegistered(configPath string) bool {
+	if strings.TrimSpace(configPath) == "" {
+		return false
+	}
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "[mcp_servers.lap]" || trimmed == `[mcp_servers."lap"]` || trimmed == "[mcp_servers.'lap']" {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeCodexMCPConfigTOML idempotently inserts or updates [mcp_servers.lap] in ~/.codex/config.toml
+// while preserving all other TOML tables, keys, and comments verbatim.
+func mergeCodexMCPConfigTOML(configPath, exe string) error {
+	if strings.TrimSpace(configPath) == "" {
+		return fmt.Errorf("cannot resolve Codex config.toml path")
+	}
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+		return err
+	}
+	block := fmt.Sprintf("[mcp_servers.lap]\ncommand = %s\nargs = [\"mcp\"]\n", strconv.Quote(exe))
+
+	rawBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		return os.WriteFile(configPath, []byte(block), 0o600)
+	}
+
+	content := string(rawBytes)
+	lines := strings.Split(content, "\n")
+	out := make([]string, 0, len(lines)+4)
+	inLapSection := false
+	replaced := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		isHeader := strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")
+		if isHeader {
+			if trimmed == "[mcp_servers.lap]" || trimmed == `[mcp_servers."lap"]` || trimmed == "[mcp_servers.'lap']" {
+				inLapSection = true
+				if !replaced {
+					out = append(out, strings.TrimSuffix(block, "\n"))
+					replaced = true
+				}
+				continue
+			}
+			if inLapSection {
+				inLapSection = false
+			}
+		}
+		if inLapSection {
+			continue
+		}
+		out = append(out, line)
+	}
+	if !replaced {
+		joined := strings.TrimRight(strings.Join(out, "\n"), "\n")
+		if joined != "" {
+			joined += "\n\n"
+		}
+		joined += block
+		return os.WriteFile(configPath, []byte(joined), 0o600)
+	}
+	final := strings.Join(out, "\n")
+	if !strings.HasSuffix(final, "\n") {
+		final += "\n"
+	}
+	return os.WriteFile(configPath, []byte(final), 0o600)
 }
 
 func fileContainsJSONKey(path, key string) bool {
@@ -286,7 +502,7 @@ func refreshInstalledIntegrationsWithOptions(exe string, dryRun, includeSkill bo
 		actions = append(actions, map[string]any{"target": "antigravity-sidecar", "path": sidecarPath, "applied": sidecarApplied, "note": sidecarNote})
 	}
 
-	// 3. Refresh Claude Code hooks in ~/.claude/settings.json only if LAP hook-check is already present.
+	// 3. Refresh Claude Code hooks & MCP configs only if already present.
 	claudeSettings := claudeSettingsConfigPath()
 	if claudeSettings != "" && isClaudeHooksConfigured(claudeSettings) {
 		applied := false
@@ -299,6 +515,53 @@ func refreshInstalledIntegrationsWithOptions(exe string, dryRun, includeSkill bo
 			}
 		}
 		actions = append(actions, map[string]any{"target": "claude-hooks", "path": claudeSettings, "applied": applied, "note": note})
+	}
+	claudeUserMCP := claudeUserMCPConfigPath()
+	if claudeUserMCP != "" && isMCPServerRegisteredJSON(claudeUserMCP, "lap") {
+		applied := false
+		var note string
+		if !dryRun {
+			if err := mergeMCPServerJSON(claudeUserMCP, "lap", exe); err != nil {
+				note = err.Error()
+			} else {
+				applied = true
+			}
+		}
+		actions = append(actions, map[string]any{"target": "claude-mcp", "path": claudeUserMCP, "applied": applied, "note": note})
+	}
+	isolatedLAPHome := strings.TrimSpace(os.Getenv("LAP_HOME")) != ""
+	claudeDesktopEnvSet := strings.TrimSpace(os.Getenv("LAP_CLAUDE_APP_SUPPORT")) != "" || strings.TrimSpace(os.Getenv("LAP_CLAUDE_APPSUPPORT")) != ""
+	if !isolatedLAPHome || claudeDesktopEnvSet {
+		claudeDesktopMCP := claudeDesktopMCPConfigPath()
+		if claudeDesktopMCP != "" && isMCPServerRegisteredJSON(claudeDesktopMCP, "lap") {
+			applied := false
+			var note string
+			if !dryRun {
+				if err := mergeMCPServerJSON(claudeDesktopMCP, "lap", exe); err != nil {
+					note = err.Error()
+				} else {
+					applied = true
+				}
+			}
+			actions = append(actions, map[string]any{"target": "claude-desktop-mcp", "path": claudeDesktopMCP, "applied": applied, "note": note})
+		}
+	}
+
+	// 4. Refresh Codex config.toml [mcp_servers.lap] only if already present (respecting LAP_HOME isolation).
+	if !isolatedLAPHome || strings.TrimSpace(os.Getenv("CODEX_HOME")) != "" {
+		codexTOML := codexConfigTOMLPath()
+		if codexTOML != "" && isCodexMCPRegistered(codexTOML) {
+			applied := false
+			var note string
+			if !dryRun {
+				if err := mergeCodexMCPConfigTOML(codexTOML, exe); err != nil {
+					note = err.Error()
+				} else {
+					applied = true
+				}
+			}
+			actions = append(actions, map[string]any{"target": "codex-mcp", "path": codexTOML, "applied": applied, "note": note})
+		}
 	}
 
 	return actions
@@ -341,9 +604,28 @@ func collectDeliveryReadiness(ctx context.Context) DeliveryReadinessReport {
 		Detail:              peerDetail,
 	})
 
-	// 2. OpenAI Codex (CLI & Desktop).
-	codexBin, codexErr := exec.LookPath("codex")
-	if codexErr == nil {
+	// 2. OpenAI Codex (CLI & ChatGPT / Codex Desktop).
+	codexBin, codexBinSource := lapruntime.ResolveCodexBinaryDetail()
+	codexTOML := codexConfigTOMLPath()
+	codexMCPOK := isCodexMCPRegistered(codexTOML)
+	if codexBin != "" {
+		sourceNote := ""
+		switch codexBinSource {
+		case "chatgpt_bundle":
+			sourceNote = fmt.Sprintf(" (discovered ChatGPT.app bundled binary at %s)", codexBin)
+		case "desktop_bundle":
+			sourceNote = fmt.Sprintf(" (discovered Codex Desktop bundled binary at %s)", codexBin)
+		case "codex_package":
+			sourceNote = fmt.Sprintf(" (discovered Codex managed package binary at %s)", codexBin)
+		case "local_bin":
+			sourceNote = fmt.Sprintf(" (discovered ~/.local/bin binary at %s)", codexBin)
+		}
+		mcpNote := "; `lap` MCP server registered in `~/.codex/config.toml`"
+		nextAction := ""
+		if !codexMCPOK {
+			mcpNote = "; `lap` MCP server not yet registered in `~/.codex/config.toml`"
+			nextAction = "Run `agents setup --codex` to register the `lap` MCP server in Codex (CLI & ChatGPT/Codex Desktop)."
+		}
 		surfaces = append(surfaces, SurfaceReadiness{
 			ID:                  "codex",
 			Driver:              "codex",
@@ -354,7 +636,22 @@ func collectDeliveryReadiness(ctx context.Context) DeliveryReadinessReport {
 			CanSendTurn:         true,
 			BusyTurnAutoDeliver: true,
 			ConfigPath:          codexBin,
-			Detail:              "Native `codex queue --thread <id> --resume` wakes idle/busy Codex threads automatically on `delivery=auto`.",
+			Detail:              "Native `codex queue --thread <id> --resume` wakes idle/busy Codex threads automatically on `delivery=auto`" + sourceNote + mcpNote + ".",
+			NextAction:          nextAction,
+		})
+	} else if codexMCPOK {
+		surfaces = append(surfaces, SurfaceReadiness{
+			ID:                  "codex",
+			Driver:              "codex",
+			Surface:             "cli+desktop",
+			Status:              "not_configured",
+			WakeupCapability:    "none",
+			CanWakeFromIdle:     false,
+			CanSendTurn:         false,
+			BusyTurnAutoDeliver: false,
+			ConfigPath:          codexTOML,
+			Detail:              "`lap` MCP server is registered in `~/.codex/config.toml`, but no `codex` binary was found on PATH or in ChatGPT/Codex app bundles.",
+			NextAction:          "Install Codex CLI or ChatGPT/Codex Desktop to enable `codex queue --resume` wakeup and managed turns.",
 		})
 	} else {
 		surfaces = append(surfaces, SurfaceReadiness{
@@ -366,8 +663,8 @@ func collectDeliveryReadiness(ctx context.Context) DeliveryReadinessReport {
 			CanWakeFromIdle:     false,
 			CanSendTurn:         false,
 			BusyTurnAutoDeliver: false,
-			Detail:              "`codex` CLI not found on PATH; observed Codex messages fall back to durable SQLite mailbox.",
-			NextAction:          "Install Codex CLI and run `agents setup --codex`.",
+			Detail:              "`codex` CLI not found on PATH or in ChatGPT/Codex app bundles; observed Codex messages fall back to durable SQLite mailbox.",
+			NextAction:          "Install Codex CLI (or ChatGPT/Codex Desktop) and run `agents setup --codex`.",
 		})
 	}
 
@@ -482,6 +779,9 @@ func collectDeliveryReadiness(ctx context.Context) DeliveryReadinessReport {
 	claudeBin, claudeBinSource := lapruntime.ResolveClaudeBinaryDetail()
 	claudeSettings := claudeSettingsConfigPath()
 	claudeHooksOK := isClaudeHooksConfigured(claudeSettings)
+	claudeMCPOK := isMCPServerRegisteredJSON(claudeUserMCPConfigPath(), "lap")
+	claudeDesktopMCPOK := isMCPServerRegisteredJSON(claudeDesktopMCPConfigPath(), "lap")
+	claudeDesktopPresent := hasClaudeDesktopPresent()
 	claudeAuth := lapruntime.ClaudeAuthStatus{}
 	if claudeBin != "" && (strings.TrimSpace(os.Getenv("LAP_HOME")) == "" || strings.TrimSpace(os.Getenv("LAP_CLAUDE_BIN")) != "") {
 		claudeAuth = lapruntime.ProbeClaudeAuthStatus(ctx, claudeBin)
@@ -499,26 +799,49 @@ func collectDeliveryReadiness(ctx context.Context) DeliveryReadinessReport {
 	if claudeBinSource == "desktop_bundle" {
 		binNote = fmt.Sprintf(" (discovered Claude Desktop bundled binary at %s)", claudeBin)
 	}
+	mcpSummary := ""
+	switch {
+	case claudeMCPOK && claudeDesktopMCPOK:
+		mcpSummary = "; `lap` MCP registered in `~/.claude.json` & `claude_desktop_config.json`"
+	case claudeMCPOK:
+		mcpSummary = "; `lap` MCP registered in `~/.claude.json`"
+	case claudeDesktopMCPOK:
+		mcpSummary = "; `lap` MCP registered in `claude_desktop_config.json`"
+	default:
+		mcpSummary = "; `lap` MCP not yet registered"
+	}
 	switch {
 	case claudeHooksOK && claudeBin != "" && claudeAuth.Checked && !claudeAuth.LoggedIn:
 		claudeReadiness.Status = "hooks_only"
 		claudeReadiness.WakeupCapability = "claude_hook_next_turn"
-		claudeReadiness.Detail = "`~/.claude/settings.json` LAP hooks active for Claude Desktop & CLI (UserPromptSubmit/PreToolUse injection + Stop busy-turn continuation)" + binNote + "; standalone headless `claude -p` CLI auth is logged out (Desktop tabs use Desktop-injected session auth)."
-		claudeReadiness.NextAction = "Run `claude auth login` if you also want headless `agent_send(mode='turn')` / `agent_spawn(driver='claude-code')`."
+		claudeReadiness.Detail = "`~/.claude/settings.json` LAP hooks active for Claude Desktop & CLI (UserPromptSubmit/PreToolUse injection + Stop busy-turn continuation)" + binNote + mcpSummary + "; standalone headless `claude -p` CLI auth is logged out (Desktop tabs use Desktop-injected session auth)."
+		if !claudeMCPOK {
+			claudeReadiness.NextAction = "Run `agents setup --claude` to register `lap` MCP (and optionally `claude auth login` for headless `claude -p` turns)."
+		} else {
+			claudeReadiness.NextAction = "Claude Desktop Code Tab is ready via hooks + MCP; optionally run `claude auth login` if you also want standalone headless `claude -p` turns."
+		}
 	case claudeHooksOK:
 		claudeReadiness.Status = "hooks_only"
 		claudeReadiness.WakeupCapability = "claude_hook_next_turn"
-		claudeReadiness.Detail = "`~/.claude/settings.json` LAP hooks active for Claude Desktop & CLI (UserPromptSubmit/PreToolUse injection + Stop busy-turn continuation)" + binNote + "; idle sessions cannot be woken externally without `agent_send(mode='turn')` or `agents adopt --desktop`."
+		claudeReadiness.Detail = "`~/.claude/settings.json` LAP hooks active for Claude Desktop & CLI (UserPromptSubmit/PreToolUse injection + Stop busy-turn continuation)" + binNote + mcpSummary + "; idle sessions cannot be woken externally without `agent_send(mode='turn')` or `agents adopt --desktop`."
+		if !claudeMCPOK {
+			claudeReadiness.NextAction = "Run `agents setup --claude` to register the `lap` MCP server."
+		}
 	case claudeBin != "" && claudeAuth.Checked && !claudeAuth.LoggedIn:
 		claudeReadiness.Status = "not_configured"
 		claudeReadiness.WakeupCapability = "none"
-		claudeReadiness.Detail = "Claude binary found" + binNote + ", but LAP hooks are not installed in `~/.claude/settings.json` and standalone CLI auth is logged out."
-		claudeReadiness.NextAction = "Run `agents setup --claude` for Desktop & CLI hook delivery (and `claude auth login` for headless `claude -p` turns)."
+		claudeReadiness.Detail = "Claude binary found" + binNote + mcpSummary + ", but LAP hooks are not installed in `~/.claude/settings.json` and standalone CLI auth is logged out."
+		claudeReadiness.NextAction = "Run `agents setup --claude` for Desktop & CLI hook + MCP delivery (and optionally `claude auth login` for headless `claude -p` turns)."
 	case claudeBin != "":
 		claudeReadiness.Status = "not_configured"
 		claudeReadiness.WakeupCapability = "none"
-		claudeReadiness.Detail = "`claude` CLI installed" + binNote + " (`agent_send(mode='turn')` works), but LAP hooks are not installed in `~/.claude/settings.json`."
+		claudeReadiness.Detail = "`claude` CLI installed" + binNote + mcpSummary + " (`agent_send(mode='turn')` works), but LAP hooks are not installed in `~/.claude/settings.json`."
 		claudeReadiness.NextAction = "Run `agents setup --claude` to install zero-UI hook injection and Stop continuation."
+	case claudeDesktopPresent:
+		claudeReadiness.Status = "not_configured"
+		claudeReadiness.WakeupCapability = "none"
+		claudeReadiness.Detail = "Claude Desktop detected" + mcpSummary + ", but LAP hooks are not installed in `~/.claude/settings.json` and bundled `claude` CLI was not found yet (open Code tab once in Claude.app)."
+		claudeReadiness.NextAction = "Run `agents setup --claude` to configure hooks & MCP for Claude Desktop."
 	default:
 		claudeReadiness.Status = "missing_cli"
 		claudeReadiness.WakeupCapability = "none"
@@ -552,6 +875,11 @@ func collectDeliveryReadiness(ctx context.Context) DeliveryReadinessReport {
 		})
 	}
 
+	// 8. Grok Bot (Desktop App — Observed client replica + local-exec-daemon CLI).
+	if grokSurf, ok := collectGrokBotReadiness(); ok {
+		surfaces = append(surfaces, grokSurf)
+	}
+
 	return DeliveryReadinessReport{
 		Platform: PlatformReadiness{
 			OS:                  goruntime.GOOS,
@@ -562,4 +890,91 @@ func collectDeliveryReadiness(ctx context.Context) DeliveryReadinessReport {
 		},
 		Surfaces: surfaces,
 	}
+}
+
+func collectGrokBotReadiness() (SurfaceReadiness, bool) {
+	appSupport := indexer.GrokBotAppSupport()
+	grokHome := indexer.GrokBotHome()
+
+	detected := false
+	configPath := ""
+	var notes []string
+
+	if appSupport != "" {
+		persistDir := filepath.Join(appSupport, "sand-client-persistence")
+		if fi, err := os.Stat(persistDir); err == nil && fi.IsDir() {
+			detected = true
+			configPath = persistDir
+		}
+		if data, err := os.ReadFile(filepath.Join(appSupport, "desktop-status.json")); err == nil && len(data) > 0 {
+			detected = true
+			var st struct {
+				PID        int    `json:"pid"`
+				AppVersion string `json:"appVersion"`
+			}
+			if json.Unmarshal(data, &st) == nil {
+				if st.AppVersion != "" {
+					notes = append(notes, "Grok Bot "+st.AppVersion)
+				}
+				if st.PID > 0 && store.IsPIDAlive(st.PID) {
+					notes = append(notes, "desktop app running")
+				}
+			}
+		}
+	}
+
+	localExecRunning := false
+	if grokHome != "" {
+		if data, err := os.ReadFile(filepath.Join(grokHome, "local-exec-daemon.json")); err == nil && len(data) > 0 {
+			detected = true
+			var dm struct {
+				PID int `json:"pid"`
+			}
+			if json.Unmarshal(data, &dm) == nil && dm.PID > 0 && store.IsPIDAlive(dm.PID) {
+				localExecRunning = true
+				notes = append(notes, "local-exec-daemon running")
+			}
+		}
+		if data, err := os.ReadFile(filepath.Join(grokHome, "settings.json")); err == nil && len(data) > 0 {
+			var cfg struct {
+				LocalToolPermission string `json:"localToolPermission"`
+			}
+			if json.Unmarshal(data, &cfg) == nil && strings.TrimSpace(cfg.LocalToolPermission) != "" {
+				notes = append(notes, "localToolPermission="+strings.TrimSpace(cfg.LocalToolPermission))
+			}
+		}
+	}
+
+	if !detected && goruntime.GOOS == "darwin" && os.Getenv("LAP_GROKBOT_SKIP_APP_BUNDLE") != "1" && strings.TrimSpace(os.Getenv("LAP_HOME")) == "" {
+		if _, err := os.Stat("/Applications/Grok Bot.app"); err == nil {
+			detected = true
+			configPath = "/Applications/Grok Bot.app"
+		}
+	}
+	if !detected {
+		return SurfaceReadiness{}, false
+	}
+
+	prefix := ""
+	if len(notes) > 0 {
+		prefix = strings.Join(notes, ", ") + "; "
+	}
+	detail := prefix + "observed-only read-only client-replica indexing (`sand-client-persistence`); Grok Bot cloud/Box MCP does not spawn host stdio `agents mcp`, but Grok Bot agents can invoke `agents` CLI via local-exec-daemon."
+	nextAction := ""
+	if !localExecRunning {
+		nextAction = "Enable local execution in Grok Bot so its agents can invoke `agents` CLI on this host."
+	}
+	return SurfaceReadiness{
+		ID:                  "grok-bot",
+		Driver:              "grok-bot",
+		Surface:             "desktop",
+		Status:              "ready",
+		WakeupCapability:    "none",
+		CanWakeFromIdle:     false,
+		CanSendTurn:         false,
+		BusyTurnAutoDeliver: false,
+		ConfigPath:          configPath,
+		Detail:              detail,
+		NextAction:          nextAction,
+	}, true
 }

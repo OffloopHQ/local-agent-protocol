@@ -18,6 +18,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	lapruntime "github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 )
 
@@ -1203,7 +1204,11 @@ func syncCodexCloud(ctx context.Context, st *store.Store, rep *SyncReport) {
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(probeCtx, "codex", "cloud", "list", "--json")
+	codexBin := lapruntime.ResolveCodexBinary()
+	if codexBin == "" {
+		codexBin = "codex"
+	}
+	cmd := exec.CommandContext(probeCtx, codexBin, "cloud", "list", "--json")
 	out, err := cmd.Output()
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex cloud list probe failed: %v", err))

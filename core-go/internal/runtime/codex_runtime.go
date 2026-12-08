@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -27,9 +29,153 @@ type CodexBackend struct {
 
 func (c CodexBackend) Name() string { return "codex" }
 
+// ResolveCodexBinary returns the preferred OpenAI Codex executable path across
+// LAP_CODEX_BIN, PATH, ~/.local/bin/codex, ~/.codex/packages/*, and ChatGPT/Codex desktop app bundles.
+func ResolveCodexBinary() string {
+	bin, _ := ResolveCodexBinaryDetail()
+	return bin
+}
+
+// ResolveCodexBinaryDetail returns the discovered Codex executable path and its source
+// ("env" | "path" | "local_bin" | "codex_package" | "chatgpt_bundle" | "desktop_bundle" | "").
+func ResolveCodexBinaryDetail() (string, string) {
+	if v := strings.TrimSpace(os.Getenv("LAP_CODEX_BIN")); v != "" {
+		return v, "env"
+	}
+	if bin, err := exec.LookPath("codex"); err == nil && strings.TrimSpace(bin) != "" {
+		return bin, "path"
+	}
+	binName := "codex"
+	if goruntime.GOOS == "windows" {
+		binName = "codex.exe"
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		localBin := filepath.Join(home, ".local", "bin", binName)
+		if isExecutableFile(localBin) {
+			return localBin, "local_bin"
+		}
+	}
+	if pkgBin := findCodexPackageBinary(binName); pkgBin != "" {
+		return pkgBin, "codex_package"
+	}
+	if appBin, source := findCodexDesktopAppBinary(binName); appBin != "" {
+		return appBin, source
+	}
+	return "", ""
+}
+
+func isExecutableFile(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	fi, err := os.Stat(p)
+	if err != nil || fi.IsDir() {
+		return false
+	}
+	if goruntime.GOOS == "windows" {
+		return true
+	}
+	return fi.Mode()&0o111 != 0
+}
+
+func findCodexPackageBinary(binName string) string {
+	codexHome := resolveCodexHomeDir()
+	if codexHome == "" {
+		return ""
+	}
+	direct := []string{
+		filepath.Join(codexHome, "packages", "standalone", "current", "bin", binName),
+		filepath.Join(codexHome, "packages", "standalone", "current", binName),
+		filepath.Join(codexHome, "packages", "app-server-daemon", "current", "bin", binName),
+		filepath.Join(codexHome, "packages", "app-server-daemon", "current", binName),
+	}
+	for _, p := range direct {
+		if isExecutableFile(p) {
+			return p
+		}
+	}
+	patterns := []string{
+		filepath.Join(codexHome, "packages", "standalone", "releases", "*", "bin", binName),
+		filepath.Join(codexHome, "packages", "standalone", "releases", "*", binName),
+		filepath.Join(codexHome, "packages", "app-server-daemon", "releases", "*", "bin", binName),
+		filepath.Join(codexHome, "packages", "app-server-daemon", "releases", "*", binName),
+	}
+	type cand struct {
+		path  string
+		mtime int64
+	}
+	var cands []cand
+	for _, pat := range patterns {
+		matches, _ := filepath.Glob(pat)
+		for _, p := range matches {
+			if !isExecutableFile(p) {
+				continue
+			}
+			if fi, err := os.Stat(p); err == nil {
+				cands = append(cands, cand{path: p, mtime: fi.ModTime().UnixNano()})
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return ""
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].mtime != cands[j].mtime {
+			return cands[i].mtime > cands[j].mtime
+		}
+		return cands[i].path > cands[j].path
+	})
+	return cands[0].path
+}
+
+func findCodexDesktopAppBinary(binName string) (string, string) {
+	if os.Getenv("LAP_CODEX_SKIP_APP_BUNDLE") == "1" {
+		return "", ""
+	}
+	var roots []string
+	if custom := strings.TrimSpace(os.Getenv("LAP_CODEX_APP_SEARCH_DIRS")); custom != "" {
+		for _, dir := range filepath.SplitList(custom) {
+			if d := strings.TrimSpace(dir); d != "" {
+				roots = append(roots, d)
+			}
+		}
+	} else if goruntime.GOOS == "darwin" {
+		roots = append(roots, "/Applications")
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			roots = append(roots, filepath.Join(home, "Applications"))
+		}
+	}
+	if len(roots) == 0 {
+		return "", ""
+	}
+	type relCand struct {
+		rel    []string
+		source string
+	}
+	rels := []relCand{
+		{[]string{"ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", binName}, "chatgpt_bundle"},
+		{[]string{"ChatGPT.app", "Contents", "Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", binName}, "chatgpt_bundle"},
+		{[]string{"Codex.app", "Contents", "Resources", "codex-cli", "bin", binName}, "desktop_bundle"},
+		{[]string{"Codex.app", "Contents", "Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", binName}, "desktop_bundle"},
+		{[]string{"Codex.app", "Contents", "Resources", binName}, "desktop_bundle"},
+	}
+	for _, root := range roots {
+		for _, rc := range rels {
+			p := filepath.Join(append([]string{root}, rc.rel...)...)
+			if isExecutableFile(p) {
+				return p, rc.source
+			}
+		}
+	}
+	return "", ""
+}
+
 func (c CodexBackend) bin() string {
 	if strings.TrimSpace(c.Binary) != "" {
 		return c.Binary
+	}
+	if resolved := ResolveCodexBinary(); resolved != "" {
+		return resolved
 	}
 	return "codex"
 }
@@ -408,7 +554,7 @@ func CodexQueueDetailed(ctx context.Context, threadID, message string, resume bo
 	if resume {
 		args = append(args, "--resume")
 	}
-	codexBin := strings.TrimSpace(os.Getenv("LAP_CODEX_BIN"))
+	codexBin := ResolveCodexBinary()
 	if codexBin == "" {
 		codexBin = "codex"
 	}
@@ -475,11 +621,11 @@ func CodexAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
 		if strings.TrimSpace(req.Prompt) != "" {
 			args = append(args, req.Prompt)
 		}
-		codexBin := strings.TrimSpace(os.Getenv("LAP_CODEX_BIN"))
-	if codexBin == "" {
-		codexBin = "codex"
-	}
-	cmd := exec.CommandContext(ctx, codexBin, args...)
+		codexBin := ResolveCodexBinary()
+		if codexBin == "" {
+			codexBin = "codex"
+		}
+		cmd := exec.CommandContext(ctx, codexBin, args...)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -498,11 +644,11 @@ func CodexAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
 		if strings.TrimSpace(req.Prompt) != "" {
 			args = append(args, req.Prompt)
 		}
-		codexBin := strings.TrimSpace(os.Getenv("LAP_CODEX_BIN"))
-	if codexBin == "" {
-		codexBin = "codex"
-	}
-	cmd := exec.CommandContext(ctx, codexBin, args...)
+		codexBin := ResolveCodexBinary()
+		if codexBin == "" {
+			codexBin = "codex"
+		}
+		cmd := exec.CommandContext(ctx, codexBin, args...)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -548,7 +694,7 @@ func CodexAppServerProxySteer(ctx context.Context, sockPath, threadID, expectedT
 		return nil, err
 	}
 
-	codexBin := strings.TrimSpace(os.Getenv("LAP_CODEX_BIN"))
+	codexBin := ResolveCodexBinary()
 	if codexBin == "" {
 		codexBin = "codex"
 	}
@@ -607,7 +753,11 @@ func CodexCloud(ctx context.Context, subcmd string, args ...string) (string, err
 		return "", fmt.Errorf("unsupported codex cloud subcommand %q (expected list|status|diff|apply|exec)", subcmd)
 	}
 	cmdArgs := append([]string{"cloud", subcmd}, args...)
-	cmd := exec.CommandContext(ctx, "codex", cmdArgs...)
+	codexBin := ResolveCodexBinary()
+	if codexBin == "" {
+		codexBin = "codex"
+	}
+	cmd := exec.CommandContext(ctx, codexBin, cmdArgs...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return string(out), fmt.Errorf("codex cloud %s failed: %w: %s", subcmd, err, strings.TrimSpace(string(out)))

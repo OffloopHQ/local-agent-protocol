@@ -82,7 +82,7 @@ func SyncAll(ctx context.Context, st *store.Store, opts SyncOptions) (*SyncRepor
 		return rep, err
 	}
 
-	const totalDrivers = 5
+	const totalDrivers = 6
 	emitProgress(opts, "codex", "Syncing codex sessions", 1, totalDrivers)
 	syncCodex(ctx, st, opts, rep)
 	if err := ctx.Err(); err != nil {
@@ -109,6 +109,12 @@ func SyncAll(ctx context.Context, st *store.Store, opts SyncOptions) (*SyncRepor
 
 	emitProgress(opts, "antigravity", "Syncing antigravity sessions", 5, totalDrivers)
 	syncAntigravity(ctx, st, opts, rep)
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
+
+	emitProgress(opts, "grok-bot", "Syncing grok-bot sessions", 6, totalDrivers)
+	syncGrokBot(ctx, st, opts, rep)
 	return rep, ctx.Err()
 }
 
@@ -193,6 +199,15 @@ func EnsureSessionIndexed(ctx context.Context, st *store.Store, sessionURI strin
 		}
 	case "opencode":
 		syncOpenCode(ctx, st, SyncOptions{MaxFilesPerDriver: 5}, rep)
+	case "grok-bot":
+		if p := stringFromMap(caps, "transcriptPath"); p != "" {
+			agentID := strings.TrimPrefix(sess.SessionURI, "lap://grok-bot/")
+			if agentID != "" {
+				syncGrokBotTranscriptReplica(ctx, st, agentID, p, SyncOptions{}, rep)
+			}
+		} else {
+			syncGrokBot(ctx, st, SyncOptions{MaxFilesPerDriver: 5}, rep)
+		}
 	case "antigravity", "agy":
 		if ReconcileManagedAntigravityBinding(ctx, st, sess) {
 			caps = parseCapsMap(sess.CapabilitiesJSON)

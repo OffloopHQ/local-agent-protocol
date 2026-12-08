@@ -2,8 +2,12 @@ package driver
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	goruntime "runtime"
+	"strings"
 
-	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
+	lapruntime "github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
 )
 
 // ClaudeDriver adapts Claude Code CLI and Claude Desktop App (Code Tab + Cowork) strictly via official interfaces.
@@ -20,18 +24,64 @@ func (ClaudeDriver) Probe(ctx context.Context) ProbeResult {
 		OutputSchema: "native",
 		Channels:     []string{"claude agents --json", "stream-json", "hooks", "mcp-channels", "--desktop --resume"},
 	}
-	if bin := runtime.ResolveClaudeBinary(); bin != "" {
+	if bin, source := lapruntime.ResolveClaudeBinaryDetail(); bin != "" {
 		res.Installed = true
 		res.BinaryPath = bin
 		res.Version = runVersion(ctx, bin, "--version")
+		if source != "" && source != "path" {
+			res.Channels = append(res.Channels, "binary:"+source)
+		}
 	}
-	for _, rel := range [][]string{
-		{".claude", "projects"},
-		{"Library", "Application Support", "Claude", "claude-code-sessions"},
-		{"Library", "Application Support", "Claude", "local-agent-mode-sessions"},
-	} {
-		if p := expandHome(rel...); pathExists(p) {
+
+	claudeHome := strings.TrimSpace(os.Getenv("LAP_CLAUDE_HOME"))
+	if claudeHome == "" {
+		claudeHome = strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
+	}
+	if claudeHome == "" {
+		claudeHome = expandHome(".claude")
+	}
+	if claudeHome != "" {
+		if p := filepath.Join(claudeHome, "projects"); pathExists(p) {
 			res.Transcripts = append(res.Transcripts, p)
+		}
+	}
+
+	appSupport := strings.TrimSpace(os.Getenv("LAP_CLAUDE_APP_SUPPORT"))
+	if appSupport == "" {
+		appSupport = strings.TrimSpace(os.Getenv("LAP_CLAUDE_APPSUPPORT"))
+	}
+	if appSupport == "" {
+		switch goruntime.GOOS {
+		case "darwin":
+			appSupport = expandHome("Library", "Application Support", "Claude")
+		case "windows":
+			if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+				appSupport = filepath.Join(appData, "Claude")
+			} else {
+				appSupport = expandHome("AppData", "Roaming", "Claude")
+			}
+		default:
+			appSupport = expandHome(".config", "Claude")
+		}
+	}
+	if appSupport != "" {
+		for _, sub := range []string{"claude-code-sessions", "local-agent-mode-sessions"} {
+			if p := filepath.Join(appSupport, sub); pathExists(p) {
+				res.Transcripts = append(res.Transcripts, p)
+			}
+		}
+	}
+
+	if !res.Installed {
+		hasDesktopApp := false
+		if goruntime.GOOS == "darwin" && os.Getenv("LAP_CLAUDE_SKIP_APP_BUNDLE") != "1" {
+			if pathExists("/Applications/Claude.app") || pathExists(expandHome("Applications", "Claude.app")) {
+				hasDesktopApp = true
+			}
+		}
+		if len(res.Transcripts) > 0 || hasDesktopApp {
+			res.Installed = true
+			res.Version = "desktop-app"
 		}
 	}
 	return res
