@@ -378,10 +378,14 @@ func ServeStdioWithOptions(ctx context.Context, version string, includeAllTools 
 	mgr := runtime.NewManager(st)
 	defer mgr.CloseAll(context.Background())
 
-	srv := NewServerWithOptions(st, mgr, version, includeAllTools)
+	srv, hub := newServerWithHub(st, mgr, version, includeAllTools)
+	hub.InitWatermarks(ctx, st)
+	stopPoller := hub.StartPoller(ctx, srv, st, time.Second)
+	defer stopPoller()
+
 	_, closeReloader := AttachBinaryHotReloader(ctx, srv, includeAllTools)
 	defer closeReloader()
-	return srv.Run(ctx, &mcp.StdioTransport{})
+	return srv.Run(ctx, hub.WrapTransport(&mcp.StdioTransport{}))
 }
 
 // NewServer constructs a lean LAP MCP server (7 core tools by default; set LAP_MCP_ALL_TOOLS=1 for legacy tools).
@@ -391,12 +395,26 @@ func NewServer(st *store.Store, mgr *runtime.Manager, version string) *mcp.Serve
 
 // NewServerWithOptions constructs a LAP MCP server backed by st and mgr.
 func NewServerWithOptions(st *store.Store, mgr *runtime.Manager, version string, includeAllTools bool) *mcp.Server {
+	srv, _ := newServerWithHub(st, mgr, version, includeAllTools)
+	return srv
+}
+
+func newServerWithHub(st *store.Store, mgr *runtime.Manager, version string, includeAllTools bool) (*mcp.Server, *NotificationHub) {
+	hub := newNotificationHub()
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "lap",
 		Title:   "Local Agent Protocol",
 		Version: version,
 	}, &mcp.ServerOptions{
-		Instructions: serverInstructions,
+		Instructions:       serverInstructions,
+		InitializedHandler: hub.OnInitialized,
+		SubscribeHandler:   hub.OnSubscribe,
+		UnsubscribeHandler: hub.OnUnsubscribe,
+		Capabilities: &mcp.ServerCapabilities{
+			Logging:      &mcp.LoggingCapabilities{},
+			Resources:    &mcp.ResourceCapabilities{Subscribe: true, ListChanged: true},
+			Experimental: map[string]any{"claude/channel": map[string]any{}},
+		},
 	})
 
 	// Panic-recovery middleware so no unexpected panic can ever crash the stdio server.
@@ -429,7 +447,7 @@ func NewServerWithOptions(st *store.Store, mgr *runtime.Manager, version string,
 	registerResources(srv, st)
 	registerPrompts(srv)
 
-	return srv
+	return srv, hub
 }
 
 func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *syncCoordinator, includeAllTools bool) {
