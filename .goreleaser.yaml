@@ -110,7 +110,7 @@ homebrew_casks:
       args:
         - completion
     hooks:
-      post:
+      pre:
         install_steps: |
           on_macos do
             run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/agents"]
