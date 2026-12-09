@@ -203,7 +203,7 @@ agents workflow run audit_fix.py --args '{"files":["internal/auth/token.go"]}'
 | Command | Flags & Purpose |
 | --- | --- |
 | `agents setup` | `--all`, `--skill`, `--claude`, `--codex`, `--antigravity`, `--dry-run`, `--json`: Wire `lap` MCP server + Skill across local harnesses (interactive wizard on TTY with no flags) |
-| `agents mcp` | Start the local `lap` MCP server over stdio (invoked automatically by MCP host clients) |
+| `agents mcp` | Start the local `lap` MCP server (stdio by default; `--http 127.0.0.1:8787`, `--http-path /mcp`, `--auth-token`, `--allow-non-loopback` for opt-in loopback Streamable HTTP + MCP Events) |
 | `agents doctor` | `--json`: Diagnose installed harnesses, versions, terminal substrates, `LAP_HOME`, and `Runtime Dir` |
 | `agents init` | `--dry-run`: Initialize `~/.agents/lap/state.db` and install `~/.agents/skills/agents/SKILL.md` |
 | `agents skill` | Print the full version-exact agent guide, or run `skill install [--claude]` / `skill remove` |

@@ -9,7 +9,7 @@ Because `agents mcp` runs locally on your workstation with access to your coding
 
 ## 1. Local Stdio Trust Boundary
 
-- **No network listeners**: `agents mcp` communicates exclusively over standard input/output (`stdio`) with the parent coding agent process. It never binds a TCP port or exposes an HTTP server.
+- **No network listeners by default**: `agents mcp` communicates exclusively over standard input/output (`stdio`) with the parent coding agent process. When you explicitly opt into Streamable HTTP (`agents mcp --http 127.0.0.1:8787`), LAP enforces loopback-only binding by default (refusing `0.0.0.0` unless `--allow-non-loopback` is passed), supports Bearer token authentication (`--auth-token`), and protects MCP Events webhook delivery with Standard Webhooks HMAC-SHA256 signatures, HTTPS enforcement, redirect blocking, and dial-time SSRF IP filtering.
 - **No global privileged daemon**: There is no root service, `launchd` agent, or shared system socket. Every operation runs strictly as your local OS user (`uid`).
 - **Panic-recovery middleware**: All incoming MCP requests pass through panic-recovery middleware in `core-go/internal/mcp/server.go`. An unexpected error returns a structured `isError: true` response instead of crashing the stdio transport or leaking stack traces to the model (diagnostics go only to `stderr`).
 

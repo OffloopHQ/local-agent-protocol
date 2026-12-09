@@ -199,6 +199,26 @@ These commands remain available in the `agents` CLI (and Python/TypeScript SDKs)
 
 ## Built-In MCP Prompts
 
+---
+
+## MCP Notifications & ChatGPT MCP Events (SEP-3415)
+
+`agents mcp` advertises optional server-push capabilities without altering durable mailbox `delivered_at` / `acked_at` semantics:
+
+- **`resources/subscribe` & `logging`**: Clients may subscribe to `lap://inbox/unread` or `lap://{driver}/{id}` for `notifications/resources/updated`, or opt into `notifications/message` via `logging/setLevel`.
+- **`claude/channel`**: Advertised under `capabilities.experimental["claude/channel"]` for initialized Claude Code clients (`notifications/claude/channel`).
+- **OpenAI MCP Events (SEP-3415 / MCP `2026-07-28`)**: Advertised under both `capabilities.events` and `capabilities.extensions["io.modelcontextprotocol/events"]`, implementing `events/list`, `events/subscribe` (Standard Webhooks verification challenge + durable SQLite persistence), and `events/unsubscribe` for `lap.lifecycle.event` and `lap.mailbox.message` with signed HMAC-SHA256 webhook delivery.
+- **Connecting ChatGPT via `openai/tunnel-client`** (zero inbound ports):
+
+```bash
+# Option A: Stdio via tunnel-client
+tunnel-client --tunnel-id <YOUR_TUNNEL_ID> --mcp-command "agents mcp"
+
+# Option B: Loopback Streamable HTTP via tunnel-client
+agents mcp --http 127.0.0.1:8787 --auth-token "$LAP_MCP_HTTP_TOKEN"
+tunnel-client --tunnel-id <YOUR_TUNNEL_ID> --mcp-server-url http://127.0.0.1:8787/mcp
+```
+
 | Prompt Name | Arguments | Purpose |
 | --- | --- | --- |
 | `weekly_recap` | `days` *(optional, default `"7"`)* | Lists recent sessions across all harnesses, groups by repository, inspects summaries, and outputs a weekly recap |

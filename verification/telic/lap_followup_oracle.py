@@ -1736,7 +1736,7 @@ def _probe_historical_db_upgrades(
         v1_unread = conn.execute("SELECT acked_at FROM messages WHERE id='msg-v1-unread'").fetchone()[0]
     finally:
         conn.close()
-    if v1_ver != 4 or v1_sess != 1 or v1_acked is None or v1_unread is not None:
+    if v1_ver != 5 or v1_sess != 1 or v1_acked is None or v1_unread is not None:
         return (
             {
                 "fingerprint": {
@@ -1744,7 +1744,7 @@ def _probe_historical_db_upgrades(
                     "checkpoint": "v1_state_preservation",
                     "code": "v1_state_lost",
                 },
-                "diagnostics": f"v1->v4 state check failed: ver={v1_ver} sess={v1_sess} acked={v1_acked} unread={v1_unread}",
+                "diagnostics": f"v1->v5 state check failed: ver={v1_ver} sess={v1_sess} acked={v1_acked} unread={v1_unread}",
             },
             {},
         )
@@ -1820,7 +1820,7 @@ def _probe_historical_db_upgrades(
     finally:
         conn.close()
     if (
-        v2_ver != 4
+        v2_ver != 5
         or row is None
         or row[0] != "active"
         or row[1] != 42

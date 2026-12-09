@@ -400,7 +400,7 @@ func NewServerWithOptions(st *store.Store, mgr *runtime.Manager, version string,
 }
 
 func newServerWithHub(st *store.Store, mgr *runtime.Manager, version string, includeAllTools bool) (*mcp.Server, *NotificationHub) {
-	hub := newNotificationHub()
+	hub := newNotificationHub(st, version)
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "lap",
 		Title:   "Local Agent Protocol",
@@ -414,6 +414,7 @@ func newServerWithHub(st *store.Store, mgr *runtime.Manager, version string, inc
 			Logging:      &mcp.LoggingCapabilities{},
 			Resources:    &mcp.ResourceCapabilities{Subscribe: true, ListChanged: true},
 			Experimental: map[string]any{"claude/channel": map[string]any{}},
+			Extensions:   map[string]any{mcpEventsExtensionKey: map[string]any{}},
 		},
 	})
 

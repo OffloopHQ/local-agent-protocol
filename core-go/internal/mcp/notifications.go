@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -41,14 +42,18 @@ type NotificationHub struct {
 	seenMsgIDs     map[string]struct{}
 	seenMsgOrder   []string
 	evWatermarkSeq int64
+	events         *EventManager
+	version        string
 }
 
-func newNotificationHub() *NotificationHub {
+func newNotificationHub(st *store.Store, version string) *NotificationHub {
 	return &NotificationHub{
 		conns:         make(map[mcp.Connection]struct{}),
 		initialized:   make(map[*mcp.ServerSession]bool),
 		subscriptions: make(map[*mcp.ServerSession]map[string]struct{}),
 		seenMsgIDs:    make(map[string]struct{}),
+		events:        newEventManager(st),
+		version:       version,
 	}
 }
 
@@ -131,10 +136,29 @@ type notificationConn struct {
 }
 
 func (c *notificationConn) Read(ctx context.Context) (jsonrpc.Message, error) {
-	return c.inner.Read(ctx)
+	for {
+		msg, err := c.inner.Read(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if req, ok := msg.(*jsonrpc.Request); ok && c.hub != nil && c.hub.events != nil {
+			if resp, handled := c.hub.events.HandleJSONRPC(ctx, req, c.hub.version); handled {
+				_ = c.inner.Write(ctx, resp)
+				continue
+			}
+		}
+		return msg, nil
+	}
 }
 
 func (c *notificationConn) Write(ctx context.Context, msg jsonrpc.Message) error {
+	if resp, ok := msg.(*jsonrpc.Response); ok && resp != nil && resp.Error == nil && len(resp.Result) > 0 {
+		if updated, changed := augmentCapabilitiesWithEvents(resp.Result); changed {
+			cp := *resp
+			cp.Result = updated
+			return c.inner.Write(ctx, &cp)
+		}
+	}
 	return c.inner.Write(ctx, msg)
 }
 
@@ -397,6 +421,9 @@ func (h *NotificationHub) PollOnce(ctx context.Context, srv *mcp.Server, st *sto
 						"thread_id":  m.ThreadID,
 					})
 				}
+				if h.events != nil {
+					h.events.DispatchMessage(ctx, st, m)
+				}
 			}
 		}
 	}
@@ -429,11 +456,15 @@ func (h *NotificationHub) PollOnce(ctx context.Context, srv *mcp.Server, st *sto
 				"turnId":     ev.TurnID,
 				"turnSeq":    ev.TurnSeq,
 			})
+			if h.events != nil {
+				h.events.DispatchLifecycleEvent(ctx, st, ev)
+			}
 		}
 	}
 }
 
-// StartPoller starts a background read-only poller that calls PollOnce on interval.
+// StartPoller starts a background read-only poller that wakes immediately on state.db-notify
+// fsnotify events (when available) and falls back to interval ticks.
 // The returned stop function cancels the poller and waits for clean goroutine exit.
 func (h *NotificationHub) StartPoller(ctx context.Context, srv *mcp.Server, st *store.Store, interval time.Duration) (stop func()) {
 	if interval <= 0 {
@@ -445,12 +476,41 @@ func (h *NotificationHub) StartPoller(ctx context.Context, srv *mcp.Server, st *
 		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+
+		var watcher *fsnotify.Watcher
+		var watchEvents <-chan fsnotify.Event
+		var watchErrors <-chan error
+		if st != nil {
+			if sigPath, err := st.EnsureNotifySignalFile(); err == nil && sigPath != "" {
+				if w, err := fsnotify.NewWatcher(); err == nil {
+					if err := w.Add(sigPath); err == nil {
+						watcher = w
+						watchEvents = w.Events
+						watchErrors = w.Errors
+						defer watcher.Close()
+					} else {
+						_ = w.Close()
+					}
+				}
+			}
+		}
+
 		for {
 			select {
 			case <-pollCtx.Done():
 				return
 			case <-ticker.C:
 				h.PollOnce(pollCtx, srv, st)
+			case _, ok := <-watchEvents:
+				if !ok {
+					watchEvents = nil
+					continue
+				}
+				h.PollOnce(pollCtx, srv, st)
+			case _, ok := <-watchErrors:
+				if !ok {
+					watchErrors = nil
+				}
 			}
 		}
 	}()

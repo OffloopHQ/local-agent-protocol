@@ -178,13 +178,13 @@ func TestStoreOpen_ConcurrentGoroutinesColdStart(t *testing.T) {
 	for err := range errs {
 		t.Fatal(err)
 	}
-	assertSchemaVersionClean(t, dbPath, 4)
+	assertSchemaVersionClean(t, dbPath, 5)
 }
 
 func TestStoreOpen_MultiProcessColdStartSubprocesses(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "isolated-lap", "state.db")
 	runParallelMigrationSubprocesses(t, dbPath, 16)
-	assertSchemaVersionClean(t, dbPath, 4)
+	assertSchemaVersionClean(t, dbPath, 5)
 }
 
 func TestStoreOpen_MultiProcessUpgradeFromV1AndV2PreservesSubscriptionsAndAcks(t *testing.T) {
@@ -239,7 +239,7 @@ func TestStoreOpen_MultiProcessUpgradeFromV1AndV2PreservesSubscriptionsAndAcks(t
 
 		// Launch 16 parallel OS subprocesses upgrading v2 -> v4 simultaneously.
 		runParallelMigrationSubprocesses(t, dbPath, 16)
-		assertSchemaVersionClean(t, dbPath, 4)
+		assertSchemaVersionClean(t, dbPath, 5)
 
 		// Verify all 5 subscriptions, their ACK state, v3 defaults, and message acks are 100% preserved.
 		ctx := context.Background()
@@ -301,7 +301,7 @@ func TestStoreOpen_MultiProcessUpgradeFromV1AndV2PreservesSubscriptionsAndAcks(t
 		}
 
 		runParallelMigrationSubprocesses(t, dbPath, 12)
-		assertSchemaVersionClean(t, dbPath, 4)
+		assertSchemaVersionClean(t, dbPath, 5)
 
 		ctx := context.Background()
 		st, err := Open(ctx, dbPath)
@@ -317,6 +317,9 @@ func TestStoreOpen_MultiProcessUpgradeFromV1AndV2PreservesSubscriptionsAndAcks(t
 		msgs, err := st.ListMessages(ctx, "lap://antigravity/main", true, "msg-v1-acked", 5)
 		if err != nil || len(msgs) != 1 || msgs[0].AckedAt == nil || *msgs[0].AckedAt != ackedAt {
 			t.Fatalf("expected v1 acked message preserved, got %+v err=%v", msgs, err)
+		}
+		if eventSubs, err := st.ListActiveMCPEventSubscriptions(ctx, "", time.Now().UnixMilli()); err != nil || len(eventSubs) != 0 {
+			t.Fatalf("expected empty mcp_event_subscriptions table after v5 upgrade, got %+v err=%v", eventSubs, err)
 		}
 	})
 }

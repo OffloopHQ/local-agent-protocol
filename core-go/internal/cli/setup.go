@@ -824,15 +824,43 @@ func newAPICmd() *cobra.Command {
 }
 
 func newMCPCmd() *cobra.Command {
-	var allTools bool
+	var (
+		allTools         bool
+		httpAddr         string
+		httpPath         string
+		authToken        string
+		allowNonLoopback bool
+	)
 	cmd := &cobra.Command{
 		Use:   "mcp",
-		Short: "Run the compact LAP stdio MCP server (7 core tools by default; --all-tools for legacy aliases)",
+		Short: "Run the compact LAP MCP server (stdio by default; --http for loopback Streamable HTTP + MCP Events)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return mcpserver.ServeStdioWithOptions(cmd.Context(), buildinfo.Version(), allTools || os.Getenv("LAP_MCP_ALL_TOOLS") == "1")
+			includeAll := allTools || os.Getenv("LAP_MCP_ALL_TOOLS") == "1"
+			addr := strings.TrimSpace(httpAddr)
+			if addr == "" {
+				addr = strings.TrimSpace(os.Getenv("LAP_MCP_HTTP_ADDR"))
+			}
+			if addr != "" {
+				token := strings.TrimSpace(authToken)
+				if token == "" {
+					token = strings.TrimSpace(os.Getenv("LAP_MCP_HTTP_TOKEN"))
+				}
+				return mcpserver.ServeHTTPWithOptions(cmd.Context(), buildinfo.Version(), mcpserver.HTTPOptions{
+					Addr:             addr,
+					Path:             httpPath,
+					IncludeAllTools:  includeAll,
+					AuthToken:        token,
+					AllowNonLoopback: allowNonLoopback,
+				})
+			}
+			return mcpserver.ServeStdioWithOptions(cmd.Context(), buildinfo.Version(), includeAll)
 		},
 	}
 	cmd.Flags().BoolVar(&allTools, "all-tools", false, "Also register legacy/CLI-overlap MCP tools (session_handoff, session_adopt, agent_steer, agent_interrupt, inbox_read, task_board, workflow_run, lap_api_describe)")
+	cmd.Flags().StringVar(&httpAddr, "http", "", "Opt-in Streamable HTTP listen address (loopback-only by default, e.g. 127.0.0.1:8787; env: LAP_MCP_HTTP_ADDR)")
+	cmd.Flags().StringVar(&httpPath, "http-path", "/mcp", "HTTP mount path for Streamable HTTP MCP (default /mcp)")
+	cmd.Flags().StringVar(&authToken, "auth-token", "", "Optional Bearer token required on HTTP MCP requests (env: LAP_MCP_HTTP_TOKEN)")
+	cmd.Flags().BoolVar(&allowNonLoopback, "allow-non-loopback", false, "Explicitly allow --http to bind a non-loopback address (disabled by default for security)")
 	return cmd
 }
 
