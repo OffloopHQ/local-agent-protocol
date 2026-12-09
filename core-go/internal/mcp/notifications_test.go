@@ -183,6 +183,17 @@ func TestMCPResourceSubscribeAndUnsubscribe(t *testing.T) {
 		t.Fatalf("expected error subscribing to empty URI")
 	}
 
+	hasSub := func(uri string) bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		for _, subs := range hub.subscriptions {
+			if _, ok := subs[uri]; ok {
+				return true
+			}
+		}
+		return false
+	}
+
 	// Subscribe to unread inbox and a specific session URI.
 	if err := cs.Subscribe(ctx, &mcp.SubscribeParams{URI: "lap://inbox/unread"}); err != nil {
 		t.Fatalf("subscribe lap://inbox/unread: %v", err)
@@ -190,6 +201,9 @@ func TestMCPResourceSubscribeAndUnsubscribe(t *testing.T) {
 	if err := cs.Subscribe(ctx, &mcp.SubscribeParams{URI: "lap://codex/s1"}); err != nil {
 		t.Fatalf("subscribe lap://codex/s1: %v", err)
 	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return hasSub("lap://inbox/unread") && hasSub("lap://codex/s1")
+	}, "subscriptions registered on server")
 
 	now := time.Now().UnixMilli()
 	if err := st.SendMessage(ctx, &store.Message{
@@ -235,6 +249,12 @@ func TestMCPResourceSubscribeAndUnsubscribe(t *testing.T) {
 	if err := cs.Unsubscribe(ctx, &mcp.UnsubscribeParams{URI: "lap://inbox/unread"}); err != nil {
 		t.Fatalf("unsubscribe lap://inbox/unread: %v", err)
 	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !hasSub("lap://inbox/unread")
+	}, "unsubscribe processed on server")
+	// Allow go-sdk's server.unsubscribe to finish removing the URI from s.resourceSubscriptions
+	// immediately after UnsubscribeHandler returns.
+	time.Sleep(25 * time.Millisecond)
 	mu.Lock()
 	updatedURIs = nil
 	mu.Unlock()
