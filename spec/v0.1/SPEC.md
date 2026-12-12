@@ -41,6 +41,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 1. Mid-turn steering (`turn.steer`) MUST be distinct from asynchronous peer messaging (`message.send`) and cancellation (`turn.interrupt`).
 2. `turn.steer` MUST accept an optional optimistic lock `expectedTurnId` and MUST return an explicit `SteerDeliveryStatus`: `accepted_in_turn`, `queued_for_next_turn`, `degraded_interrupt`, or `rejected_turn_ended`.
 3. `message.send` accepts `delivery` policy `auto`, `push`, or `queue` (alias `mailbox`) and MUST return an honest `deliveryActual`: `pushed_live`, `codex_queue_resume`, or `queued_mailbox`.
+   - For a running Codex thread, auto and push SHOULD steer the current turn on its owning app-server. A matching turn ID is required for `pushed_live` with `steeredTurnId`. A lost response MUST NOT cause an automatic second submission. Explicit queue requests skip steering.
 4. Persisted mailbox messages MUST follow a 3-state lifecycle:
    - `queued_unread`: stored in SQLite, not yet surfaced to the recipient.
    - `delivered_unacked`: delivered via push, hook, or read-only inbox peek (`delivered_at` set, `acked_at` unset).

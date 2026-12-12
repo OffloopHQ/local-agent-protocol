@@ -17,7 +17,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/rpc"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 )
 
@@ -662,87 +661,6 @@ func CodexAdopt(ctx context.Context, req AdoptRequest) (*AdoptResult, error) {
 			Output:     msg,
 		}, nil
 	}
-}
-
-// CodexAppServerProxySteer sends a JSON-RPC `turn/steer` request via `codex app-server proxy`.
-func CodexAppServerProxySteer(ctx context.Context, sockPath, threadID, expectedTurnID, message string) (*SteerReceipt, error) {
-	args := []string{"app-server", "proxy"}
-	if strings.TrimSpace(sockPath) != "" {
-		args = append(args, "--sock", sockPath)
-	}
-
-	params := map[string]any{
-		"threadId": threadID,
-		"input": []map[string]any{
-			{"type": "text", "text": message},
-		},
-	}
-	if expectedTurnID != "" {
-		params["expectedTurnId"] = expectedTurnID
-	}
-	rawParams, err := json.Marshal(params)
-	if err != nil {
-		return nil, err
-	}
-	reqBytes, err := json.Marshal(rpc.Request{
-		JSONRPC: "2.0",
-		ID:      1,
-		Method:  "turn/steer",
-		Params:  rawParams,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	codexBin := ResolveCodexBinary()
-	if codexBin == "" {
-		codexBin = "codex"
-	}
-	cmd := exec.CommandContext(ctx, codexBin, args...)
-	cmd.Stdin = bytes.NewReader(append(reqBytes, '\n'))
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("codex app-server proxy steer failed: %w: %s", err, strings.TrimSpace(stderr.String()))
-	}
-
-	var resp struct {
-		Result struct {
-			TurnID string `json:"turnId"`
-		} `json:"result"`
-		Error *rpc.Error `json:"error"`
-	}
-	line := bytes.TrimSpace(stdout.Bytes())
-	if idx := bytes.IndexByte(line, '\n'); idx >= 0 {
-		line = bytes.TrimSpace(line[:idx])
-	}
-	if len(line) > 0 {
-		if err := json.Unmarshal(line, &resp); err == nil {
-			if resp.Error != nil {
-				return &SteerReceipt{
-					TurnID:            expectedTurnID,
-					DeliveryStatus:    "rejected_turn_ended",
-					EffectiveStrategy: "inject",
-				}, resp.Error
-			}
-			turnID := resp.Result.TurnID
-			if turnID == "" {
-				turnID = expectedTurnID
-			}
-			return &SteerReceipt{
-				TurnID:            turnID,
-				DeliveryStatus:    "accepted_in_turn",
-				EffectiveStrategy: "inject",
-			}, nil
-		}
-	}
-
-	return &SteerReceipt{
-		TurnID:            expectedTurnID,
-		DeliveryStatus:    "accepted_in_turn",
-		EffectiveStrategy: "inject",
-	}, nil
 }
 
 // CodexCloud wraps `codex cloud list|status|diff|apply|exec`.

@@ -125,6 +125,8 @@ type RouteMessageRequest struct {
 }
 
 type RouteMessageResult struct {
+	SteeredTurnID   string `json:"steeredTurnId,omitempty"`
+	CodexQueued     bool   `json:"codexQueued,omitempty"`
 	MessageID       string `json:"messageId"`
 	DeliveryActual  string `json:"deliveryActual"`
 	WakeupTriggered bool   `json:"wakeupTriggered"`

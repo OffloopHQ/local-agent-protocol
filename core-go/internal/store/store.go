@@ -49,6 +49,8 @@ type Session struct {
 }
 
 type Message struct {
+	SteeredTurnID string `bun:"steered_turn_id" json:"steeredTurnId,omitempty"`
+	CodexQueued   bool   `bun:"codex_queued" json:"codexQueued,omitempty"`
 	bun.BaseModel `bun:"table:messages,alias:m"`
 	ID            string `bun:"id,pk" json:"id"`
 	ThreadID      string `bun:"thread_id" json:"threadId,omitempty"`
@@ -1161,7 +1163,7 @@ func sessionIDSegment(uri string) string {
 
 // GetSession resolves a session by:
 //  1. Exact canonical session_uri (e.g. "lap://antigravity/1ce8f80f-..."),
-//  1.5 Coalesced managed/native identity alias in capabilities_json (nativeSessionUri),
+//     1.5 Coalesced managed/native identity alias in capabilities_json (nativeSessionUri),
 //  2. Exact full bare session ID after "/" (e.g. "1ce8f80f-42fb-4b0d-a0c4-658db7f1608d") or native ID binding,
 //  3. Unambiguous session ID prefix or suffix of >= 4 characters (e.g. "1ce8f80f" or "658db7f1608d").
 func (s *Store) GetSession(ctx context.Context, uriOrID string) (*Session, error) {
@@ -1543,4 +1545,13 @@ func (s *Store) PurgeSessionTranscriptEventsByRawSubstr(ctx context.Context, ses
 		return err
 	}
 	return tx.Commit()
+}
+
+// RecordCodexDelivery preserves any concurrent recipient acknowledgement.
+func (s *Store) RecordCodexDelivery(ctx context.Context, m *Message) error {
+	_, err := s.db.NewUpdate().Model(m).Column("steered_turn_id", "codex_queued", "delivered_at").WherePK().Exec(ctx)
+	if err == nil {
+		s.NotifyStoreChanged()
+	}
+	return err
 }

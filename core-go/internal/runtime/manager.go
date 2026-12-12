@@ -351,9 +351,8 @@ func (m *Manager) SendTurn(ctx context.Context, req TurnRequest) (*TurnResult, e
 	return res, nil
 }
 
-// Steer routes a mid-turn steer to a hosted PeerHost, remote Peer UDS, or Codex queue_next fallback.
+// Steer routes a mid-turn steer to a hosted PeerHost, remote Peer UDS, or the owning Codex app-server.
 func (m *Manager) Steer(ctx context.Context, req SteerRequest) (*SteerReceipt, error) {
-	origStrategy := strings.TrimSpace(req.Strategy)
 	strategy, err := NormalizeSteerStrategy(req.Strategy)
 	if err != nil {
 		return nil, err
@@ -392,7 +391,20 @@ func (m *Manager) Steer(ctx context.Context, req SteerRequest) (*SteerReceipt, e
 		driverName = sess.Driver
 	}
 
-	if driverName == "codex" && threadID != "" && (strategy == "queue_next" || origStrategy == "") {
+	if driverName == "codex" && threadID != "" && strategy == "inject" {
+		r, err := steerCodex(ctx, threadID, req.ExpectedTurnID, req.Message)
+		if errors.Is(err, errCodexIdle) {
+			return nil, &rpc.Error{Code: rpc.ErrTurnMismatchOrEnded, Message: err.Error()}
+		}
+		if err != nil && r == nil {
+			var e *rpc.Error
+			if !errors.As(err, &e) {
+				return nil, &rpc.Error{Code: rpc.ErrCapabilityUnsupported, Message: err.Error()}
+			}
+		}
+		return r, err
+	}
+	if driverName == "codex" && threadID != "" && strategy == "queue_next" {
 		if err := CodexQueue(ctx, threadID, req.Message, false); err != nil {
 			return nil, err
 		}
@@ -467,7 +479,7 @@ func (m *Manager) Stop(ctx context.Context, sessionURI string) error {
 }
 
 // RouteMessage delivers a message via Peer UDS (pushed_live), Antigravity App Sidecar
-// (antigravity_sidecar_push when user-enabled), Codex queue (codex_queue_resume when delivery=="push"),
+// (antigravity_sidecar_push when user-enabled), Codex turn/steer with queue fallback,
 // or falls back honestly to persisting in SQLite state.db (queued_mailbox).
 func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*RouteMessageResult, error) {
 	if strings.TrimSpace(req.Body) == "" {
@@ -501,6 +513,9 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 		req.MessageID = msgID
 		if existing, lErr := m.st.ListMessages(ctx, req.ToURI, true, msgID, 1); lErr == nil && len(existing) == 1 {
 			m0 := existing[0]
+			if m0.SteeredTurnID != "" || m0.CodexQueued {
+				return codexReceipt(m0, true), nil
+			}
 			actual := "queued_mailbox"
 			if m0.DeliveredAt != nil {
 				actual = "pushed_live"
@@ -589,44 +604,9 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 			}
 		}
 
-		// 4. Codex live queue push: automatic on delivery=="auto" (when Codex CLI is available in
-		// the active environment) and always attempted on explicit delivery=="push".
-		// Watch notifications (`channel == "watch"`) inject the payload as `role: "developer"` via
-		// `thread/inject_items` on the Codex app-server control socket before waking the thread.
-		wantCodexPush := req.Delivery == "push" || (req.Delivery == "auto" && shouldAutoNegotiateCodexPush())
-		if wantCodexPush && driverName == "codex" && threadID != "" {
-			var receipt *CodexQueueReceipt
-			var qErr error
-			if strings.EqualFold(strings.TrimSpace(req.Channel), "watch") {
-				receipt, _, qErr = CodexDeliverWatchNotificationDetailed(ctx, threadID, req.Body, true)
-			} else {
-				formatted := fmt.Sprintf("[LAP Peer Message %s from %s]\n%s\n\n(After handling, acknowledge via agent_send({sessionUri: %q, mode: \"ack\", messageIds: [%q]}))",
-					msgID, req.FromURI, req.Body, req.ToURI, msgID)
-				receipt, qErr = CodexQueueDetailed(ctx, threadID, formatted, true)
-			}
-			if qErr == nil && receipt != nil && receipt.Resumed {
-				now := time.Now().UnixMilli()
-				_, _ = m.st.SendMessageIdempotent(ctx, &store.Message{
-					ID:          msgID,
-					FromURI:     req.FromURI,
-					ToURI:       req.ToURI,
-					Channel:     req.Channel,
-					Body:        req.Body,
-					DeliveredAt: &now,
-					CreatedAt:   now,
-				})
-				return &RouteMessageResult{
-					MessageID:       msgID,
-					DeliveryActual:  "codex_queue_resume",
-					WakeupTriggered: true,
-					RecipientRead:   false,
-				}, nil
-			}
-			if receipt != nil && receipt.Warning != "" {
-				deliveryWarn = receipt.Warning
-			} else if qErr != nil {
-				deliveryWarn = qErr.Error()
-			}
+		// 4. Prefer the current Codex turn for both peer and watch messages.
+		if driverName == "codex" && threadID != "" && (req.Delivery == "push" || shouldAutoNegotiateCodexPush() || len(codexControlPaths()) > 0) {
+			return DeliverCodexMessage(ctx, m.st, sess, threadID, &store.Message{ID: msgID, FromURI: req.FromURI, ToURI: req.ToURI, Channel: req.Channel, Body: req.Body})
 		}
 	}
 

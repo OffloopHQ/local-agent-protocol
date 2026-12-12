@@ -365,7 +365,7 @@ func TestParseSinceStrictAndSummarizeSession(t *testing.T) {
 		{
 			name:        "attached codex",
 			sess:        Session{SessionURI: "lap://codex/1", Driver: "codex", Ownership: "attached"},
-			canSteer:    true,
+			canSteer:    false,
 			canSendTurn: true,
 			delivery:    "mailbox_queue",
 		},

@@ -235,24 +235,24 @@ type interruptInput struct {
 }
 
 type waitInput struct {
-	SessionURI         string `json:"sessionUri,omitempty" jsonschema:"Target session URI, full ID, or unambiguous >=4-char prefix/suffix to wait on (required for action='wait'|'events')"`
-	Action             string `json:"action,omitempty" jsonschema:"Action: wait (default) | status | list | events | ack | cancel"`
-	TurnID             string `json:"turnId,omitempty" jsonschema:"Optional specific turn ID to wait on"`
-	TurnScope          string `json:"turnScope,omitempty" jsonschema:"Turn scope: auto (default) | current | next"`
-	WaitUntil          string `json:"waitUntil,omitempty" jsonschema:"Completion boundary: quiescent (default) | turn | stopped"`
-	TimeoutMs          int    `json:"timeoutMs,omitempty" jsonschema:"Inline wait timeout in ms (default 25000, max 50000)"`
-	NotifyOnComplete   bool   `json:"notifyOnComplete,omitempty" jsonschema:"If still running after timeoutMs, keep watching in background via a durable subscription and push completion/progress/blocker/stall events back to the calling session (auto-inferred, no URI needed)"`
-	NotifySessionURI   string `json:"notifySessionUri,omitempty" jsonschema:"Optional override session URI to notify on completion (defaults to auto-inferred calling session)"`
-	SubscriptionID     string `json:"subscriptionId,omitempty" jsonschema:"Subscription ID for action='status'|'ack'|'cancel'"`
+	SessionURI         string   `json:"sessionUri,omitempty" jsonschema:"Target session URI, full ID, or unambiguous >=4-char prefix/suffix to wait on (required for action='wait'|'events')"`
+	Action             string   `json:"action,omitempty" jsonschema:"Action: wait (default) | status | list | events | ack | cancel"`
+	TurnID             string   `json:"turnId,omitempty" jsonschema:"Optional specific turn ID to wait on"`
+	TurnScope          string   `json:"turnScope,omitempty" jsonschema:"Turn scope: auto (default) | current | next"`
+	WaitUntil          string   `json:"waitUntil,omitempty" jsonschema:"Completion boundary: quiescent (default) | turn | stopped"`
+	TimeoutMs          int      `json:"timeoutMs,omitempty" jsonschema:"Inline wait timeout in ms (default 25000, max 50000)"`
+	NotifyOnComplete   bool     `json:"notifyOnComplete,omitempty" jsonschema:"If still running after timeoutMs, keep watching in background via a durable subscription and push completion/progress/blocker/stall events back to the calling session (auto-inferred, no URI needed)"`
+	NotifySessionURI   string   `json:"notifySessionUri,omitempty" jsonschema:"Optional override session URI to notify on completion (defaults to auto-inferred calling session)"`
+	SubscriptionID     string   `json:"subscriptionId,omitempty" jsonschema:"Subscription ID for action='status'|'ack'|'cancel'"`
 	Continuous         *bool    `json:"continuous,omitempty" jsonschema:"Keep background watch active across subsequent turns (default true when notifyOnComplete=true unless once=true)"`
 	Once               bool     `json:"once,omitempty" jsonschema:"Deliver only a single matching turn notification and stop watching (sets continuous=false)"`
 	Events             []string `json:"events,omitempty" jsonschema:"Explicit event filter categories: final, blocker, milestone (alias progress), turn, lifecycle, stall, reply, all (default ['final','blocker'] unless includeProgress=true)"`
 	IncludeProgress    *bool    `json:"includeProgress,omitempty" jsonschema:"Legacy convenience alias: when true and events is omitted, enables milestone, stall, and reply patrol notifications in addition to final and blocker (default false)"`
-	ProgressIntervalMs int    `json:"progressIntervalMs,omitempty" jsonschema:"Minimum interval in ms between throttled turn_progress notifications (default 60000)"`
-	StallTimeoutMs     int    `json:"stallTimeoutMs,omitempty" jsonschema:"Inactivity threshold in ms before emitting stall_detected while a turn is running (default 180000)"`
-	AfterEventSeq      int64  `json:"afterEventSeq,omitempty" jsonschema:"For action='events': replay lifecycle events with seq > afterEventSeq"`
-	AckEventSeq        int64  `json:"ackEventSeq,omitempty" jsonschema:"For action='ack': acknowledge lifecycle events up to ackEventSeq"`
-	Format             string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
+	ProgressIntervalMs int      `json:"progressIntervalMs,omitempty" jsonschema:"Minimum interval in ms between throttled turn_progress notifications (default 60000)"`
+	StallTimeoutMs     int      `json:"stallTimeoutMs,omitempty" jsonschema:"Inactivity threshold in ms before emitting stall_detected while a turn is running (default 180000)"`
+	AfterEventSeq      int64    `json:"afterEventSeq,omitempty" jsonschema:"For action='events': replay lifecycle events with seq > afterEventSeq"`
+	AckEventSeq        int64    `json:"ackEventSeq,omitempty" jsonschema:"For action='ack': acknowledge lifecycle events up to ackEventSeq"`
+	Format             string   `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
 }
 
 type stopInput struct {
@@ -1824,6 +1824,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			deliveryNote = "Delivered via `codex queue --resume`; Codex thread wakeup triggered (wakeupTriggered=true). recipientRead remains false (`delivered_unacked`) until acknowledged."
 		case "pushed_live":
 			deliveryNote = "Message pushed live over Peer UDS (.sock) (wakeupTriggered=true). recipientRead remains false until acknowledged."
+			if res.SteeredTurnID != "" {
+				deliveryNote = "Accepted by the active Codex turn " + res.SteeredTurnID + " via turn/steer. No new turn or wakeup was requested."
+			}
 		default:
 			deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox). Recipient has NOT read it yet and is not woken automatically from idle; check read state later via session_read({sessionUri, view: \"inbox\", messageId, includeAcked: true})."
 			if targetSummary != nil {
@@ -1854,6 +1857,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 				}
 			}
 		}
+		if res.DeliveryActual == "queued_mailbox" && res.DeliveryWarning != "" && strings.HasPrefix(targetURI, "lap://codex/") {
+			deliveryNote = res.DeliveryWarning
+		}
 		activeSubID, followUpHint := followUpSubscriptionHint(ctx, st, targetURI)
 		if wantsJSONFormat(in.Format) {
 			payload := map[string]any{
@@ -1861,6 +1867,8 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 				"sessionUri":        targetURI,
 				"deliveryActual":    res.DeliveryActual,
 				"livePushSupported": livePushed,
+				"steeredTurnId":     res.SteeredTurnID,
+				"codexQueued":       res.CodexQueued,
 				"wakeupCapability":  wakeupCap,
 				"wakeupTriggered":   res.WakeupTriggered,
 				"recipientRead":     false,

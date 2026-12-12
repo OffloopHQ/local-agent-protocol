@@ -636,7 +636,7 @@ func collectDeliveryReadiness(ctx context.Context) DeliveryReadinessReport {
 			CanSendTurn:         true,
 			BusyTurnAutoDeliver: true,
 			ConfigPath:          codexBin,
-			Detail:              "Native `codex queue --thread <id> --resume` wakes idle/busy Codex threads automatically on `delivery=auto`" + sourceNote + mcpNote + ".",
+			Detail:              "Active Codex turns use `turn/steer` on the owning app-server. Idle threads fall back to `codex queue --resume`" + sourceNote + mcpNote + ".",
 			NextAction:          nextAction,
 		})
 	} else if codexMCPOK {

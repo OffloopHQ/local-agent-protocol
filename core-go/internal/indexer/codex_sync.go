@@ -208,6 +208,10 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, opt
 
 	writerLocks, _ := probeCodexWriterLocks(codexHome)
 	loaded := loadCodexLoadedThreads(codexHome)
+	owners := lapruntime.CodexControlThreads(ctx)
+	for id := range owners {
+		loaded[id] = struct{}{}
+	}
 	batch := make([]*store.Session, 0, 256)
 
 	for rows.Next() {
@@ -248,8 +252,9 @@ func syncCodexSQLite(ctx context.Context, st *store.Store, codexHome string, opt
 		}
 
 		caps := map[string]any{
-			"lifecycleState": lifecycleState,
-			"statusSource":   statusSource,
+			"codexControlOwner": owners[id],
+			"lifecycleState":    lifecycleState,
+			"statusSource":      statusSource,
 		}
 		if v := sqliteAnyToString(rowMap["title"]); v != "" {
 			caps["title"] = v
@@ -464,6 +469,10 @@ func resolveCodexLiveState(threadID, rolloutPath string, writerLocks map[string]
 func reconcileCodexLiveSessions(ctx context.Context, st *store.Store, codexHome string, rep *SyncReport) {
 	writerLocks, _ := probeCodexWriterLocks(codexHome)
 	loaded := loadCodexLoadedThreads(codexHome)
+	owners := lapruntime.CodexControlThreads(ctx)
+	for id := range owners {
+		loaded[id] = struct{}{}
+	}
 
 	liveIDs := make(map[string]struct{}, len(writerLocks)+len(loaded))
 	for id := range writerLocks {
@@ -490,7 +499,8 @@ func reconcileCodexLiveSessions(ctx context.Context, st *store.Store, codexHome 
 			prevSource := stringFromMap(caps, "statusSource")
 
 			status, ownership, lifecycleState, statusSource := resolveCodexLiveState(id, rolloutPath, writerLocks, loaded)
-			if existing.Status != status || existing.Ownership != ownership || prevLifecycle != lifecycleState || prevSource != statusSource {
+			if caps["codexControlOwner"] != owners[id] || existing.Status != status || existing.Ownership != ownership || prevLifecycle != lifecycleState || prevSource != statusSource {
+				caps["codexControlOwner"] = owners[id]
 				caps["lifecycleState"] = lifecycleState
 				caps["statusSource"] = statusSource
 				existing.Status = status
@@ -510,7 +520,7 @@ func reconcileCodexLiveSessions(ctx context.Context, st *store.Store, codexHome 
 			Driver:           "codex",
 			Ownership:        ownership,
 			Status:           status,
-			CapabilitiesJSON: mergeLifecycleCaps("", lifecycleState, statusSource),
+			CapabilitiesJSON: marshalCapsMap(map[string]any{"lifecycleState": lifecycleState, "statusSource": statusSource, "codexControlOwner": owners[id]}),
 			UpdatedAt:        now,
 		}
 		if st.UpsertSession(ctx, sess) == nil {

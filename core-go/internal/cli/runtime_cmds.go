@@ -680,7 +680,10 @@ func newSendCmd() *cobra.Command {
 			if wantsJSON(cmd, asJSON) {
 				return printJSON(res)
 			}
-			fmt.Printf("Message %s delivered (%s)\n", res.MessageID, res.DeliveryActual)
+			fmt.Printf("Message %s (%s)\n", res.MessageID, res.DeliveryActual)
+			if res.DeliveryWarning != "" {
+				fmt.Fprintln(cmd.ErrOrStderr(), res.DeliveryWarning)
+			}
 			return nil
 		},
 	}
@@ -703,7 +706,7 @@ func newSteerCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "steer <target-uri> <message>",
-		Short: "Optimistically steer an active turn over its .sock Peer UDS (requires --turn for strict lock)",
+		Short: "Steer the active Codex or LAP peer turn (use --turn to require a particular turn)",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := runtime.NormalizeSteerStrategy(strategy); err != nil {
@@ -1374,6 +1377,14 @@ func newInternalCmd() *cobra.Command {
 		Use:    "__internal",
 		Hidden: true,
 	}
+	internalCmd.AddCommand(&cobra.Command{
+		Use:                "codex-desktop <codex-executable> [args...]",
+		DisableFlagParsing: true,
+		Args:               cobra.MinimumNArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runtime.RunCodexDesktop(cmd.Context(), args[0], args[1:])
+		},
+	})
 	skillCmd := &cobra.Command{
 		Use:   "skill",
 		Short: "Print the version-synced Agent Skill guide",

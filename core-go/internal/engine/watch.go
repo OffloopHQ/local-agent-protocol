@@ -20,16 +20,16 @@ import (
 
 // WatchOptions configures waiting for a managed or external session turn or quiescent state.
 type WatchOptions struct {
-	SessionURI      string
-	TurnID          string
+	SessionURI       string
+	TurnID           string
 	TurnScope        string // "auto" (default) | "current" | "next"
 	WaitUntil        string // "quiescent" (default) | "turn" | "stopped"
 	BaselineTurnSeq  int64  // optional pre-captured baseline for background workers
 	BaselineCaptured bool   // true when BaselineTurnSeq was already captured (including 0 before Turn 1)
-	Timeout         time.Duration
-	PollInterval    time.Duration
-	RefreshInterval time.Duration
-	OnHeartbeat     func(beat int, sessionURI string)
+	Timeout          time.Duration
+	PollInterval     time.Duration
+	RefreshInterval  time.Duration
+	OnHeartbeat      func(beat int, sessionURI string)
 }
 
 // WatchResult summarizes the final, quiescent, or timed-out state of a watched session.
@@ -43,32 +43,32 @@ type WatchResult struct {
 	NotifyDelivery     string                   `json:"notifyDelivery,omitempty"`
 	NotifyNote         string                   `json:"notifyNote,omitempty"`
 
-	SubscriptionID    string               `json:"subscriptionId,omitempty"`
-	Continuous        bool                 `json:"continuous,omitempty"`
-	ObservedTurnID    string               `json:"observedTurnId,omitempty"`
-	TurnSeq           int64                `json:"turnSeq,omitempty"`
-	TurnStatus        string               `json:"turnStatus,omitempty"`
-	EventKind         string               `json:"eventKind,omitempty"`
-	TaskOutcome       string               `json:"taskOutcome,omitempty"`
-	EndReason         string               `json:"endReason,omitempty"`
-	WorkPending       bool                 `json:"workPending,omitempty"`
-	ActiveChildren    []string             `json:"activeChildren,omitempty"`
+	SubscriptionID      string               `json:"subscriptionId,omitempty"`
+	Continuous          bool                 `json:"continuous,omitempty"`
+	ObservedTurnID      string               `json:"observedTurnId,omitempty"`
+	TurnSeq             int64                `json:"turnSeq,omitempty"`
+	TurnStatus          string               `json:"turnStatus,omitempty"`
+	EventKind           string               `json:"eventKind,omitempty"`
+	TaskOutcome         string               `json:"taskOutcome,omitempty"`
+	EndReason           string               `json:"endReason,omitempty"`
+	WorkPending         bool                 `json:"workPending,omitempty"`
+	ActiveChildren      []string             `json:"activeChildren,omitempty"`
 	AlreadyTerminal     bool                 `json:"alreadyTerminal,omitempty"`
 	InitialSnapshot     bool                 `json:"initialSnapshot,omitempty"`
 	InitialSnapshotNote string               `json:"initialSnapshotNote,omitempty"`
 	EvidenceFreshness   string               `json:"evidenceFreshness,omitempty"`
-	ObservationMode   string               `json:"observationMode,omitempty"`
-	MilestoneSummary  string               `json:"milestoneSummary,omitempty"`
-	StalledForMs      int64                `json:"stalledForMs,omitempty"`
-	BlockerDetail     string               `json:"blockerDetail,omitempty"`
-	ReplyMessageID    string               `json:"replyMessageId,omitempty"`
-	RefreshError      string               `json:"refreshError,omitempty"`
-	Evidence          *ObservationEvidence `json:"evidence,omitempty"`
-	WakeupCapability  string               `json:"wakeupCapability,omitempty"`
-	WakeupTriggered   bool                 `json:"wakeupTriggered,omitempty"`
-	DeliveryState     string               `json:"deliveryState,omitempty"`
-	RecipientAcked    bool                 `json:"recipientAcked,omitempty"`
-	LastEventSeq      int64                `json:"lastEventSeq,omitempty"`
+	ObservationMode     string               `json:"observationMode,omitempty"`
+	MilestoneSummary    string               `json:"milestoneSummary,omitempty"`
+	StalledForMs        int64                `json:"stalledForMs,omitempty"`
+	BlockerDetail       string               `json:"blockerDetail,omitempty"`
+	ReplyMessageID      string               `json:"replyMessageId,omitempty"`
+	RefreshError        string               `json:"refreshError,omitempty"`
+	Evidence            *ObservationEvidence `json:"evidence,omitempty"`
+	WakeupCapability    string               `json:"wakeupCapability,omitempty"`
+	WakeupTriggered     bool                 `json:"wakeupTriggered,omitempty"`
+	DeliveryState       string               `json:"deliveryState,omitempty"`
+	RecipientAcked      bool                 `json:"recipientAcked,omitempty"`
+	LastEventSeq        int64                `json:"lastEventSeq,omitempty"`
 }
 
 // DeliveryReport describes the exact, honest delivery outcome of a lifecycle notification.
@@ -739,6 +739,11 @@ func DeliverWatchNotificationForSub(
 				state = "transport_delivered"
 			}
 			ch := sub.DeliveryChannel
+			if existing[0].SteeredTurnID != "" {
+				ch = "pushed_live"
+			} else if existing[0].CodexQueued && existing[0].DeliveredAt == nil {
+				ch = "codex_queued_only"
+			}
 			if ch == "" {
 				ch = "queued_mailbox"
 			}
@@ -837,46 +842,20 @@ func DeliverWatchNotificationForSub(
 		}
 	}
 
-	// 3. OpenAI Codex thread: inject `[LAP Lifecycle]` as a `role: "developer"` Responses API item
-	// via the official Codex app-server control socket (`thread/inject_items`) when available, then
-	// wake/resume via `codex queue --resume` with honest receipt inspection and full fallback.
+	// 3. Use the same owner-aware route as direct peer messages.
 	if strings.EqualFold(drv, "codex") && threadID != "" {
-		receipt, _, qErr := runtime.CodexDeliverWatchNotificationDetailed(ctx, threadID, body, true)
-		if qErr == nil && receipt != nil {
-			if receipt.Resumed {
-				_, _ = st.SendMessageIdempotent(ctx, &store.Message{
-					ID:          msgID,
-					FromURI:     fromURI,
-					ToURI:       recipientURI,
-					Channel:     "watch",
-					Body:        body,
-					DeliveredAt: &now,
-					CreatedAt:   now,
-				})
-				return &DeliveryReport{
-					DeliveryChannel: "codex_queue_resume",
-					DeliveryState:   "transport_delivered",
-					WakeupTriggered: true,
-					MessageID:       msgID,
-				}, nil
-			}
-			// Queued without confirmed resume: report honestly!
-			_, _ = st.SendMessageIdempotent(ctx, &store.Message{
-				ID:        msgID,
-				FromURI:   fromURI,
-				ToURI:     recipientURI,
-				Channel:   "watch",
-				Body:      body,
-				CreatedAt: now,
-			})
-			return &DeliveryReport{
-				DeliveryChannel: "codex_queued_only",
-				DeliveryState:   "queued_unread",
-				WakeupTriggered: false,
-				MessageID:       msgID,
-				Warning:         receipt.Warning,
-			}, nil
+		r, err := runtime.DeliverCodexMessage(ctx, st, recipientSess, threadID, &store.Message{
+			ID: msgID, FromURI: fromURI, ToURI: recipientURI, Channel: "watch", Body: body, CreatedAt: now})
+		if err != nil {
+			return nil, err
 		}
+		channel, state := r.DeliveryActual, "queued_unread"
+		if r.SteeredTurnID != "" || r.WakeupTriggered {
+			state = "transport_delivered"
+		} else if r.CodexQueued {
+			channel = "codex_queued_only"
+		}
+		return &DeliveryReport{DeliveryChannel: channel, DeliveryState: state, WakeupTriggered: r.WakeupTriggered, MessageID: msgID, Warning: r.DeliveryWarning}, nil
 	}
 
 	// 4. Fallback: durable SQLite mailbox (never claims woken or received!).
@@ -1093,7 +1072,7 @@ func DescribeNotifyChannel(ctx context.Context, st *store.Store, recipientURI st
 	}
 	switch strings.ToLower(strings.TrimSpace(drv)) {
 	case "codex":
-		return "codex_queue_resume", "Will inject `[LAP Lifecycle]` as a `developer` role item via Codex app-server `thread/inject_items` and wake via `codex queue --thread <id> --resume` (with `codex queue` + SQLite mailbox fallback)."
+		return "codex_queue_resume", "Will try turn/steer on the owning Codex app-server first, with queue or mailbox fallback when unavailable."
 	case "claude-code", "claude":
 		return "hook_or_mailbox", "Will write to LAP mailbox; injected automatically if Claude hooks (`agents hook-check`) are enabled, or readable via session_read(view='inbox')."
 	case "antigravity", "agy":

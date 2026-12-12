@@ -18,9 +18,9 @@ type SessionSummary struct {
 	SessionURI       string `json:"sessionUri"`
 	NativeSessionURI string `json:"nativeSessionUri,omitempty"`
 	Driver           string `json:"driver"`
-	Surface         string `json:"surface,omitempty"`
-	Ownership       string `json:"ownership"`
-	Status          string `json:"status"`
+	Surface          string `json:"surface,omitempty"`
+	Ownership        string `json:"ownership"`
+	Status           string `json:"status"`
 	LifecycleState   string `json:"lifecycleState,omitempty"`
 	StatusSource     string `json:"statusSource,omitempty"`
 	CanSteer         bool   `json:"canSteer"`
@@ -29,14 +29,14 @@ type SessionSummary struct {
 	WakeupCapability string `json:"wakeupCapability"`
 	CanWakeFromIdle  bool   `json:"canWakeFromIdle"`
 	UnreadInbox      int    `json:"unreadInbox,omitempty"`
-	Title           string `json:"title,omitempty"`
-	Preview         string `json:"preview,omitempty"`
-	Cwd             string `json:"cwd,omitempty"`
-	GitBranch       string `json:"gitBranch,omitempty"`
-	ParentURI       string `json:"parentUri,omitempty"`
-	IsSubagent      bool   `json:"isSubagent,omitempty"`
-	UpdatedAt       int64  `json:"updatedAt"`
-	UpdatedAtISO    string `json:"updatedAtIso"`
+	Title            string `json:"title,omitempty"`
+	Preview          string `json:"preview,omitempty"`
+	Cwd              string `json:"cwd,omitempty"`
+	GitBranch        string `json:"gitBranch,omitempty"`
+	ParentURI        string `json:"parentUri,omitempty"`
+	IsSubagent       bool   `json:"isSubagent,omitempty"`
+	UpdatedAt        int64  `json:"updatedAt"`
+	UpdatedAtISO     string `json:"updatedAtIso"`
 }
 
 // SummarizeSession converts a raw Session row into a flattened SessionSummary
@@ -55,11 +55,12 @@ func SummarizeSession(s Session) SessionSummary {
 		out.UpdatedAtISO = time.UnixMilli(s.UpdatedAt).UTC().Format(time.RFC3339)
 	}
 	var nativeConvID string
-	var hookAttached bool
+	var hookAttached, codexOwner bool
 	if s.CapabilitiesJSON != "" && s.CapabilitiesJSON != "{}" {
 		var caps map[string]any
 		if json.Unmarshal([]byte(s.CapabilitiesJSON), &caps) == nil {
 			out.NativeSessionURI = capString(caps, "nativeSessionUri")
+			codexOwner, _ = caps["codexControlOwner"].(bool)
 			out.Surface = capString(caps, "surface")
 			out.LifecycleState = capString(caps, "lifecycleState")
 			out.StatusSource = capString(caps, "statusSource")
@@ -80,7 +81,7 @@ func SummarizeSession(s Session) SessionSummary {
 	surf := strings.ToLower(strings.TrimSpace(out.Surface))
 	hasLiveSocket := strings.TrimSpace(s.SocketPath) != ""
 
-	out.CanSteer = hasLiveSocket || (drv == "codex" && s.Ownership == "attached")
+	out.CanSteer = hasLiveSocket || (drv == "codex" && codexOwner && s.Status == "running")
 	if hasLiveSocket {
 		out.CanSendTurn = true
 		out.MessageDelivery = "live_push"
@@ -111,6 +112,9 @@ func SummarizeSession(s Session) SessionSummary {
 		}
 		switch drv {
 		case "codex":
+			if out.CanSteer {
+				out.MessageDelivery = "live_push"
+			}
 			out.WakeupCapability = "codex_queue_resume"
 			out.CanWakeFromIdle = true
 		case "claude-code", "claude":

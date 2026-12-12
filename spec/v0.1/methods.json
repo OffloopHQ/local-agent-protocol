@@ -1013,6 +1013,16 @@
           "enum": ["pushed_live", "antigravity_sidecar_push", "codex_queue_resume", "queued_mailbox"],
           "description": "Truthful delivery channel actually achieved."
         },
+        "steeredTurnId": {
+          "type": "string",
+          "required": false,
+          "description": "Active Codex turn ID confirmed by the owning app-server."
+        },
+        "codexQueued": {
+          "type": "boolean",
+          "required": false,
+          "description": "The Codex CLI accepted a queue entry. Resume is reported separately."
+        },
         "wakeupTriggered": {
           "type": "boolean",
           "required": false,
