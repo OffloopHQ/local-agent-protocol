@@ -393,3 +393,63 @@ func TestBackgroundSyncManagerSnapshotLockContentionAndCompletion(t *testing.T) 
 		t.Fatalf("expected 5 synced drivers and 0 pending, got synced=%v pending=%v", freshSnap.DriversSynced, freshSnap.DriversPending)
 	}
 }
+
+func TestSearchNoSyncDuringBackgroundRefresh(t *testing.T) {
+	cs, st, tmp := setupMCPTestClient(t)
+	ctx := t.Context()
+	seedCodexRolloutFixture(t, filepath.Join(tmp, "codex"), "11112222-3333-4444-5555-666677778888", "coldmissing")
+	noSync := searchInput{NoSync: true}
+	if !noSync.needsDirectSearch(ctx, st, true, 0) {
+		t.Fatal("empty store lost cold search")
+	}
+	got, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sessions_search", Arguments: map[string]any{"query": "coldmissing", "format": "json", "noSync": true},
+	})
+	if err != nil || got.IsError {
+		t.Fatalf("cold search: %v %v", got, err)
+	}
+	var cold struct {
+		Count      int                  `json:"count"`
+		SyncStatus indexer.SyncSnapshot `json:"syncStatus"`
+	}
+	if err := json.Unmarshal([]byte(firstText(t, got)), &cold); err != nil {
+		t.Fatal(err)
+	}
+	if cold.Count != 1 || cold.SyncStatus.Coverage != "partial" {
+		t.Fatalf("cold result %+v", cold)
+	}
+	if err := st.InsertTranscriptEvent(ctx, &store.TranscriptEvent{SessionURI: "lap://codex/already-indexed", Seq: 1, Role: "assistant", Kind: "message", TextSnippet: "other"}); err != nil {
+		t.Fatal(err)
+	}
+	lock, acquired := indexer.TryAcquireSyncLock(tmp)
+	if !acquired {
+		t.Fatal("acquire external refresh lock")
+	}
+	defer lock.Release()
+	got, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sessions_search", Arguments: map[string]any{"query": "coldmissing", "format": "json", "noSync": true},
+	})
+	if err != nil || got.IsError {
+		t.Fatalf("indexed search: %v %v", got, err)
+	}
+	var indexed struct {
+		Count      int                  `json:"count"`
+		SearchMode string               `json:"searchMode"`
+		SyncNote   string               `json:"syncNote"`
+		SyncStatus indexer.SyncSnapshot `json:"syncStatus"`
+	}
+	if err := json.Unmarshal([]byte(firstText(t, got)), &indexed); err != nil {
+		t.Fatal(err)
+	}
+	if indexed.Count != 0 || indexed.SearchMode != "fts5" || indexed.SyncStatus.Coverage == "complete" || !strings.Contains(indexed.SyncNote, "only the current index") {
+		t.Fatalf("refresh result %+v", indexed)
+	}
+	for _, n := range []int{0, 1} {
+		if noSync.needsDirectSearch(ctx, st, true, n) {
+			t.Errorf("noSync with %d hits rescanned disk", n)
+		}
+		if !(searchInput{}).needsDirectSearch(ctx, st, true, n) {
+			t.Errorf("regular live search with %d hits lost fallback", n)
+		}
+	}
+}
