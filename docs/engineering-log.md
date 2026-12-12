@@ -131,3 +131,11 @@ Verified against a real developer workstation containing **8,652 Codex threads**
 A Desktop stdio server can hold the writer lock while a separate daemon exposes the default control socket. Resuming on the daemon then fails with an active writer conflict. The previous watch path queued a wakeup even after injecting history. Both messages and watches now discover the owner and use a guarded turn/steer, without developer-role injection. Migration 0006 records the accepted turn or queue outcome for duplicate requests. The optional Desktop adapter exposes the bundled app-server over a private Unix socket for the lifetime of the original stdio connection.
 
 Verified with an isolated local Responses fixture and the bundled macOS app-server. Explicit steering, ordinary messages and watch messages appeared in model input on the same turn with zero queue entries. See [setup and limitations](codex-steering.md).
+
+## 2026-12-13 · 搜索排名与并发刷新
+
+一次巡检同时发起 5 个带 `since` 和 `noSync` 的搜索，2 个约 28.5 秒后完成，3 个在约 300 秒失败。后续按会话限定的两次调用各用 107 ms。未读取查询内容，不能假设这些请求命中了相同词项，也没有证据将全部延迟归因于 SQL 或磁盘扫描。
+
+搜索按会话更新时间过滤，旧会话重新活跃后，早期事件依旧可命中。因此不能按事件时间或简单的编号下界裁剪。现在先限定可见会话，在 FTS5 中只排列事件编号、BM25 得分和创建时间，等分等时按编号升序。选出候选页后再取正文与会话信息。保留原有候选窗口与每会话数量限制。普通搜索可在后台同步期间补充磁盘结果。`noSync` 在已有索引时只读索引，不因其他请求的刷新重复扫描目录。无事件的冷库仍直接检索并标记覆盖不完整。调用方应检查 `syncStatus`，不能凭部分索引上的零结果认定会话不存在。
+
+`BenchmarkSessionSearchSince` 在隔离临时库中使用 200 个会话、2 万条交错事件和一个高频词，4 个会话通过时间过滤。macOS arm64，Go 1.27.5，GOMAXPROCS=2，5 次迭代，原查询 38.0 ms/op，改动后 10.9 ms/op。这个样本不能证明生产端到端延迟。宽搜索仍要遍历匹配项，同一 Store 仍共用单个 SQLite 连接。回归覆盖 5 路并发的排序一致性、旧会话早期事件、会话过滤、同分同时间、去重、缺少会话元数据的事件及冷库回退。

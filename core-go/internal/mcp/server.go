@@ -146,6 +146,12 @@ type searchInput struct {
 	Format            string `json:"format,omitempty" jsonschema:"Output format: markdown (default) | json"`
 }
 
+// A concurrent refresh must not turn a noSync follow-up into another
+// host-wide scan. An empty index still needs its cold-start fallback.
+func (in searchInput) needsDirectSearch(ctx context.Context, st *store.Store, syncing bool, hits int) bool {
+	return (syncing && !in.NoSync) || (hits == 0 && !st.HasTranscriptEvents(ctx))
+}
+
 type readInput struct {
 	SessionURI    string   `json:"sessionUri,omitempty" jsonschema:"Canonical session URI (lap://<driver>/<id>), full session ID, or unambiguous ID prefix/suffix (>=4 chars)"`
 	SessionURIs   []string `json:"sessionUris,omitempty" jsonschema:"Batch summarize up to 10 sessions (canonical URIs, full IDs, or >=4-char ID prefixes/suffixes)"`
@@ -681,12 +687,15 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			Limit:             limit,
 			MaxHitsPerSession: maxPerSession,
 		}
+		// Capture coverage before querying. A refresh finishing during ranking
+		// cannot make this SQLite snapshot fresh retroactively.
+		syncStatus := sc.snapshot(ctx, st, in.NoSync, false)
 		hits, err := st.SearchTranscriptsRich(ctx, searchOpts)
 		if err != nil {
 			return toolError(fmt.Sprintf("search transcripts: %v", err), false, "Try simpler keywords or check the query.")
 		}
 		searchMode := "fts5"
-		if (bgSyncing || !st.HasTranscriptEvents(ctx)) && len(hits) < limit {
+		if len(hits) < limit && in.needsDirectSearch(ctx, st, bgSyncing, len(hits)) && ctx.Err() == nil {
 			fbHits, fbMode, fbErr := indexer.FallbackSearchTranscripts(ctx, searchOpts)
 			if fbErr == nil && len(fbHits) > 0 {
 				seen := make(map[string]struct{}, len(hits))
@@ -713,7 +722,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			}
 		}
 
-		syncStatus := sc.snapshot(ctx, st, in.NoSync, searchMode != "fts5")
+		if searchMode != "fts5" {
+			syncStatus = sc.snapshot(ctx, st, in.NoSync, true)
+		}
 
 		if wantsJSONFormat(in.Format) {
 			type compactHit struct {
@@ -752,8 +763,10 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 				"syncStatus": syncStatus,
 				"hits":       out,
 			}
-			if bgSyncing {
-				payload["syncNote"] = "full FTS5 index is building in background; results include instant live fallback"
+			if searchMode != "fts5" {
+				payload["syncNote"] = "results include a partial live search"
+			} else if syncStatus.State == "syncing_in_background" {
+				payload["syncNote"] = "refresh running in background; showing only the current index"
 			}
 			return jsonResult(payload)
 		}
@@ -764,7 +777,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			b.WriteString(banner)
 		}
 		if searchMode != "fts5" {
-			fmt.Fprintf(&b, "_Search mode: `%s` (full FTS5 index building in background)._\n", searchMode)
+			fmt.Fprintf(&b, "_Search mode: `%s` (partial live search)._\n", searchMode)
 		}
 		b.WriteString("\n")
 		if len(hits) == 0 {

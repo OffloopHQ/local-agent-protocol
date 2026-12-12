@@ -1011,7 +1011,41 @@ func (s *Store) SearchTranscriptsRich(ctx context.Context, opts SearchOpts) ([]S
 	runQuery := func(ftsQuery string) ([]SearchHit, error) {
 		var b strings.Builder
 		args := []any{ftsQuery}
+		// Rank narrow rows first. A common term can match most of the index.
+		// Fetch the transcript and session metadata only for the ranked page.
 		b.WriteString(`
+			WITH best AS MATERIALIZED (
+				SELECT fts.rowid AS id, bm25(transcript_fts) AS score, te.created_at
+				FROM transcript_fts fts
+				JOIN transcript_events te ON te.id = fts.rowid
+				WHERE transcript_fts MATCH ?`)
+		if u := strings.TrimSpace(opts.SessionURI); u != "" {
+			b.WriteString(` AND te.session_uri = ?`)
+			args = append(args, u)
+		}
+		// since refers to the session, including old events of a recently
+		// resumed session. Never infer an event timestamp or rowid cutoff.
+		var filters []string
+		if d := strings.TrimSpace(opts.Driver); d != "" {
+			filters = append(filters, "driver = ?")
+			args = append(args, d)
+		}
+		if c := strings.TrimSpace(opts.CwdSubstring); c != "" {
+			filters = append(filters, "cwd LIKE ?")
+			args = append(args, "%"+c+"%")
+		}
+		if opts.UpdatedAfterMs > 0 {
+			filters = append(filters, "updated_at >= ?")
+			args = append(args, opts.UpdatedAfterMs)
+		}
+		if len(filters) != 0 {
+			b.WriteString(` AND te.session_uri IN (SELECT session_uri FROM sessions WHERE `)
+			b.WriteString(strings.Join(filters, " AND "))
+			b.WriteByte(')')
+		}
+		b.WriteString(`
+				ORDER BY score, te.created_at DESC, fts.rowid LIMIT ?
+			)
 			SELECT
 				te.id, te.session_uri, te.turn_id, te.seq, te.role, te.kind,
 				te.tool_name, te.files_touched, te.text_snippet, te.raw_file,
@@ -1019,27 +1053,10 @@ func (s *Store) SearchTranscriptsRich(ctx context.Context, opts SearchOpts) ([]S
 				COALESCE(s.driver, '') AS s_driver,
 				COALESCE(s.cwd, '') AS s_cwd,
 				COALESCE(s.capabilities_json, '{}') AS s_caps
-			FROM transcript_events te
-			JOIN transcript_fts fts ON fts.rowid = te.id
+			FROM best
+			JOIN transcript_events te ON te.id = best.id
 			LEFT JOIN sessions s ON s.session_uri = te.session_uri
-			WHERE transcript_fts MATCH ?`)
-		if d := strings.TrimSpace(opts.Driver); d != "" {
-			b.WriteString(` AND s.driver = ?`)
-			args = append(args, d)
-		}
-		if c := strings.TrimSpace(opts.CwdSubstring); c != "" {
-			b.WriteString(` AND s.cwd LIKE ?`)
-			args = append(args, "%"+c+"%")
-		}
-		if u := strings.TrimSpace(opts.SessionURI); u != "" {
-			b.WriteString(` AND te.session_uri = ?`)
-			args = append(args, u)
-		}
-		if opts.UpdatedAfterMs > 0 {
-			b.WriteString(` AND s.updated_at >= ?`)
-			args = append(args, opts.UpdatedAfterMs)
-		}
-		b.WriteString(` ORDER BY bm25(transcript_fts), te.created_at DESC LIMIT ?`)
+			ORDER BY best.score, best.created_at DESC, best.id`)
 		args = append(args, fetchLimit)
 
 		rows, err := s.sqldb.QueryContext(ctx, b.String(), args...)
