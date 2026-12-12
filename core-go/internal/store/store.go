@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -854,6 +855,74 @@ func (s *Store) InsertTranscriptEventsBatch(ctx context.Context, events []*Trans
 	if len(events) == 0 {
 		return nil
 	}
+	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return insertTranscriptEvents(ctx, tx, events)
+	})
+}
+
+// CommitTranscriptDelta commits ordered JSONL events and their byte cursor
+// together, returning the number of newly inserted events.
+func (s *Store) CommitTranscriptDelta(ctx context.Context, previous, next *TranscriptSource, events []*TranscriptEvent) (int, error) {
+	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		var current TranscriptSource
+		err := tx.NewSelect().Model(&current).Where("source_id = ?", next.SourceID).Scan(ctx)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err != nil && previous != nil {
+			return errors.New("transcript source disappeared during indexing")
+		}
+		if err == nil && (previous == nil || current != *previous) {
+			// Concurrent readers can observe different ends of the same
+			// append-only file. Keep the not-yet-committed suffix, including
+			// every event from the first unseen JSONL record.
+			if current.Driver != next.Driver || current.SessionURI != next.SessionURI ||
+				current.SourceKind != next.SourceKind || current.Locator != next.Locator {
+				return errors.New("transcript source changed during indexing")
+			}
+			offset, curErr := strconv.ParseInt(current.CursorToken, 10, 64)
+			end, endErr := strconv.ParseInt(next.CursorToken, 10, 64)
+			if curErr != nil || endErr != nil || offset < 0 || end < 0 {
+				return errors.New("invalid concurrent transcript cursor")
+			}
+			if previous != nil {
+				start, err := strconv.ParseInt(previous.CursorToken, 10, 64)
+				if err != nil || offset < start || end < start {
+					return errors.New("transcript cursor moved backwards during indexing")
+				}
+			}
+			if offset >= end {
+				events = nil
+				return nil
+			}
+			for len(events) > 0 && events[0].RawOffset < offset {
+				if events[0].RawOffset+events[0].RawLen > offset {
+					return errors.New("transcript cursor splits a JSONL record")
+				}
+				events = events[1:]
+			}
+		}
+		if len(events) > 0 {
+			var seq int
+			if err := tx.NewRaw("SELECT COALESCE(MAX(seq), 0) FROM transcript_events WHERE session_uri = ?", next.SessionURI).Scan(ctx, &seq); err != nil {
+				return err
+			}
+			for i, ev := range events {
+				ev.Seq = seq + i + 1
+			}
+			if err := insertTranscriptEvents(ctx, tx, events); err != nil {
+				return err
+			}
+		}
+		return upsertTranscriptSource(ctx, tx, next)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(events), nil
+}
+
+func insertTranscriptEvents(ctx context.Context, tx bun.Tx, events []*TranscriptEvent) error {
 	now := time.Now().UnixMilli()
 	for _, ev := range events {
 		if len(ev.TextSnippet) > 4096 {
@@ -863,20 +932,15 @@ func (s *Store) InsertTranscriptEventsBatch(ctx context.Context, events []*Trans
 			ev.CreatedAt = now
 		}
 	}
-	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		const chunkSize = 50
-		for i := 0; i < len(events); i += chunkSize {
-			end := i + chunkSize
-			if end > len(events) {
-				end = len(events)
-			}
-			chunk := events[i:end]
-			if _, err := tx.NewInsert().Model(&chunk).Exec(ctx); err != nil {
-				return err
-			}
+
+	const chunkSize = 50
+	for i := 0; i < len(events); i += chunkSize {
+		chunk := events[i:min(i+chunkSize, len(events))]
+		if _, err := tx.NewInsert().Model(&chunk).Exec(ctx); err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // SearchOpts configures cross-harness FTS5 search with filtering and per-session deduplication.
@@ -1314,10 +1378,14 @@ func (s *Store) GetTranscriptSource(ctx context.Context, sourceID string) (*Tran
 }
 
 func (s *Store) UpsertTranscriptSource(ctx context.Context, src *TranscriptSource) error {
+	return upsertTranscriptSource(ctx, s.db, src)
+}
+
+func upsertTranscriptSource(ctx context.Context, db bun.IDB, src *TranscriptSource) error {
 	if src.CursorToken == "" {
 		src.CursorToken = "0"
 	}
-	_, err := s.db.NewInsert().
+	_, err := db.NewInsert().
 		Model(src).
 		On("CONFLICT (source_id) DO UPDATE").
 		Set("driver = EXCLUDED.driver").
@@ -1450,11 +1518,29 @@ func (s *Store) PurgeSessionTranscriptEventsByRawSubstr(ctx context.Context, ses
 		return nil
 	}
 	pattern := "%" + escapeSQLiteLike(rawSubstr) + "%"
-	if _, err := s.sqldb.ExecContext(ctx, `DELETE FROM transcript_events WHERE session_uri = ? AND COALESCE(raw_file, '') LIKE ? ESCAPE '\'`, sessionURI, pattern); err != nil {
+	// DELETE takes a SQLite write lock even when nothing matches. Legacy
+	// repair runs on read paths, so leave a clean session read-only.
+	const events = `session_uri = ? AND COALESCE(raw_file, '') LIKE ? ESCAPE '\'`
+	const sources = `session_uri = ? AND COALESCE(locator, '') LIKE ? ESCAPE '\'`
+	var needed bool
+	if err := s.sqldb.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM transcript_events WHERE `+events+`)
+		     OR EXISTS(SELECT 1 FROM transcript_sources WHERE `+sources+`)`,
+		sessionURI, pattern, sessionURI, pattern).Scan(&needed); err != nil || !needed {
 		return err
 	}
-	if _, err := s.sqldb.ExecContext(ctx, `DELETE FROM transcript_sources WHERE session_uri = ? AND COALESCE(locator, '') LIKE ? ESCAPE '\'`, sessionURI, pattern); err != nil {
+	// Delete both sides of a stale cursor together. An interrupted cleanup
+	// must not leave a cursor pointing past events that were removed.
+	tx, err := s.sqldb.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	return nil
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM transcript_events WHERE `+events, sessionURI, pattern); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM transcript_sources WHERE `+sources, sessionURI, pattern); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

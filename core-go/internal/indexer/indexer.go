@@ -118,15 +118,46 @@ func SyncAll(ctx context.Context, st *store.Store, opts SyncOptions) (*SyncRepor
 	return rep, ctx.Err()
 }
 
+// SessionReadBatch shares discovery only within a single sequential read request.
+// The zero value is ready for use. Never reuse it across requests.
+type SessionReadBatch struct {
+	claudeByURI map[string][]claudeSessionDescriptor
+	candidates  map[string][]store.Session
+}
+
+// ResolveAndIndex resolves a selector, discovering only on a cold miss.
+// Direct resolution already indexes the matched session.
+func (b *SessionReadBatch) ResolveAndIndex(ctx context.Context, st *store.Store, selector string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sess, err := st.GetSession(ctx, selector)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = b.resolveSingleSessionDirect(ctx, st, selector)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	return b.ensureSessionIndexed(ctx, st, sess)
+}
+
 // EnsureSessionIndexed incrementally indexes a single session's transcript file on demand.
 // Because transcript sync uses byte-offset cursors in transcript_sources, calling this on
 // an already-indexed session is O(delta) and picks up newly appended live events.
 func EnsureSessionIndexed(ctx context.Context, st *store.Store, sessionURI string) error {
 	sess, err := st.GetSession(ctx, sessionURI)
-	if err != nil || sess == nil {
-		return nil
+	if err != nil {
+		return err
 	}
+	var batch SessionReadBatch
+	return batch.ensureSessionIndexed(ctx, st, sess)
+}
 
+func (b *SessionReadBatch) ensureSessionIndexed(ctx context.Context, st *store.Store, sess *store.Session) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	caps := parseCapsMap(sess.CapabilitiesJSON)
 	rep := &SyncReport{}
 
@@ -161,11 +192,19 @@ func EnsureSessionIndexed(ctx context.Context, st *store.Store, sessionURI strin
 		}
 		if drv == "claude-code" {
 			if home := ClaudeHome(); home != "" {
-				syncClaudeSessionDescriptors(ctx, st, home, rep)
-				if fresh, gErr := st.GetSession(ctx, sess.SessionURI); gErr == nil && fresh != nil {
-					sess = fresh
-					caps = parseCapsMap(sess.CapabilitiesJSON)
+				b.syncClaudeDescriptors(ctx, st, home, rep, sess)
+				if err := ctx.Err(); err != nil {
+					return err
 				}
+				if len(rep.Warnings) != 0 {
+					return errors.New("failed to refresh Claude session status")
+				}
+				fresh, err := st.GetSession(ctx, sess.SessionURI)
+				if err != nil {
+					return err
+				}
+				sess = fresh
+				caps = parseCapsMap(sess.CapabilitiesJSON)
 			}
 		}
 		uriPrefix := "lap://" + drv + "/"
@@ -187,9 +226,16 @@ func EnsureSessionIndexed(ctx context.Context, st *store.Store, sessionURI strin
 			if stringFromMap(caps, "transcriptPath") != transcriptPath {
 				caps["transcriptPath"] = transcriptPath
 				sess.CapabilitiesJSON = marshalCapsMap(caps)
-				_ = st.UpsertSession(ctx, sess)
+				if err := st.UpsertSession(ctx, sess); err != nil {
+					return err
+				}
 			}
 			syncClaudeJSONLFile(ctx, st, transcriptPath, drv, uriPrefix, rep)
+			if ctx.Err() == nil && len(rep.Warnings) != 0 {
+				// Keep the cached history readable when the original source
+				// is gone, but never mask a failed refresh as a current read.
+				return errors.New("failed to refresh Claude transcript index")
+			}
 		}
 	case "gemini-cli", "gemini":
 		if p := stringFromMap(caps, "transcriptPath"); p != "" {
@@ -255,7 +301,7 @@ func EnsureSessionIndexed(ctx context.Context, st *store.Store, sessionURI strin
 
 		syncAntigravityTranscriptFile(ctx, st, resolvedPath, sess.SessionURI, rep)
 	}
-	return nil
+	return ctx.Err()
 }
 
 func userHome() string {
@@ -322,7 +368,7 @@ type rawLine struct {
 
 // readJSONLLinesIncremental reads complete lines starting at startOffset.
 // If the file shrank below startOffset, it resets to 0.
-func readJSONLLinesIncremental(path string, startOffset int64) ([]rawLine, int64, int64, error) {
+func readJSONLLinesIncremental(ctx context.Context, path string, startOffset int64) ([]rawLine, int64, int64, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, startOffset, 0, err
@@ -352,6 +398,9 @@ func readJSONLLinesIncremental(path string, startOffset int64) ([]rawLine, int64
 	var lines []rawLine
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, startOffset, mtimeMs, err
+		}
 		lineOffset := curOffset
 		chunk, readErr := r.ReadBytes('\n')
 		if len(chunk) > 0 {
@@ -517,6 +566,9 @@ func upsertSessionPreserving(ctx context.Context, st *store.Store, incoming *sto
 		merged.UpdatedAt = incoming.UpdatedAt
 	}
 
+	if merged == *existing {
+		return false, nil
+	}
 	if err := st.UpsertSession(ctx, &merged); err != nil {
 		return false, err
 	}

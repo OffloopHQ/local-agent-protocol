@@ -113,3 +113,15 @@ Verified against a real developer workstation containing **8,652 Codex threads**
 ## 2026-12-08 — MCP Hot-Reload Child-Process Reaping & `fsnotify` Binary Watch (`v0.1.12`)
 - **Live Observation Catch**: Post-upgrade inspection on a real macOS workstation showed long-lived parent `agents mcp` processes accumulating up to 6 retired child `agents mcp` processes each (17 leaked children, ~550 MB RSS, 51+ open `state.db*` FDs) because `BinaryHotReloader` appended superseded backends to `retiredClients` and never closed them until parent exit, while polling `os.Stat` on a 15s `time.NewTicker`.
 - **Root-Cause Fix (`mcp/hot_reload.go`, `mcp/hot_reload_and_contract_test.go`)**: Replaced `retiredClients` with reference-counted `hotReloadBackend` handles (`acquire`/`release`/`retire`/`forceClose`) so superseded child backends close and reap immediately once in-flight tool calls drain, and replaced the 15s polling ticker with a debounced `fsnotify` watcher on the executable's parent directory (guarded by `isSafeBinaryWatchDir` so `fsnotify.Add` is never called on any directory containing `state.db` / `LAP_HOME`).
+
+## 2026-12-12 — 按目标刷新 Claude 会话，减少 MCP 读取放大
+
+- 旧版单次读取会刷新所有 Claude 描述符，每次合并即使无变化也会写 SQLite 并触发跨进程通知。按 PID 读取时现在核对进程和会话 ID，缺失或复用时在本次请求内共享一次目录扫描，只更新请求目标。全量同步继续负责发现和核对其他会话。无时间戳时使用描述符文件的修改时间。
+- 批量摘要按原顺序保留重复项和逐项错误，共享相同选择器的结果。取消后停止后续目标和增量解析。inbox 沿用订阅恢复与邮箱查询，跳过目标转录索引。摘要只取所需事件列，未读数保持最多 100 条的口径。Markdown 极小预算按 UTF-8 边界截断。
+- Claude 增量事件与游标同事务提交，持有写锁后复核旧游标，避免并发读取重复追加。回归覆盖写事件或更新游标失败、过期批次、PID 复用、无变化时数据库版本和通知文件时间不变。
+- 并发读者看到不同文件末尾时，较短的批次可能先提交。较长的批次按已提交的字节游标只写入剩余完整记录，保留同一记录的全部事件。追加或游标写入失败时，按目标读取返回错误，避免把旧摘要误报为刷新成功。原始文件已移除的历史会话仍可读取缓存。
+- 在 macOS arm64 上用独立 HOME、LAP_HOME 和合成 JSONL 对照已安装的 v0.1.13，MCP stdio 已预热，服务端 GOMAXPROCS=1。31 个静态描述符共 310 条事件，外部连接持有 BEGIN IMMEDIATE 时，旧版单目标摘要在 300 秒仍未返回，取消后约 306.49 秒收到错误，修复版持锁下 11.79 毫秒成功返回。55 个描述符、每个目标 2,000 条事件，4 个并发请求各读 10 个目标，最后一个响应从 4,216.72 毫秒降到 642.18 毫秒。两次追加各 5 条后分别读取到 2,005 和 2,010 条。
+- 以上为高负载下的单轮隔离观察，不能推断现场持锁时长。摘要仍需遍历目标事件以统计文件与媒体，实际有新增数据时仍需等待 SQLite 写锁。
+- 取消与并发复测使用 10 个各有 10 条事件的目标，每个追加 5 条后在外部写锁下取消批量请求，解锁后确认各保留 10 条。4 个并发批量请求重试后均为 15 条，未出现重复序号。再次持写锁时静态批量摘要用时 20.18 毫秒。
+- 订阅恢复的单会话刷新也改为按目标处理，保留自身子会话发现。对干净父会话先只读确认，无须持有写锁执行空 DELETE。旧子会话污染的事件与游标一起清理。Code 和 Cowork 静态读取在隔离写锁下均通过。
+- macOS CI 中 webhook 测试的写入可先于异步 fsnotify 监听注册。旧基线和本次变更在注入 100 ms 注册延迟后均可复现。测试以原有不匹配消息作为就绪屏障，实际投递仍走文件通知，保留正常断言和运行时策略。修复后 race 正常 30 轮、延迟注入 5 轮均通过。

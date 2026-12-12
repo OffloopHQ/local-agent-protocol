@@ -799,7 +799,7 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 	}
 	startOffset := parseOffsetCursor(existingSrc)
 
-	lines, newOffset, mtimeMs, err := readJSONLLinesIncremental(filePath, startOffset)
+	lines, newOffset, mtimeMs, err := readJSONLLinesIncremental(ctx, filePath, startOffset)
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex read jsonl %s: %v", filePath, err))
 		return

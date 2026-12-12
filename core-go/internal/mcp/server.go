@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -860,50 +861,54 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 				perCap = 300
 			}
 
+			var batch indexer.SessionReadBatch
+			summaries := make(map[string]map[string]any)
 			results := make([]map[string]any, 0, len(in.SessionURIs))
-			var md strings.Builder
-			fmt.Fprintf(&md, "## Batch Session Summaries (%d sessions)\n\n", len(in.SessionURIs))
 			for _, u := range in.SessionURIs {
+				if err := ctx.Err(); err != nil {
+					return nil, nil, err
+				}
 				u = strings.TrimSpace(u)
 				if u == "" {
 					continue
 				}
-				if _, gErr := st.GetSession(ctx, u); errors.Is(gErr, sql.ErrNoRows) {
-					_, _ = indexer.ResolveSingleSessionDirect(ctx, st, u)
-				}
-				_ = indexer.EnsureSessionIndexed(ctx, st, u)
-				out, err := st.InspectTranscriptWithOpts(ctx, store.InspectTranscriptOpts{
-					SessionURI: u,
-					View:       "summary",
-					MaxChars:   perCap,
-				})
-				if err != nil {
-					results = append(results, map[string]any{"sessionUri": u, "error": err.Error()})
-					fmt.Fprintf(&md, "### `%s`\n- Error: %v\n\n", u, err)
-					continue
+				out, ok := summaries[u]
+				if !ok {
+					err := batch.ResolveAndIndex(ctx, st, u)
+					if err == nil {
+						out, err = st.InspectTranscriptWithOpts(ctx, store.InspectTranscriptOpts{
+							SessionURI: u, View: "summary", MaxChars: perCap,
+						})
+					}
+					if ctx.Err() != nil {
+						return nil, nil, ctx.Err()
+					}
+					if err != nil {
+						out = map[string]any{"sessionUri": u, "error": err.Error()}
+					}
+					summaries[u] = out
 				}
 				results = append(results, out)
-				md.WriteString(formatInspectMarkdown("summary", out, perCap))
-				md.WriteString("\n\n")
 			}
 			if wantsJSONFormat(in.Format) {
 				return jsonResult(map[string]any{"count": len(results), "sessions": results})
 			}
-			text := md.String()
-			if len(text) > totalCap {
-				text = text[:totalCap-28] + "\n...[truncated to maxChars]"
+			var md strings.Builder
+			fmt.Fprintf(&md, "## Batch Session Summaries (%d sessions)\n\n", len(in.SessionURIs))
+			for _, out := range results {
+				if msg, ok := out["error"].(string); ok {
+					fmt.Fprintf(&md, "### `%s`\n- Error: %s\n\n", out["sessionUri"], msg)
+					continue
+				}
+				md.WriteString(formatInspectMarkdown("summary", out, perCap))
+				md.WriteString("\n\n")
 			}
-			return textResult(text)
+			return textResult(limitInspectMarkdown(md.String(), totalCap))
 		}
 
 		if r, o, e, ok := validateSessionSelector("sessionUri", in.SessionURI, true); !ok {
 			return r, o, e
 		}
-		if _, gErr := st.GetSession(ctx, in.SessionURI); errors.Is(gErr, sql.ErrNoRows) {
-			_, _ = indexer.ResolveSingleSessionDirect(ctx, st, in.SessionURI)
-		}
-		_ = indexer.EnsureSessionIndexed(ctx, st, in.SessionURI)
-
 		turnStart, turnEnd := in.TurnStart, in.TurnEnd
 		if strings.TrimSpace(in.Turns) != "" {
 			ts, te, parseErr := parseTurnsShorthand(in.Turns)
@@ -926,7 +931,17 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 			view = "summary"
 		}
 
-		// Consolidated read-only views: handoff & inbox.
+		// Mailbox reads use registry aliases and durable messages only. They
+		// must not discover native sessions or index transcripts.
+		if view != "inbox" {
+			var batch indexer.SessionReadBatch
+			if err := batch.ResolveAndIndex(ctx, st, in.SessionURI); err != nil {
+				if ctx.Err() != nil {
+					return nil, nil, ctx.Err()
+				}
+				return sessionLookupError(in.SessionURI, err)
+			}
+		}
 		if view == "handoff" {
 			sess, sErr := st.GetSession(ctx, in.SessionURI)
 			if sErr != nil {
@@ -939,7 +954,6 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 					budget = 300
 				}
 			}
-			_ = indexer.EnsureSessionIndexed(ctx, st, sess.SessionURI)
 			pkt, hErr := indexer.BuildHandoff(ctx, st, sess.SessionURI, in.TargetDriver, budget)
 			if hErr != nil {
 				return sessionLookupError(in.SessionURI, hErr)
@@ -2989,19 +3003,25 @@ func formatInspectMarkdown(view string, data map[string]any, maxChars int) strin
 		}
 	}
 
-	out := b.String()
-	capChars := maxMarkdownChars
-	if maxChars > 0 && maxChars < capChars {
-		capChars = maxChars
+	return limitInspectMarkdown(b.String(), maxChars)
+}
+
+func limitInspectMarkdown(text string, limit int) string {
+	if limit <= 0 || limit > maxMarkdownChars {
+		limit = maxMarkdownChars
 	}
-	if len(out) > capChars {
-		if capChars > 40 {
-			out = out[:capChars-28] + "\n...[truncated to maxChars]"
-		} else {
-			out = out[:capChars]
-		}
+	if len(text) <= limit {
+		return text
 	}
-	return out
+	suffix := ""
+	if limit > 40 {
+		suffix = "\n...[truncated to maxChars]"
+		limit -= len(suffix)
+	}
+	for limit > 0 && !utf8.RuneStart(text[limit]) {
+		limit--
+	}
+	return text[:limit] + suffix
 }
 
 func parseTurnsShorthand(raw string) (int, int, error) {

@@ -65,38 +65,81 @@ type claudeSessionDescriptor struct {
 // Security invariant: strictly reads regular *.json files ONLY — NEVER opens or inspects
 // *.key files or internal messagingSocketPath sockets.
 func syncClaudeSessionDescriptors(ctx context.Context, st *store.Store, claudeHome string, rep *SyncReport) {
-	sessionsDir := filepath.Join(claudeHome, "sessions")
-	entries, err := os.ReadDir(sessionsDir)
-	if err != nil {
+	var batch SessionReadBatch
+	batch.syncClaudeDescriptors(ctx, st, claudeHome, rep, nil)
+}
+
+func readClaudeDescriptor(dir, name string) (claudeSessionDescriptor, bool) {
+	var desc claudeSessionDescriptor
+	if !strings.EqualFold(filepath.Ext(name), ".json") {
+		return desc, false
+	}
+	path := filepath.Join(dir, name)
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return desc, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(data, &desc) != nil {
+		return desc, false
+	}
+	desc.SessionID = strings.TrimSpace(desc.SessionID)
+	if desc.UpdatedAt == 0 && desc.StartedAt == 0 && desc.StatusUpdatedAt == 0 {
+		// A missing clock must not turn every read into a heartbeat.
+		desc.UpdatedAt = fi.ModTime().UnixMilli()
+	}
+	return desc, desc.PID > 0 && desc.SessionID != ""
+}
+
+// Prefer the exact live PID only when its session ID agrees. Share one
+// fallback scan across stale, missing or reused PIDs in this request.
+func (b *SessionReadBatch) syncClaudeDescriptors(ctx context.Context, st *store.Store, claudeHome string, rep *SyncReport, target *store.Session) {
+	if ctx.Err() != nil {
 		return
 	}
-
-	liveURIs := make(map[string]struct{}, len(entries))
-	for _, entry := range entries {
+	dir := filepath.Join(claudeHome, "sessions")
+	var descriptors []claudeSessionDescriptor
+	reusedPID := false
+	if target != nil && target.PID > 0 {
+		d, ok := readClaudeDescriptor(dir, strconv.Itoa(target.PID)+".json")
+		if ok && d.PID == target.PID && store.IsPIDAlive(d.PID) {
+			reusedPID = target.SessionURI != "lap://claude-code/"+d.SessionID
+			if !reusedPID {
+				descriptors = []claudeSessionDescriptor{d}
+			}
+		}
+	}
+	if len(descriptors) == 0 {
+		if b.claudeByURI == nil {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				return
+			}
+			b.claudeByURI = make(map[string][]claudeSessionDescriptor)
+			for _, entry := range entries {
+				if ctx.Err() != nil {
+					return
+				}
+				if d, ok := readClaudeDescriptor(dir, entry.Name()); ok {
+					if target == nil {
+						descriptors = append(descriptors, d)
+					} else {
+						uri := "lap://claude-code/" + d.SessionID
+						b.claudeByURI[uri] = append(b.claudeByURI[uri], d)
+					}
+				}
+			}
+		}
+		if target != nil {
+			descriptors = b.claudeByURI[target.SessionURI]
+		}
+	}
+	liveURIs := make(map[string]struct{}, len(descriptors))
+	for _, desc := range descriptors {
 		if ctx.Err() != nil {
 			return
 		}
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		lower := strings.ToLower(name)
-		// Security boundary: strictly .json only; explicitly skip .key, .sock, and anything else.
-		if !strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".key") {
-			continue
-		}
-		data, rErr := os.ReadFile(filepath.Join(sessionsDir, name))
-		if rErr != nil || len(data) == 0 {
-			continue
-		}
-		var desc claudeSessionDescriptor
-		if json.Unmarshal(data, &desc) != nil {
-			continue
-		}
-		sid := strings.TrimSpace(desc.SessionID)
-		if sid == "" || desc.PID <= 0 {
-			continue
-		}
+		sid := desc.SessionID
 		if !store.IsPIDAlive(desc.PID) {
 			continue
 		}
@@ -153,9 +196,6 @@ func syncClaudeSessionDescriptors(ctx context.Context, st *store.Store, claudeHo
 		if updatedAt == 0 {
 			updatedAt = desc.StartedAt
 		}
-		if updatedAt == 0 {
-			updatedAt = time.Now().UnixMilli()
-		}
 
 		sess := &store.Session{
 			SessionURI:       uri,
@@ -176,14 +216,26 @@ func syncClaudeSessionDescriptors(ctx context.Context, st *store.Store, claudeHo
 	}
 
 	// Reconcile previously attached Claude sessions whose OS PID exited.
-	activeRows, _, _, listErr := st.ListSessionsFiltered(ctx, store.SessionFilter{
-		IncludeAll:       false,
-		IncludeSubagents: true,
-		Driver:           "claude-code",
-	})
-	if listErr == nil {
+	var activeRows []store.Session
+	var listErr error
+	if target != nil {
+		if len(liveURIs) != 0 {
+			return
+		}
+		if row, err := st.GetSession(ctx, target.SessionURI); err == nil && row != nil {
+			activeRows = append(activeRows, *row)
+		}
+	} else {
+		activeRows, _, _, listErr = st.ListSessionsFiltered(ctx, store.SessionFilter{
+			IncludeAll: false, IncludeSubagents: true, Driver: "claude-code",
+		})
+	}
+	if listErr == nil && ctx.Err() == nil {
 		reconcileNow := time.Now().UnixMilli()
 		for i := range activeRows {
+			if ctx.Err() != nil {
+				return
+			}
 			row := &activeRows[i]
 			if row.Ownership != "attached" || strings.TrimSpace(row.SocketPath) != "" {
 				continue
@@ -198,13 +250,16 @@ func syncClaudeSessionDescriptors(ctx context.Context, st *store.Store, claudeHo
 			}
 			src := stringFromMap(caps, "statusSource")
 			isDescBacked := strings.HasPrefix(src, "claude_session_descriptor")
-			if (row.PID > 0 && !store.IsPIDAlive(row.PID)) || (isDescBacked && row.PID == 0) {
+			pidReassigned := target != nil && reusedPID && row.PID == target.PID && isDescBacked
+			if (row.PID > 0 && !store.IsPIDAlive(row.PID)) || (isDescBacked && row.PID == 0) || pidReassigned {
 				row.Ownership = "observed"
 				row.Status = "stopped"
 				row.PID = 0
 				row.CapabilitiesJSON = mergeLifecycleCaps(row.CapabilitiesJSON, "terminal", "claude_pid_exited")
 				row.UpdatedAt = reconcileNow
-				if st.UpsertSession(ctx, row) == nil {
+				if err := st.UpsertSession(ctx, row); err != nil {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("claude descriptor demotion: %v", err))
+				} else {
 					rep.SessionsUpserted++
 				}
 			}
@@ -992,13 +1047,16 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 	// startOffset to 0 so the subagent is cleanly indexed under its own URI with parentUri populated.
 	isSubPath, expectedSubID, expectedParentID, _ := resolveClaudeSubagentLineage(filePath, "", "", "", false)
 	if isSubPath && existingSrc != nil && existingSrc.SessionURI != uriPrefix+expectedSubID {
-		_ = st.PurgeSessionTranscriptEventsByRawSubstr(ctx, existingSrc.SessionURI, filePath)
+		if err := st.PurgeSessionTranscriptEventsByRawSubstr(ctx, existingSrc.SessionURI, filePath); err != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s repair transcript source: %v", driver, err))
+			return
+		}
 		existingSrc = nil
 	}
 
 	startOffset := parseOffsetCursor(existingSrc)
 
-	lines, newOffset, mtimeMs, err := readJSONLLinesIncremental(filePath, startOffset)
+	lines, newOffset, mtimeMs, err := readJSONLLinesIncremental(ctx, filePath, startOffset)
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s read jsonl %s: %v", driver, filePath, err))
 		return
@@ -1011,7 +1069,9 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 					c["isSubagent"] = true
 					c["parentUri"] = uriPrefix + expectedParentID
 					existingSess.CapabilitiesJSON = marshalCapsMap(c)
-					_ = st.UpsertSession(ctx, existingSess)
+					if err := st.UpsertSession(ctx, existingSess); err != nil {
+						rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s repair subagent lineage: %v", driver, err))
+					}
 				}
 			}
 		}
@@ -1028,6 +1088,9 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 	var events []claudeParsedEvent
 
 	for _, ln := range lines {
+		if ctx.Err() != nil {
+			return
+		}
 		var obj map[string]any
 		if err := json.Unmarshal(ln.Data, &obj); err != nil {
 			continue
@@ -1121,43 +1184,32 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 		}
 		if upserted, err := upsertSessionPreserving(ctx, st, sess, forceStatus); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s upsert session %s: %v", driver, sessionURI, err))
+			return
 		} else if upserted && existingSess == nil {
 			rep.SessionsUpserted++
 		}
 	}
 
-	if len(events) > 0 {
-		seq, err := st.NextTranscriptSeq(ctx, sessionURI)
-		if err != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s next seq %s: %v", driver, sessionURI, err))
+	batch := make([]*store.TranscriptEvent, 0, len(events))
+	for _, pe := range events {
+		if ctx.Err() != nil {
 			return
 		}
-		batch := make([]*store.TranscriptEvent, 0, len(events))
-		for _, pe := range events {
-			batch = append(batch, &store.TranscriptEvent{
-				SessionURI:   sessionURI,
-				TurnID:       pe.turnID,
-				Seq:          seq,
-				Role:         pe.role,
-				Kind:         pe.kind,
-				ToolName:     pe.toolName,
-				FilesTouched: marshalFilesTouched(pe.filesTouched),
-				TextSnippet:  pe.text,
-				RawFile:      filePath,
-				RawOffset:    pe.rawOffset,
-				RawLen:       pe.rawLen,
-				CreatedAt:    pe.createdAt,
-			})
-			seq++
-		}
-		if err := st.InsertTranscriptEventsBatch(ctx, batch); err != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s insert events %s: %v", driver, sessionURI, err))
-		} else {
-			rep.EventsIndexed += len(batch)
-		}
+		batch = append(batch, &store.TranscriptEvent{
+			SessionURI:   sessionURI,
+			TurnID:       pe.turnID,
+			Role:         pe.role,
+			Kind:         pe.kind,
+			ToolName:     pe.toolName,
+			FilesTouched: marshalFilesTouched(pe.filesTouched),
+			TextSnippet:  pe.text,
+			RawFile:      filePath,
+			RawOffset:    pe.rawOffset,
+			RawLen:       pe.rawLen,
+			CreatedAt:    pe.createdAt,
+		})
 	}
-
-	if err := st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+	inserted, err := st.CommitTranscriptDelta(ctx, existingSrc, &store.TranscriptSource{
 		SourceID:    sourceID,
 		Driver:      driver,
 		SessionURI:  sessionURI,
@@ -1165,8 +1217,11 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 		Locator:     filePath,
 		CursorToken: strconv.FormatInt(newOffset, 10),
 		MtimeMs:     mtimeMs,
-	}); err != nil {
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s upsert source %s: %v", driver, filePath, err))
+	}, batch)
+	if err != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s commit transcript delta %s: %v", driver, sessionURI, err))
+	} else {
+		rep.EventsIndexed += inserted
 	}
 }
 

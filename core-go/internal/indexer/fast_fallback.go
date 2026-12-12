@@ -536,7 +536,7 @@ func fastDiscoverOpenCode(ctx context.Context, limit int) []store.Session {
 	return out
 }
 
-func fastDiscoverClaude(_ context.Context, limit int) []store.Session {
+func fastDiscoverClaude(ctx context.Context, limit int) []store.Session {
 	home := ClaudeHome()
 	if home == "" {
 		return nil
@@ -552,6 +552,9 @@ func fastDiscoverClaude(_ context.Context, limit int) []store.Session {
 	}
 	dirs := make([]dirInfo, 0, len(projDirs))
 	for _, d := range projDirs {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if !d.IsDir() {
 			continue
 		}
@@ -567,11 +570,17 @@ func fastDiscoverClaude(_ context.Context, limit int) []store.Session {
 		maxDirs = len(dirs)
 	}
 	for _, d := range dirs[:maxDirs] {
+		if ctx.Err() != nil {
+			return nil
+		}
 		entries, err := os.ReadDir(d.path)
 		if err != nil {
 			continue
 		}
 		for _, e := range entries {
+			if ctx.Err() != nil {
+				return nil
+			}
 			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".jsonl") {
 				continue
 			}
@@ -590,6 +599,9 @@ func fastDiscoverClaude(_ context.Context, limit int) []store.Session {
 
 	out := make([]store.Session, 0, len(files))
 	for _, f := range files {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if sess := readClaudeJSONLHeaderMeta(f.path, f.mtimeMs); sess != nil {
 			out = append(out, *sess)
 		}
@@ -949,6 +961,11 @@ func extractFallbackSnippet(raw string) string {
 // ResolveSingleSessionDirect locates a single session directly in native harness stores
 // when state.db is cold/empty, upserts ONLY that one session, and indexes its transcript on demand.
 func ResolveSingleSessionDirect(ctx context.Context, st *store.Store, selector string) (*store.Session, error) {
+	var batch SessionReadBatch
+	return batch.resolveSingleSessionDirect(ctx, st, selector)
+}
+
+func (b *SessionReadBatch) resolveSingleSessionDirect(ctx context.Context, st *store.Store, selector string) (*store.Session, error) {
 	sel := strings.TrimSpace(selector)
 	if sel == "" {
 		return nil, sql.ErrNoRows
@@ -967,16 +984,27 @@ func ResolveSingleSessionDirect(ctx context.Context, st *store.Store, selector s
 		return nil, sql.ErrNoRows
 	}
 
-	candidates, _, _, err := FastDiscoverRecentSessions(ctx, store.SessionFilter{
-		IncludeAll:       true,
-		IncludeSubagents: true,
-		Driver:           driverHint,
-		Limit:            400,
-	})
-	if err != nil {
+	candidates, ok := b.candidates[driverHint]
+	if !ok {
+		var err error
+		candidates, _, _, err = FastDiscoverRecentSessions(ctx, store.SessionFilter{
+			IncludeAll:       true,
+			IncludeSubagents: true,
+			Driver:           driverHint,
+			Limit:            400,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		if b.candidates == nil {
+			b.candidates = make(map[string][]store.Session)
+		}
+		b.candidates[driverHint] = candidates
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
 	var matched []store.Session
 	for _, s := range candidates {
 		if s.SessionURI == sel {
@@ -1005,8 +1033,12 @@ func ResolveSingleSessionDirect(ctx context.Context, st *store.Store, selector s
 
 	sess := matched[0]
 	if st != nil {
-		_ = st.UpsertSession(ctx, &sess)
-		_ = EnsureSessionIndexed(ctx, st, sess.SessionURI)
+		if err := st.UpsertSession(ctx, &sess); err != nil {
+			return nil, err
+		}
+		if err := b.ensureSessionIndexed(ctx, st, &sess); err != nil {
+			return nil, err
+		}
 		if fresh, err := st.GetSession(ctx, sess.SessionURI); err == nil && fresh != nil {
 			return fresh, nil
 		}
