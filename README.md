@@ -40,7 +40,7 @@ Once connected, open **Claude Code**, **Codex**, or **Google Antigravity** and a
 | Coding Agent | Driver ID | Surfaces Supported | Highlights |
 | --- | --- | --- | --- |
 | **Claude Code** | `claude-code`, `claude-cowork` | CLI, Desktop Code Tab, Cowork | MCP server + Skill, live & archived discovery, subscription-safe runs, handoffs, fork/reopen |
-| **OpenAI Codex** | `codex` | CLI, ChatGPT & Codex Desktop, Cloud | MCP server + Skill, read-only SQLite + JSONL discovery, worktree runs, structured JSON, queue/resume |
+| **OpenAI Codex** | `codex` | CLI, ChatGPT & Codex Desktop, Cloud | MCP server + Skill, read-only SQLite + JSONL discovery, worktree runs, structured JSON, [live steering](docs/codex-steering.md), idle queue/resume |
 | **Google Antigravity** | `antigravity` (`agy`) | Antigravity 2.0 App, IDE, `agy` CLI | MCP server + Skill, read-only SQLite + `transcript.jsonl` + screenshot discovery, native `--json-schema`, `--resume` |
 | **OpenCode** | `opencode` | Local CLI & desktop storage | Read-only session discovery & CLI execution |
 | **Gemini CLI** | `gemini-cli` | Local chat history & headless runs | Read-only chat discovery & CLI execution |

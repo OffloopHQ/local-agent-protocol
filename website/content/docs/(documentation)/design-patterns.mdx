@@ -135,6 +135,6 @@ Long-running delegated work across local agents fails silently when a coordinato
 | Host Surface | `observationMode` | `wakeupCapability` | `canWakeFromIdle` | Practical Behavior |
 | --- | --- | --- | --- | --- |
 | LAP-managed `PeerHost` (`.sock`) | `native_push` | `live_socket_push` | `true` | Real-time push & wakeup over `0600` Peer UDS. |
-| Codex CLI / Desktop (attached) | `polled_degraded` | `codex_queue_resume` | `true` (when resume succeeds) | Resumes via `codex queue --resume`; downgrades honestly to `codex_queued_only` (`wakeupTriggered: false`) if resume cannot wake. |
+| Codex CLI / Desktop (attached) | `polled_degraded` | `codex_queue_resume` | `true` (when resume succeeds) | Steers an active turn via its owning app-server and falls back to `codex queue --resume` for idle threads; downgrades honestly to `codex_queued_only` (`wakeupTriggered: false`) if resume cannot wake. |
 | Claude Code (hook-attached) | `polled_degraded` | `claude_hook_next_turn` | `false` | Persists to SQLite mailbox; injects on next turn/tool boundary via `agents hook-check`. |
 | Antigravity App / IDE / Claude Cowork | `polled_degraded` | `none` | `false` | Cannot wake from idle externally; inspect via `session_read(view="inbox")` or `agent_wait(action="events")`. |

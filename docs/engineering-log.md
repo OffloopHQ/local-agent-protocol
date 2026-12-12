@@ -125,3 +125,9 @@ Verified against a real developer workstation containing **8,652 Codex threads**
 - 取消与并发复测使用 10 个各有 10 条事件的目标，每个追加 5 条后在外部写锁下取消批量请求，解锁后确认各保留 10 条。4 个并发批量请求重试后均为 15 条，未出现重复序号。再次持写锁时静态批量摘要用时 20.18 毫秒。
 - 订阅恢复的单会话刷新也改为按目标处理，保留自身子会话发现。对干净父会话先只读确认，无须持有写锁执行空 DELETE。旧子会话污染的事件与游标一起清理。Code 和 Cowork 静态读取在隔离写锁下均通过。
 - macOS CI 中 webhook 测试的写入可先于异步 fsnotify 监听注册。旧基线和本次变更在注入 100 ms 注册延迟后均可复现。测试以原有不匹配消息作为就绪屏障，实际投递仍走文件通知，保留正常断言和运行时策略。修复后 race 正常 30 轮、延迟注入 5 轮均通过。
+
+## 2026-12-12 — Codex steering and Desktop ownership
+
+A Desktop stdio server can hold the writer lock while a separate daemon exposes the default control socket. Resuming on the daemon then fails with an active writer conflict. The previous watch path queued a wakeup even after injecting history. Both messages and watches now discover the owner and use a guarded turn/steer, without developer-role injection. Migration 0006 records the accepted turn or queue outcome for duplicate requests. The optional Desktop adapter exposes the bundled app-server over a private Unix socket for the lifetime of the original stdio connection.
+
+Verified with an isolated local Responses fixture and the bundled macOS app-server. Explicit steering, ordinary messages and watch messages appeared in model input on the same turn with zero queue entries. See [setup and limitations](codex-steering.md).
