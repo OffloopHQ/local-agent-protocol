@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/paths"
 	lapruntime "github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
 )
 
@@ -104,15 +104,24 @@ func TestSetupClaudeHooksIfPresentRefreshAndDoctorReadiness(t *testing.T) {
 	sidecarCtx, cancel := context.WithCancel(context.Background())
 	sidecarDone := make(chan error, 1)
 	go func() {
+		defer close(sidecarDone)
 		sidecarDone <- lapruntime.ServeAntigravitySidecar(sidecarCtx)
 	}()
 	t.Cleanup(func() {
 		cancel()
 		<-sidecarDone
 	})
-	for i := 0; i < 50; i++ {
-		if paths.IsSocketAlive(paths.AntigravityBridgeSocketPath(), 0) {
-			break
+	// A missing socket fails the dial immediately. Wait for the actual
+	// bridge.ping handshake before asking doctor to assess the live sidecar.
+	readyCtx, cancelReady := context.WithTimeout(sidecarCtx, 3*time.Second)
+	defer cancelReady()
+	for !lapruntime.IsAntigravitySidecarAlive(readyCtx) {
+		select {
+		case err := <-sidecarDone:
+			t.Fatalf("sidecar exited before readiness: %v", err)
+		case <-readyCtx.Done():
+			t.Fatalf("sidecar did not respond to bridge.ping: %v", readyCtx.Err())
+		case <-time.After(25 * time.Millisecond):
 		}
 	}
 	r2 := collectDeliveryReadiness(context.Background())
