@@ -1736,7 +1736,7 @@ def _probe_historical_db_upgrades(
         v1_unread = conn.execute("SELECT acked_at, steered_turn_id, codex_queued FROM messages WHERE id='msg-v1-unread'").fetchone()
     finally:
         conn.close()
-    if v1_ver != 6 or v1_sess != 1 or v1_acked is None or v1_unread != (None, "", 0):
+    if v1_ver != 7 or v1_sess != 1 or v1_acked is None or v1_unread != (None, "", 0):
         return (
             {
                 "fingerprint": {
@@ -1744,7 +1744,7 @@ def _probe_historical_db_upgrades(
                     "checkpoint": "v1_state_preservation",
                     "code": "v1_state_lost",
                 },
-                "diagnostics": f"v1->v6 state check failed: ver={v1_ver} sess={v1_sess} acked={v1_acked} unread={v1_unread}",
+                "diagnostics": f"v1->v7 state check failed: ver={v1_ver} sess={v1_sess} acked={v1_acked} unread={v1_unread}",
             },
             {},
         )
@@ -1820,7 +1820,7 @@ def _probe_historical_db_upgrades(
     finally:
         conn.close()
     if (
-        v2_ver != 6
+        v2_ver != 7
         or row is None
         or row[0] != "active"
         or row[1] != 42
@@ -1838,7 +1838,7 @@ def _probe_historical_db_upgrades(
                     "checkpoint": "v2_subscription_preservation",
                     "code": "v2_subscription_ack_lost",
                 },
-                "diagnostics": f"v2->v6 subscription preservation failed: ver={v2_ver} row={row}",
+                "diagnostics": f"v2->v7 subscription preservation failed: ver={v2_ver} row={row}",
             },
             {},
         )

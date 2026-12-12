@@ -321,9 +321,9 @@ func TestMCPEventsHTTP_EndToEndWebhookLifecycle(t *testing.T) {
 	// message as a readiness barrier before emitting either measured event.
 	// Re-signal the store only if the initial write preceded registration.
 	waitForCondition(t, 3*time.Second, func() bool {
-		hub.mu.Lock()
-		_, seen := hub.seenMsgIDs["msg-ignore"]
-		hub.mu.Unlock()
+		hub.pollMu.Lock()
+		seen := hub.mailSeq > 0
+		hub.pollMu.Unlock()
 		if !seen {
 			st.NotifyStoreChanged()
 		}

@@ -1,12 +1,13 @@
 package mcpserver
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +22,7 @@ import (
 
 const (
 	claudeChannelNotificationMethod = "notifications/claude/channel"
-	maxSeenMessageIDs               = 1000
+
 	defaultNotificationPollInterval = time.Second
 )
 
@@ -38,9 +39,8 @@ type NotificationHub struct {
 	conns          map[mcp.Connection]struct{}
 	initialized    map[*mcp.ServerSession]bool
 	subscriptions  map[*mcp.ServerSession]map[string]struct{}
-	msgWatermarkMs int64
-	seenMsgIDs     map[string]struct{}
-	seenMsgOrder   []string
+	pollMu         sync.Mutex
+	mailSeq        int64
 	evWatermarkSeq int64
 	events         *EventManager
 	version        string
@@ -51,9 +51,9 @@ func newNotificationHub(st *store.Store, version string) *NotificationHub {
 		conns:         make(map[mcp.Connection]struct{}),
 		initialized:   make(map[*mcp.ServerSession]bool),
 		subscriptions: make(map[*mcp.ServerSession]map[string]struct{}),
-		seenMsgIDs:    make(map[string]struct{}),
-		events:        newEventManager(st),
-		version:       version,
+
+		events:  newEventManager(st),
+		version: version,
 	}
 }
 
@@ -291,73 +291,25 @@ func (h *NotificationHub) NotifyClaudeChannel(ctx context.Context, srv *mcp.Serv
 
 // InitWatermarks seeds message and lifecycle event watermarks from current store state
 // so historical rows are never replayed when polling begins.
-func (h *NotificationHub) InitWatermarks(ctx context.Context, st *store.Store) {
-	if h == nil || st == nil {
-		return
+func (h *NotificationHub) InitWatermarks(ctx context.Context, st *store.Store) error {
+	h.pollMu.Lock()
+	defer h.pollMu.Unlock()
+	mail, lifecycle, err := st.NotificationHeads(ctx)
+	if err != nil {
+		return fmt.Errorf("initialize MCP notification cursors: %w", err)
 	}
-	msgs, err := st.ListAllUnreadMessages(ctx, 200)
-	if err == nil {
-		h.mu.Lock()
-		for _, m := range msgs {
-			h.recordSeenMsgLocked(m.ID)
-			if m.CreatedAt > h.msgWatermarkMs {
-				h.msgWatermarkMs = m.CreatedAt
-			}
-		}
-		h.mu.Unlock()
-	}
-
-	var seq int64
-	for {
-		batch, err := st.ListLifecycleEvents(ctx, "", seq, 200)
-		if err != nil || len(batch) == 0 {
-			break
-		}
-		seq = batch[len(batch)-1].Seq
-		if len(batch) < 200 {
-			break
-		}
-	}
-	h.mu.Lock()
-	if seq > h.evWatermarkSeq {
-		h.evWatermarkSeq = seq
-	}
-	h.mu.Unlock()
+	h.mailSeq, h.evWatermarkSeq = mail, lifecycle
+	return nil
 }
 
-func (h *NotificationHub) recordSeenMsgLocked(id string) {
-	if id == "" {
-		return
+// Check for listeners once per batch. When any exist (or the probe fails),
+// keep the per-event lookup so revocations and expiry still take effect.
+func (h *NotificationHub) dispatchHooks(ctx context.Context, st *store.Store, name string) bool {
+	if h.events == nil {
+		return false
 	}
-	if _, exists := h.seenMsgIDs[id]; exists {
-		return
-	}
-	h.seenMsgIDs[id] = struct{}{}
-	h.seenMsgOrder = append(h.seenMsgOrder, id)
-	for len(h.seenMsgOrder) > maxSeenMessageIDs {
-		oldest := h.seenMsgOrder[0]
-		h.seenMsgOrder = h.seenMsgOrder[1:]
-		delete(h.seenMsgIDs, oldest)
-	}
-}
-
-func matchesCallerRecipient(ctx context.Context, st *store.Store, callerURI, toURI string) bool {
-	if callerURI == "" || toURI == "" {
-		return true
-	}
-	if toURI == callerURI {
-		return true
-	}
-	canonical, aliases := st.SessionIdentityAliases(ctx, callerURI)
-	if toURI == canonical {
-		return true
-	}
-	for _, a := range aliases {
-		if a == toURI {
-			return true
-		}
-	}
-	return false
+	active, err := st.HasActiveEventSubscribers(ctx, name, time.Now().UnixMilli())
+	return active || err != nil
 }
 
 // PollOnce performs a single read-only poll of new unread mailbox messages and lifecycle
@@ -367,80 +319,77 @@ func (h *NotificationHub) PollOnce(ctx context.Context, srv *mcp.Server, st *sto
 		return
 	}
 
-	// 1. New unread mailbox messages (read-only; never touches delivered_at or acked_at).
-	if msgs, err := st.ListAllUnreadMessages(ctx, 100); err == nil && len(msgs) > 0 {
-		h.mu.Lock()
-		var fresh []store.Message
-		for _, m := range msgs {
-			if _, seen := h.seenMsgIDs[m.ID]; seen {
-				continue
-			}
-			if h.msgWatermarkMs > 0 && m.CreatedAt < h.msgWatermarkMs {
-				continue
-			}
-			fresh = append(fresh, m)
+	// Do not hold the connection/subscription mutex across database or network I/O.
+	h.pollMu.Lock()
+	defer h.pollMu.Unlock()
+	mail, lifecycle, err := st.NotificationHeads(ctx)
+	if err != nil {
+		return
+	}
+	// Bound each pass to the snapshot taken above, even under continuous writes.
+	for h.mailSeq < mail && ctx.Err() == nil {
+		fresh, next, err := st.UnreadArrivals(ctx, h.mailSeq, mail)
+		if err != nil {
+			break
 		}
-		sort.Slice(fresh, func(i, j int) bool {
-			if fresh[i].CreatedAt != fresh[j].CreatedAt {
-				return fresh[i].CreatedAt < fresh[j].CreatedAt
+		h.mailSeq = next
+		if len(fresh) == 0 {
+			break
+		}
+		slices.SortFunc(fresh, func(a, b store.Message) int {
+			if n := cmp.Compare(a.CreatedAt, b.CreatedAt); n != 0 {
+				return n
 			}
-			return fresh[i].ID < fresh[j].ID
+			return cmp.Compare(a.ID, b.ID)
 		})
-		for _, m := range fresh {
-			h.recordSeenMsgLocked(m.ID)
-			if m.CreatedAt > h.msgWatermarkMs {
-				h.msgWatermarkMs = m.CreatedAt
+		var callerURI, canonical string
+		var aliases []string
+		channel := h.claudeChannelEligible(srv)
+		if channel {
+			callerURI = engine.InferCallerSessionURIFromEnv(ctx, st, "")
+			if callerURI != "" {
+				canonical, aliases = st.SessionIdentityAliases(ctx, callerURI)
 			}
 		}
-		h.mu.Unlock()
-
-		if len(fresh) > 0 {
-			callerURI := engine.InferCallerSessionURIFromEnv(ctx, st, "")
-			for _, m := range fresh {
-				h.NotifyResourceUpdated(ctx, srv, "lap://inbox/unread")
-				if strings.HasPrefix(m.ToURI, "lap://") {
-					h.NotifyResourceUpdated(ctx, srv, m.ToURI)
-				}
-				h.NotifyLog(ctx, srv, "info", "lap.mailbox", map[string]any{
-					"event":     "message",
-					"messageId": m.ID,
-					"fromUri":   m.FromURI,
-					"toUri":     m.ToURI,
-					"channel":   m.Channel,
-					"threadId":  m.ThreadID,
-					"createdAt": m.CreatedAt,
+		hooks := h.dispatchHooks(ctx, st, EventNameMailbox)
+		for _, m := range fresh {
+			h.NotifyResourceUpdated(ctx, srv, "lap://inbox/unread")
+			if strings.HasPrefix(m.ToURI, "lap://") {
+				h.NotifyResourceUpdated(ctx, srv, m.ToURI)
+			}
+			h.NotifyLog(ctx, srv, "info", "lap.mailbox", map[string]any{
+				"event":     "message",
+				"messageId": m.ID,
+				"fromUri":   m.FromURI,
+				"toUri":     m.ToURI,
+				"channel":   m.Channel,
+				"threadId":  m.ThreadID,
+				"createdAt": m.CreatedAt,
+			})
+			if channel && (callerURI == "" || m.ToURI == "" || callerURI == m.ToURI || m.ToURI == canonical || slices.Contains(aliases, m.ToURI)) {
+				h.NotifyClaudeChannel(ctx, srv, m.Body, map[string]string{
+					"source":     "lap",
+					"event_kind": "message",
+					"message_id": m.ID,
+					"from_uri":   m.FromURI,
+					"to_uri":     m.ToURI,
+					"channel":    m.Channel,
+					"thread_id":  m.ThreadID,
 				})
-				if matchesCallerRecipient(ctx, st, callerURI, m.ToURI) {
-					h.NotifyClaudeChannel(ctx, srv, m.Body, map[string]string{
-						"source":     "lap",
-						"event_kind": "message",
-						"message_id": m.ID,
-						"from_uri":   m.FromURI,
-						"to_uri":     m.ToURI,
-						"channel":    m.Channel,
-						"thread_id":  m.ThreadID,
-					})
-				}
-				if h.events != nil {
-					h.events.DispatchMessage(ctx, st, m)
-				}
+			}
+			if hooks {
+				h.events.DispatchMessage(ctx, st, m)
 			}
 		}
 	}
 
-	// 2. New lifecycle events (read-only).
-	h.mu.Lock()
-	afterSeq := h.evWatermarkSeq
-	h.mu.Unlock()
-
-	if events, err := st.ListLifecycleEvents(ctx, "", afterSeq, 100); err == nil && len(events) > 0 {
-		lastSeq := events[len(events)-1].Seq
-		h.mu.Lock()
-		if lastSeq > h.evWatermarkSeq {
-			h.evWatermarkSeq = lastSeq
+	for h.evWatermarkSeq < lifecycle && ctx.Err() == nil {
+		events, err := st.ListLifecycleEvents(ctx, "", h.evWatermarkSeq, 100)
+		if err != nil || len(events) == 0 {
+			break
 		}
-		h.mu.Unlock()
-
+		h.evWatermarkSeq = events[len(events)-1].Seq
+		hooks := h.dispatchHooks(ctx, st, EventNameLifecycle)
 		for _, ev := range events {
 			if strings.HasPrefix(ev.SessionURI, "lap://") {
 				h.NotifyResourceUpdated(ctx, srv, ev.SessionURI)
@@ -456,7 +405,7 @@ func (h *NotificationHub) PollOnce(ctx context.Context, srv *mcp.Server, st *sto
 				"turnId":     ev.TurnID,
 				"turnSeq":    ev.TurnSeq,
 			})
-			if h.events != nil {
+			if hooks {
 				h.events.DispatchLifecycleEvent(ctx, st, ev)
 			}
 		}

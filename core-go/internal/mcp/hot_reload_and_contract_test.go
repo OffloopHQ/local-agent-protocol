@@ -174,17 +174,15 @@ func TestMCPBinaryUpgradeHotReloadPreservesActiveSubscriptions(t *testing.T) {
 		t.Fatalf("atomic rename upgraded bin: %v", err)
 	}
 
-	if !reloader.CheckAndReload(ctx, true) {
-		t.Fatalf("expected CheckAndReload to detect atomic binary replacement and reload")
-	}
-
-	// Verify notifications/tools/list_changed fired.
-	deadline := time.Now().Add(3 * time.Second)
-	for listChangedCount.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(25 * time.Millisecond)
-	}
-	if listChangedCount.Load() == 0 {
-		t.Fatalf("expected notifications/tools/list_changed after binary upgrade")
+	// The filesystem watcher may win the race with this explicit check.
+	// Require the actual backend and client notification in either case.
+	reloader.CheckAndReload(ctx, true)
+	waitForCondition(t, 5*time.Second, func() bool {
+		return reloader.activeBackendPID() > 0 && listChangedCount.Load() > 0
+	}, "active hot-reloaded backend and tools/list_changed")
+	pid := reloader.activeBackendPID()
+	if !isProcessAlive(pid) || reloader.CheckAndReload(ctx, true) || reloader.activeBackendPID() != pid {
+		t.Fatalf("expected one live backend for unchanged executable, pid=%d", pid)
 	}
 
 	// Verify CallTool succeeds through the hot-reloaded child backend and sees the existing active subscription intact!
