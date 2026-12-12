@@ -88,7 +88,9 @@ func ServeHTTPWithOptions(ctx context.Context, version string, opts HTTPOptions)
 	defer mgr.CloseAll(context.Background())
 
 	srv, hub := newServerWithHub(st, mgr, version, opts.IncludeAllTools)
-	hub.InitWatermarks(ctx, st)
+	if err := hub.InitWatermarks(ctx, st); err != nil {
+		return err
+	}
 	stopPoller := hub.StartPoller(ctx, srv, st, time.Second)
 	defer stopPoller()
 

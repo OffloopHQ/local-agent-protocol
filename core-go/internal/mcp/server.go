@@ -386,9 +386,15 @@ func ServeStdioWithOptions(ctx context.Context, version string, includeAllTools 
 	defer mgr.CloseAll(context.Background())
 
 	srv, hub := newServerWithHub(st, mgr, version, includeAllTools)
-	hub.InitWatermarks(ctx, st)
-	stopPoller := hub.StartPoller(ctx, srv, st, time.Second)
-	defer stopPoller()
+	// The hot-reload client only proxies tools. Its parent owns the
+	// transport, resource subscriptions, webhooks and channel notifications.
+	if os.Getenv(envMCPChildBackend) != "1" {
+		if err := hub.InitWatermarks(ctx, st); err != nil {
+			return err
+		}
+		stopPoller := hub.StartPoller(ctx, srv, st, time.Second)
+		defer stopPoller()
+	}
 
 	_, closeReloader := AttachBinaryHotReloader(ctx, srv, includeAllTools)
 	defer closeReloader()

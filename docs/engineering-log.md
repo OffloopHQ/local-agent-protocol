@@ -2,6 +2,13 @@
 
 This log tracks Milestone delivery, real-workstation verification results, and concrete engineering lessons discovered while building LAP v0.1.
 
+## 2026-12-13 — Notification polling and hot reload (v0.1.17)
+
+- A single read of two indexed high-water marks replaces the idle scan of recent unread bodies and the startup walk through lifecycle history. Migration 7 adds a partial index for older readers and an arrival sequence maintained by SQLite triggers, including writes from older processes. Acknowledgement removes the pending ID. The mailbox itself remains authoritative.
+- The stdio parent owns notifications. Tool-only hot-reload children skip the poller. Pages use insertion sequence across timestamp collisions, delayed writes, and acknowledgement gaps. Empty webhook subscription sets skip per-event lookups. Active destinations are still resolved for each event to honor revocation.
+- In a local synthetic database with 3,000 unread 1 KiB messages, two benchmark runs measured 601–638 µs and about 167 KB allocated to read 100 indexed bodies, versus 31–33 µs and about 1 KB for both heads. These are query microbenchmarks. A hot-reloaded parent still runs its original code until the client restarts it.
+- Regression coverage includes upgrading an existing partial index, concurrent startup, same-time bursts, late timestamps, cancellation, emptying the queue, and old-client writes. An isolated old → new → old CLI smoke test retained access after migration.
+
 ## Delivery Timeline
 
 | Milestone | Scope | Key Commits | Status |

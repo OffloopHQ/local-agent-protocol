@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"sync"
@@ -604,4 +605,47 @@ func TestMCPClaudeChannelNotification(t *testing.T) {
 			t.Fatalf("expected 0 channel frames for codex client, got %d", len(channelFrames))
 		}
 	})
+}
+
+func TestNotificationCursorNoReplayAndConcurrentPolls(t *testing.T) {
+	dir := isolateNotificationTestEnv(t)
+	ctx := t.Context()
+	st, err := store.Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	mgr := runtime.NewManager(st)
+	defer mgr.CloseAll(ctx)
+	srv, hub := newServerWithHub(st, mgr, "test", false)
+	for i := range 205 {
+		if _, _, err := st.AppendLifecycleEvent(ctx, &store.LifecycleEvent{EventID: fmt.Sprint(i), SessionURI: "lap://codex/test", Kind: "final", Method: "turn.completed", Status: "idle"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.SendMessage(ctx, &store.Message{ID: "historic", FromURI: "src", CreatedAt: 20}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.InitWatermarks(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	if hub.mailSeq != 1 || hub.evWatermarkSeq != 205 {
+		t.Fatal(hub.mailSeq, hub.evWatermarkSeq)
+	}
+	for i := range 215 {
+		if err := st.SendMessage(ctx, &store.Message{ID: fmt.Sprint(i), FromURI: "src", CreatedAt: 19}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() { hub.PollOnce(ctx, srv, st) })
+	}
+	wg.Wait()
+	if hub.mailSeq != 216 {
+		t.Fatal(hub.mailSeq)
+	}
+	if n, err := st.ListAllUnreadMessages(ctx, 300); err != nil || len(n) != 216 {
+		t.Fatalf("poll changed receipts: count=%d err=%v", len(n), err)
+	}
 }
