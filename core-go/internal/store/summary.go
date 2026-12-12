@@ -248,7 +248,15 @@ func (s *Store) InspectTranscriptWithOpts(ctx context.Context, opts InspectTrans
 	if err != nil {
 		return nil, err
 	}
-	events, err := s.ListTranscriptEvents(ctx, sess.SessionURI)
+	// Summaries need ordered snippets and file references, never the raw
+	// location, turn IDs, or full event metadata.
+	var events []TranscriptEvent
+	if view == "summary" {
+		err = s.db.NewSelect().Model(&events).Column("role", "kind", "text_snippet", "files_touched").
+			Where("session_uri = ?", sess.SessionURI).Order("seq ASC", "id ASC").Scan(ctx)
+	} else {
+		events, err = s.ListTranscriptEvents(ctx, sess.SessionURI)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -314,10 +322,11 @@ func (s *Store) inspectSummaryView(ctx context.Context, sess *Session, events []
 			firstUser = singleLineTruncate(ev.TextSnippet, 240)
 		}
 		if ev.Role == "assistant" && strings.TrimSpace(ev.TextSnippet) != "" {
-			lastAssistant = singleLineTruncate(ev.TextSnippet, 360)
+			lastAssistant = ev.TextSnippet
 		}
 	}
 
+	lastAssistant = singleLineTruncate(lastAssistant, 360)
 	allFiles := collectTouchedFiles(events)
 	const maxFilesSample = 8
 	filesSample := allFiles
@@ -335,9 +344,8 @@ func (s *Store) inspectSummaryView(ctx context.Context, sess *Session, events []
 	}
 
 	summary := SummarizeSession(*sess)
-	if unread, err := s.InboxMessages(ctx, sess.SessionURI, 100); err == nil {
-		summary.UnreadInbox = len(unread)
-	}
+	// Preserve the 100-message preview cap without loading any message bodies.
+	_ = s.db.NewRaw("SELECT count(*) FROM (SELECT 1 FROM messages WHERE to_uri = ? AND acked_at IS NULL LIMIT 100)", sess.SessionURI).Scan(ctx, &summary.UnreadInbox)
 
 	// Enforce maxChars strictly on the resulting summary payload.
 	build := func() map[string]any {
