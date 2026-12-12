@@ -53,7 +53,7 @@ func RefreshSession(ctx context.Context, st *store.Store, uriOrID string) (*stor
 	case "codex":
 		refreshCodexSession(ctx, st, sess, rep)
 	case "claude-code", "claude", "claude-cowork":
-		refreshClaudeSession(ctx, st, sess, opts, rep)
+		return refreshClaudeSession(ctx, st, sess)
 	case "opencode":
 		syncOpenCode(ctx, st, opts, rep)
 	case "gemini-cli", "gemini":
@@ -127,77 +127,72 @@ func refreshCodexSession(ctx context.Context, st *store.Store, sess *store.Sessi
 	}
 }
 
-// refreshClaudeSession performs a targeted refresh for Claude Code and Claude Cowork sessions:
-// runs lightweight Claude sync, self-heals missing transcriptPath across both Code & Cowork roots,
-// incrementally syncs the session's JSONL transcript (and sibling subagent JSONLs for parent sessions),
-// and reconciles live descriptor / JSONL tail status.
-func refreshClaudeSession(ctx context.Context, st *store.Store, sess *store.Session, opts SyncOptions, rep *SyncReport) {
-	syncClaude(ctx, st, opts, rep)
-	if fresh, err := st.GetSession(ctx, sess.SessionURI); err == nil && fresh != nil {
-		sess = fresh
+// Refresh the selected Claude transcript and its own child agents. The
+// targeted indexer owns descriptor refresh and path repair for Code and
+// Cowork. A subscription must not run driver-wide discovery for a known URI.
+func refreshClaudeSession(ctx context.Context, st *store.Store, sess *store.Session) (*store.Session, error) {
+	var batch SessionReadBatch
+	if err := batch.ensureSessionIndexed(ctx, st, sess); err != nil {
+		return nil, err
 	}
-	drv := sess.Driver
-	if drv == "claude" {
-		drv = "claude-code"
+	sess, err := st.GetSession(ctx, sess.SessionURI)
+	if err != nil {
+		return nil, err
 	}
-	uriPrefix := "lap://" + drv + "/"
 	caps := parseCapsMap(sess.CapabilitiesJSON)
 	transcriptPath := stringFromMap(caps, "transcriptPath")
-	if transcriptPath != "" {
-		if fi, err := os.Stat(transcriptPath); err != nil || fi.IsDir() {
-			transcriptPath = ""
-		}
-	}
 	if transcriptPath == "" {
-		if resolved := ResolveClaudeTranscriptPath(drv, sess.SessionURI); resolved != "" {
-			transcriptPath = resolved
-			caps["transcriptPath"] = resolved
-			sess.CapabilitiesJSON = marshalCapsMap(caps)
-			_ = st.UpsertSession(ctx, sess)
-		}
+		return sess, nil
+	}
+	if fi, err := os.Stat(transcriptPath); err != nil || fi.IsDir() {
+		// A deleted transcript leaves the existing indexed history available.
+		return sess, nil
 	}
 	subSep := string(filepath.Separator) + "subagents" + string(filepath.Separator)
-	isSubagentPath := strings.Contains(transcriptPath, subSep)
-	if transcriptPath != "" {
-		// Self-heal pre-v0.1.7 polluted parent sessions whose transcript_events contained /subagents/ rows.
-		if !isSubagentPath {
-			_ = st.PurgeSessionTranscriptEventsByRawSubstr(ctx, sess.SessionURI, subSep)
-		}
-		syncClaudeJSONLFile(ctx, st, transcriptPath, drv, uriPrefix, rep)
+	if strings.Contains(transcriptPath, subSep) {
+		return sess, nil
 	}
-
-	// If this is a parent session with a sibling `<sessionId>/subagents/` directory, refresh its
-	// child subagent JSONLs so ListActiveChildSessions reflects live nested subagents immediately.
-	if transcriptPath != "" && !isSubagentPath {
-		sid := strings.TrimSuffix(filepath.Base(transcriptPath), filepath.Ext(transcriptPath))
-		subDir := filepath.Join(filepath.Dir(transcriptPath), sid, "subagents")
-		if fi, err := os.Stat(subDir); err == nil && fi.IsDir() {
-			subFiles := walkFilesWithMtime(subDir, ".jsonl", nil)
-			for _, sf := range subFiles {
-				if ctx.Err() != nil {
-					break
-				}
-				syncClaudeJSONLFile(ctx, st, sf.path, drv, uriPrefix, rep)
+	// Remove legacy parent contamination even if a subagent file disappeared.
+	if err := st.PurgeSessionTranscriptEventsByRawSubstr(ctx, sess.SessionURI, subSep); err != nil {
+		return nil, err
+	}
+	sid := strings.TrimSuffix(filepath.Base(transcriptPath), filepath.Ext(transcriptPath))
+	subDir := filepath.Join(filepath.Dir(transcriptPath), sid, "subagents")
+	if fi, err := os.Stat(subDir); err == nil && fi.IsDir() {
+		drv := sess.Driver
+		if drv == "claude" {
+			drv = "claude-code"
+		}
+		rep := &SyncReport{}
+		for _, sf := range walkFilesWithMtime(subDir, ".jsonl", nil) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			syncClaudeJSONLFile(ctx, st, sf.path, drv, "lap://"+drv+"/", rep)
+		}
+		if len(rep.Warnings) > 0 {
+			return nil, fmt.Errorf("failed to refresh Claude subagent transcripts")
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Attached sessions can predate descriptor publication. Their own tail
+	// can still signal a new state while the process remains live.
+	if sess.Ownership == "attached" && sess.PID > 0 && store.IsPIDAlive(sess.PID) {
+		status, lifecycleState, statusSource := resolveClaudeLiveStatus(sess.Status, transcriptPath)
+		if status != sess.Status || stringFromMap(caps, "lifecycleState") != lifecycleState || stringFromMap(caps, "statusSource") != statusSource {
+			sess.Status = status
+			caps["lifecycleState"] = lifecycleState
+			caps["statusSource"] = statusSource
+			sess.CapabilitiesJSON = marshalCapsMap(caps)
+			sess.UpdatedAt = time.Now().UnixMilli()
+			if err := st.UpsertSession(ctx, sess); err != nil {
+				return nil, err
 			}
 		}
 	}
-
-	// Re-apply authoritative live descriptor + JSONL tail state on the session row.
-	if fresh, err := st.GetSession(ctx, sess.SessionURI); err == nil && fresh != nil {
-		sess = fresh
-		if sess.Ownership == "attached" && sess.PID > 0 && store.IsPIDAlive(sess.PID) && transcriptPath != "" {
-			caps = parseCapsMap(sess.CapabilitiesJSON)
-			status, lifecycleState, statusSource := resolveClaudeLiveStatus(sess.Status, transcriptPath)
-			if status != sess.Status || stringFromMap(caps, "lifecycleState") != lifecycleState || stringFromMap(caps, "statusSource") != statusSource {
-				sess.Status = status
-				caps["lifecycleState"] = lifecycleState
-				caps["statusSource"] = statusSource
-				sess.CapabilitiesJSON = marshalCapsMap(caps)
-				sess.UpdatedAt = time.Now().UnixMilli()
-				_ = st.UpsertSession(ctx, sess)
-			}
-		}
-	}
+	return sess, nil
 }
 
 // refreshAntigravitySession performs an O(1) single-session refresh for Antigravity:

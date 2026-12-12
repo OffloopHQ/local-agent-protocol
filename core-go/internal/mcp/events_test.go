@@ -317,6 +317,18 @@ func TestMCPEventsHTTP_EndToEndWebhookLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// StartPoller registers fsnotify asynchronously. Use the non-matching
+	// message as a readiness barrier before emitting either measured event.
+	// Re-signal the store only if the initial write preceded registration.
+	waitForCondition(t, 3*time.Second, func() bool {
+		hub.mu.Lock()
+		_, seen := hub.seenMsgIDs["msg-ignore"]
+		hub.mu.Unlock()
+		if !seen {
+			st.NotifyStoreChanged()
+		}
+		return seen
+	}, "fsnotify poller to observe the non-matching message")
 	// Matching watch message.
 	if err := st.SendMessage(ctx, &store.Message{
 		ID: "msg-watch-1", FromURI: "lap://codex/worker-1", ToURI: "lap://chatgpt/c", Channel: "watch", Body: "task completed", CreatedAt: now + 1,

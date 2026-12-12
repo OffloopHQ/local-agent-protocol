@@ -1518,11 +1518,29 @@ func (s *Store) PurgeSessionTranscriptEventsByRawSubstr(ctx context.Context, ses
 		return nil
 	}
 	pattern := "%" + escapeSQLiteLike(rawSubstr) + "%"
-	if _, err := s.sqldb.ExecContext(ctx, `DELETE FROM transcript_events WHERE session_uri = ? AND COALESCE(raw_file, '') LIKE ? ESCAPE '\'`, sessionURI, pattern); err != nil {
+	// DELETE takes a SQLite write lock even when nothing matches. Legacy
+	// repair runs on read paths, so leave a clean session read-only.
+	const events = `session_uri = ? AND COALESCE(raw_file, '') LIKE ? ESCAPE '\'`
+	const sources = `session_uri = ? AND COALESCE(locator, '') LIKE ? ESCAPE '\'`
+	var needed bool
+	if err := s.sqldb.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM transcript_events WHERE `+events+`)
+		     OR EXISTS(SELECT 1 FROM transcript_sources WHERE `+sources+`)`,
+		sessionURI, pattern, sessionURI, pattern).Scan(&needed); err != nil || !needed {
 		return err
 	}
-	if _, err := s.sqldb.ExecContext(ctx, `DELETE FROM transcript_sources WHERE session_uri = ? AND COALESCE(locator, '') LIKE ? ESCAPE '\'`, sessionURI, pattern); err != nil {
+	// Delete both sides of a stale cursor together. An interrupted cleanup
+	// must not leave a cursor pointing past events that were removed.
+	tx, err := s.sqldb.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	return nil
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM transcript_events WHERE `+events, sessionURI, pattern); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM transcript_sources WHERE `+sources, sessionURI, pattern); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
