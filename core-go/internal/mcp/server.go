@@ -353,6 +353,58 @@ func wantsJSONFormat(format string) bool {
 	return strings.EqualFold(strings.TrimSpace(format), "json")
 }
 
+func inspectOutputEventCount(out map[string]any) int {
+	for _, k := range []string{"eventCount", "totalEvents"} {
+		if v, ok := out[k]; ok {
+			switch n := v.(type) {
+			case int:
+				return n
+			case int64:
+				return int(n)
+			}
+		}
+	}
+	return -1
+}
+
+// inspectTranscriptWithDiskFallback serves session_read from SQLite first, and if an
+// archived session's transcript_events were pruned by retention (0 events in SQLite),
+// reads and renders directly from the session's disk JSONL without re-inserting into SQLite.
+func inspectTranscriptWithDiskFallback(ctx context.Context, st *store.Store, opts store.InspectTranscriptOpts) (map[string]any, error) {
+	out, err := st.InspectTranscriptWithOpts(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if inspectOutputEventCount(out) != 0 {
+		// Also check files/media views when SQLite has 0 events for this session.
+		view := strings.ToLower(strings.TrimSpace(opts.View))
+		if view != "files" && view != "media" {
+			return out, nil
+		}
+		sess, sErr := st.GetSession(ctx, opts.SessionURI)
+		if sErr != nil || sess == nil {
+			return out, nil
+		}
+		if seq, _ := st.NextTranscriptSeq(ctx, sess.SessionURI); seq > 1 {
+			return out, nil
+		}
+		diskEvents, dErr := indexer.LoadTranscriptEventsFromDisk(ctx, st, sess)
+		if dErr != nil || len(diskEvents) == 0 {
+			return out, nil
+		}
+		return st.InspectTranscriptEvents(ctx, sess, diskEvents, opts)
+	}
+	sess, sErr := st.GetSession(ctx, opts.SessionURI)
+	if sErr != nil || sess == nil {
+		return out, nil
+	}
+	diskEvents, dErr := indexer.LoadTranscriptEventsFromDisk(ctx, st, sess)
+	if dErr != nil || len(diskEvents) == 0 {
+		return out, nil
+	}
+	return st.InspectTranscriptEvents(ctx, sess, diskEvents, opts)
+}
+
 func resolveOffset(offset int, cursor string) int {
 	if strings.TrimSpace(cursor) != "" {
 		if n, err := strconv.Atoi(strings.TrimSpace(cursor)); err == nil && n >= 0 {
@@ -370,8 +422,15 @@ func ServeStdio(ctx context.Context, version string) error {
 	return ServeStdioWithOptions(ctx, version, os.Getenv("LAP_MCP_ALL_TOOLS") == "1")
 }
 
-// ServeStdioWithOptions runs the LAP MCP server over stdio, optionally exposing legacy CLI-overlap tools.
+// ServeStdioWithOptions runs the LAP MCP server over stdio, automatically sharing an
+// on-demand UDS broker across concurrent local MCP clients (falling back to direct stdio
+// when LAP_MCP_DIRECT=1, inside hot-reload child backends, or on unsupported platforms).
 func ServeStdioWithOptions(ctx context.Context, version string, includeAllTools bool) error {
+	return ServeStdioOrBroker(ctx, version, includeAllTools)
+}
+
+// ServeStdioDirect runs a standalone LAP MCP server directly over stdio without the shared UDS broker.
+func ServeStdioDirect(ctx context.Context, version string, includeAllTools bool) error {
 	dbPath, err := paths.StateDBPath()
 	if err != nil {
 		return err
@@ -414,6 +473,12 @@ func NewServerWithOptions(st *store.Store, mgr *runtime.Manager, version string,
 
 func newServerWithHub(st *store.Store, mgr *runtime.Manager, version string, includeAllTools bool) (*mcp.Server, *NotificationHub) {
 	hub := newNotificationHub(st, version)
+	sc := newSyncCoordinator()
+	srv := newServerWithSharedHub(st, mgr, hub, sc, version, includeAllTools)
+	return srv, hub
+}
+
+func newServerWithSharedHub(st *store.Store, mgr *runtime.Manager, hub *NotificationHub, sc *syncCoordinator, version string, includeAllTools bool) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "lap",
 		Title:   "Local Agent Protocol",
@@ -431,9 +496,14 @@ func newServerWithHub(st *store.Store, mgr *runtime.Manager, version string, inc
 		},
 	})
 
-	// Panic-recovery middleware so no unexpected panic can ever crash the stdio server.
+	// Inject per-client broker metadata (callerEnv, ppid) and recover from any panics.
 	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (res mcp.Result, err error) {
+			if req != nil {
+				if ss, ok := req.GetSession().(*mcp.ServerSession); ok {
+					ctx = withBrokerClientMeta(ctx, ss)
+				}
+			}
 			defer func() {
 				if r := recover(); r != nil {
 					fmt.Fprintf(os.Stderr, "lap mcp panic in %s: %v\n%s\n", method, r, debug.Stack())
@@ -455,13 +525,11 @@ func newServerWithHub(st *store.Store, mgr *runtime.Manager, version string, inc
 		}
 	})
 
-	sc := newSyncCoordinator()
-
 	registerTools(srv, st, mgr, sc, includeAllTools)
 	registerResources(srv, st)
 	registerPrompts(srv)
 
-	return srv, hub
+	return srv
 }
 
 func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *syncCoordinator, includeAllTools bool) {
@@ -895,7 +963,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 				if !ok {
 					err := batch.ResolveAndIndex(ctx, st, u)
 					if err == nil {
-						out, err = st.InspectTranscriptWithOpts(ctx, store.InspectTranscriptOpts{
+						out, err = inspectTranscriptWithDiskFallback(ctx, st, store.InspectTranscriptOpts{
 							SessionURI: u, View: "summary", MaxChars: perCap,
 						})
 					}
@@ -1004,7 +1072,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		}
 
 		offset := resolveOffset(in.Offset, in.Cursor)
-		out, err := st.InspectTranscriptWithOpts(ctx, store.InspectTranscriptOpts{
+		out, err := inspectTranscriptWithDiskFallback(ctx, st, store.InspectTranscriptOpts{
 			SessionURI: in.SessionURI,
 			View:       view,
 			TurnStart:  turnStart,

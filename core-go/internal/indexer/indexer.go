@@ -67,6 +67,17 @@ func effectiveMaxFiles(opts SyncOptions) int {
 	return defaultMaxFilesPerDriver
 }
 
+func eagerRetentionCutoffMs(opts SyncOptions) int64 {
+	if opts.FullScan {
+		return 0
+	}
+	days := store.DefaultRetentionOpts().RetentionDays
+	if days <= 0 {
+		return 0
+	}
+	return time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
+}
+
 // SyncReport summarizes the outcome of a SyncAll pass.
 type SyncReport struct {
 	SessionsUpserted int      `json:"sessionsUpserted"`

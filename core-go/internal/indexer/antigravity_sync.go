@@ -273,9 +273,13 @@ func syncAntigravity(ctx context.Context, st *store.Store, opts SyncOptions, rep
 		candidates = candidates[:maxFiles]
 	}
 
+	cutoffMs := eagerRetentionCutoffMs(opts)
 	for _, cand := range candidates {
 		if ctx.Err() != nil {
 			return
+		}
+		if cutoffMs > 0 && cand.mtime > 0 && cand.mtime < cutoffMs {
+			continue
 		}
 		syncAntigravityTranscriptFile(ctx, st, cand.path, cand.sessionURI, rep)
 	}

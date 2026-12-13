@@ -46,6 +46,11 @@ func BuildHandoff(ctx context.Context, st *store.Store, sourceURI, targetDriver 
 	if err != nil {
 		return nil, fmt.Errorf("list transcript events: %w", err)
 	}
+	if len(events) == 0 {
+		if diskEvents, derr := LoadTranscriptEventsFromDisk(ctx, st, sess); derr == nil && len(diskEvents) > 0 {
+			events = diskEvents
+		}
+	}
 
 	// Collect touched files, counts, and anchor snippets.
 	fileSet := map[string]struct{}{}

@@ -264,7 +264,17 @@ func (s *Store) InspectTranscriptWithOpts(ctx context.Context, opts InspectTrans
 	if err != nil {
 		return nil, err
 	}
+	return s.InspectTranscriptEvents(ctx, sess, events, opts)
+}
 
+// InspectTranscriptEvents renders an inspection view (summary|outline|slice|files|media)
+// from an explicit slice of TranscriptEvent values (e.g. loaded directly from disk JSONL
+// for archived sessions whose SQLite transcript_events were pruned).
+func (s *Store) InspectTranscriptEvents(ctx context.Context, sess *Session, events []TranscriptEvent, opts InspectTranscriptOpts) (map[string]any, error) {
+	view := strings.ToLower(strings.TrimSpace(opts.View))
+	if view == "" {
+		view = "summary"
+	}
 	switch view {
 	case "summary":
 		return s.inspectSummaryView(ctx, sess, events, opts.MaxChars), nil

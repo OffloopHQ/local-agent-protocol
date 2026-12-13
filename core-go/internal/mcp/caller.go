@@ -46,12 +46,14 @@ func InferCallerSessionURI(ctx context.Context, req *mcp.CallToolRequest, st *st
 // agent_spawn, and agent_send(mode="turn").
 func InferCallerSessionURIForTool(ctx context.Context, req *mcp.CallToolRequest, st *store.Store, toolName string, matchTokens []string, canonicalTargetURI string) (string, error) {
 	// 1. Direct environment variables (instant, deterministic).
-	if v := engine.InferCallerSessionURIFromEnv(ctx, st, canonicalTargetURI); v != "" {
+	// When served through the shared UDS MCP broker, read the shim's forwarded callerEnv first.
+	getenv := callerEnvLookupFromContext(ctx)
+	if v := engine.InferCallerSessionURIFromEnvLookup(ctx, st, canonicalTargetURI, getenv); v != "" {
 		return v, nil
 	}
 
 	// 2. Determine calling harness driver from MCP clientInfo (with parent process fallback).
-	driverHint := inferDriverHint(req)
+	driverHint := inferDriverHint(ctx, req)
 
 	// Refresh recent metadata quickly so newly-created caller sessions are visible.
 	syncCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
@@ -186,7 +188,7 @@ func resolveDelegationCaller(
 	return "", "caller session could not be inferred; pass notifySessionUri/fromUri or set LAP_CALLER_SESSION_URI"
 }
 
-func inferDriverHint(req *mcp.CallToolRequest) string {
+func inferDriverHint(ctx context.Context, req *mcp.CallToolRequest) string {
 	if req != nil && req.Session != nil {
 		if ip := req.Session.InitializeParams(); ip != nil && ip.ClientInfo != nil {
 			name := strings.ToLower(strings.TrimSpace(ip.ClientInfo.Name))
@@ -206,8 +208,12 @@ func inferDriverHint(req *mcp.CallToolRequest) string {
 			}
 		}
 	}
-	// Fallback: inspect parent process name.
-	out, err := exec.Command("ps", "-p", fmt.Sprintf("%d", os.Getppid()), "-o", "comm=").Output()
+	// Fallback: inspect parent process name (preferring the shim's forwarded PPID when proxied).
+	ppid := callerPPIDFromContext(ctx)
+	if ppid <= 0 {
+		ppid = os.Getppid()
+	}
+	out, err := exec.Command("ps", "-p", fmt.Sprintf("%d", ppid), "-o", "comm=").Output()
 	if err == nil {
 		comm := strings.ToLower(strings.TrimSpace(string(out)))
 		switch {

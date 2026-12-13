@@ -826,6 +826,7 @@ func newAPICmd() *cobra.Command {
 func newMCPCmd() *cobra.Command {
 	var (
 		allTools         bool
+		brokerInternal   bool
 		httpAddr         string
 		httpPath         string
 		authToken        string
@@ -833,8 +834,11 @@ func newMCPCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "mcp",
-		Short: "Run the compact LAP MCP server (stdio by default; --http for loopback Streamable HTTP + MCP Events)",
+		Short: "Run the compact LAP MCP server (auto-reused on-demand UDS broker by default; --http for loopback Streamable HTTP)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if brokerInternal {
+				return mcpserver.ServeBroker(cmd.Context(), buildinfo.Version(), mcpserver.BrokerOptions{})
+			}
 			includeAll := allTools || os.Getenv("LAP_MCP_ALL_TOOLS") == "1"
 			addr := strings.TrimSpace(httpAddr)
 			if addr == "" {
@@ -857,6 +861,8 @@ func newMCPCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&allTools, "all-tools", false, "Also register legacy/CLI-overlap MCP tools (session_handoff, session_adopt, agent_steer, agent_interrupt, inbox_read, task_board, workflow_run, lap_api_describe)")
+	cmd.Flags().BoolVar(&brokerInternal, "broker-internal", false, "Internal: run the on-demand shared UDS MCP broker process")
+	_ = cmd.Flags().MarkHidden("broker-internal")
 	cmd.Flags().StringVar(&httpAddr, "http", "", "Opt-in Streamable HTTP listen address (loopback-only by default, e.g. 127.0.0.1:8787; env: LAP_MCP_HTTP_ADDR)")
 	cmd.Flags().StringVar(&httpPath, "http-path", "/mcp", "HTTP mount path for Streamable HTTP MCP (default /mcp)")
 	cmd.Flags().StringVar(&authToken, "auth-token", "", "Optional Bearer token required on HTTP MCP requests (env: LAP_MCP_HTTP_TOKEN)")

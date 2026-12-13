@@ -74,6 +74,7 @@ func NewRootCommand() *cobra.Command {
 	)
 	addGrouped(groupSystem,
 		newDoctorCmd(),
+		newGCCmd(),
 		newInitCmd(),
 		newSetupCmd(),
 		newSkillCmd(),

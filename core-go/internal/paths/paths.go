@@ -89,6 +89,28 @@ func AntigravityBridgeSocketPath() string {
 	return filepath.Join(RuntimeDir(), "agy-app-bridge.sock")
 }
 
+// MCPBrokerSocketPath returns the Unix Domain Socket path for the on-demand shared MCP broker.
+// Isolated per explicit LAP_HOME (via a short hash suffix) so tests and separate homes never
+// collide while staying well under macOS sun_path (104-byte) length limits.
+func MCPBrokerSocketPath() (string, error) {
+	if v := strings.TrimSpace(os.Getenv("LAP_MCP_BROKER_SOCK")); v != "" {
+		return filepath.Clean(v), nil
+	}
+	if lapHome := strings.TrimSpace(os.Getenv("LAP_HOME")); lapHome != "" {
+		sum := sha1.Sum([]byte(filepath.Clean(lapHome)))
+		return filepath.Join(RuntimeDir(), "mcp-broker-"+hex.EncodeToString(sum[:4])+".sock"), nil
+	}
+	homeDir, err := HomeDir()
+	if err != nil {
+		return "", err
+	}
+	candidate := filepath.Join(homeDir, "mcp.sock")
+	if len(candidate) <= 96 {
+		return candidate, nil
+	}
+	return filepath.Join(RuntimeDir(), "mcp-broker.sock"), nil
+}
+
 // IsSocketAlive reports whether a local Unix Domain Socket accepts connections within timeout.
 func IsSocketAlive(sockPath string, timeout time.Duration) bool {
 	if strings.TrimSpace(sockPath) == "" {

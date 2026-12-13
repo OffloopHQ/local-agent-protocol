@@ -79,6 +79,15 @@ func IsSyntheticCallerURI(uri string) bool {
 // InferCallerSessionURIFromEnv resolves the originating caller session URI deterministically
 // from standard LAP and host-harness environment variables.
 func InferCallerSessionURIFromEnv(ctx context.Context, st *store.Store, excludeTargetURI string) string {
+	return InferCallerSessionURIFromEnvLookup(ctx, st, excludeTargetURI, os.Getenv)
+}
+
+// InferCallerSessionURIFromEnvLookup resolves the caller session URI using the provided
+// environment lookup function (e.g. a per-client env map forwarded to a shared MCP broker).
+func InferCallerSessionURIFromEnvLookup(ctx context.Context, st *store.Store, excludeTargetURI string, getenv func(string) string) string {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	excludeCanonical := strings.TrimSpace(excludeTargetURI)
 	var excludeAliases []string
 	if st != nil && excludeCanonical != "" {
@@ -116,32 +125,32 @@ func InferCallerSessionURIFromEnv(ctx context.Context, st *store.Store, excludeT
 		return raw
 	}
 
-	if v := strings.TrimSpace(os.Getenv("LAP_CALLER_SESSION_URI")); v != "" {
+	if v := strings.TrimSpace(getenv("LAP_CALLER_SESSION_URI")); v != "" {
 		if r := resolve(v); r != "" {
 			return r
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); v != "" {
+	if v := strings.TrimSpace(getenv("ANTIGRAVITY_CONVERSATION_ID")); v != "" {
 		if r := resolve("lap://antigravity/" + v); r != "" {
 			return r
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("CLAUDE_SESSION_ID")); v != "" {
+	if v := strings.TrimSpace(getenv("CLAUDE_SESSION_ID")); v != "" {
 		if r := resolve("lap://claude-code/" + v); r != "" {
 			return r
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID")); v != "" {
+	if v := strings.TrimSpace(getenv("CLAUDE_CODE_SESSION_ID")); v != "" {
 		if r := resolve("lap://claude-code/" + v); r != "" {
 			return r
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("CODEX_THREAD_ID")); v != "" {
+	if v := strings.TrimSpace(getenv("CODEX_THREAD_ID")); v != "" {
 		if r := resolve("lap://codex/" + v); r != "" {
 			return r
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("OPENCODE_SESSION_ID")); v != "" {
+	if v := strings.TrimSpace(getenv("OPENCODE_SESSION_ID")); v != "" {
 		if r := resolve("lap://opencode/" + v); r != "" {
 			return r
 		}
