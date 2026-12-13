@@ -616,19 +616,26 @@ func IsPIDAlive(pid int) bool {
 	return isProcessAlive(pid)
 }
 
+// isPeerAlive reports whether a session's host is still running. A live host PID is authoritative
+// while its socket file exists: under heavy load a busy PeerHost can time out or refuse a 150 ms probe
+// connect, and treating that as a crash would unlink the socket of a live host and orphan it.
 func isPeerAlive(sess *Session) bool {
-	if sess.SocketPath != "" {
-		conn, err := net.DialTimeout("unix", sess.SocketPath, 150*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			return true
-		}
+	if sess.PID > 0 && !isProcessAlive(sess.PID) {
 		return false
 	}
-	if sess.PID > 0 {
-		return isProcessAlive(sess.PID)
+	if sess.SocketPath == "" {
+		return true
 	}
-	return true
+	conn, err := net.DialTimeout("unix", sess.SocketPath, 150*time.Millisecond)
+	if err == nil {
+		_ = conn.Close()
+		return true
+	}
+	if sess.PID <= 0 {
+		return false
+	}
+	_, statErr := os.Stat(sess.SocketPath)
+	return statErr == nil
 }
 
 func (s *Store) SendMessage(ctx context.Context, msg *Message) error {

@@ -154,3 +154,5 @@ Verified with an isolated local Responses fixture and the bundled macOS app-serv
 迁移 `0008_session_lookup_indexes.sql` 为这三个查询加部分索引和覆盖索引：带 native 绑定键的会话（该机约 50 行）、starting/running 会话，以及 `messages(from_uri, created_at)`。查询谓词与索引条件逐项一致，测试用 `EXPLAIN QUERY PLAN` 固定计划。查询逻辑和匹配语义未变。
 
 另一个问题是，订阅方已退出的 watcher 仍会运行到订阅过期（最长 48 小时）。现在 sentinel 还会读取订阅方会话行，状态变化时唤醒 worker。worker 只按进程退出的权威证据（`indexer.SessionEnded`）关闭订阅：托管 PeerHost 已停止或崩溃，Claude Code PID 已退出，或 Codex 写锁已释放且线程未加载。Antigravity 等驱动会把空闲会话记为 `stopped`，单凭这一状态不作判断。已入队的通知仍保留在邮箱中。
+
+同一现场还有两个 `serve-session` 宿主进程存活、无子进程，但库里的会话已标记为 `crashed`，socket 文件也被删除。`ListSessionsFiltered` 每次列出会话时都会用 150 ms 超时连接每个活跃会话的 socket。高负载下，繁忙的 PeerHost 超时或拒绝连接，就被判定为崩溃，socket 也被删除，宿主从此不可达，也不会退出。现在宿主 PID 存活且 socket 文件仍在时，探测失败不再算作崩溃。PID 已退出、socket 文件缺失，或无 PID 且连接失败时，仍按原规则处理。

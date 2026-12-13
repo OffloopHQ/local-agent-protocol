@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -127,5 +129,34 @@ func TestWatchStoreSentinelTracksSubscriberStatus(t *testing.T) {
 	}
 	if before == after {
 		t.Fatalf("sentinel did not change when the subscriber stopped: %q", after)
+	}
+}
+
+// A busy host can refuse or time out a probe connect; its live PID keeps it alive while the socket
+// file exists, so list calls never unlink the socket of a running PeerHost.
+func TestPeerLivenessTrustsLiveHostPID(t *testing.T) {
+	dir := t.TempDir()
+	notListening := filepath.Join(dir, "busy.sock")
+	if err := os.WriteFile(notListening, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "missing.sock")
+	const deadPID = 99999999
+
+	cases := []struct {
+		name string
+		sess Session
+		want bool
+	}{
+		{"live pid, socket file present but not accepting", Session{PID: os.Getpid(), SocketPath: notListening}, true},
+		{"live pid, socket file removed", Session{PID: os.Getpid(), SocketPath: missing}, false},
+		{"dead pid, socket file present", Session{PID: deadPID, SocketPath: notListening}, false},
+		{"no pid, socket not accepting", Session{SocketPath: notListening}, false},
+		{"live pid, no socket", Session{PID: os.Getpid()}, true},
+	}
+	for _, tc := range cases {
+		if got := isPeerAlive(&tc.sess); got != tc.want {
+			t.Errorf("%s: isPeerAlive = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
