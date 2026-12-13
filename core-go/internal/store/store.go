@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pressly/goose/v3"
@@ -616,10 +617,11 @@ func IsPIDAlive(pid int) bool {
 	return isProcessAlive(pid)
 }
 
-// isPeerAlive reports whether a session's host is still running. A probe connect that only times out
-// is not evidence of exit when the host PID is alive: under heavy load a live PeerHost can miss the
-// 150 ms budget, and treating that as a crash would unlink its socket and orphan it. A refused or
-// missing socket still means nothing listens there, which also catches a reused PID.
+// isPeerAlive reports whether a session's host is still running. When the host PID is alive, a probe
+// connect that only runs out of time is not evidence of exit: an overloaded prober can miss the 150 ms
+// budget, and on Linux a full listen backlog also reports a timeout. Treating that as a crash would
+// unlink a live host's socket and orphan it. A refused, missing or non-socket path still means nothing
+// listens there, which also catches a reused PID.
 func isPeerAlive(sess *Session) bool {
 	if sess.PID > 0 && !isProcessAlive(sess.PID) {
 		return false
@@ -632,13 +634,18 @@ func isPeerAlive(sess *Session) bool {
 		_ = conn.Close()
 		return true
 	}
-	return sess.PID > 0 && ProbeTimedOut(err)
+	return sess.PID > 0 && ProbeTimedOut(err, false)
 }
 
-// ProbeTimedOut reports whether a liveness probe failed only because it ran out of time.
-func ProbeTimedOut(err error) bool {
+// ProbeTimedOut reports whether a socket liveness probe failed only for lack of time rather than by
+// finding nothing listening. deadlinePassed says the probe's own deadline expired, which also covers
+// a connection the probe closed at that deadline.
+func ProbeTimedOut(err error, deadlinePassed bool) bool {
+	if err == nil || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTSOCK) {
+		return false
+	}
 	var ne net.Error
-	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout()
+	return deadlinePassed || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout()
 }
 
 func (s *Store) SendMessage(ctx context.Context, msg *Message) error {

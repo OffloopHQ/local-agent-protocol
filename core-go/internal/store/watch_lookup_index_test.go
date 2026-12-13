@@ -2,10 +2,12 @@ package store
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -91,13 +93,27 @@ func TestNativeAliasLookupFindsOnlyBoundSessions(t *testing.T) {
 	}
 }
 
-// Only a probe that runs out of time leaves a live host alive; a refused socket (nothing listening,
-// for example after the PID was reused) or a dead PID still marks the peer gone.
+// Only a probe that runs out of time leaves a live host alive. A stale socket left by an exited
+// listener (for example after its PID was reused), a missing socket, or a dead PID still marks the
+// peer gone.
 func TestPeerLivenessIgnoresOnlyProbeTimeouts(t *testing.T) {
-	dir := t.TempDir()
-	notListening := filepath.Join(dir, "stale.sock")
-	if err := os.WriteFile(notListening, nil, 0o600); err != nil {
+	// Keep socket paths under the 104-byte macOS limit.
+	dir, err := os.MkdirTemp("", "lp")
+	if err != nil {
 		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	stale := filepath.Join(dir, "s.sock")
+	ln, err := net.Listen("unix", stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := net.Dial("unix", stale); !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("dial stale socket: %v, want ECONNREFUSED", err)
 	}
 	const deadPID = 99999999
 
@@ -106,9 +122,9 @@ func TestPeerLivenessIgnoresOnlyProbeTimeouts(t *testing.T) {
 		sess Session
 		want bool
 	}{
-		{"live pid, nothing listening", Session{PID: os.Getpid(), SocketPath: notListening}, false},
-		{"live pid, socket removed", Session{PID: os.Getpid(), SocketPath: filepath.Join(dir, "missing.sock")}, false},
-		{"dead pid", Session{PID: deadPID, SocketPath: notListening}, false},
+		{"live pid, stale socket", Session{PID: os.Getpid(), SocketPath: stale}, false},
+		{"live pid, socket removed", Session{PID: os.Getpid(), SocketPath: filepath.Join(dir, "m.sock")}, false},
+		{"dead pid", Session{PID: deadPID, SocketPath: stale}, false},
 		{"live pid, no socket", Session{PID: os.Getpid()}, true},
 	}
 	for _, tc := range cases {
@@ -117,13 +133,25 @@ func TestPeerLivenessIgnoresOnlyProbeTimeouts(t *testing.T) {
 		}
 	}
 
+	refused := &net.OpError{Op: "dial", Net: "unix", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
 	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
 	var d net.Dialer
-	if _, err := d.DialContext(expired, "unix", notListening); err == nil || !ProbeTimedOut(err) {
-		t.Fatalf("expired dial: ProbeTimedOut(%v) = false, want true", err)
-	}
-	if _, err := net.Dial("unix", notListening); err == nil || ProbeTimedOut(err) {
-		t.Fatalf("refused dial: ProbeTimedOut(%v) = true, want false", err)
+	_, timedOut := d.DialContext(expired, "unix", stale)
+	for _, tc := range []struct {
+		name           string
+		err            error
+		deadlinePassed bool
+		want           bool
+	}{
+		{"expired dial", timedOut, false, true},
+		{"refused", refused, false, false},
+		{"refused after the deadline passed", refused, true, false},
+		{"connection closed at the deadline", net.ErrClosed, true, true},
+		{"connection closed before the deadline", net.ErrClosed, false, false},
+	} {
+		if got := ProbeTimedOut(tc.err, tc.deadlinePassed); got != tc.want {
+			t.Errorf("%s: ProbeTimedOut(%v, %v) = %v, want %v", tc.name, tc.err, tc.deadlinePassed, got, tc.want)
+		}
 	}
 }

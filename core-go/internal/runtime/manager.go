@@ -213,6 +213,10 @@ func (m *Manager) SendTurn(ctx context.Context, req TurnRequest) (*TurnResult, e
 			}
 			return &res, nil
 		}
+		// A probe cut short by the caller's own cancellation proves nothing about the host.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		// PeerHost socket is dead/crashed/stopped: clear stale SocketPath so we never
 		// repeatedly dial a dead socket, then either resume via native CLI or reject cleanly.
 		hadDeadSocket = true
@@ -778,6 +782,9 @@ func (m *Manager) ValidateSendTurn(ctx context.Context, sessionURI string) error
 		if isManagedPeerSocketLive(ctx, sess) {
 			return nil
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		hadDeadSocket := sess.SocketPath != ""
 		if hadDeadSocket {
 			_ = os.Remove(sess.SocketPath)
@@ -815,8 +822,8 @@ func isManagedPeerSocketLive(ctx context.Context, sess *store.Session) bool {
 	if err == nil {
 		return true
 	}
-	// A live host that misses the probe budget under load is busy, not gone (see store.isPeerAlive).
-	return sess.PID > 0 && ctx.Err() == nil && (errors.Is(probeCtx.Err(), context.DeadlineExceeded) || store.ProbeTimedOut(err))
+	// A loaded host can miss the 150 ms status.get round trip; with its PID alive that is busy, not gone.
+	return sess.PID > 0 && ctx.Err() == nil && store.ProbeTimedOut(err, probeCtx.Err() != nil)
 }
 
 func canResumeDeadManagedViaDirectTurn(sess *store.Session, hadDeadSocket bool) (bool, error) {

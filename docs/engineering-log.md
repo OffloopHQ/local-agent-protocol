@@ -155,4 +155,4 @@ Verified with an isolated local Responses fixture and the bundled macOS app-serv
 
 订阅方已退出的 watcher 会运行到过期，这是设计行为，不是泄漏：Codex 线程可经 `codex queue --resume` 唤醒，停止的托管会话也可续跑。因此不按订阅方状态提前结束订阅。
 
-同一现场还有两个 `serve-session` 宿主进程存活、无子进程，但库里的会话已标记为 `crashed`，socket 文件也被删除。`ListSessionsFiltered` 每次列出会话时都会用 150 ms 超时连接每个活跃会话的 socket；托管路径的 `isManagedPeerSocketLive` 用 150 ms 的 `status.get` 探测。高负载下探测超时，PeerHost 就被判定为崩溃，socket 也被删除，宿主从此不可达，也不会退出。现在宿主 PID 存活时，仅超时不算死亡；连接被拒绝或 socket 缺失仍算死亡，这样也能识别 PID 被复用的情况。监听队列满时 macOS 也会拒绝连接，这种极端情况仍可能误判。
+同一现场还有两个 `serve-session` 宿主进程存活、无子进程，但库里的会话已标记为 `crashed`，socket 文件也被删除。`ListSessionsFiltered` 每次列出会话时都会用 150 ms 超时连接每个活跃会话的 socket；托管路径的 `isManagedPeerSocketLive` 用 150 ms 的 `status.get` 探测。高负载下探测超时，PeerHost 就被判定为崩溃，socket 也被删除，宿主从此不可达，也不会退出。现在宿主 PID 存活时，按错误类型判断探测结果：连接被拒绝、socket 缺失或不是 socket，算作死亡，这样也能识别 PID 被复用的情况；仅超时（探测方过载，或 Linux 监听队列满时报告超时）不算死亡。调用方自身的上下文被取消时，直接返回该错误，不删除 socket。macOS 监听队列满时也会拒绝连接，这种极端情况仍可能误判为死亡。反过来，PID 存活但已卡死的宿主不会再被自动回收：`status.get` 一直超时，`turn.send` 等到 5 秒默认超时后报错，不会改用原生 CLI 续跑。
