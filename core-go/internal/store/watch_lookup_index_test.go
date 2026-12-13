@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,57 +91,14 @@ func TestNativeAliasLookupFindsOnlyBoundSessions(t *testing.T) {
 	}
 }
 
-func TestWatchStoreSentinelTracksSubscriberStatus(t *testing.T) {
-	st := openTestStore(t)
-	ctx := context.Background()
-	now := time.Now().UnixMilli()
-	subscriber := &Session{SessionURI: "lap://codex/subscriber-1", Driver: "codex", Ownership: "attached", Status: "idle", UpdatedAt: now}
-	if err := st.UpsertSessionsBatch(ctx, []*Session{
-		subscriber,
-		{SessionURI: "lap://codex/target-1", Driver: "codex", Ownership: "observed", Status: "running", UpdatedAt: now},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	sub, _, err := st.CreateOrReuseSubscription(ctx, &WatchSubscription{
-		ID:            "sub-sentinel-subscriber",
-		TargetURI:     "lap://codex/target-1",
-		SubscriberURI: subscriber.SessionURI,
-		TurnScope:     "next",
-		WaitUntil:     "quiescent",
-		Status:        "active",
-		ExpiresAtMs:   now + 60_000,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	before, err := st.WatchStoreSentinel(ctx, "lap://codex/target-1", sub.ID, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	subscriber.Status = "stopped"
-	subscriber.UpdatedAt = now + 1
-	if err := st.UpsertSession(ctx, subscriber); err != nil {
-		t.Fatal(err)
-	}
-	after, err := st.WatchStoreSentinel(ctx, "lap://codex/target-1", sub.ID, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if before == after {
-		t.Fatalf("sentinel did not change when the subscriber stopped: %q", after)
-	}
-}
-
-// A busy host can refuse or time out a probe connect; its live PID keeps it alive while the socket
-// file exists, so list calls never unlink the socket of a running PeerHost.
-func TestPeerLivenessTrustsLiveHostPID(t *testing.T) {
+// Only a probe that runs out of time leaves a live host alive; a refused socket (nothing listening,
+// for example after the PID was reused) or a dead PID still marks the peer gone.
+func TestPeerLivenessIgnoresOnlyProbeTimeouts(t *testing.T) {
 	dir := t.TempDir()
-	notListening := filepath.Join(dir, "busy.sock")
+	notListening := filepath.Join(dir, "stale.sock")
 	if err := os.WriteFile(notListening, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	missing := filepath.Join(dir, "missing.sock")
 	const deadPID = 99999999
 
 	cases := []struct {
@@ -148,15 +106,24 @@ func TestPeerLivenessTrustsLiveHostPID(t *testing.T) {
 		sess Session
 		want bool
 	}{
-		{"live pid, socket file present but not accepting", Session{PID: os.Getpid(), SocketPath: notListening}, true},
-		{"live pid, socket file removed", Session{PID: os.Getpid(), SocketPath: missing}, false},
-		{"dead pid, socket file present", Session{PID: deadPID, SocketPath: notListening}, false},
-		{"no pid, socket not accepting", Session{SocketPath: notListening}, false},
+		{"live pid, nothing listening", Session{PID: os.Getpid(), SocketPath: notListening}, false},
+		{"live pid, socket removed", Session{PID: os.Getpid(), SocketPath: filepath.Join(dir, "missing.sock")}, false},
+		{"dead pid", Session{PID: deadPID, SocketPath: notListening}, false},
 		{"live pid, no socket", Session{PID: os.Getpid()}, true},
 	}
 	for _, tc := range cases {
 		if got := isPeerAlive(&tc.sess); got != tc.want {
 			t.Errorf("%s: isPeerAlive = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	var d net.Dialer
+	if _, err := d.DialContext(expired, "unix", notListening); err == nil || !ProbeTimedOut(err) {
+		t.Fatalf("expired dial: ProbeTimedOut(%v) = false, want true", err)
+	}
+	if _, err := net.Dial("unix", notListening); err == nil || ProbeTimedOut(err) {
+		t.Fatalf("refused dial: ProbeTimedOut(%v) = true, want false", err)
 	}
 }

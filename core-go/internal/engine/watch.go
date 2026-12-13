@@ -1184,19 +1184,6 @@ func nextSubscriptionPatrolDelay(sub *store.WatchSubscription, snap *TurnProbeSn
 	return time.Duration(remMs) * time.Millisecond, true
 }
 
-const subscriberEndedReason = "subscriber session ended"
-
-// subscriberEnded reports whether the session that receives this subscription's notifications has
-// ended, judged from its stored row and the driver's process liveness. Unknown subscribers count as live.
-func subscriberEnded(ctx context.Context, st *store.Store, subscriberURI string) bool {
-	uri := strings.TrimSpace(subscriberURI)
-	if uri == "" {
-		return false
-	}
-	sess, err := st.GetSession(ctx, uri)
-	return err == nil && indexer.SessionEnded(sess)
-}
-
 // RunSubscriptionWorker executes a durable SQLite-backed watch subscription using event-driven
 // OS filesystem notifications (fsnotify) and PeerHost UDS `status.wait` push, with zero periodic
 // polling loops and zero periodic SQLite lease heartbeat writes.
@@ -1513,11 +1500,6 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 				boundInitialized = false
 				boundTurnID = ""
 				boundTurnSeq = 0
-				// Nobody is left to wake for later turns: this notification stays in the mailbox, the watch ends.
-				if subscriberEnded(ctx, st, sub.SubscriberURI) {
-					_ = st.CloseSubscription(ctx, sub.ID, "delivered", subscriberEndedReason)
-					return nil
-				}
 				patrolState.lastActivityAtMs = time.Now().UnixMilli()
 				if sub.StallAlertCount != 0 {
 					sub.StallAlertCount = 0
@@ -1539,15 +1521,6 @@ func RunSubscriptionWorker(ctx context.Context, st *store.Store, mgr *runtime.Ma
 				lastErr = res.RefreshError
 			}
 			handleSubscriptionTimeout(ctx, st, mgr, sub, res, lastErr)
-			return nil
-		}
-
-		if subscriberEnded(ctx, st, sub.SubscriberURI) {
-			finalStatus := "cancelled"
-			if sub.LastEventSeq > 0 || sub.ResultStatus != "" {
-				finalStatus = "delivered"
-			}
-			_ = st.CloseSubscription(ctx, subID, finalStatus, subscriberEndedReason)
 			return nil
 		}
 

@@ -812,7 +812,11 @@ func isManagedPeerSocketLive(ctx context.Context, sess *store.Session) bool {
 	probeCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 	defer cancel()
 	_, err := rpc.CallUnix(probeCtx, sess.SocketPath, "status.get", nil)
-	return err == nil
+	if err == nil {
+		return true
+	}
+	// A live host that misses the probe budget under load is busy, not gone (see store.isPeerAlive).
+	return sess.PID > 0 && ctx.Err() == nil && (errors.Is(probeCtx.Err(), context.DeadlineExceeded) || store.ProbeTimedOut(err))
 }
 
 func canResumeDeadManagedViaDirectTurn(sess *store.Session, hadDeadSocket bool) (bool, error) {

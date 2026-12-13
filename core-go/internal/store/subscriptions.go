@@ -527,7 +527,7 @@ func (s *Store) activeChildCandidatesQuery(dest *[]Session, parentURI string) *b
 	return s.db.NewSelect().
 		Model(dest).
 		Where("status IN ('starting', 'running')").
-		Where("capabilities_json LIKE ?", "%"+escapeSQLiteLike(parentURI)+"%").
+		Where(`capabilities_json LIKE ? ESCAPE '\'`, "%"+escapeSQLiteLike(parentURI)+"%").
 		Order("updated_at DESC")
 }
 
@@ -656,24 +656,17 @@ func (s *Store) WatchStoreSentinel(ctx context.Context, targetURI, subID string,
 	var b strings.Builder
 
 	if sid := strings.TrimSpace(subID); sid != "" {
-		var status, subscriberURI string
+		var status string
 		var baseTurn, baseEv, expMs int64
 		err := s.sqldb.QueryRowContext(ctx,
-			`SELECT status, baseline_turn_seq, baseline_event_seq, expires_at_ms, COALESCE(subscriber_uri, '') FROM watch_subscriptions WHERE id = ?`, sid,
-		).Scan(&status, &baseTurn, &baseEv, &expMs, &subscriberURI)
+			`SELECT status, baseline_turn_seq, baseline_event_seq, expires_at_ms FROM watch_subscriptions WHERE id = ?`, sid,
+		).Scan(&status, &baseTurn, &baseEv, &expMs)
 		if errors.Is(err, sql.ErrNoRows) {
 			b.WriteString("sub:missing|")
 		} else if err != nil {
 			return "", err
 		} else {
 			fmt.Fprintf(&b, "sub:%s:%d:%d:%d|", status, baseTurn, baseEv, expMs)
-			// Wake the worker when the subscriber's recorded status changes so it can stop serving an ended subscriber.
-			if u := strings.TrimSpace(subscriberURI); u != "" {
-				var subscriberStatus string
-				if s.sqldb.QueryRowContext(ctx, `SELECT status FROM sessions WHERE session_uri = ?`, u).Scan(&subscriberStatus) == nil {
-					fmt.Fprintf(&b, "subscriber:%s|", subscriberStatus)
-				}
-			}
 		}
 	}
 

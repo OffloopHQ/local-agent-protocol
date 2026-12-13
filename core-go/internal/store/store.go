@@ -616,9 +616,10 @@ func IsPIDAlive(pid int) bool {
 	return isProcessAlive(pid)
 }
 
-// isPeerAlive reports whether a session's host is still running. A live host PID is authoritative
-// while its socket file exists: under heavy load a busy PeerHost can time out or refuse a 150 ms probe
-// connect, and treating that as a crash would unlink the socket of a live host and orphan it.
+// isPeerAlive reports whether a session's host is still running. A probe connect that only times out
+// is not evidence of exit when the host PID is alive: under heavy load a live PeerHost can miss the
+// 150 ms budget, and treating that as a crash would unlink its socket and orphan it. A refused or
+// missing socket still means nothing listens there, which also catches a reused PID.
 func isPeerAlive(sess *Session) bool {
 	if sess.PID > 0 && !isProcessAlive(sess.PID) {
 		return false
@@ -631,11 +632,13 @@ func isPeerAlive(sess *Session) bool {
 		_ = conn.Close()
 		return true
 	}
-	if sess.PID <= 0 {
-		return false
-	}
-	_, statErr := os.Stat(sess.SocketPath)
-	return statErr == nil
+	return sess.PID > 0 && ProbeTimedOut(err)
+}
+
+// ProbeTimedOut reports whether a liveness probe failed only because it ran out of time.
+func ProbeTimedOut(err error) bool {
+	var ne net.Error
+	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout()
 }
 
 func (s *Store) SendMessage(ctx context.Context, msg *Message) error {
