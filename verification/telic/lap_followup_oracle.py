@@ -1750,7 +1750,7 @@ def _probe_historical_db_upgrades(
                     "checkpoint": "v1_state_preservation",
                     "code": "v1_state_lost",
                 },
-                "diagnostics": f"v1->v7 state check failed: ver={v1_ver} sess={v1_sess} acked={v1_acked} unread={v1_unread}",
+                "diagnostics": f"v1->v{LATEST_SCHEMA_VERSION} state check failed: ver={v1_ver} sess={v1_sess} acked={v1_acked} unread={v1_unread}",
             },
             {},
         )
@@ -1844,7 +1844,7 @@ def _probe_historical_db_upgrades(
                     "checkpoint": "v2_subscription_preservation",
                     "code": "v2_subscription_ack_lost",
                 },
-                "diagnostics": f"v2->v7 subscription preservation failed: ver={v2_ver} row={row}",
+                "diagnostics": f"v2->v{LATEST_SCHEMA_VERSION} subscription preservation failed: ver={v2_ver} row={row}",
             },
             {},
         )
