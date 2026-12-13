@@ -17,8 +17,8 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 1. Reference implementations MUST support Tier 1 operation with zero mandatory global resident daemon.
 2. Persistent state MUST reside inside a single isolated namespace `~/.agents/lap/` (overridable via `LAP_HOME`).
 3. Implementations MUST lazily create files/subdirectories on demand; `agents init` MUST create only `state.db` initially inside `~/.agents/lap/`.
-4. `state.db` MUST use SQLite WAL mode with `busy_timeout >= 5000` and apply `spec/v0.1/migrations/0001_init.sql`, `spec/v0.1/migrations/0002_lifecycle_subscriptions.sql`, and `spec/v0.1/migrations/0003_progress_and_patrol.sql`.
-5. Peer liveness MUST be verified lazily by checking `(pid, proc_start_ms)` and attempting a non-blocking Unix socket connect when `socket_path` is present. Dead peers MUST be marked `crashed`, their stale socket unlinked, and their claimed incomplete tasks released back to `pending`.
+4. `state.db` MUST use SQLite WAL mode with `busy_timeout >= 5000` and apply every migration under `spec/v0.1/migrations/` in numeric order.
+5. Peer liveness MUST be verified lazily by checking `(pid, proc_start_ms)` and attempting a non-blocking Unix socket connect when `socket_path` is present. A connect that only times out while the PID is alive MUST NOT count as death (a loaded host may miss the probe budget); a refused or missing socket does. Dead peers MUST be marked `crashed`, their stale socket unlinked, and their claimed incomplete tasks released back to `pending`.
 6. Durable watch subscriptions MUST operate without a global resident daemon: subscriptions and emitted lifecycle events MUST be persisted in `watch_subscriptions` and `lifecycle_events` in `state.db`, coordinated via time-bounded watcher leases (`watcher_pid`, `lease_until_ms`, `expires_at_ms`) with opportunistic lease takeover / crash recovery whenever any client queries, waits, or reconciles subscriptions.
 
 ## 3. Identity, Addressing & Ownership

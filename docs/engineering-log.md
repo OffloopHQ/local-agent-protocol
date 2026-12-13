@@ -146,3 +146,13 @@ Verified with an isolated local Responses fixture and the bundled macOS app-serv
 搜索按会话更新时间过滤，旧会话重新活跃后，早期事件依旧可命中。因此不能按事件时间或简单的编号下界裁剪。现在先限定可见会话，在 FTS5 中只排列事件编号、BM25 得分和创建时间，等分等时按编号升序。选出候选页后再取正文与会话信息。保留原有候选窗口与每会话数量限制。普通搜索可在后台同步期间补充磁盘结果。`noSync` 在已有索引时只读索引，不因其他请求的刷新重复扫描目录。无事件的冷库仍直接检索并标记覆盖不完整。调用方应检查 `syncStatus`，不能凭部分索引上的零结果认定会话不存在。
 
 `BenchmarkSessionSearchSince` 在隔离临时库中使用 200 个会话、2 万条交错事件和一个高频词，4 个会话通过时间过滤。macOS arm64，Go 1.27.5，GOMAXPROCS=2，5 次迭代，原查询 38.0 ms/op，改动后 10.9 ms/op。这个样本不能证明生产端到端延迟。宽搜索仍要遍历匹配项，同一 Store 仍共用单个 SQLite 连接。回归覆盖 5 路并发的排序一致性、旧会话早期事件、会话过滤、同分同时间、去重、缺少会话元数据的事件及冷库回退。
+
+## 2026-12-13 · 订阅 watcher 空转与 PeerHost 误判崩溃
+
+一台约 150 个 `agents` 进程同时运行的 Mac 上，10 个 `__internal watch-session` 合计占用约 382% CPU，单个 12 小时的 watcher 持续 45–65%。用 `go tool addr2line` 解析 `sample` 采样后，热点为 `WatchStoreSentinel` → `SessionIdentityAliases` → `findSessionByNativeAlias` 的 `capabilities_json LIKE` 与 `ListActiveChildSessions` 的 LIKE，以及按目标转录增量同步。watcher 监听共享的 `state.db-wal` 和 `state.db-notify`，用 kqueue 实测约 20 次写入/秒，来自所有 LAP 进程。每次唤醒都会对 2.5 万行 sessions、约 12 MB 的 `capabilities_json` 做两到三次全表 LIKE 扫描，watcher 实际上成了由全局写入驱动的忙循环。
+
+迁移 `0008_session_lookup_indexes.sql` 为这三个查询加部分索引和覆盖索引：带 native 绑定键的会话（该机约 50 行）、starting/running 会话，以及 `messages(from_uri, created_at)`。查询谓词与索引条件逐项一致，测试用 `EXPLAIN QUERY PLAN` 固定计划。查询逻辑和匹配语义未变。子会话查询的 LIKE 原先缺少 `ESCAPE '\'`，父 URI 含 `_` 或 `%` 时匹配不到子会话，现已补上。
+
+订阅方已退出的 watcher 会运行到过期，这是设计行为，不是泄漏：Codex 线程可经 `codex queue --resume` 唤醒，停止的托管会话也可续跑。因此不按订阅方状态提前结束订阅。
+
+同一现场还有两个 `serve-session` 宿主进程存活、无子进程，但库里的会话已标记为 `crashed`，socket 文件也被删除。`ListSessionsFiltered` 每次列出会话时都会用 150 ms 超时连接每个活跃会话的 socket；托管路径的 `isManagedPeerSocketLive` 用 150 ms 的 `status.get` 探测。高负载下探测超时，PeerHost 就被判定为崩溃，socket 也被删除，宿主从此不可达，也不会退出。现在宿主 PID 存活时，按错误类型判断探测结果：连接被拒绝、socket 缺失或不是 socket，算作死亡，这样也能识别 PID 被复用的情况；仅超时（探测方过载，或 Linux 监听队列满时报告超时）不算死亡。调用方自身的上下文被取消时，直接返回该错误，不删除 socket。macOS 监听队列满时也会拒绝连接，这种极端情况仍可能误判为死亡。反过来，PID 存活但已卡死的宿主不会再被自动回收：`status.get` 一直超时，`turn.send` 等到 5 秒默认超时后报错，不会改用原生 CLI 续跑。

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pressly/goose/v3"
@@ -616,19 +617,35 @@ func IsPIDAlive(pid int) bool {
 	return isProcessAlive(pid)
 }
 
+// isPeerAlive reports whether a session's host is still running. When the host PID is alive, a probe
+// connect that only runs out of time is not evidence of exit: an overloaded prober can miss the 150 ms
+// budget, and on Linux a full listen backlog also reports a timeout. Treating that as a crash would
+// unlink a live host's socket and orphan it. A refused, missing or non-socket path still means nothing
+// listens there, which also catches a reused PID.
 func isPeerAlive(sess *Session) bool {
-	if sess.SocketPath != "" {
-		conn, err := net.DialTimeout("unix", sess.SocketPath, 150*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			return true
-		}
+	if sess.PID > 0 && !isProcessAlive(sess.PID) {
 		return false
 	}
-	if sess.PID > 0 {
-		return isProcessAlive(sess.PID)
+	if sess.SocketPath == "" {
+		return true
 	}
-	return true
+	conn, err := net.DialTimeout("unix", sess.SocketPath, 150*time.Millisecond)
+	if err == nil {
+		_ = conn.Close()
+		return true
+	}
+	return sess.PID > 0 && ProbeTimedOut(err, false)
+}
+
+// ProbeTimedOut reports whether a socket liveness probe failed only for lack of time rather than by
+// finding nothing listening. deadlinePassed says the probe's own deadline expired, which also covers
+// a connection the probe closed at that deadline.
+func ProbeTimedOut(err error, deadlinePassed bool) bool {
+	if err == nil || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTSOCK) {
+		return false
+	}
+	var ne net.Error
+	return deadlinePassed || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout()
 }
 
 func (s *Store) SendMessage(ctx context.Context, msg *Message) error {
@@ -1278,6 +1295,18 @@ func (s *Store) GetSession(ctx context.Context, uriOrID string) (*Session, error
 	return nil, sql.ErrNoRows
 }
 
+// nativeAliasCandidatesQuery selects recent sessions whose capabilities mention needle. The instr term
+// must match the idx_sessions_native_bound partial index term for term, so the lookup reads only the
+// few native-bound rows instead of every session's capabilities_json.
+func (s *Store) nativeAliasCandidatesQuery(dest *[]Session, needle string) *bun.SelectQuery {
+	return s.db.NewSelect().
+		Model(dest).
+		Where(`instr(capabilities_json, '"native') > 0`).
+		Where(`capabilities_json LIKE ? ESCAPE '\'`, "%"+escapeSQLiteLike(needle)+"%").
+		Order("updated_at DESC").
+		Limit(20)
+}
+
 func (s *Store) findSessionByNativeAlias(ctx context.Context, nativeURI, nativeID string) (*Session, error) {
 	needle := strings.TrimSpace(nativeURI)
 	if needle == "" {
@@ -1287,12 +1316,7 @@ func (s *Store) findSessionByNativeAlias(ctx context.Context, nativeURI, nativeI
 		return nil, nil
 	}
 	var candidates []Session
-	err := s.db.NewSelect().
-		Model(&candidates).
-		Where(`capabilities_json LIKE ? ESCAPE '\'`, "%"+escapeSQLiteLike(needle)+"%").
-		Order("updated_at DESC").
-		Limit(20).
-		Scan(ctx)
+	err := s.nativeAliasCandidatesQuery(&candidates, needle).Scan(ctx)
 	if err != nil {
 		return nil, err
 	}

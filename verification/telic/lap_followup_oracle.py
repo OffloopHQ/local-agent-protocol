@@ -33,6 +33,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+# Latest goose schema version shipped in spec/v0.1/migrations (NNNN_name.sql).
+LATEST_SCHEMA_VERSION = max(
+    int(p.name.split("_", 1)[0])
+    for p in (Path(__file__).resolve().parents[2] / "spec" / "v0.1" / "migrations").glob("[0-9]*_*.sql")
+)
+
 IMPLEMENTATION_ID = "telic.plugin.lap-followup-oracle"
 REVISION = "lap-followup-oracle-v1"
 PLUGIN_VERSION = "telic.plugin/1"
@@ -1736,7 +1742,7 @@ def _probe_historical_db_upgrades(
         v1_unread = conn.execute("SELECT acked_at, steered_turn_id, codex_queued FROM messages WHERE id='msg-v1-unread'").fetchone()
     finally:
         conn.close()
-    if v1_ver != 7 or v1_sess != 1 or v1_acked is None or v1_unread != (None, "", 0):
+    if v1_ver != LATEST_SCHEMA_VERSION or v1_sess != 1 or v1_acked is None or v1_unread != (None, "", 0):
         return (
             {
                 "fingerprint": {
@@ -1744,7 +1750,7 @@ def _probe_historical_db_upgrades(
                     "checkpoint": "v1_state_preservation",
                     "code": "v1_state_lost",
                 },
-                "diagnostics": f"v1->v7 state check failed: ver={v1_ver} sess={v1_sess} acked={v1_acked} unread={v1_unread}",
+                "diagnostics": f"v1->v{LATEST_SCHEMA_VERSION} state check failed: ver={v1_ver} sess={v1_sess} acked={v1_acked} unread={v1_unread}",
             },
             {},
         )
@@ -1820,7 +1826,7 @@ def _probe_historical_db_upgrades(
     finally:
         conn.close()
     if (
-        v2_ver != 7
+        v2_ver != LATEST_SCHEMA_VERSION
         or row is None
         or row[0] != "active"
         or row[1] != 42
@@ -1838,7 +1844,7 @@ def _probe_historical_db_upgrades(
                     "checkpoint": "v2_subscription_preservation",
                     "code": "v2_subscription_ack_lost",
                 },
-                "diagnostics": f"v2->v7 subscription preservation failed: ver={v2_ver} row={row}",
+                "diagnostics": f"v2->v{LATEST_SCHEMA_VERSION} subscription preservation failed: ver={v2_ver} row={row}",
             },
             {},
         )

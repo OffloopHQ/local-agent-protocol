@@ -521,6 +521,16 @@ func (s *Store) ListSubscriptions(ctx context.Context, targetURI, subscriberURI,
 	return subs, err
 }
 
+// activeChildCandidatesQuery selects starting or running sessions whose capabilities mention parentURI.
+// The status term must match the idx_sessions_active_updated partial index term for term.
+func (s *Store) activeChildCandidatesQuery(dest *[]Session, parentURI string) *bun.SelectQuery {
+	return s.db.NewSelect().
+		Model(dest).
+		Where("status IN ('starting', 'running')").
+		Where(`capabilities_json LIKE ? ESCAPE '\'`, "%"+escapeSQLiteLike(parentURI)+"%").
+		Order("updated_at DESC")
+}
+
 // ListActiveChildSessions finds active child sessions (status starting|running) whose capabilities_json
 // declares parentUri or parentSessionUri equal to parentURI, verifying liveness for managed sessions.
 func (s *Store) ListActiveChildSessions(ctx context.Context, parentURI string) ([]Session, error) {
@@ -529,12 +539,7 @@ func (s *Store) ListActiveChildSessions(ctx context.Context, parentURI string) (
 		return []Session{}, nil
 	}
 	var candidates []Session
-	err := s.db.NewSelect().
-		Model(&candidates).
-		Where("status IN ('starting', 'running')").
-		Where("capabilities_json LIKE ?", "%"+escapeSQLiteLike(parentURI)+"%").
-		Order("updated_at DESC").
-		Scan(ctx)
+	err := s.activeChildCandidatesQuery(&candidates, parentURI).Scan(ctx)
 	if err != nil {
 		return nil, err
 	}
