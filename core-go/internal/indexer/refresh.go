@@ -72,6 +72,32 @@ func RefreshSession(ctx context.Context, st *store.Store, uriOrID string) (*stor
 	return updated, nil
 }
 
+// SessionEnded reports whether a session's owning process has authoritatively exited: a managed
+// PeerHost that stopped or crashed, a Claude Code process whose PID exited, or a Codex thread whose
+// writer lock is released and that no Codex process has loaded. Other drivers also record idle work
+// as stopped, so a stopped row alone never counts as ended. It reads no transcripts.
+func SessionEnded(sess *store.Session) bool {
+	if sess == nil || sess.Status != "stopped" && sess.Status != "crashed" {
+		return false
+	}
+	if sess.Ownership == "managed" || sess.Ownership == "hosted" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(sess.Driver)) {
+	case "codex":
+		codexHome := CodexHome()
+		threadID := strings.TrimPrefix(sess.SessionURI, "lap://codex/")
+		if held, known := isCodexWriterLockHeld(codexHome, threadID); held || !known {
+			return false
+		}
+		_, loaded := loadCodexLoadedThreads(codexHome)[threadID]
+		return !loaded
+	case "claude-code", "claude", "claude-cowork":
+		return stringFromMap(parseCapsMap(sess.CapabilitiesJSON), "statusSource") == "claude_pid_exited"
+	}
+	return false
+}
+
 // refreshCodexSession performs an O(1) single-session refresh for Codex using
 // the OS-kernel writer lock, loaded-threads.json, rollout tail, and incremental JSONL sync.
 func refreshCodexSession(ctx context.Context, st *store.Store, sess *store.Session, rep *SyncReport) {

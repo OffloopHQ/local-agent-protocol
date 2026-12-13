@@ -1278,6 +1278,18 @@ func (s *Store) GetSession(ctx context.Context, uriOrID string) (*Session, error
 	return nil, sql.ErrNoRows
 }
 
+// nativeAliasCandidatesQuery selects recent sessions whose capabilities mention needle. The instr term
+// must match the idx_sessions_native_bound partial index term for term, so the lookup reads only the
+// few native-bound rows instead of every session's capabilities_json.
+func (s *Store) nativeAliasCandidatesQuery(dest *[]Session, needle string) *bun.SelectQuery {
+	return s.db.NewSelect().
+		Model(dest).
+		Where(`instr(capabilities_json, '"native') > 0`).
+		Where(`capabilities_json LIKE ? ESCAPE '\'`, "%"+escapeSQLiteLike(needle)+"%").
+		Order("updated_at DESC").
+		Limit(20)
+}
+
 func (s *Store) findSessionByNativeAlias(ctx context.Context, nativeURI, nativeID string) (*Session, error) {
 	needle := strings.TrimSpace(nativeURI)
 	if needle == "" {
@@ -1287,12 +1299,7 @@ func (s *Store) findSessionByNativeAlias(ctx context.Context, nativeURI, nativeI
 		return nil, nil
 	}
 	var candidates []Session
-	err := s.db.NewSelect().
-		Model(&candidates).
-		Where(`capabilities_json LIKE ? ESCAPE '\'`, "%"+escapeSQLiteLike(needle)+"%").
-		Order("updated_at DESC").
-		Limit(20).
-		Scan(ctx)
+	err := s.nativeAliasCandidatesQuery(&candidates, needle).Scan(ctx)
 	if err != nil {
 		return nil, err
 	}

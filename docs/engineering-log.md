@@ -146,3 +146,11 @@ Verified with an isolated local Responses fixture and the bundled macOS app-serv
 搜索按会话更新时间过滤，旧会话重新活跃后，早期事件依旧可命中。因此不能按事件时间或简单的编号下界裁剪。现在先限定可见会话，在 FTS5 中只排列事件编号、BM25 得分和创建时间，等分等时按编号升序。选出候选页后再取正文与会话信息。保留原有候选窗口与每会话数量限制。普通搜索可在后台同步期间补充磁盘结果。`noSync` 在已有索引时只读索引，不因其他请求的刷新重复扫描目录。无事件的冷库仍直接检索并标记覆盖不完整。调用方应检查 `syncStatus`，不能凭部分索引上的零结果认定会话不存在。
 
 `BenchmarkSessionSearchSince` 在隔离临时库中使用 200 个会话、2 万条交错事件和一个高频词，4 个会话通过时间过滤。macOS arm64，Go 1.27.5，GOMAXPROCS=2，5 次迭代，原查询 38.0 ms/op，改动后 10.9 ms/op。这个样本不能证明生产端到端延迟。宽搜索仍要遍历匹配项，同一 Store 仍共用单个 SQLite 连接。回归覆盖 5 路并发的排序一致性、旧会话早期事件、会话过滤、同分同时间、去重、缺少会话元数据的事件及冷库回退。
+
+## 2026-12-13 · 订阅 watcher 空转与订阅方退出
+
+一台约 150 个 `agents` 进程同时运行的 Mac 上，10 个 `__internal watch-session` 合计占用约 382% CPU，单个 12 小时的 watcher 持续 45–65%。用 `go tool addr2line` 解析 `sample` 采样后，热点为 `WatchStoreSentinel` → `SessionIdentityAliases` → `findSessionByNativeAlias` 的 `capabilities_json LIKE` 与 `ListActiveChildSessions` 的 LIKE，以及按目标转录增量同步。watcher 监听共享的 `state.db-wal` 和 `state.db-notify`，用 kqueue 实测约 20 次写入/秒，来自所有 LAP 进程。每次唤醒都会对 2.5 万行 sessions、约 12 MB 的 `capabilities_json` 做两到三次全表 LIKE 扫描，watcher 实际上成了由全局写入驱动的忙循环。
+
+迁移 `0008_session_lookup_indexes.sql` 为这三个查询加部分索引和覆盖索引：带 native 绑定键的会话（该机约 50 行）、starting/running 会话，以及 `messages(from_uri, created_at)`。查询谓词与索引条件逐项一致，测试用 `EXPLAIN QUERY PLAN` 固定计划。查询逻辑和匹配语义未变。
+
+另一个问题是，订阅方已退出的 watcher 仍会运行到订阅过期（最长 48 小时）。现在 sentinel 还会读取订阅方会话行，状态变化时唤醒 worker。worker 只按进程退出的权威证据（`indexer.SessionEnded`）关闭订阅：托管 PeerHost 已停止或崩溃，Claude Code PID 已退出，或 Codex 写锁已释放且线程未加载。Antigravity 等驱动会把空闲会话记为 `stopped`，单凭这一状态不作判断。已入队的通知仍保留在邮箱中。
