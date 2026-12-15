@@ -1018,6 +1018,10 @@ func (b *SessionReadBatch) resolveSingleSessionDirect(ctx context.Context, st *s
 		}
 		if sid == idPart || strings.HasPrefix(sid, idPart) || strings.HasSuffix(sid, idPart) {
 			matched = append(matched, s)
+			continue
+		}
+		if strings.HasPrefix(idPart, "local_") && strings.Contains(s.CapabilitiesJSON, `"`+idPart+`"`) {
+			matched = append(matched, s)
 		}
 	}
 	if len(matched) == 0 {

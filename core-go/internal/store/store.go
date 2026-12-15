@@ -1254,6 +1254,15 @@ func (s *Store) GetSession(ctx context.Context, uriOrID string) (*Session, error
 		}
 	}
 
+	// Tier 2.6: Claude Desktop / Cowork local_<uuid> alias binding (desktopSessionId / hostSessionId).
+	if bareID := sessionIDSegment(uriOrID); strings.HasPrefix(bareID, "local_") {
+		if bound, bErr := s.findSessionByClaudeDesktopID(ctx, uriOrID, bareID); bErr != nil {
+			return nil, bErr
+		} else if bound != nil {
+			return bound, nil
+		}
+	}
+
 	// Tier 3: unambiguous session ID prefix or suffix (>= 4 chars, no '/').
 	if strings.Contains(uriOrID, "/") {
 		return nil, sql.ErrNoRows
@@ -1350,6 +1359,54 @@ func (s *Store) findSessionByNativeAlias(ctx context.Context, nativeURI, nativeI
 		}
 	}
 	return fallback, nil
+}
+
+func (s *Store) findSessionByClaudeDesktopID(ctx context.Context, rawSelector, localID string) (*Session, error) {
+	localID = strings.TrimSpace(localID)
+	if !strings.HasPrefix(localID, "local_") {
+		return nil, nil
+	}
+	esc := escapeSQLiteLike(localID)
+	deskPat := `%"desktopSessionId":"` + esc + `"%`
+	hostPat := `%"hostSessionId":"` + esc + `"%`
+
+	var candidates []Session
+	q := s.db.NewSelect().Model(&candidates)
+	switch {
+	case strings.HasPrefix(rawSelector, "lap://claude-code/"):
+		q = q.Where("driver = 'claude-code'")
+	case strings.HasPrefix(rawSelector, "lap://claude-cowork/"):
+		q = q.Where("driver = 'claude-cowork'")
+	default:
+		q = q.Where("driver IN ('claude-code', 'claude-cowork')")
+	}
+	if err := q.Where(`(capabilities_json LIKE ? ESCAPE '\' OR capabilities_json LIKE ? ESCAPE '\')`, deskPat, hostPat).
+		Order("updated_at DESC").
+		Limit(6).
+		Scan(ctx); err != nil {
+		return nil, err
+	}
+	var matched []Session
+	for i := range candidates {
+		var caps map[string]any
+		if json.Unmarshal([]byte(candidates[i].CapabilitiesJSON), &caps) != nil {
+			continue
+		}
+		if capString(caps, "desktopSessionId") == localID || capString(caps, "hostSessionId") == localID {
+			matched = append(matched, candidates[i])
+		}
+	}
+	if len(matched) == 1 {
+		return &matched[0], nil
+	}
+	if len(matched) > 1 {
+		cands := make([]string, 0, len(matched))
+		for _, m := range matched {
+			cands = append(cands, m.SessionURI)
+		}
+		return nil, &AmbiguousSessionError{Selector: rawSelector, Candidates: cands}
+	}
+	return nil, nil
 }
 
 // SessionIdentityAliases resolves uriOrID to its canonical session URI (preferring a managed

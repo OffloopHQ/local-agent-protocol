@@ -190,6 +190,7 @@ type adoptInput struct {
 
 type spawnInput struct {
 	Driver           string         `json:"driver" jsonschema:"Target driver: codex|claude-code|opencode|antigravity|acp-generic|mock"`
+	Surface          string         `json:"surface,omitempty" jsonschema:"Optional target client surface (e.g. 'cli' default, or 'desktop' to hand off a new claude-code session to Claude Desktop App)"`
 	Prompt           string         `json:"prompt,omitempty" jsonschema:"Initial turn prompt"`
 	Role             string         `json:"role,omitempty" jsonschema:"Optional logical role name"`
 	Cwd              string         `json:"cwd,omitempty" jsonschema:"Working directory (defaults to current directory)"`
@@ -213,7 +214,7 @@ type sendInput struct {
 	FromURI          string   `json:"fromUri,omitempty" jsonschema:"Sender session URI"`
 	Message          string   `json:"message,omitempty" jsonschema:"Message body, turn prompt, or steering instruction (required unless mode='ack')"`
 	Mode             string   `json:"mode,omitempty" jsonschema:"Action mode: message (default, delivery/read tracking only) | turn (canSendTurn=true, auto-subscribes by default) | steer (canSteer=true) | ack (ack unread inbox)"`
-	Delivery         string   `json:"delivery,omitempty" jsonschema:"Mailbox routing for mode='message': auto (default, negotiates live socket / Antigravity Sidecar / Codex queue --resume / mailbox) | push | queue"`
+	Delivery         string   `json:"delivery,omitempty" jsonschema:"Mailbox routing for mode='message': auto (default, negotiates live socket / Claude peer mcp serve / Antigravity Sidecar / Codex queue --resume / mailbox) | push | queue"`
 	IdempotencyKey   string   `json:"idempotencyKey,omitempty" jsonschema:"Optional caller idempotency key for mode='message' to guarantee retry-safe durable deduplication"`
 	Strategy         string   `json:"strategy,omitempty" jsonschema:"Steering strategy for mode='steer': inject (default) | queue_next | interrupt_and_replace"`
 	ExpectedTurnID   string   `json:"expectedTurnId,omitempty" jsonschema:"Optimistic lock on active turnId for mode='steer'"`
@@ -457,7 +458,8 @@ func ServeStdioDirect(ctx context.Context, version string, includeAllTools bool)
 
 	_, closeReloader := AttachBinaryHotReloader(ctx, srv, includeAllTools)
 	defer closeReloader()
-	return srv.Run(ctx, hub.WrapTransport(&mcp.StdioTransport{}))
+	directMeta := brokerClientMeta{CallerEnv: collectCallerEnv(), PPID: os.Getppid()}
+	return srv.Run(ctx, hub.WrapTransportWithMeta(&mcp.StdioTransport{}, directMeta))
 }
 
 // NewServer constructs a lean LAP MCP server (7 core tools by default; set LAP_MCP_ALL_TOOLS=1 for legacy tools).
@@ -495,6 +497,7 @@ func newServerWithSharedHub(st *store.Store, mgr *runtime.Manager, hub *Notifica
 			Extensions:   map[string]any{mcpEventsExtensionKey: map[string]any{}},
 		},
 	})
+	hub.RegisterServer(srv)
 
 	// Inject per-client broker metadata (callerEnv, ppid) and recover from any panics.
 	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -1235,6 +1238,9 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		if r, o, e, ok := validateDriver("driver", in.Driver, true); !ok {
 			return r, o, e
 		}
+		if r, o, e, ok := validateEnum("surface", in.Surface, []string{"cli", "desktop", "app", "ide"}, "Pass surface='cli' or surface='desktop'."); !ok {
+			return r, o, e
+		}
 		if r, o, e, ok := validateEnum("workspace", in.Workspace, []string{"shared", "git_worktree", "worktree", "readonly"}, "Pass workspace='shared'|'git_worktree'|'readonly'."); !ok {
 			return r, o, e
 		}
@@ -1352,10 +1358,11 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 
 		// Start hosted session first so we immediately have a durable sessionUri & socketPath.
 		res, err := mgr.StartHostedSession(context.Background(), runtime.SpawnRequest{
-			Driver: in.Driver,
-			Role:   in.Role,
-			Cwd:    cwd,
-			Model:  in.Model,
+			Driver:  in.Driver,
+			Surface: in.Surface,
+			Role:    in.Role,
+			Cwd:     cwd,
+			Model:   in.Model,
 		})
 		if err != nil {
 			if wtHandle != nil {
@@ -1898,13 +1905,15 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 		if err != nil {
 			return toolError(fmt.Sprintf("route message: %v", err), true, "Verify target sessionUri or retry with delivery='queue'.")
 		}
-		livePushed := res.DeliveryActual == "pushed_live" || res.DeliveryActual == "antigravity_sidecar_push" || res.DeliveryActual == "codex_queue_resume"
+		livePushed := res.DeliveryActual == "pushed_live" || res.DeliveryActual == "claude_peer_push" || res.DeliveryActual == "antigravity_sidecar_push" || res.DeliveryActual == "codex_queue_resume"
 		wakeupCap := "none"
 		if targetSummary != nil && targetSummary.WakeupCapability != "" {
 			wakeupCap = targetSummary.WakeupCapability
 		}
 		deliveryNote := "Message pushed live to peer session."
 		switch res.DeliveryActual {
+		case "claude_peer_push":
+			deliveryNote = "Delivered live via official claude mcp serve (`SendMessage`); target Claude session wakeup triggered (wakeupTriggered=true). recipientRead remains false (`delivered_unacked`) until acknowledged."
 		case "antigravity_sidecar_push":
 			deliveryNote = "Delivered via the user-enabled Antigravity App Sidecar (`agentapi send-message`); target conversation wakeup triggered (wakeupTriggered=true). recipientRead remains false (`delivered_unacked`) until the recipient acknowledges via agent_send({sessionUri, mode: \"ack\"})."
 		case "codex_queue_resume":
@@ -1930,7 +1939,7 @@ func registerTools(srv *mcp.Server, st *store.Store, mgr *runtime.Manager, sc *s
 						deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Antigravity IDE does not support Sidecars, cannot be woken externally from idle, and IDE UUIDs (`~/.gemini/antigravity-ide`) cannot be resumed via `agy --resume`/`--conversation`. Reopen in Antigravity IDE (`hooks.json` injects on next turn), or continue headlessly via session_read(view='handoff') + agent_spawn."
 					}
 				case "claude-code", "claude":
-					deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Claude Code hooks (`agents hook-check`) inject pending mail on the next `UserPromptSubmit`/`PreToolUse` boundary, but cannot wake an already-idle Claude session externally. To run a headless follow-up turn, use agent_send({sessionUri, mode: \"turn\"}) or session_read(view='handoff') + agent_spawn."
+					deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Live idle wakeup via `claude mcp serve` was unavailable (target session stopped/historical or `crossSessionInbound` refused); Claude Code hooks (`agents hook-check`) inject pending mail on the next `SessionStart`/`UserPromptSubmit`/`PreToolUse` boundary, or use agent_send({sessionUri, mode: \"turn\"}) to run a follow-up turn."
 				case "claude-cowork":
 					deliveryNote = "Stored durably in SQLite mailbox (queued_mailbox; wakeupTriggered=false, recipientRead=false). Claude Cowork desktop sessions are observed-only and cannot be woken externally; inspect or continue via session_read(view='handoff') + agent_spawn."
 				case "codex":

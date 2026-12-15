@@ -858,6 +858,27 @@ func DeliverWatchNotificationForSub(
 		return &DeliveryReport{DeliveryChannel: channel, DeliveryState: state, WakeupTriggered: r.WakeupTriggered, MessageID: msgID, Warning: r.DeliveryWarning}, nil
 	}
 
+	// 3.5. Live Claude Desktop Code Tab & Claude Code CLI cross-session push via `claude mcp serve` (`SendMessage`).
+	if (strings.EqualFold(drv, "claude-code") || strings.EqualFold(drv, "claude")) && threadID != "" &&
+		runtime.IsClaudePeerPushAvailable(recipientSess, threadID) {
+		r, err := runtime.DeliverClaudePeerMessage(ctx, st, recipientSess, threadID, &store.Message{
+			ID:        msgID,
+			FromURI:   fromURI,
+			ToURI:     recipientURI,
+			Channel:   "watch",
+			Body:      body,
+			CreatedAt: now,
+		})
+		if err == nil && r != nil && r.WakeupTriggered {
+			return &DeliveryReport{
+				DeliveryChannel: "claude_peer_push",
+				DeliveryState:   "transport_delivered",
+				WakeupTriggered: true,
+				MessageID:       msgID,
+			}, nil
+		}
+	}
+
 	// 4. Fallback: durable SQLite mailbox (never claims woken or received!).
 	fallbackChannel := "queued_mailbox"
 	if recipientSum != nil {
@@ -1074,6 +1095,9 @@ func DescribeNotifyChannel(ctx context.Context, st *store.Store, recipientURI st
 	case "codex":
 		return "codex_queue_resume", "Will try turn/steer on the owning Codex app-server first, with queue or mailbox fallback when unavailable."
 	case "claude-code", "claude":
+		if sess != nil && runtime.IsClaudePeerPushAvailable(sess, "") {
+			return "claude_peer_push", "Will push live via official `claude mcp serve` (`SendMessage`), waking idle Claude Desktop Code Tabs and CLI sessions immediately (recipientRead stays false until acknowledged)."
+		}
 		return "hook_or_mailbox", "Will write to LAP mailbox; injected automatically if Claude hooks (`agents hook-check`) are enabled, or readable via session_read(view='inbox')."
 	case "antigravity", "agy":
 		if sess != nil {

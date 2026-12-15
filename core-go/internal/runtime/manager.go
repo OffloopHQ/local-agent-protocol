@@ -112,17 +112,31 @@ func (m *Manager) StartHostedSession(ctx context.Context, req SpawnRequest) (*Sp
 		}
 	}
 
-	// Apply per-request model override for configurable CLI drivers.
-	if strings.TrimSpace(req.Model) != "" {
+	// Apply per-request model/surface overrides for configurable CLI drivers.
+	if strings.TrimSpace(req.Model) != "" || strings.TrimSpace(req.Surface) != "" {
 		switch b := backend.(type) {
 		case CodexBackend:
-			b.Model = req.Model
+			if strings.TrimSpace(req.Model) != "" {
+				b.Model = req.Model
+			}
+			backend = b
+		case ClaudeBackend:
+			if strings.TrimSpace(req.Model) != "" {
+				b.Model = req.Model
+			}
+			if strings.TrimSpace(req.Surface) != "" {
+				b.Surface = req.Surface
+			}
 			backend = b
 		case OpenCodeBackend:
-			b.Model = req.Model
+			if strings.TrimSpace(req.Model) != "" {
+				b.Model = req.Model
+			}
 			backend = b
 		case AntigravityBackend:
-			b.Model = req.Model
+			if strings.TrimSpace(req.Model) != "" {
+				b.Model = req.Model
+			}
 			backend = b
 		}
 	}
@@ -139,6 +153,11 @@ func (m *Manager) StartHostedSession(ctx context.Context, req SpawnRequest) (*Sp
 		Cwd:          req.Cwd,
 		SubstrateRef: sub.Active,
 		Status:       "idle",
+	}
+	if surf := strings.ToLower(strings.TrimSpace(req.Surface)); surf != "" {
+		if b, mErr := json.Marshal(map[string]any{"surface": surf, "requestedSurface": surf}); mErr == nil {
+			sess.CapabilitiesJSON = string(b)
+		}
 	}
 
 	host, err := NewPeerHost(ctx, m.st, sess, backend, req.EmitOSC7501)
@@ -419,6 +438,24 @@ func (m *Manager) Steer(ctx context.Context, req SteerRequest) (*SteerReceipt, e
 		}, nil
 	}
 
+	if (driverName == "claude-code" || driverName == "claude") && threadID != "" && (strategy == "inject" || strategy == "queue_next") {
+		if sess != nil && (sess.Status == "running" || sess.Status == "starting") && IsClaudePeerPushAvailable(sess, threadID) {
+			if _, sErr := ClaudePeerSend(ctx, sess, threadID, req.Message); sErr == nil {
+				eff := "queue_next"
+				status := "queued_for_next_turn"
+				if strategy == "inject" {
+					eff = "inject"
+					status = "accepted_in_turn"
+				}
+				return &SteerReceipt{
+					TurnID:            req.ExpectedTurnID,
+					DeliveryStatus:    status,
+					EffectiveStrategy: eff,
+				}, nil
+			}
+		}
+	}
+
 	if sess == nil {
 		return nil, &rpc.Error{Code: rpc.ErrSessionNotFound, Message: fmt.Sprintf("session %q not found", req.SessionURI)}
 	}
@@ -528,6 +565,8 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 					switch sSum.WakeupCapability {
 					case "antigravity_sidecar_push":
 						actual = "antigravity_sidecar_push"
+					case "claude_peer_push":
+						actual = "claude_peer_push"
 					case "codex_queue_resume":
 						actual = "codex_queue_resume"
 					}
@@ -612,6 +651,18 @@ func (m *Manager) RouteMessage(ctx context.Context, req RouteMessageRequest) (*R
 		if driverName == "codex" && threadID != "" && (req.Delivery == "push" || shouldAutoNegotiateCodexPush() || len(codexControlPaths()) > 0) {
 			return DeliverCodexMessage(ctx, m.st, sess, threadID, &store.Message{ID: msgID, FromURI: req.FromURI, ToURI: req.ToURI, Channel: req.Channel, Body: req.Body})
 		}
+
+		// 4.5. Live Claude Desktop Code Tab & Claude Code CLI cross-session peer delivery via official `claude mcp serve` (`SendMessage`).
+		if (driverName == "claude-code" || driverName == "claude") && threadID != "" && IsClaudePeerPushAvailable(sess, threadID) {
+			return DeliverClaudePeerMessage(ctx, m.st, sess, threadID, &store.Message{
+				ID:        msgID,
+				FromURI:   req.FromURI,
+				ToURI:     req.ToURI,
+				Channel:   req.Channel,
+				Body:      req.Body,
+				CreatedAt: time.Now().UnixMilli(),
+			})
+		}
 	}
 
 	// 5. Fallback: durable SQLite mailbox (queued_mailbox; never claims woken or read!).
@@ -666,7 +717,7 @@ func buildDeliveryRecoveryHint(driverName string, sess *store.Session, targetURI
 	case "codex":
 		return "Codex message queued in LAP mailbox. Ensure `codex` CLI is on PATH for automatic `codex queue --resume` wakeup, or send a turn via `agent_send(mode='turn')`."
 	case "claude-code", "claude":
-		return "Claude Code message queued in LAP mailbox. Run `agents setup --claude` to install SessionStart/UserPromptSubmit/PreToolUse/Stop hooks for automatic zero-UI injection, or use `agent_send(mode='turn')`."
+		return "Claude Code message queued in LAP mailbox. Set `\"crossSessionInbound\": \"accept\"` in `~/.claude/settings.json` for instant live wakeup of open Claude Desktop & CLI sessions, run `agents setup --claude` for SessionStart/UserPromptSubmit/PreToolUse/Stop hook injection, or use `agent_send(mode='turn')`."
 	case "opencode", "gemini-cli", "gemini":
 		return fmt.Sprintf("Message queued in LAP mailbox for %s. Observed sessions cannot be woken from idle; use `agent_send(mode='turn')` or spawn a managed PeerHost session (`agents spawn --driver %s --bg`) for live `.sock` push.", targetURI, drv)
 	case "grok-bot":
@@ -901,7 +952,7 @@ func (m *Manager) WaitForActiveTurn(ctx context.Context, sessionURI string, time
 	return info.ActiveTurnID
 }
 
-// CloseAll stops all in-process hosted peers cleanly.
+// CloseAll stops all in-process hosted peers and cached peer bridges cleanly.
 func (m *Manager) CloseAll(ctx context.Context) {
 	m.mu.Lock()
 	hosts := make([]*PeerHost, 0, len(m.hosts))
@@ -914,6 +965,8 @@ func (m *Manager) CloseAll(ctx context.Context) {
 	for _, h := range hosts {
 		_ = h.Stop(ctx)
 	}
+	CloseAllClaudeStreamSessions()
+	CloseClaudePeerBridges()
 }
 
 func validateDirectTurnSupported(sess *store.Session) error {

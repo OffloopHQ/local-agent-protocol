@@ -258,12 +258,17 @@ func newRunCmd() *cobra.Command {
 }
 
 func newSpawnCmd() *cobra.Command {
-	var driverName, role, cwd, model, prompt, schemaStr, gateStr, notifyURI, eventsCSV string
+	var driverName, surface, role, cwd, model, prompt, schemaStr, gateStr, notifyURI, eventsCSV string
 	var useWorktree, bg, autoSubscribe, continuous, asJSON bool
 	cmd := &cobra.Command{
 		Use:   "spawn",
 		Short: "Spawn a managed session with optional git worktree isolation, background .sock Peer UDS hosting, and default task-bound final-only auto-subscribe",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			switch strings.ToLower(strings.TrimSpace(surface)) {
+			case "", "cli", "desktop", "app", "ide":
+			default:
+				return fmt.Errorf("invalid --surface %q (expected cli|desktop)", surface)
+			}
 			var eventList []string
 			if strings.TrimSpace(eventsCSV) != "" {
 				if _, _, _, fErr := store.NormalizeEventFilter([]string{eventsCSV}, nil); fErr != nil {
@@ -327,6 +332,9 @@ func newSpawnCmd() *cobra.Command {
 				}
 				if role != "" {
 					childArgs = append(childArgs, "--role", role)
+				}
+				if surface != "" {
+					childArgs = append(childArgs, "--surface", surface)
 				}
 				if model != "" {
 					childArgs = append(childArgs, "--model", model)
@@ -462,11 +470,12 @@ func newSpawnCmd() *cobra.Command {
 			}
 
 			res, err := mgr.StartHostedSession(cmd.Context(), runtime.SpawnRequest{
-				Driver: driverName,
-				Role:   role,
-				Cwd:    runCwd,
-				Model:  model,
-				Prompt: prompt,
+				Driver:  driverName,
+				Surface: surface,
+				Role:    role,
+				Cwd:     runCwd,
+				Model:   model,
+				Prompt:  prompt,
 			})
 			if err != nil {
 				if wtHandle != nil {
@@ -503,6 +512,7 @@ func newSpawnCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&driverName, "driver", "codex", "Target harness driver (codex|claude-code|opencode|antigravity|acp-generic|mock)")
+	cmd.Flags().StringVar(&surface, "surface", "", "Optional target client surface (cli|desktop; e.g. --driver claude-code --surface desktop)")
 	cmd.Flags().StringVar(&role, "role", "", "Logical role / path segment")
 	cmd.Flags().StringVar(&cwd, "cwd", "", "Working directory (defaults to current dir)")
 	cmd.Flags().StringVar(&model, "model", "", "Optional model override")
@@ -1368,7 +1378,7 @@ func newHookCheckCmd() *cobra.Command {
 			return runtime.HandleHookCheckWithEvent(cmd.Context(), st, eventName, os.Stdin, os.Stdout)
 		},
 	}
-	cmd.Flags().StringVar(&eventName, "event", "", "Optional hook event name (Claude: PreToolUse|UserPromptSubmit; Antigravity: SessionStart|PreInvocation|Stop)")
+	cmd.Flags().StringVar(&eventName, "event", "", "Optional hook event name (Claude: SessionStart|PreToolUse|UserPromptSubmit|Stop; Antigravity: SessionStart|PreInvocation|Stop)")
 	return cmd
 }
 
@@ -1393,7 +1403,7 @@ func newInternalCmd() *cobra.Command {
 		},
 	}
 
-	var driverName, cwd, role, model, prompt, readyFile, wtMetaJSON string
+	var driverName, surface, cwd, role, model, prompt, readyFile, wtMetaJSON string
 	serveSessionCmd := &cobra.Command{
 		Use:   "serve-session",
 		Short: "Host a single managed session over its Peer Unix Domain Socket (.sock) until stopped",
@@ -1412,6 +1422,7 @@ func newInternalCmd() *cobra.Command {
 
 			res, err := mgr.StartHostedSession(ctx, runtime.SpawnRequest{
 				Driver:      driverName,
+				Surface:     surface,
 				Role:        role,
 				Cwd:         cwd,
 				Model:       model,
@@ -1468,6 +1479,7 @@ func newInternalCmd() *cobra.Command {
 		},
 	}
 	serveSessionCmd.Flags().StringVar(&driverName, "driver", "mock", "Driver name")
+	serveSessionCmd.Flags().StringVar(&surface, "surface", "", "Target client surface (cli|desktop)")
 	serveSessionCmd.Flags().StringVar(&cwd, "cwd", ".", "Working dir")
 	serveSessionCmd.Flags().StringVar(&role, "role", "", "Role")
 	serveSessionCmd.Flags().StringVar(&model, "model", "", "Model")

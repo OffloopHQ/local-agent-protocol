@@ -49,6 +49,7 @@ func NormalizeMessageDelivery(raw string) (string, error) {
 
 type SpawnRequest struct {
 	Driver       string         `json:"driver"`
+	Surface      string         `json:"surface,omitempty"`
 	Role         string         `json:"role,omitempty"`
 	Path         string         `json:"path,omitempty"`
 	Cwd          string         `json:"cwd,omitempty"`

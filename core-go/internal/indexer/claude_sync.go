@@ -56,6 +56,7 @@ type claudeSessionDescriptor struct {
 	HostSessionID   string `json:"hostSessionId"`
 	Name            string `json:"name"`
 	Status          string `json:"status"`
+	PeerProtocol    int    `json:"peerProtocol,omitempty"`
 	UpdatedAt       int64  `json:"updatedAt"`
 	StatusUpdatedAt int64  `json:"statusUpdatedAt"`
 }
@@ -176,12 +177,21 @@ func (b *SessionReadBatch) syncClaudeDescriptors(ctx context.Context, st *store.
 		}
 		if hs := strings.TrimSpace(desc.HostSessionID); hs != "" {
 			caps["hostSessionId"] = hs
+			if strings.HasPrefix(hs, "local_") && hs != sid {
+				caps["desktopSessionId"] = hs
+			}
 		}
 		if ver := strings.TrimSpace(desc.Version); ver != "" {
 			caps["claudeVersion"] = ver
 		}
-		if t := strings.TrimSpace(desc.Name); t != "" && stringFromMap(caps, "title") == "" {
-			caps["title"] = t
+		if desc.PeerProtocol > 0 {
+			caps["peerProtocol"] = desc.PeerProtocol
+		}
+		if pn := strings.TrimSpace(desc.Name); pn != "" {
+			caps["peerName"] = pn
+			if stringFromMap(caps, "title") == "" {
+				caps["title"] = pn
+			}
 		}
 		if transcriptPath != "" {
 			caps["transcriptPath"] = transcriptPath
@@ -597,6 +607,10 @@ func walkFilesWithMtimePruned(root, suffix string, skipFile func(name string) bo
 			return nil
 		}
 		if d.IsDir() {
+			switch strings.ToLower(d.Name()) {
+			case "skills-plugin", "rpm", "fonts", "outputs", "node_modules", ".git":
+				return fs.SkipDir
+			}
 			return nil
 		}
 		name := d.Name()
@@ -786,8 +800,17 @@ func readClaudeJSONLHeaderMeta(filePath string, mtimeMs int64) *store.Session {
 
 	isSubagent, subagentID, parentSessionID, agentPath := resolveClaudeSubagentLineage(filePath, lineSessionID, lineParentID, agentName, isSidechain)
 	sessionID := lineSessionID
+	var desktopSessionID string
 	if isSubagent {
 		sessionID = subagentID
+	} else if strings.EqualFold(filepath.Base(filePath), "audit.jsonl") {
+		metaSID, deskID := deriveCoworkAuditSessionID(filePath)
+		desktopSessionID = deskID
+		if metaSID != "" {
+			sessionID = metaSID
+		} else if sessionID == "" {
+			sessionID = deskID
+		}
 	} else if sessionID == "" {
 		sessionID = deriveSessionIDFromFilename(filePath)
 	}
@@ -801,6 +824,9 @@ func readClaudeJSONLHeaderMeta(filePath string, mtimeMs int64) *store.Session {
 		"transcriptPath": filePath,
 		"lifecycleState": lifecycleState,
 		"statusSource":   statusSource,
+	}
+	if desktopSessionID != "" && desktopSessionID != sessionID {
+		caps["desktopSessionId"] = desktopSessionID
 	}
 	if isSubagent {
 		caps["isSubagent"] = true
@@ -1124,10 +1150,24 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 	}
 
 	isSubagent, subagentID, parentSessionID, agentPath := resolveClaudeSubagentLineage(filePath, lineSessionID, lineParentID, agentName, isSidechain)
+	var desktopSessionID string
 	if isSubagent {
 		// Critical: NEVER let a subagent JSONL line's `sessionId` (which carries the parent UUID)
 		// overwrite the subagent's own session URI or dump subagent events into the parent session!
 		sessionID = subagentID
+	} else if strings.EqualFold(filepath.Base(filePath), "audit.jsonl") {
+		metaSID, deskID := deriveCoworkAuditSessionID(filePath)
+		desktopSessionID = deskID
+		if metaSID != "" {
+			sessionID = metaSID
+		} else {
+			if lineSessionID != "" {
+				sessionID = lineSessionID
+			}
+			if sessionID == "" || strings.EqualFold(sessionID, "audit") {
+				sessionID = deskID
+			}
+		}
 	} else {
 		if lineSessionID != "" {
 			sessionID = lineSessionID
@@ -1136,7 +1176,16 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 			sessionID = deriveSessionIDFromFilename(filePath)
 		}
 	}
+	if sessionID == "" {
+		sessionID = deriveSessionIDFromFilename(filePath)
+	}
 	sessionURI := uriPrefix + sessionID
+
+	// Self-heal pre-v0.1.19 Cowork audit.jsonl sources previously mis-indexed under lap://claude-cowork/audit.
+	if existingSrc != nil && existingSrc.SessionURI != sessionURI && strings.HasSuffix(existingSrc.SessionURI, "/audit") {
+		_ = st.PurgeSessionTranscriptEventsByRawSubstr(ctx, existingSrc.SessionURI, filePath)
+		existingSrc = nil
+	}
 
 	existingSess, _ := st.GetSession(ctx, sessionURI)
 	caps := map[string]any{}
@@ -1144,6 +1193,9 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 		caps = parseCapsMap(existingSess.CapabilitiesJSON)
 	}
 	caps["transcriptPath"] = filePath
+	if desktopSessionID != "" && desktopSessionID != sessionID {
+		caps["desktopSessionId"] = desktopSessionID
+	}
 	status := "stopped"
 	ownership := "observed"
 	forceStatus := false
@@ -1418,10 +1470,30 @@ func extractToolResultContent(v any) string {
 func isClaudeNonSessionJSON(name string) bool {
 	switch strings.ToLower(name) {
 	case "scheduled-tasks.json", "tasks.json", "manifest.json", "plugin.json",
-		"cowork-gb-cache.json", "remote-session-spaces.json", ".claude.json":
+		"cowork-gb-cache.json", "remote-session-spaces.json", ".claude.json",
+		"android.json", "ios.json", "package.json", "tsconfig.json":
 		return true
 	}
 	return false
+}
+
+func deriveCoworkAuditSessionID(auditFilePath string) (canonicalID string, desktopID string) {
+	parentDir := filepath.Dir(auditFilePath)
+	parentName := strings.TrimSpace(filepath.Base(parentDir))
+	if parentName != "" && parentName != "." && parentName != string(filepath.Separator) {
+		desktopID = parentName
+	}
+	metaPath := parentDir + ".json"
+	if data, err := os.ReadFile(metaPath); err == nil && len(data) > 0 {
+		var meta claudeDesktopMeta
+		if json.Unmarshal(data, &meta) == nil {
+			if rawDesk := firstNonEmpty(meta.SessionID, meta.SessionIDSnake); strings.HasPrefix(rawDesk, "local_") {
+				desktopID = rawDesk
+			}
+			canonicalID = firstNonEmpty(meta.CLISessionID, meta.SessionID, meta.SessionIDSnake, meta.ID)
+		}
+	}
+	return canonicalID, desktopID
 }
 
 type claudeDesktopMeta struct {
@@ -1429,6 +1501,7 @@ type claudeDesktopMeta struct {
 	SessionIDSnake   string          `json:"session_id"`
 	CLISessionID     string          `json:"cliSessionId"`
 	ID               string          `json:"id"`
+	PermissionMode   string          `json:"permissionMode"`
 	Cwd              string          `json:"cwd"`
 	ProjectPath      string          `json:"projectPath"`
 	WorkingDirectory string          `json:"workingDirectory"`
@@ -1533,7 +1606,12 @@ func syncClaudeDesktopMetadata(ctx context.Context, st *store.Store, appSupport,
 				}
 				sessionID := firstNonEmpty(meta.CLISessionID, meta.SessionID, meta.SessionIDSnake, meta.ID)
 				if sessionID == "" {
-					sessionID = deriveSessionIDFromFilename(f.path)
+					// Skip arbitrary non-session JSON artifacts that carry no session identifiers unless named local_*.json.
+					derived := deriveSessionIDFromFilename(f.path)
+					if !strings.HasPrefix(derived, "local_") && strings.Count(derived, "-") < 4 {
+						continue
+					}
+					sessionID = derived
 				}
 				updatedAt := parseTimestampMs(
 					meta.LastActivityAt,
@@ -1541,6 +1619,20 @@ func syncClaudeDesktopMetadata(ctx context.Context, st *store.Store, appSupport,
 				)
 				caps := map[string]any{
 					"desktopSource": subDir,
+				}
+				if rawDeskID := firstNonEmpty(meta.SessionID, meta.SessionIDSnake); strings.HasPrefix(rawDeskID, "local_") && rawDeskID != sessionID {
+					caps["desktopSessionId"] = rawDeskID
+				} else if baseDeskID := deriveSessionIDFromFilename(f.path); strings.HasPrefix(baseDeskID, "local_") && baseDeskID != sessionID {
+					caps["desktopSessionId"] = baseDeskID
+				}
+				if pm := strings.TrimSpace(meta.PermissionMode); pm != "" {
+					caps["permissionMode"] = pm
+				}
+				if driver == "claude-cowork" {
+					auditCand := filepath.Join(strings.TrimSuffix(f.path, filepath.Ext(f.path)), "audit.jsonl")
+					if fi, aErr := os.Stat(auditCand); aErr == nil && !fi.IsDir() {
+						caps["transcriptPath"] = auditCand
+					}
 				}
 				if t := firstNonEmpty(meta.Title, meta.Name); t != "" {
 					caps["title"] = t
@@ -1641,12 +1733,43 @@ func ResolveClaudeTranscriptPath(driver, uriOrID string) string {
 			root := filepath.Join(appSupport, "local-agent-mode-sessions")
 			var found string
 			_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-				if err != nil || d.IsDir() {
+				if err != nil {
 					return nil
 				}
-				if strings.EqualFold(d.Name(), sid+".jsonl") {
+				if d.IsDir() {
+					switch strings.ToLower(d.Name()) {
+					case "skills-plugin", "rpm", "fonts", "outputs", "node_modules", ".git":
+						return fs.SkipDir
+					}
+					return nil
+				}
+				name := d.Name()
+				if strings.EqualFold(name, sid+".jsonl") {
 					found = p
 					return fs.SkipAll
+				}
+				if strings.EqualFold(name, "audit.jsonl") {
+					parentBase := filepath.Base(filepath.Dir(p))
+					if strings.EqualFold(parentBase, sid) || strings.EqualFold(parentBase, "local_"+sid) {
+						found = p
+						return fs.SkipAll
+					}
+				}
+				if strings.HasSuffix(strings.ToLower(name), ".json") && !isClaudeNonSessionJSON(name) {
+					if data, rErr := os.ReadFile(p); rErr == nil && len(data) > 0 {
+						var meta claudeDesktopMeta
+						if json.Unmarshal(data, &meta) == nil {
+							if strings.EqualFold(strings.TrimSpace(meta.CLISessionID), sid) ||
+								strings.EqualFold(strings.TrimSpace(meta.SessionID), sid) ||
+								strings.EqualFold(strings.TrimSpace(meta.SessionIDSnake), sid) {
+								cand := filepath.Join(strings.TrimSuffix(p, filepath.Ext(p)), "audit.jsonl")
+								if fi, sErr := os.Stat(cand); sErr == nil && !fi.IsDir() {
+									found = cand
+									return fs.SkipAll
+								}
+							}
+						}
+					}
 				}
 				return nil
 			})

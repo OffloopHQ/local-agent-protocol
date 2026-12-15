@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -50,6 +51,13 @@ func InferCallerSessionURIForTool(ctx context.Context, req *mcp.CallToolRequest,
 	getenv := callerEnvLookupFromContext(ctx)
 	if v := engine.InferCallerSessionURIFromEnvLookup(ctx, st, canonicalTargetURI, getenv); v != "" {
 		return v, nil
+	}
+
+	// 1.5. Direct Claude session descriptor match via parent PID (~/.claude/sessions/<ppid>.json).
+	if ppid := callerPPIDFromContext(ctx); ppid > 1 {
+		if uri := inferClaudeSessionURIFromPID(ppid); uri != "" && uri != canonicalTargetURI {
+			return uri, nil
+		}
 	}
 
 	// 2. Determine calling harness driver from MCP clientInfo (with parent process fallback).
@@ -293,6 +301,39 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// inferClaudeSessionURIFromPID resolves a live Claude Code / Claude Desktop Code Tab session URI
+// in O(1) from its public ~/.claude/sessions/<pid>.json descriptor (strictly regular .json only).
+func inferClaudeSessionURIFromPID(ppid int) string {
+	if ppid <= 1 {
+		return ""
+	}
+	claudeHome := indexer.ClaudeHome()
+	if claudeHome == "" {
+		return ""
+	}
+	descPath := filepath.Join(claudeHome, "sessions", fmt.Sprintf("%d.json", ppid))
+	fi, err := os.Lstat(descPath)
+	if err != nil || !fi.Mode().IsRegular() {
+		return ""
+	}
+	data, err := os.ReadFile(descPath)
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	var desc struct {
+		PID       int    `json:"pid"`
+		SessionID string `json:"sessionId"`
+	}
+	if json.Unmarshal(data, &desc) != nil {
+		return ""
+	}
+	sid := strings.TrimSpace(desc.SessionID)
+	if sid == "" || (desc.PID > 0 && desc.PID != ppid) {
+		return ""
+	}
+	return "lap://claude-code/" + sid
 }
 
 // startBackgroundSubscriptionWorker launches a detached `agents __internal watch-session --sub <id>`

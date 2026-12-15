@@ -2,6 +2,13 @@
 
 This log tracks Milestone delivery, real-workstation verification results, and concrete engineering lessons discovered while building LAP v0.1.
 
+## 2026-12-15 — Claude Desktop & CLI Live Peer Push, Persistent Stream-JSON Runtime & Targeted Broker Notifications (v0.1.19)
+
+- **Proactive Claude Desktop & CLI Idle Wakeup (`claude_peer_push`)**: LAP now drives official `claude mcp serve` (`SendMessage` / `ListAgents` over standard MCP stdio, pooled lazily with idle auto-reap and zero `.key` access) to wake idle `Claude.app` Code Tabs and Claude Code CLI sessions directly (`deliveryActual: "claude_peer_push"`, `wakeupTriggered: true`, `recipientRead: false` until `mode: "ack"`). `ListAgents` `[ref]` disambiguation handles duplicate session names deterministically, and live Desktop Tabs support `mode="turn"` (with `fsnotify` JSONL delta tailing) and mid-turn `mode="steer"`.
+- **Persistent Bidirectional `stream-json` Runtime & `surface="desktop"` Spawn**: `ClaudeBackend` now runs a resident `--output-format stream-json --verbose --input-format stream-json` process across turns (registering `~/.claude/sessions/<pid>.json`, `peerProtocol: 1`, and avoiding `claude --bg` untrusted-workspace prompts) with mid-turn steering (`SupportsInTurnSteer() == true`), plus optional `surface: "desktop"` (`--surface desktop`) PTY-wrapped `claude --desktop --resume <uuid>` handoff into `Claude.app`.
+- **Claude Cowork `local_<uuid>/audit.jsonl` & `local_<uuid>` Selector Resolution**: Fixed Cowork `audit.jsonl` indexing to bind canonical `cliSessionId` + `desktopSessionId` (`local_<uuid>`) rather than `"audit"`, pruned non-session directories (`skills-plugin`, `rpm`, `fonts`, `outputs`), and added `local_<uuid>` selector resolution in `Store.GetSession` without polluting `idx_sessions_native_bound`.
+- **Targeted `notifications/claude/channel` Routing on Shared UDS MCP Broker**: `NotificationHub` now tracks per-connection MCP handshake identity (`initialize` and `2026-07-28` `server/discover`) and forwarded `CallerEnv` + `PPID` (`~/.claude/sessions/<ppid>.json`), delivering `notifications/claude/channel` strictly to eligible matching Claude client connections rather than broadcasting across all broker clients.
+
 ## 2026-12-13 — Notification polling and hot reload (v0.1.17)
 
 - A single read of two indexed high-water marks replaces the idle scan of recent unread bodies and the startup walk through lifecycle history. Migration 7 adds a partial index for older readers and an arrival sequence maintained by SQLite triggers, including writes from older processes. Acknowledgement removes the pending ID. The mailbox itself remains authoritative.

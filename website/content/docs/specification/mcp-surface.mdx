@@ -269,7 +269,8 @@ LAP strictly separates **mailbox persistence** (`queued_unread`), **transport wa
 | Priority | `notifyDelivery` (`WatchDeliveryChannel`) | `wakeupCapability` | `wakeupTriggered` | `deliveryState` | Mechanism |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `pushed_live` | `live_socket_push` | `true` | `transport_delivered` | Live Peer UDS (`.sock`) `message.push` RPC to a LAP-managed `PeerHost`. |
-| 2 | `antigravity_sidecar_push` | `antigravity_sidecar_push` | `true` | `transport_delivered` | User-enabled Antigravity App Sidecar (`agentapi send-message <conversationId> <body>`) woke the idle App conversation (Antigravity App only; IDE unsupported). |
+| 2 | `claude_peer_push` | `claude_peer_push` | `true` | `transport_delivered` | Official `claude mcp serve` (`SendMessage`) woke the idle Claude Desktop Code Tab or Claude Code CLI session. |
+| 3 | `antigravity_sidecar_push` | `antigravity_sidecar_push` | `true` | `transport_delivered` | User-enabled Antigravity App Sidecar (`agentapi send-message <conversationId> <body>`) woke the idle App conversation (Antigravity App only; IDE unsupported). |
 | 3 | `codex_queue_resume` | `codex_queue_resume` | `true` | `transport_delivered` | `codex queue --thread <id> --message <body> --resume` succeeded and actively resumed/woke the Codex thread. |
 | 4 | `codex_queued_only` | `codex_queue_resume` | `false` | `queued_unread` | `codex queue` accepted the message but emitted a resume warning or could not wake an idle thread. |
 | 5 | `claude_hook_pending` | `claude_hook_next_turn` | `false` | `queued_unread` | Persisted to SQLite `messages` for a hook-attached Claude session (`agents hook-check`); injects on the next turn/tool step only. |
@@ -333,6 +334,7 @@ Spawns a LAP-managed subagent session (`PeerHost` + `.sock`) with optional Git w
 | Parameter | Type | Required | Default / Bounds | Normative Semantics |
 | --- | --- | --- | --- | --- |
 | `driver` | `string` | **Yes** | — | Target driver: `codex`, `claude-code`, `opencode`, `antigravity`, `acp-generic`, or `mock`. |
+| `surface` | `string` | No | `"cli"` | Optional target client surface (e.g. `"desktop"` with `driver: "claude-code"` to create and hand off a new session into Claude Desktop App). |
 | `prompt` | `string` | No | `""` | Initial turn prompt. When omitted, session starts in `idle` state. |
 | `role` | `string` | No | `""` | Optional logical role label. |
 | `cwd` | `string` | No | `os.Getwd()` | Working directory (or Git repo path when provisioning a worktree). |
@@ -384,7 +386,7 @@ Unified coordination tool supporting four modes: peer messaging (`message`, deli
 
 | `mode` | Required Fields & Capability Gate | JSON Output (`format: "json"`) |
 | --- | --- | --- |
-| `message` | `sessionUri`, `message` | `{ messageId, sessionUri, deliveryActual ("pushed_live"\|"antigravity_sidecar_push"\|"codex_queue_resume"\|"queued_mailbox"), livePushSupported, wakeupCapability, wakeupTriggered, recipientRead: false, deliveryWarning?, deliveryNote, activeSubscriptionId? \| followUpHint? }` — tracks delivery/read state only (never auto-subscribes); never claims a queued mailbox message was read or woke an idle GUI session; surfaces `activeSubscriptionId` if a patrol watch already exists or `followUpHint` otherwise. |
+| `message` | `sessionUri`, `message` | `{ messageId, sessionUri, deliveryActual ("pushed_live"\|"claude_peer_push"\|"antigravity_sidecar_push"\|"codex_queue_resume"\|"queued_mailbox"), livePushSupported, wakeupCapability, wakeupTriggered, recipientRead: false, deliveryWarning?, deliveryNote, activeSubscriptionId? \| followUpHint? }` — tracks delivery/read state only (never auto-subscribes); never claims a queued mailbox message was read or woke an idle GUI session; surfaces `activeSubscriptionId` if a patrol watch already exists or `followUpHint` otherwise. |
 | `turn` | `sessionUri`, `message`; requires `canSendTurn == true` | `{ sessionUri, turnId, status, background, output, structuredOutput, autoSubscribed, subscriptionId?, subscriptionStatus?, subscriptionReused?, notifySessionUri?, notifyDelivery?, wakeupCapability?, deliveryState?, autoSubscribeOptedOut?, autoSubscribeSkipReason?, nextStep? }` |
 | `steer` | `sessionUri`, `message`; requires `canSteer == true` | `{ turnId, deliveryStatus, effectiveStrategy, messageId }` |
 | `ack` | `sessionUri` or `messageIds` | `{ sessionUri, acked, messageIds }` |

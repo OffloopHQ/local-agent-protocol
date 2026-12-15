@@ -189,7 +189,7 @@ agents doctor --json
 
 ## Cross-OS & Cross-Surface Instant Delivery Matrix
 
-`agent_send` / `agents send` defaults to `delivery: "auto"`, automatically negotiating the strongest host-sanctioned live delivery mechanism (`live_socket_push` -> `antigravity_sidecar_push` -> Codex `turn/steer` -> `codex_queue_resume` -> lifecycle hooks -> durable `queued_mailbox`) with **zero global resident daemon**. Run `agents doctor --json` to inspect live `deliveryReadiness` on macOS, Linux, or Windows:
+`agent_send` / `agents send` defaults to `delivery: "auto"`, automatically negotiating the strongest host-sanctioned live delivery mechanism (`live_socket_push` -> `claude_peer_push` -> `antigravity_sidecar_push` -> Codex `turn/steer` -> `codex_queue_resume` -> lifecycle hooks -> durable `queued_mailbox`) with **zero global resident daemon**. Run `agents doctor --json` to inspect live `deliveryReadiness` on macOS, Linux, or Windows:
 
 | Surface | OS Support | Active Delivery Path | Idle Wakeup | Notes |
 | --- | --- | --- | --- | --- |
@@ -197,7 +197,7 @@ agents doctor --json
 | **OpenAI Codex (CLI & Desktop)** | macOS, Linux, Windows | `codex_queue_resume` | Yes (when resume succeeds) | Active turns default to `turn/steer` when the owner is reachable. Idle queue delivery reports `codex_queued_only` if resume cannot wake |
 | **Google Antigravity App** | macOS, Linux, Windows | `antigravity_sidecar_push` (opt-in) / `antigravity_hook_next_turn` | Yes (when user enables Sidecar in App) | `agents setup --antigravity` installs hooks + Sidecar definition without ever auto-writing `config.json` |
 | **Google Antigravity IDE / `agy` CLI** | macOS, Linux, Windows | `antigravity_hook_next_turn` / `queued_mailbox` | No (next turn / pre-stop only) | Antigravity IDE has no Sidecar support; `hooks.json` injects at `SessionStart`/`PreInvocation`/`Stop` |
-| **Claude Code** | macOS, Linux, Windows | `claude_hook_next_turn` / `queued_mailbox` | No (next turn / pre-stop only) | `agents setup --claude` merges `UserPromptSubmit`/`PreToolUse`/`Stop` hooks into `~/.claude/settings.json` |
+| **Claude Code (CLI & Desktop Code Tab)** | macOS, Linux, Windows | `claude_peer_push` / `claude_hook_next_turn` | Yes (live sessions via `claude mcp serve`) | Official `claude mcp serve` (`SendMessage`) wakes idle Desktop tabs & CLI sessions (`"crossSessionInbound": "accept"` in `~/.claude/settings.json`); `agents setup --claude` wires `SessionStart`/`UserPromptSubmit`/`PreToolUse`/`Stop` hooks + MCP |
 | **OpenCode / Gemini CLI** | macOS, Linux, Windows | `queued_mailbox` | No | Durable SQLite mailbox; inspect via `session_read(view="inbox")` or `agents inbox` |
 
 ---

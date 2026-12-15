@@ -466,6 +466,7 @@ Honest delivery receipt returned by `message.send` and `DeliverWatchNotification
 | Wire Value | Semantics | Producer / Consumer Notes |
 | --- | --- | --- |
 | `pushed_live` | Delivered directly to an active in-process or remote Peer UDS `PeerHost` (`delivered_at` set). | Implementations `MUST NOT` emit this unless live delivery succeeded. |
+| `claude_peer_push` | Delivered directly to a live Claude Code CLI or Claude Desktop Code Tab session via official `claude mcp serve` (`SendMessage`) (`delivered_at` set, `acked_at = NULL`). | `wakeupTriggered: true`, `recipientRead: false`. Requires a live `~/.claude/sessions/<pid>.json` peer and `crossSessionInbound != "refuse"`. |
 | `antigravity_sidecar_push` | Delivered to an Antigravity **App** conversation via the user-enabled LAP Sidecar (`agentapi send-message <conversationId> <body>`) (`delivered_at` set, `acked_at = NULL`). | `wakeupTriggered: true`, `recipientRead: false`. Antigravity App only (not supported by Antigravity IDE). |
 | `codex_queue_resume` | Delivered via `codex queue --thread <id> --message ... --resume`. | Used by background watch notifications targeting Codex CLI/Desktop sessions. |
 | `queued_mailbox` | Stored durably in SQLite `messages` (`delivered_at = NULL`, `acked_at = NULL`). | Recipient has not read it yet; inspect via `view="inbox"`. |
@@ -487,6 +488,7 @@ Delivery channel used for asynchronous completion notifications from `agent_wait
 | Wire Value | Semantics | Producer / Consumer Notes |
 | --- | --- | --- |
 | `pushed_live` | Delivered directly over a live Peer UDS (`.sock`) `message.push` RPC. | Actively wakes a live LAP-managed `PeerHost`. |
+| `claude_peer_push` | Delivered via official `claude mcp serve` (`SendMessage`), waking an idle Claude Code CLI or Claude Desktop Code Tab session. | `wakeupTriggered: true`, `deliveryState: "transport_delivered"`. |
 | `antigravity_sidecar_push` | Delivered via the user-enabled Antigravity App Sidecar (`agentapi send-message`), waking an idle Antigravity App conversation. | `wakeupTriggered: true`, `deliveryState: "transport_delivered"`. Antigravity App only (IDE unsupported). |
 | `codex_queue_resume` | Delivered via `codex queue --thread <id> --message ... --resume` and confirmed to resume/wake the Codex thread. | Only emitted when `--resume` succeeded without degrading to queue-only. |
 | `codex_queued_only` | Enqueued via `codex queue` without waking an idle Codex thread (e.g., `--resume` warning or inactive worker). | `wakeupTriggered` `MUST` be `false`. |
@@ -547,6 +549,7 @@ Highest-fidelity asynchronous wakeup mechanism advertised on `SessionSummary.wak
 | Wire Value | Semantics | Producer / Consumer Notes |
 | --- | --- | --- |
 | `live_socket_push` | Session hosts a live Peer UDS (`.sock`) accepting instant `message.push`. | `canWakeFromIdle: true`. |
+| `claude_peer_push` | Live Claude Code CLI or Claude Desktop Code Tab session reachable via official `claude mcp serve` (`SendMessage`). | `canWakeFromIdle: true`. Set `"crossSessionInbound": "accept"` in `~/.claude/settings.json` for zero-approval wakeup. |
 | `antigravity_sidecar_push` | Antigravity **App** session backed by a live user-enabled LAP Sidecar (`agentapi send-message`). | `canWakeFromIdle: true`. App only (not supported by Antigravity IDE). |
 | `codex_queue_resume` | Session supports waking from idle via `codex queue --thread <id> --resume`. | `canWakeFromIdle: true` when Codex resume is available. |
 | `claude_hook_next_turn` | Session uses Claude lifecycle hooks (`agents hook-check`); messages inject only when the user or model starts the next turn/tool step. | `canWakeFromIdle: false`. |
@@ -602,7 +605,7 @@ Truthful delivery and acknowledgement state of a watch notification.
 | Wire Value | Semantics | Producer / Consumer Notes |
 | --- | --- | --- |
 | `pending` | Target boundary not yet reached or notification not yet dispatched. | Initial state for active subscriptions. |
-| `transport_delivered` | Notification was actively pushed over a live transport (`pushed_live`, `antigravity_sidecar_push`, or `codex_queue_resume`). | `wakeupTriggered: true`, `recipientAcked: false`. |
+| `transport_delivered` | Notification was actively pushed over a live transport (`pushed_live`, `claude_peer_push`, `antigravity_sidecar_push`, or `codex_queue_resume`). | `wakeupTriggered: true`, `recipientAcked: false`. |
 | `queued_unread` | Notification was persisted to SQLite mailbox or non-waking queue (`queued_mailbox`, `codex_queued_only`, `claude_hook_pending`, `antigravity_hook_pending`, `pull_only`). | `wakeupTriggered: false`, `recipientAcked: false`. |
 | `read_acked` | Recipient explicitly acknowledged receipt via `subscription.ack`, `agent_wait(action="ack")`, or `message.ack`. | `recipientAcked: true`. |
 | `failed` | Notification delivery attempt failed. | Inspect `refreshError` or `notifyNote`. |

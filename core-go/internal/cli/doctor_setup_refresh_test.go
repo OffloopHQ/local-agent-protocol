@@ -50,8 +50,26 @@ func TestSetupClaudeHooksIfPresentRefreshAndDoctorReadiness(t *testing.T) {
 		t.Fatalf("mergeClaudeHooksConfig: %v", err)
 	}
 	rawClaude, _ := os.ReadFile(claudeSettings)
-	if !strings.Contains(string(rawClaude), `"theme": "dark"`) || !strings.Contains(string(rawClaude), "user-hook") || !strings.Contains(string(rawClaude), "hook-check --event Stop") {
-		t.Fatalf("expected preserved user settings + LAP Stop hook, got:\n%s", string(rawClaude))
+	if !strings.Contains(string(rawClaude), `"theme": "dark"`) || !strings.Contains(string(rawClaude), "user-hook") || !strings.Contains(string(rawClaude), "hook-check --event Stop") || !strings.Contains(string(rawClaude), "hook-check --event SessionStart") {
+		t.Fatalf("expected preserved user settings + LAP SessionStart & Stop hooks, got:\n%s", string(rawClaude))
+	}
+
+	// Verify doctor reports claude-code ready_live_push (claude_peer_push) when crossSessionInbound="accept".
+	mockClaude := filepath.Join(tmp, "mock-claude.sh")
+	if err := os.WriteFile(mockClaude, []byte("#!/bin/sh\necho '2.1.345 (Claude Code)'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LAP_CLAUDE_BIN", mockClaude)
+	var settingsMap map[string]any
+	_ = json.Unmarshal(rawClaude, &settingsMap)
+	settingsMap["crossSessionInbound"] = "accept"
+	withAccept, _ := json.MarshalIndent(settingsMap, "", "  ")
+	if err := os.WriteFile(claudeSettings, withAccept, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rClaude := collectDeliveryReadiness(context.Background())
+	if sc := findSurface(rClaude, "claude-code"); sc == nil || sc.Status != "ready_live_push" || sc.WakeupCapability != "claude_peer_push" || !sc.CanWakeFromIdle {
+		t.Fatalf("expected claude-code ready_live_push with claude_peer_push, got %+v", sc)
 	}
 
 	// 3. Stage Antigravity hooks.json + sidecar.json; verify config.json is NEVER created,

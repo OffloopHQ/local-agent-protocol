@@ -226,7 +226,7 @@ func (b *SessionReadBatch) ensureSessionIndexed(ctx context.Context, st *store.S
 			}
 		}
 		if transcriptPath == "" {
-			if nativeID := stringFromMap(caps, "nativeSessionId", "nativeConversationId", "nativeSessionUri"); nativeID != "" {
+			if nativeID := stringFromMap(caps, "nativeSessionId", "nativeConversationId", "nativeSessionUri", "desktopSessionId", "hostSessionId"); nativeID != "" {
 				transcriptPath = ResolveClaudeTranscriptPath(drv, nativeID)
 			}
 		}

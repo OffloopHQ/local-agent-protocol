@@ -66,11 +66,12 @@ var (
 
 	MessageDeliveryCapabilities = []string{"live_push", "mailbox_queue"}
 	MessageDeliveryPolicies     = []string{"auto", "push", "queue"}
-	MessageDeliveryActuals      = []string{"pushed_live", "antigravity_sidecar_push", "codex_queue_resume", "queued_mailbox"}
+	MessageDeliveryActuals      = []string{"pushed_live", "antigravity_sidecar_push", "claude_peer_push", "codex_queue_resume", "queued_mailbox"}
 	MessageLifecycleStates      = []string{"queued_unread", "delivered_unacked", "read_acked"}
 	WatchDeliveryChannels = []string{
 		"pushed_live",
 		"antigravity_sidecar_push",
+		"claude_peer_push",
 		"codex_queue_resume",
 		"codex_queued_only",
 		"claude_hook_pending",
@@ -86,6 +87,7 @@ var (
 	WakeupCapabilities  = []string{
 		"live_socket_push",
 		"antigravity_sidecar_push",
+		"claude_peer_push",
 		"codex_queue_resume",
 		"claude_hook_next_turn",
 		"antigravity_hook_next_turn",

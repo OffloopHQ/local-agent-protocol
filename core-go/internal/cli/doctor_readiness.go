@@ -406,6 +406,7 @@ func mergeClaudeHooksConfig(settingsPath, exe string) error {
 		hooksMap[eventName] = updated
 	}
 
+	upsertEvent("SessionStart", "")
 	upsertEvent("UserPromptSubmit", "")
 	upsertEvent("PreToolUse", "*")
 	upsertEvent("Stop", "")
@@ -810,22 +811,38 @@ func collectDeliveryReadiness(ctx context.Context) DeliveryReadinessReport {
 	default:
 		mcpSummary = "; `lap` MCP not yet registered"
 	}
+	claudeCrossPolicy := lapruntime.ClaudeCrossSessionInboundPolicy()
 	switch {
+	case claudeBin != "" && claudeCrossPolicy == "accept":
+		claudeReadiness.Status = "ready_live_push"
+		claudeReadiness.WakeupCapability = "claude_peer_push"
+		claudeReadiness.CanWakeFromIdle = true
+		claudeReadiness.Detail = "Live Claude peer wakeup active via official `claude mcp serve` (`SendMessage`) with `crossSessionInbound=\"accept\"` in `~/.claude/settings.json`" + binNote + mcpSummary
+		if claudeHooksOK {
+			claudeReadiness.Detail += "; LAP hooks (`SessionStart`/`UserPromptSubmit`/`PreToolUse`/`Stop`) also active."
+		} else {
+			claudeReadiness.Detail += "; LAP fallback hooks not yet installed."
+		}
+		if !claudeHooksOK || !claudeMCPOK || (claudeDesktopPresent && !claudeDesktopMCPOK) {
+			claudeReadiness.NextAction = "Run `agents setup --claude` to finish wiring hooks and `lap` MCP across `~/.claude.json` and `claude_desktop_config.json`."
+		}
 	case claudeHooksOK && claudeBin != "" && claudeAuth.Checked && !claudeAuth.LoggedIn:
 		claudeReadiness.Status = "hooks_only"
 		claudeReadiness.WakeupCapability = "claude_hook_next_turn"
-		claudeReadiness.Detail = "`~/.claude/settings.json` LAP hooks active for Claude Desktop & CLI (UserPromptSubmit/PreToolUse injection + Stop busy-turn continuation)" + binNote + mcpSummary + "; standalone headless `claude -p` CLI auth is logged out (Desktop tabs use Desktop-injected session auth)."
-		if !claudeMCPOK {
-			claudeReadiness.NextAction = "Run `agents setup --claude` to register `lap` MCP (and optionally `claude auth login` for headless `claude -p` turns)."
+		claudeReadiness.Detail = "`~/.claude/settings.json` LAP hooks active for Claude Desktop & CLI (SessionStart/UserPromptSubmit/PreToolUse injection + Stop busy-turn continuation)" + binNote + mcpSummary + "; standalone headless `claude -p` CLI auth is logged out (Desktop tabs use Desktop-injected session auth). Set `\"crossSessionInbound\": \"accept\"` in `~/.claude/settings.json` to enable zero-approval idle wakeup via `claude mcp serve` (`claude_peer_push`)."
+		if !claudeMCPOK || (claudeDesktopPresent && !claudeDesktopMCPOK) {
+			claudeReadiness.NextAction = "Run `agents setup --claude` to register `lap` MCP (and optionally set `\"crossSessionInbound\": \"accept\"` in `~/.claude/settings.json` for live idle wakeup)."
 		} else {
-			claudeReadiness.NextAction = "Claude Desktop Code Tab is ready via hooks + MCP; optionally run `claude auth login` if you also want standalone headless `claude -p` turns."
+			claudeReadiness.NextAction = "Claude Desktop Code Tab is ready via hooks + MCP; set `\"crossSessionInbound\": \"accept\"` in `~/.claude/settings.json` for zero-approval idle wakeup via `claude mcp serve`."
 		}
 	case claudeHooksOK:
 		claudeReadiness.Status = "hooks_only"
 		claudeReadiness.WakeupCapability = "claude_hook_next_turn"
-		claudeReadiness.Detail = "`~/.claude/settings.json` LAP hooks active for Claude Desktop & CLI (UserPromptSubmit/PreToolUse injection + Stop busy-turn continuation)" + binNote + mcpSummary + "; idle sessions cannot be woken externally without `agent_send(mode='turn')` or `agents adopt --desktop`."
-		if !claudeMCPOK {
-			claudeReadiness.NextAction = "Run `agents setup --claude` to register the `lap` MCP server."
+		claudeReadiness.Detail = "`~/.claude/settings.json` LAP hooks active for Claude Desktop & CLI (SessionStart/UserPromptSubmit/PreToolUse injection + Stop busy-turn continuation)" + binNote + mcpSummary + "; set `\"crossSessionInbound\": \"accept\"` in `~/.claude/settings.json` to enable zero-approval idle wakeup via `claude mcp serve` (`claude_peer_push`), or use `agent_send(mode='turn')`."
+		if !claudeMCPOK || (claudeDesktopPresent && !claudeDesktopMCPOK) {
+			claudeReadiness.NextAction = "Run `agents setup --claude` to register the `lap` MCP server (and optionally set `\"crossSessionInbound\": \"accept\"` in `~/.claude/settings.json` for live idle wakeup)."
+		} else {
+			claudeReadiness.NextAction = "Set `\"crossSessionInbound\": \"accept\"` in `~/.claude/settings.json` to enable zero-approval idle wakeup via `claude mcp serve` (`claude_peer_push`)."
 		}
 	case claudeBin != "" && claudeAuth.Checked && !claudeAuth.LoggedIn:
 		claudeReadiness.Status = "not_configured"

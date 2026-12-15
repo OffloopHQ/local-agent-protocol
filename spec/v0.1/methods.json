@@ -149,6 +149,11 @@
           "required": true,
           "description": "Target harness driver slug."
         },
+        "surface": {
+          "$ref": "schema.json#/$defs/SurfaceId",
+          "required": false,
+          "description": "Optional target client surface (e.g. 'cli' default, or 'desktop' to hand off a new claude-code session to Claude Desktop App)."
+        },
         "role": {
           "$ref": "schema.json#/$defs/LogicalPath",
           "required": false,
@@ -1010,7 +1015,7 @@
         "deliveryActual": {
           "$ref": "schema.json#/$defs/MessageDeliveryActual",
           "required": true,
-          "enum": ["pushed_live", "antigravity_sidecar_push", "codex_queue_resume", "queued_mailbox"],
+          "enum": ["pushed_live", "antigravity_sidecar_push", "claude_peer_push", "codex_queue_resume", "queued_mailbox"],
           "description": "Truthful delivery channel actually achieved."
         },
         "steeredTurnId": {
@@ -1026,7 +1031,7 @@
         "wakeupTriggered": {
           "type": "boolean",
           "required": false,
-          "description": "True only when an active transport wakeup (Peer UDS, Antigravity App sidecar agentapi send-message, or Codex resume) succeeded."
+          "description": "True only when an active transport wakeup (Peer UDS, Antigravity App sidecar agentapi send-message, Claude peer SendMessage via claude mcp serve, or Codex resume) succeeded."
         },
         "recipientRead": {
           "type": "boolean",

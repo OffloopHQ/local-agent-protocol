@@ -34,6 +34,7 @@ const (
 
 var forwardedCallerEnvKeys = []string{
 	"LAP_CALLER_SESSION_URI",
+	"LAP_MCP_CLAUDE_CHANNEL",
 	"ANTIGRAVITY_CONVERSATION_ID",
 	"CLAUDE_SESSION_ID",
 	"CLAUDE_CODE_SESSION_ID",
@@ -489,17 +490,14 @@ func serveBrokerConn(ctx context.Context, conn net.Conn, version string, srvComp
 	if hello.AllTools {
 		srv = srvAll
 	}
-	// Note: go-sdk/mcp Connect completes initialize synchronously over transport;
-	// attach metadata via a short ready gate on subsequent reads or immediately
-	// after Connect returns (initialize itself never invokes tools/call).
+	meta := brokerClientMeta{CallerEnv: hello.CallerEnv, PPID: hello.PPID}
 	rwc := &bufferedConnReadWriteCloser{r: br, c: conn}
-	transport := hub.WrapTransport(&mcp.IOTransport{Reader: rwc, Writer: rwc})
+	transport := hub.WrapTransportWithMeta(&mcp.IOTransport{Reader: rwc, Writer: rwc}, meta)
 
 	ss, err := srv.Connect(ctx, transport, nil)
 	if err != nil {
 		return
 	}
-	meta := brokerClientMeta{CallerEnv: hello.CallerEnv, PPID: hello.PPID}
 	registerBrokerSessionMeta(ss, meta)
 	defer unregisterBrokerSessionMeta(ss)
 

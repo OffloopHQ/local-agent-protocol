@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,7 +56,7 @@ func SummarizeSession(s Session) SessionSummary {
 	if s.UpdatedAt > 0 {
 		out.UpdatedAtISO = time.UnixMilli(s.UpdatedAt).UTC().Format(time.RFC3339)
 	}
-	var nativeConvID string
+	var nativeConvID, peerName string
 	var hookAttached, codexOwner bool
 	if s.CapabilitiesJSON != "" && s.CapabilitiesJSON != "{}" {
 		var caps map[string]any
@@ -68,6 +70,7 @@ func SummarizeSession(s Session) SessionSummary {
 			out.Preview = singleLineTruncate(capString(caps, "preview"), 160)
 			out.ParentURI = capString(caps, "parentUri", "parentSessionUri")
 			nativeConvID = capString(caps, "nativeConversationId", "nativeSessionId")
+			peerName = capString(caps, "peerName")
 			if v, ok := caps["isSubagent"].(bool); ok {
 				out.IsSubagent = v
 			}
@@ -118,8 +121,20 @@ func SummarizeSession(s Session) SessionSummary {
 			out.WakeupCapability = "codex_queue_resume"
 			out.CanWakeFromIdle = true
 		case "claude-code", "claude":
-			out.WakeupCapability = "claude_hook_next_turn"
-			out.CanWakeFromIdle = false
+			hasClaudePeer := s.PID > 0 && isActiveStatus(s.Status) && IsPIDAlive(s.PID) &&
+				(peerName != "" || strings.HasPrefix(out.StatusSource, "claude_session_descriptor")) &&
+				!isClaudeCrossSessionRefused()
+			if hasClaudePeer {
+				out.MessageDelivery = "live_push"
+				out.WakeupCapability = "claude_peer_push"
+				out.CanWakeFromIdle = true
+				if s.Status == "running" {
+					out.CanSteer = true
+				}
+			} else {
+				out.WakeupCapability = "claude_hook_next_turn"
+				out.CanWakeFromIdle = false
+			}
 		case "antigravity", "agy":
 			if surf == "app" && paths.IsSocketAlive(paths.AntigravityBridgeSocketPath(), 60*time.Millisecond) {
 				out.MessageDelivery = "live_push"
@@ -147,6 +162,31 @@ func SummarizeSessions(sessions []Session) []SessionSummary {
 		out[i] = SummarizeSession(s)
 	}
 	return out
+}
+
+func isClaudeCrossSessionRefused() bool {
+	home := strings.TrimSpace(os.Getenv("LAP_CLAUDE_HOME"))
+	if home == "" {
+		home = strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
+	}
+	if home == "" {
+		h, err := os.UserHomeDir()
+		if err != nil || h == "" {
+			return false
+		}
+		home = filepath.Join(h, ".claude")
+	}
+	data, err := os.ReadFile(filepath.Join(home, "settings.json"))
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	var cfg struct {
+		CrossSessionInbound string `json:"crossSessionInbound"`
+	}
+	if json.Unmarshal(data, &cfg) != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(cfg.CrossSessionInbound), "refuse")
 }
 
 func capString(m map[string]any, keys ...string) string {

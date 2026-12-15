@@ -36,7 +36,8 @@ var claudeChannelMetaKeyRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 // All store reads are strictly read-only and never mutate delivered_at or acked_at.
 type NotificationHub struct {
 	mu             sync.Mutex
-	conns          map[mcp.Connection]struct{}
+	servers        []*mcp.Server
+	conns          map[*notificationConn]struct{}
 	initialized    map[*mcp.ServerSession]bool
 	subscriptions  map[*mcp.ServerSession]map[string]struct{}
 	pollMu         sync.Mutex
@@ -48,13 +49,43 @@ type NotificationHub struct {
 
 func newNotificationHub(st *store.Store, version string) *NotificationHub {
 	return &NotificationHub{
-		conns:         make(map[mcp.Connection]struct{}),
+		conns:         make(map[*notificationConn]struct{}),
 		initialized:   make(map[*mcp.ServerSession]bool),
 		subscriptions: make(map[*mcp.ServerSession]map[string]struct{}),
 
 		events:  newEventManager(st),
 		version: version,
 	}
+}
+
+// RegisterServer attaches an *mcp.Server to this hub so multi-server setups (such as
+// ServeBroker's compact + all-tools servers) receive resource and log notifications uniformly.
+func (h *NotificationHub) RegisterServer(srv *mcp.Server) {
+	if h == nil || srv == nil {
+		return
+	}
+	h.mu.Lock()
+	if !slices.Contains(h.servers, srv) {
+		h.servers = append(h.servers, srv)
+	}
+	h.mu.Unlock()
+}
+
+func (h *NotificationHub) registeredServers(primary *mcp.Server) []*mcp.Server {
+	if h == nil {
+		if primary != nil {
+			return []*mcp.Server{primary}
+		}
+		return nil
+	}
+	h.mu.Lock()
+	out := make([]*mcp.Server, 0, len(h.servers)+1)
+	out = append(out, h.servers...)
+	h.mu.Unlock()
+	if primary != nil && !slices.Contains(out, primary) {
+		out = append(out, primary)
+	}
+	return out
 }
 
 // OnInitialized records that a client session completed the MCP initialization handshake.
@@ -116,9 +147,21 @@ func (h *NotificationHub) WrapTransport(inner mcp.Transport) mcp.Transport {
 	return &notificationTransport{inner: inner, hub: h}
 }
 
+// WrapTransportWithMeta wraps an mcp.Transport with explicit caller identity metadata
+// (such as forwarded CallerEnv and PPID from a shared UDS broker client shim) so
+// notifications/claude/channel frames are routed strictly to the matching client connection.
+func (h *NotificationHub) WrapTransportWithMeta(inner mcp.Transport, meta brokerClientMeta) mcp.Transport {
+	if h == nil || inner == nil {
+		return inner
+	}
+	return &notificationTransport{inner: inner, hub: h, meta: meta, hasMeta: true}
+}
+
 type notificationTransport struct {
-	inner mcp.Transport
-	hub   *NotificationHub
+	inner   mcp.Transport
+	hub     *NotificationHub
+	meta    brokerClientMeta
+	hasMeta bool
 }
 
 func (t *notificationTransport) Connect(ctx context.Context) (mcp.Connection, error) {
@@ -126,13 +169,117 @@ func (t *notificationTransport) Connect(ctx context.Context) (mcp.Connection, er
 	if err != nil {
 		return nil, err
 	}
-	t.hub.addConn(conn)
-	return &notificationConn{inner: conn, hub: t.hub}, nil
+	nc := &notificationConn{
+		inner:   conn,
+		hub:     t.hub,
+		meta:    t.meta,
+		hasMeta: t.hasMeta,
+	}
+	t.hub.addConn(nc)
+	return nc, nil
 }
 
 type notificationConn struct {
-	inner mcp.Connection
-	hub   *NotificationHub
+	inner       mcp.Connection
+	hub         *NotificationHub
+	meta        brokerClientMeta
+	hasMeta     bool
+	mu          sync.Mutex
+	clientName  string
+	protocolVer string
+	initialized bool
+}
+
+func (c *notificationConn) inspectInboundHandshake(req *jsonrpc.Request) {
+	if req == nil {
+		return
+	}
+	switch req.Method {
+	case "initialize", "server/discover":
+		var params struct {
+			ProtocolVersion string `json:"protocolVersion"`
+			ClientInfo      *struct {
+				Name string `json:"name"`
+			} `json:"clientInfo"`
+			Meta struct {
+				ProtocolVersion string `json:"io.modelcontextprotocol/protocolVersion"`
+				ClientInfo      *struct {
+					Name string `json:"name"`
+				} `json:"io.modelcontextprotocol/clientInfo"`
+			} `json:"_meta"`
+		}
+		if len(req.Params) > 0 && json.Unmarshal(req.Params, &params) == nil {
+			ver := strings.TrimSpace(params.ProtocolVersion)
+			if ver == "" {
+				ver = strings.TrimSpace(params.Meta.ProtocolVersion)
+			}
+			var name string
+			if params.ClientInfo != nil {
+				name = strings.TrimSpace(params.ClientInfo.Name)
+			}
+			if name == "" && params.Meta.ClientInfo != nil {
+				name = strings.TrimSpace(params.Meta.ClientInfo.Name)
+			}
+			c.mu.Lock()
+			if ver != "" {
+				c.protocolVer = ver
+			}
+			if name != "" {
+				c.clientName = name
+			}
+			if req.Method == "server/discover" || c.protocolVer >= "2026-07-28" {
+				c.initialized = true
+			}
+			c.mu.Unlock()
+		}
+	case "notifications/initialized":
+		c.mu.Lock()
+		c.initialized = true
+		c.mu.Unlock()
+	}
+}
+
+func (c *notificationConn) isClaudeChannelEligible(globalForceEnv bool, singleSessionReadyFallback bool) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	ready := c.initialized || singleSessionReadyFallback
+	name := c.clientName
+	c.mu.Unlock()
+	if !ready {
+		return false
+	}
+	if globalForceEnv || (c.hasMeta && c.meta.CallerEnv["LAP_MCP_CLAUDE_CHANNEL"] == "1") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(name), "claude")
+}
+
+func (c *notificationConn) resolveCallerIdentity(ctx context.Context, st *store.Store) (callerURI, canonical string, aliases []string) {
+	if c == nil {
+		return "", "", nil
+	}
+	var getenv func(string) string
+	if c.hasMeta {
+		envMap := c.meta.CallerEnv
+		getenv = func(k string) string {
+			if len(envMap) == 0 {
+				return ""
+			}
+			return envMap[k]
+		}
+	} else {
+		getenv = os.Getenv
+	}
+	callerURI = engine.InferCallerSessionURIFromEnvLookup(ctx, st, "", getenv)
+	if callerURI == "" && c.meta.PPID > 1 {
+		callerURI = inferClaudeSessionURIFromPID(c.meta.PPID)
+	}
+	if callerURI != "" && st != nil {
+		canonical, aliases = st.SessionIdentityAliases(ctx, callerURI)
+	}
+	return callerURI, canonical, aliases
 }
 
 func (c *notificationConn) Read(ctx context.Context) (jsonrpc.Message, error) {
@@ -141,10 +288,13 @@ func (c *notificationConn) Read(ctx context.Context) (jsonrpc.Message, error) {
 		if err != nil {
 			return nil, err
 		}
-		if req, ok := msg.(*jsonrpc.Request); ok && c.hub != nil && c.hub.events != nil {
-			if resp, handled := c.hub.events.HandleJSONRPC(ctx, req, c.hub.version); handled {
-				_ = c.inner.Write(ctx, resp)
-				continue
+		if req, ok := msg.(*jsonrpc.Request); ok {
+			c.inspectInboundHandshake(req)
+			if c.hub != nil && c.hub.events != nil {
+				if resp, handled := c.hub.events.HandleJSONRPC(ctx, req, c.hub.version); handled {
+					_ = c.inner.Write(ctx, resp)
+					continue
+				}
 			}
 		}
 		return msg, nil
@@ -163,7 +313,7 @@ func (c *notificationConn) Write(ctx context.Context, msg jsonrpc.Message) error
 }
 
 func (c *notificationConn) Close() error {
-	c.hub.removeConn(c.inner)
+	c.hub.removeConn(c)
 	return c.inner.Close()
 }
 
@@ -171,7 +321,7 @@ func (c *notificationConn) SessionID() string {
 	return c.inner.SessionID()
 }
 
-func (h *NotificationHub) addConn(conn mcp.Connection) {
+func (h *NotificationHub) addConn(conn *notificationConn) {
 	if h == nil || conn == nil {
 		return
 	}
@@ -180,7 +330,7 @@ func (h *NotificationHub) addConn(conn mcp.Connection) {
 	h.mu.Unlock()
 }
 
-func (h *NotificationHub) removeConn(conn mcp.Connection) {
+func (h *NotificationHub) removeConn(conn *notificationConn) {
 	if h == nil || conn == nil {
 		return
 	}
@@ -191,24 +341,25 @@ func (h *NotificationHub) removeConn(conn mcp.Connection) {
 
 // NotifyResourceUpdated emits notifications/resources/updated for uri to subscribed sessions.
 func (h *NotificationHub) NotifyResourceUpdated(ctx context.Context, srv *mcp.Server, uri string) {
-	if srv == nil || strings.TrimSpace(uri) == "" {
+	if strings.TrimSpace(uri) == "" {
 		return
 	}
-	_ = srv.ResourceUpdated(ctx, &mcp.ResourceUpdatedNotificationParams{URI: uri})
+	for _, s := range h.registeredServers(srv) {
+		_ = s.ResourceUpdated(ctx, &mcp.ResourceUpdatedNotificationParams{URI: uri})
+	}
 }
 
 // NotifyLog emits notifications/message to sessions that have opted in via logging/setLevel.
 func (h *NotificationHub) NotifyLog(ctx context.Context, srv *mcp.Server, level mcp.LoggingLevel, logger string, data any) {
-	if srv == nil {
-		return
-	}
 	params := &mcp.LoggingMessageParams{
 		Level:  level,
 		Logger: logger,
 		Data:   data,
 	}
-	for ss := range srv.Sessions() {
-		_ = ss.Log(ctx, params)
+	for _, s := range h.registeredServers(srv) {
+		for ss := range s.Sessions() {
+			_ = ss.Log(ctx, params)
+		}
 	}
 }
 
@@ -235,58 +386,71 @@ func sanitizeClaudeChannelMeta(meta map[string]string) map[string]string {
 }
 
 func (h *NotificationHub) claudeChannelEligible(srv *mcp.Server) bool {
-	if h == nil || srv == nil {
-		return false
+	return len(h.eligibleClaudeConns(srv)) > 0
+}
+
+func (h *NotificationHub) eligibleClaudeConns(srv *mcp.Server) []*notificationConn {
+	if h == nil {
+		return nil
 	}
-	forceEnv := os.Getenv("LAP_MCP_CLAUDE_CHANNEL") == "1"
+	globalForce := os.Getenv("LAP_MCP_CLAUDE_CHANNEL") == "1"
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	for ss := range srv.Sessions() {
-		initParams := ss.InitializeParams()
-		isReady := h.initialized[ss] || (initParams != nil && initParams.ProtocolVersion >= "2026-07-28")
-		if !isReady {
-			continue
-		}
-		if forceEnv {
-			return true
-		}
-		if initParams != nil && initParams.ClientInfo != nil {
-			if strings.Contains(strings.ToLower(initParams.ClientInfo.Name), "claude") {
-				return true
+	singleConn := len(h.conns) == 1
+	anySessionInit := len(h.initialized) > 0
+	allConns := make([]*notificationConn, 0, len(h.conns))
+	for nc := range h.conns {
+		allConns = append(allConns, nc)
+	}
+	h.mu.Unlock()
+
+	if singleConn && !anySessionInit {
+		for _, s := range h.registeredServers(srv) {
+			for ss := range s.Sessions() {
+				if ip := ss.InitializeParams(); ip != nil && ip.ProtocolVersion >= "2026-07-28" {
+					anySessionInit = true
+					break
+				}
 			}
 		}
 	}
-	return false
+
+	out := make([]*notificationConn, 0, len(allConns))
+	for _, nc := range allConns {
+		if nc.isClaudeChannelEligible(globalForce, singleConn && anySessionInit) {
+			out = append(out, nc)
+		}
+	}
+	return out
 }
 
-// NotifyClaudeChannel emits notifications/claude/channel when an initialized Claude MCP
-// client is connected (or LAP_MCP_CLAUDE_CHANNEL=1 is explicitly enabled).
+// NotifyClaudeChannel emits notifications/claude/channel strictly to initialized Claude MCP
+// client connections (or connections with LAP_MCP_CLAUDE_CHANNEL=1 explicitly enabled).
 func (h *NotificationHub) NotifyClaudeChannel(ctx context.Context, srv *mcp.Server, content string, meta map[string]string) {
-	if !h.claudeChannelEligible(srv) {
+	conns := h.eligibleClaudeConns(srv)
+	if len(conns) == 0 {
 		return
 	}
+	notif, err := buildClaudeChannelFrame(content, meta)
+	if err != nil {
+		return
+	}
+	for _, nc := range conns {
+		_ = nc.inner.Write(ctx, notif)
+	}
+}
+
+func buildClaudeChannelFrame(content string, meta map[string]string) (*jsonrpc.Request, error) {
 	rawParams, err := json.Marshal(claudeChannelParams{
 		Content: content,
 		Meta:    sanitizeClaudeChannelMeta(meta),
 	})
 	if err != nil {
-		return
+		return nil, err
 	}
-	notif := &jsonrpc.Request{
+	return &jsonrpc.Request{
 		Method: claudeChannelNotificationMethod,
 		Params: rawParams,
-	}
-
-	h.mu.Lock()
-	conns := make([]mcp.Connection, 0, len(h.conns))
-	for conn := range h.conns {
-		conns = append(conns, conn)
-	}
-	h.mu.Unlock()
-
-	for _, conn := range conns {
-		_ = conn.Write(ctx, notif)
-	}
+	}, nil
 }
 
 // InitWatermarks seeds message and lifecycle event watermarks from current store state
@@ -342,14 +506,22 @@ func (h *NotificationHub) PollOnce(ctx context.Context, srv *mcp.Server, st *sto
 			}
 			return cmp.Compare(a.ID, b.ID)
 		})
-		var callerURI, canonical string
-		var aliases []string
-		channel := h.claudeChannelEligible(srv)
-		if channel {
-			callerURI = engine.InferCallerSessionURIFromEnv(ctx, st, "")
-			if callerURI != "" {
-				canonical, aliases = st.SessionIdentityAliases(ctx, callerURI)
-			}
+		type claudeTarget struct {
+			conn      *notificationConn
+			callerURI string
+			canonical string
+			aliases   []string
+		}
+		eligibleConns := h.eligibleClaudeConns(srv)
+		claudeTargets := make([]claudeTarget, 0, len(eligibleConns))
+		for _, nc := range eligibleConns {
+			cURI, canon, al := nc.resolveCallerIdentity(ctx, st)
+			claudeTargets = append(claudeTargets, claudeTarget{
+				conn:      nc,
+				callerURI: cURI,
+				canonical: canon,
+				aliases:   al,
+			})
 		}
 		hooks := h.dispatchHooks(ctx, st, EventNameMailbox)
 		for _, m := range fresh {
@@ -366,16 +538,28 @@ func (h *NotificationHub) PollOnce(ctx context.Context, srv *mcp.Server, st *sto
 				"threadId":  m.ThreadID,
 				"createdAt": m.CreatedAt,
 			})
-			if channel && (callerURI == "" || m.ToURI == "" || callerURI == m.ToURI || m.ToURI == canonical || slices.Contains(aliases, m.ToURI)) {
-				h.NotifyClaudeChannel(ctx, srv, m.Body, map[string]string{
-					"source":     "lap",
-					"event_kind": "message",
-					"message_id": m.ID,
-					"from_uri":   m.FromURI,
-					"to_uri":     m.ToURI,
-					"channel":    m.Channel,
-					"thread_id":  m.ThreadID,
-				})
+			if len(claudeTargets) > 0 {
+				var notif *jsonrpc.Request
+				for _, ct := range claudeTargets {
+					if ct.callerURI == "" || m.ToURI == "" || ct.callerURI == m.ToURI || m.ToURI == ct.canonical || slices.Contains(ct.aliases, m.ToURI) {
+						if notif == nil {
+							var nErr error
+							notif, nErr = buildClaudeChannelFrame(m.Body, map[string]string{
+								"source":     "lap",
+								"event_kind": "message",
+								"message_id": m.ID,
+								"from_uri":   m.FromURI,
+								"to_uri":     m.ToURI,
+								"channel":    m.Channel,
+								"thread_id":  m.ThreadID,
+							})
+							if nErr != nil {
+								break
+							}
+						}
+						_ = ct.conn.inner.Write(ctx, notif)
+					}
+				}
 			}
 			if hooks {
 				h.events.DispatchMessage(ctx, st, m)

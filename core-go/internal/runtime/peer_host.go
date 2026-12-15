@@ -752,6 +752,7 @@ func (h *PeerHost) Stop(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
+	CloseClaudeStreamSession(sessCopy.SessionURI)
 	if ln != nil {
 		_ = ln.Close()
 	}

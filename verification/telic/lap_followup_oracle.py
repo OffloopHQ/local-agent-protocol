@@ -203,7 +203,7 @@ class FollowUpSystemUnderTest:
         if self.mutant == "mutant.conflate_delivered_with_read_acked":
             conflate = True
 
-        if wakeup_cap in ("live_socket_push", "codex_queue_resume", "claude_hook_next_turn"):
+        if wakeup_cap in ("live_socket_push", "claude_peer_push", "codex_queue_resume", "claude_hook_next_turn"):
             delivery_state = "read_acked" if conflate else "transport_delivered"
         else:
             delivery_state = "read_acked" if conflate else "queued_unread"
@@ -237,7 +237,7 @@ class FollowUpSystemUnderTest:
         self.escalated_blocked += 1
         sub.delivery_state = (
             "transport_delivered"
-            if wakeup_cap in ("live_socket_push", "codex_queue_resume", "claude_hook_next_turn")
+            if wakeup_cap in ("live_socket_push", "claude_peer_push", "codex_queue_resume", "claude_hook_next_turn")
             else "queued_unread"
         )
         return {
@@ -293,7 +293,7 @@ class FollowUpSystemUnderTest:
 
 def generate_history(rng: SplitMix64, max_steps: int) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
-    wakeup_caps = ["live_socket_push", "codex_queue_resume", "claude_hook_next_turn", "none"]
+    wakeup_caps = ["live_socket_push", "claude_peer_push", "codex_queue_resume", "claude_hook_next_turn", "none"]
     steps.append(
         {
             "op": "delegate_authorized",
