@@ -197,10 +197,11 @@ type claudeStreamProc struct {
 	eofCh     chan struct{}
 	stderrBuf bytes.Buffer
 
-	wmu       sync.Mutex
-	mu        sync.Mutex
-	sessionID string
-	closed    bool
+	wmu         sync.Mutex
+	stdinClosed bool
+	mu          sync.Mutex
+	sessionID   string
+	closed      bool
 }
 
 var (
@@ -252,8 +253,9 @@ func (p *claudeStreamProc) close() {
 	p.mu.Unlock()
 
 	p.wmu.Lock()
-	if p.stdin != nil {
+	if p.stdin != nil && !p.stdinClosed {
 		_ = p.stdin.Close()
+		p.stdinClosed = true
 	}
 	p.wmu.Unlock()
 
@@ -302,6 +304,9 @@ func (p *claudeStreamProc) writeUserMessage(text string) error {
 	b = append(b, '\n')
 	p.wmu.Lock()
 	defer p.wmu.Unlock()
+	if p.stdinClosed || p.stdin == nil {
+		return os.ErrClosed
+	}
 	_, err = p.stdin.Write(b)
 	return err
 }
@@ -427,6 +432,12 @@ func (c ClaudeBackend) startOrReuseStreamProc(session *store.Session, resumeID s
 				break
 			}
 		}
+		proc.wmu.Lock()
+		if proc.stdin != nil && !proc.stdinClosed {
+			_ = proc.stdin.Close()
+			proc.stdinClosed = true
+		}
+		proc.wmu.Unlock()
 		_ = cmd.Wait()
 	}()
 
@@ -530,15 +541,13 @@ func (c ClaudeBackend) runManagedStreamTurn(ctx context.Context, session *store.
 			TranscriptPath: tp,
 		})
 	}
+	// Write prompt before disk transcript lookup, and if a one-shot mock binary already emitted
+	// its JSON result and exited before reading stdin, still drain proc.linesCh rather than
+	// failing early on EPIPE / ErrClosed.
+	writeErr := proc.writeUserMessage(prompt)
+
 	if initialSID != "" {
 		bindSession(initialSID)
-	}
-
-	if err := proc.writeUserMessage(prompt); err != nil {
-		if session != nil {
-			CloseClaudeStreamSession(session.SessionURI)
-		}
-		return nil, "", fmt.Errorf("write claude stream-json prompt: %w", err)
 	}
 
 	var lastAssistantText string
@@ -577,7 +586,11 @@ func (c ClaudeBackend) runManagedStreamTurn(ctx context.Context, session *store.
 					break
 				}
 				stderrStr := strings.TrimSpace(proc.stderrBuf.String())
-				return nil, activeSID, wrapClaudeCLIError("claude stream-json", errors.New("process exited before result"), "", stderrStr, session)
+				cause := errors.New("process exited before result")
+				if writeErr != nil {
+					cause = fmt.Errorf("write claude stream-json prompt: %w", writeErr)
+				}
+				return nil, activeSID, wrapClaudeCLIError("claude stream-json", cause, "", stderrStr, session)
 			}
 
 			if !strings.HasPrefix(line, "{") {

@@ -600,3 +600,52 @@ func TestLiveClaudeDesktopTabSendTurnViaPeer(t *testing.T) {
 		t.Fatalf("expected live Desktop JSONL tail output, got %q", tr.Output)
 	}
 }
+
+func TestClaudeStreamOneShotImmediateExitWithoutReadingStdin(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("unix sh script test")
+	}
+	tmp := t.TempDir()
+	t.Setenv("LAP_HOME", filepath.Join(tmp, "lap"))
+	t.Setenv("LAP_CLAUDE_HOME", filepath.Join(tmp, "claude"))
+	t.Setenv("LAP_CLAUDE_APP_SUPPORT", filepath.Join(tmp, "claude-as"))
+	t.Cleanup(CloseAllClaudeStreamSessions)
+
+	// Explicitly close stdin (exec 0<&-) immediately so writeUserMessage deterministically
+	// encounters EPIPE / file already closed, reproducing fast Linux scheduling.
+	oneShot := filepath.Join(tmp, "oneshot-claude.sh")
+	script := "#!/bin/sh\nexec 0<&-\necho '{\"session_id\":\"oneshot-sid-99\",\"result\":\"instant-ok\",\"is_error\":false}'\n"
+	if err := os.WriteFile(oneShot, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(tmp, "lap", "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	mgr := NewManager(st)
+	t.Cleanup(func() { mgr.CloseAll(context.Background()) })
+	mgr.RegisterBackend("claude-code", ClaudeBackend{Binary: oneShot})
+
+	spawned, err := mgr.StartHostedSession(ctx, SpawnRequest{
+		Driver: "claude-code",
+		Cwd:    tmp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.SendTurn(ctx, TurnRequest{
+		SessionURI: spawned.SessionURI,
+		Prompt:     "check fast exit",
+	})
+	if err != nil {
+		t.Fatalf("SendTurn with immediate-exit one-shot binary failed: %v", err)
+	}
+	if res.Output != "instant-ok" {
+		t.Fatalf("expected 'instant-ok', got %q", res.Output)
+	}
+}
+
