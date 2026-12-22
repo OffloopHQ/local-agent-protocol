@@ -77,31 +77,10 @@ func syncGeminiChatFile(ctx context.Context, st *store.Store, filePath string, m
 		return
 	}
 
-	var sessionID, cwd string
-	var rawMsgs []map[string]any
-
-	var doc map[string]any
-	if err := json.Unmarshal(data, &doc); err == nil {
-		sessionID = stringFromMap(doc, "sessionId", "session_id", "id")
-		cwd = stringFromMap(doc, "cwd", "projectPath", "workingDirectory")
-		if arr, ok := doc["messages"].([]any); ok {
-			for _, elem := range arr {
-				if m, ok := elem.(map[string]any); ok {
-					rawMsgs = append(rawMsgs, m)
-				}
-			}
-		}
-	} else {
-		var arr []map[string]any
-		if err2 := json.Unmarshal(data, &arr); err2 != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("gemini parse %s: %v", filePath, err))
-			return
-		}
-		rawMsgs = arr
-	}
-
-	if sessionID == "" {
-		sessionID = deriveSessionIDFromFilename(filePath)
+	sessionID, cwd, parsedEvents, evTimes, parseErr := parseGeminiChatDocument(filePath, data, mtimeMs, maxSnippetBytes)
+	if parseErr != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("gemini parse %s: %v", filePath, parseErr))
+		return
 	}
 	sessionURI := "lap://gemini-cli/" + sessionID
 
@@ -146,41 +125,22 @@ func syncGeminiChatFile(ctx context.Context, st *store.Store, filePath string, m
 	}
 
 	rawLen := int64(len(data))
-	msgIdx := 0
 	var batch []*store.TranscriptEvent
-	for _, m := range rawMsgs {
-		roleRaw := stringFromMap(m, "role", "type")
-		role := normalizeRole(roleRaw, "assistant")
-		kind := "message"
-		if strings.EqualFold(roleRaw, "error") {
-			kind = "error"
-			role = "system"
-		}
-		text := extractGeminiContent(m["content"])
-		if text == "" {
-			text = stringFromMap(m, "text", "message")
-		}
-		if text == "" {
+	for i, pe := range parsedEvents {
+		if i < alreadyIndexed {
 			continue
 		}
-		if msgIdx < alreadyIndexed {
-			msgIdx++
-			continue
-		}
-		msgIdx++
-
-		ts := parseTimestampMs(m["timestamp"], mtimeMs)
 		batch = append(batch, &store.TranscriptEvent{
 			SessionURI:  sessionURI,
-			TurnID:      stringFromMap(m, "id", "turnId"),
+			TurnID:      pe.TurnID,
 			Seq:         seq,
-			Role:        role,
-			Kind:        kind,
-			TextSnippet: truncateSnippet(text, maxSnippetBytes),
+			Role:        pe.Role,
+			Kind:        pe.Kind,
+			TextSnippet: pe.Text,
 			RawFile:     filePath,
 			RawOffset:   0,
 			RawLen:      rawLen,
-			CreatedAt:   ts,
+			CreatedAt:   evTimes[i],
 		})
 		seq++
 	}
@@ -203,6 +163,55 @@ func syncGeminiChatFile(ctx context.Context, st *store.Store, filePath string, m
 	}); err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("gemini upsert source %s: %v", filePath, err))
 	}
+}
+
+func parseGeminiChatDocument(filePath string, data []byte, mtimeMs int64, maxBytes int) (sessionID, cwd string, events []ParsedDiskEvent, timestamps []int64, err error) {
+	var rawMsgs []map[string]any
+	var doc map[string]any
+	if err1 := json.Unmarshal(data, &doc); err1 == nil {
+		sessionID = stringFromMap(doc, "sessionId", "session_id", "id")
+		cwd = stringFromMap(doc, "cwd", "projectPath", "workingDirectory")
+		if arr, ok := doc["messages"].([]any); ok {
+			for _, elem := range arr {
+				if m, ok := elem.(map[string]any); ok {
+					rawMsgs = append(rawMsgs, m)
+				}
+			}
+		}
+	} else {
+		var arr []map[string]any
+		if err2 := json.Unmarshal(data, &arr); err2 != nil {
+			return "", "", nil, nil, err1
+		}
+		rawMsgs = arr
+	}
+	if sessionID == "" {
+		sessionID = deriveSessionIDFromFilename(filePath)
+	}
+	for _, m := range rawMsgs {
+		roleRaw := stringFromMap(m, "role", "type")
+		role := normalizeRole(roleRaw, "assistant")
+		kind := "message"
+		if strings.EqualFold(roleRaw, "error") {
+			kind = "error"
+			role = "system"
+		}
+		text := extractGeminiContent(m["content"])
+		if text == "" {
+			text = stringFromMap(m, "text", "message")
+		}
+		if text == "" {
+			continue
+		}
+		events = append(events, ParsedDiskEvent{
+			TurnID: stringFromMap(m, "id", "turnId"),
+			Role:   role,
+			Kind:   kind,
+			Text:   truncateSnippet(text, maxBytes),
+		})
+		timestamps = append(timestamps, parseTimestampMs(m["timestamp"], mtimeMs))
+	}
+	return sessionID, cwd, events, timestamps, nil
 }
 
 func extractGeminiContent(v any) string {

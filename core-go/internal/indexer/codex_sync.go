@@ -662,13 +662,19 @@ func syncCodexJSONL(ctx context.Context, st *store.Store, codexHome string, opts
 		files = files[:maxFiles]
 	}
 
+	allBodiesOK := true
 	for _, filePath := range files {
 		if ctx.Err() != nil {
 			return
 		}
-		syncCodexJSONLFile(ctx, st, filePath, rep)
+		if !syncCodexJSONLFile(ctx, st, filePath, rep) {
+			allBodiesOK = false
+		}
 	}
 
+	if ctx.Err() != nil || !allBodiesOK {
+		return
+	}
 	if maxMtime == 0 {
 		maxMtime = time.Now().UnixMilli()
 	}
@@ -798,24 +804,24 @@ func isCodexDateDirOlderThan(rel string, cutoffDay time.Time) (older bool, isDat
 	}
 }
 
-func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, rep *SyncReport) {
+func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, rep *SyncReport) bool {
 	rep.SourcesScanned++
 	sourceID := "codex:jsonl:" + filePath
 
 	existingSrc, err := st.GetTranscriptSource(ctx, sourceID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex get source %s: %v", filePath, err))
-		return
+		return false
 	}
 	startOffset := parseOffsetCursor(existingSrc)
 
 	lines, newOffset, mtimeMs, err := readJSONLLinesIncremental(ctx, filePath, startOffset)
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex read jsonl %s: %v", filePath, err))
-		return
+		return false
 	}
 	if len(lines) == 0 && existingSrc != nil && newOffset == startOffset {
-		return
+		return true
 	}
 
 	sessionID := ""
@@ -827,7 +833,7 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 	batch := make([]*store.TranscriptEvent, 0, len(lines))
 	for _, ln := range lines {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		var obj map[string]any
 		if err := json.Unmarshal(ln.Data, &obj); err != nil {
@@ -887,7 +893,7 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 		}
 		if upserted, err := upsertSessionPreserving(ctx, st, sess, false); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex upsert session %s: %v", sessionURI, err))
-			return
+			return false
 		} else if upserted && existingSess == nil {
 			rep.SessionsUpserted++
 		}
@@ -904,9 +910,10 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 	}, batch)
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex commit transcript delta %s: %v", sessionURI, err))
-	} else {
-		rep.EventsIndexed += inserted
+		return false
 	}
+	rep.EventsIndexed += inserted
+	return true
 }
 
 func extractCodexText(m map[string]any) string {

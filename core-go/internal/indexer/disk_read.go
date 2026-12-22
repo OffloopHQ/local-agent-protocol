@@ -1,13 +1,219 @@
 package indexer
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 )
+
+const (
+	maxRawHydrateBytes       = 1024 * 1024
+	maxWholeFileHydrateBytes = 20 * 1024 * 1024
+)
+
+var (
+	// ErrDiskSessionNotFound indicates no exact disk transcript exists for the requested session URI.
+	ErrDiskSessionNotFound = errors.New("session transcript not found on disk")
+	// ErrRawSourceMissing indicates the referenced raw transcript file no longer exists.
+	ErrRawSourceMissing = errors.New("raw transcript source file missing")
+	// ErrRawSourceChanged indicates the raw transcript record changed or no longer matches the indexed event.
+	ErrRawSourceChanged = errors.New("raw transcript source changed")
+	// ErrRawSourceUnavailable indicates the raw transcript file cannot be read (e.g. permission or size ceiling).
+	ErrRawSourceUnavailable = errors.New("raw transcript source unavailable")
+	// ErrHydrationUnsupported indicates the provider does not use per-line JSONL records for raw hydration.
+	ErrHydrationUnsupported = errors.New("raw line hydration unsupported for provider")
+)
+
+// readBoundedLine reads one newline-delimited record up to maxBytes into memory,
+// checking ctx cancellation on every ReadSlice chunk. When stopOnOverflow is true,
+// oversized records return immediately without draining the remainder of the line.
+// Returns (trimmedLine, rawByteLen, hasNewline, tooLong, readErr).
+func readBoundedLine(ctx context.Context, r *bufio.Reader, maxBytes int, stopOnOverflow bool) ([]byte, int64, bool, bool, error) {
+	var buf bytes.Buffer
+	var totalBytes int64
+	tooLong := false
+	hasNewline := false
+
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, totalBytes, hasNewline, false, err
+			}
+		}
+		frag, err := r.ReadSlice('\n')
+		totalBytes += int64(len(frag))
+		if len(frag) > 0 && frag[len(frag)-1] == '\n' {
+			hasNewline = true
+		}
+		if !tooLong {
+			if buf.Len()+len(frag) > maxBytes {
+				tooLong = true
+				buf.Reset()
+				if stopOnOverflow {
+					return nil, totalBytes, hasNewline, true, nil
+				}
+			} else {
+				buf.Write(frag)
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if tooLong {
+			return nil, totalBytes, hasNewline, true, err
+		}
+		return bytesTrimRightCRLF(buf.Bytes()), totalBytes, hasNewline, false, err
+	}
+}
+
+// ParseExactSessionURI validates and splits a canonical lap://<provider>/<id> URI,
+// rejecting path traversal, glob wildcards, whitespace, and control characters.
+func ParseExactSessionURI(uri string) (provider, id string, ok bool) {
+	u := strings.TrimSpace(uri)
+	if !strings.HasPrefix(u, "lap://") {
+		return "", "", false
+	}
+	rest := strings.TrimPrefix(u, "lap://")
+	p, sessionID, found := strings.Cut(rest, "/")
+	if !found || p == "" || len(p) > 32 || !isValidDriverToken(p) {
+		return "", "", false
+	}
+	if !isSafeExactSessionID(sessionID) {
+		return "", "", false
+	}
+	return p, sessionID, true
+}
+
+func isValidDriverToken(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeExactSessionID(id string) bool {
+	if id == "" || len(id) > 256 {
+		return false
+	}
+	if strings.ContainsAny(id, `/\*?[] 	`+"\r\n") || strings.Contains(id, "..") {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x20 || id[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// deriveCanonicalDiskSessionID computes the single canonical session ID for a raw
+// transcript file on disk, matching the formal indexer's identity rules across
+// Codex, Claude Code (including subagents), Claude Cowork (dual-ID metadata + audit.jsonl),
+// and Antigravity.
+func deriveCanonicalDiskSessionID(ctx context.Context, driver, filePath string) string {
+	switch NormalizeDriverName(driver) {
+	case "antigravity":
+		return antigravityConvIDFromTranscriptPath(filePath)
+
+	case "codex":
+		hdrID, _, unreadable := peekCodexJSONLHeaderCtx(ctx, filePath)
+		if hdrID != "" {
+			return hdrID
+		}
+		if unreadable {
+			return ""
+		}
+		base := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
+		if len(base) >= 36 {
+			cand := base[len(base)-36:]
+			if strings.Count(cand, "-") == 4 {
+				return cand
+			}
+		}
+		return base
+
+	case "claude-code", "claude-cowork":
+		return deriveClaudeDiskSessionID(ctx, filePath)
+	}
+	return ""
+}
+
+func deriveClaudeDiskSessionID(ctx context.Context, filePath string) string {
+	lineSID, lineParentID, agentName, isSidechain := peekClaudeDiskMeta(ctx, filePath)
+	isSubagent, subagentID, _, _ := resolveClaudeSubagentLineage(filePath, lineSID, lineParentID, agentName, isSidechain)
+	if isSubagent && subagentID != "" {
+		return subagentID
+	}
+	if strings.EqualFold(filepath.Base(filePath), "audit.jsonl") {
+		metaSID, deskID := deriveCoworkAuditSessionID(filePath)
+		if metaSID != "" {
+			return metaSID
+		}
+		if lineSID != "" && !strings.EqualFold(lineSID, "audit") {
+			return lineSID
+		}
+		return deskID
+	}
+	if lineSID != "" {
+		return lineSID
+	}
+	return deriveSessionIDFromFilename(filePath)
+}
+
+func peekClaudeDiskMeta(ctx context.Context, filePath string) (lineSessionID, lineParentID, agentName string, isSidechain bool) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", "", "", false
+	}
+	defer f.Close()
+
+	r := bufio.NewReaderSize(f, 32*1024)
+	for i := 0; i < 12; i++ {
+		trimmed, _, _, tooLong, readErr := readBoundedLine(ctx, r, maxRawHydrateBytes, true)
+		if tooLong || (ctx != nil && ctx.Err() != nil) {
+			break
+		}
+		trimmed = bytes.TrimSpace(trimmed)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var obj map[string]any
+			if json.Unmarshal(trimmed, &obj) == nil {
+				if lineSessionID == "" {
+					lineSessionID = stringFromMap(obj, "sessionId", "session_id")
+				}
+				if lineParentID == "" {
+					lineParentID = stringFromMap(obj, "parentSessionId", "parent_session_id", "parentUri")
+				}
+				if agentName == "" {
+					agentName = stringFromMap(obj, "agentName", "agent_name")
+				}
+				if sc, ok := obj["isSidechain"].(bool); ok && sc {
+					isSidechain = true
+				}
+				if lineSessionID != "" && (isSidechain || !strings.Contains(filepath.ToSlash(filePath), "/subagents/")) {
+					break
+				}
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	return lineSessionID, lineParentID, agentName, isSidechain
+}
 
 // LoadTranscriptEventsFromDisk parses a session's raw disk transcript file directly into
 // memory WITHOUT writing any rows back to SQLite transcript_events. Used as an on-demand
@@ -35,7 +241,6 @@ func LoadTranscriptEventsFromDisk(ctx context.Context, st *store.Store, sess *st
 	case "antigravity", "agy":
 		return loadAntigravityEventsFromDisk(ctx, sess.SessionURI, filePath)
 	default:
-		// Generic JSONL fallback: attempt Claude-style then Codex-style line parsing.
 		if evs, err := loadClaudeEventsFromDisk(ctx, sess.SessionURI, filePath); err == nil && len(evs) > 0 {
 			return evs, nil
 		}
@@ -63,22 +268,615 @@ func resolveSessionDiskTranscriptPath(ctx context.Context, st *store.Store, sess
 			}
 		}
 	}
-	drv := strings.ToLower(strings.TrimSpace(sess.Driver))
-	switch drv {
+	return ResolveSessionDiskPath(sess.Driver, sess.SessionURI)
+}
+
+// ResolveSessionDiskPath locates the raw transcript file on disk for a session URI
+// using LAP's standard resolvers (used by CLI/MCP shorthand and disk fallback).
+func ResolveSessionDiskPath(provider, canonicalURI string) string {
+	switch NormalizeDriverName(provider) {
 	case "codex":
-		if p := ResolveCodexRolloutPath(sess.SessionURI); p != "" {
-			return p
-		}
-	case "claude-code", "claude", "claude-cowork":
-		d := drv
-		if d == "claude" {
-			d = "claude-code"
-		}
-		if p := ResolveClaudeTranscriptPath(d, sess.SessionURI); p != "" {
-			return p
+		return ResolveCodexRolloutPath(canonicalURI)
+	case "claude-code", "claude-cowork":
+		return ResolveClaudeTranscriptPath(NormalizeDriverName(provider), canonicalURI)
+	case "antigravity":
+		p, _ := ResolveAntigravityTranscriptPath(canonicalURI)
+		return p
+	default:
+		return ""
+	}
+}
+
+// ResolveExactSessionDiskPath strictly resolves a transcript file on disk for an exact
+// (provider, sessionID) pair using deriveCanonicalDiskSessionID, respecting ctx cancellation
+// across SQLite probes and directory walks.
+func ResolveExactSessionDiskPath(ctx context.Context, provider, sessionID string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	sid := strings.TrimSpace(sessionID)
+	if !isSafeExactSessionID(sid) {
+		return "", nil
+	}
+	switch NormalizeDriverName(provider) {
+	case "codex":
+		return resolveExactCodexRolloutPath(ctx, sid)
+	case "claude-code":
+		return resolveExactClaudePath(ctx, "claude-code", filepath.Join(ClaudeHome(), "projects"), sid)
+	case "claude-cowork":
+		return resolveExactClaudePath(ctx, "claude-cowork", filepath.Join(ClaudeAppSupport(), "local-agent-mode-sessions"), sid)
+	case "antigravity":
+		p, _ := ResolveAntigravityTranscriptPath("lap://antigravity/" + sid)
+		return p, nil
+	default:
+		return "", nil
+	}
+}
+
+func resolveExactCodexRolloutPath(ctx context.Context, threadID string) (string, error) {
+	codexHome := CodexHome()
+	if codexHome == "" {
+		return "", nil
+	}
+	// 1. Context-bounded exact ID lookup in Codex state_*.sqlite when present.
+	if dbPaths, _ := filepath.Glob(filepath.Join(codexHome, "state_*.sqlite")); len(dbPaths) > 0 {
+		for _, dbPath := range dbPaths {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(200)", dbPath)
+			db, err := sql.Open("sqlite", dsn)
+			if err != nil {
+				continue
+			}
+			var rp sql.NullString
+			err = db.QueryRowContext(ctx, "SELECT rollout_path FROM threads WHERE id = ? LIMIT 1", threadID).Scan(&rp)
+			_ = db.Close()
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			if err == nil && rp.Valid {
+				cand := strings.TrimSpace(rp.String)
+				if fi, sErr := os.Stat(cand); sErr == nil && fi.Mode().IsRegular() {
+					if deriveCanonicalDiskSessionID(ctx, "codex", cand) == threadID {
+						return cand, nil
+					}
+					if ctx.Err() != nil {
+						return "", ctx.Err()
+					}
+				}
+			}
 		}
 	}
-	return ""
+
+	// 2. Context-aware walk verifying exact canonical identity (handles both long >4KB headers
+	// and non-UUID filenames where session_meta.payload.id != filename).
+	sessionsDir := filepath.Join(codexHome, "sessions")
+	if fi, err := os.Stat(sessionsDir); err != nil || !fi.IsDir() {
+		return "", nil
+	}
+	var bestPath string
+	var bestMtime int64
+	walkErr := filepath.WalkDir(sessionsDir, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+			return nil
+		}
+		fi, sErr := d.Info()
+		if sErr != nil || !fi.Mode().IsRegular() {
+			return nil
+		}
+		if deriveCanonicalDiskSessionID(ctx, "codex", p) != threadID {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return nil
+		}
+		if mt := fi.ModTime().UnixNano(); bestPath == "" || mt > bestMtime {
+			bestPath = p
+			bestMtime = mt
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return "", walkErr
+	}
+	return bestPath, nil
+}
+
+func resolveExactClaudePath(ctx context.Context, driver, rootDir, sid string) (string, error) {
+	if strings.TrimSpace(rootDir) == "" {
+		return "", nil
+	}
+	if fi, err := os.Stat(rootDir); err != nil || !fi.IsDir() {
+		return "", nil
+	}
+	var bestPath string
+	var bestMtime int64
+	walkErr := filepath.WalkDir(rootDir, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if driver == "claude-cowork" {
+				switch strings.ToLower(d.Name()) {
+				case "skills-plugin", "rpm", "fonts", "outputs", "node_modules", ".git":
+					return fs.SkipDir
+				}
+			}
+			return nil
+		}
+		name := d.Name()
+		lower := strings.ToLower(name)
+		if !strings.HasSuffix(lower, ".jsonl") {
+			return nil
+		}
+		// Fast path for claude-code: filenames always equal <sessionID>.jsonl (including subagents).
+		if driver == "claude-code" && lower != strings.ToLower(sid+".jsonl") {
+			return nil
+		}
+		fi, sErr := d.Info()
+		if sErr != nil || !fi.Mode().IsRegular() {
+			return nil
+		}
+		if deriveCanonicalDiskSessionID(ctx, driver, p) != sid {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return nil
+		}
+		if mt := fi.ModTime().UnixNano(); bestPath == "" || mt > bestMtime {
+			bestPath = p
+			bestMtime = mt
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return "", walkErr
+	}
+	return bestPath, nil
+}
+
+// LoadTranscriptEventsPageFromDisk strictly resolves and streams a single seq-ordered
+// page of untruncated transcript events from disk, stopping as soon as limit+1 events
+// past fromSeq are parsed (bounded memory & latency for large JSONL transcripts).
+func LoadTranscriptEventsPageFromDisk(ctx context.Context, provider, canonicalURI, sessionID string, fromSeq, limit int) ([]store.TranscriptEvent, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if fromSeq < 1 {
+		fromSeq = 1
+	}
+	if limit < 1 {
+		limit = 10
+	}
+
+	filePath, resolveErr := ResolveExactSessionDiskPath(ctx, provider, sessionID)
+	if resolveErr != nil {
+		return nil, false, resolveErr
+	}
+	if filePath == "" {
+		return nil, false, ErrDiskSessionNotFound
+	}
+	fi, err := os.Stat(filePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, ErrDiskSessionNotFound
+		}
+		return nil, false, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, false, ErrRawSourceChanged
+	}
+
+	f, err := os.Open(filePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, ErrDiskSessionNotFound
+		}
+		return nil, false, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, err)
+	}
+	defer f.Close()
+
+	mtimeMs := fi.ModTime().UnixMilli()
+	r := bufio.NewReaderSize(f, 64*1024)
+	var (
+		curOffset int64
+		seq       int
+		out       []store.TranscriptEvent
+		hasMore   bool
+	)
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		lineOffset := curOffset
+		trimmed, rawByteLen, hasNewline, tooLong, readErr := readBoundedLine(ctx, r, maxRawHydrateBytes, true)
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		if rawByteLen > 0 {
+			if tooLong {
+				// If we already parsed valid events for the requested page before hitting
+				// a later oversized line, return the valid page so Search hits preceding
+				// an oversized tail record remain readable; only fail when the oversized
+				// record itself is reached with no preceding events returned.
+				if len(out) > 0 {
+					return out, true, nil
+				}
+				return nil, false, ErrRawSourceUnavailable
+			}
+			if !hasNewline && errors.Is(readErr, io.EOF) && len(trimmed) > 0 && !json.Valid(trimmed) {
+				break
+			}
+			curOffset += rawByteLen
+			if len(trimmed) > 0 {
+				if (NormalizeDriverName(provider) == "claude-code" || NormalizeDriverName(provider) == "claude-cowork") &&
+					!claudeRecordSessionMatches(filePath, sessionID, trimmed) {
+					return nil, false, ErrRawSourceChanged
+				}
+				parsed, pErr := ParseDiskLineEvents(provider, trimmed)
+				if pErr == nil && len(parsed) > 0 {
+					ts := extractLineTimestampMs(provider, trimmed, mtimeMs)
+					for _, pe := range parsed {
+						seq++
+						if seq < fromSeq {
+							continue
+						}
+						if len(out) >= limit {
+							hasMore = true
+							return out, hasMore, nil
+						}
+						ev := newTranscriptEventFromParsed(canonicalURI, filePath, pe, lineOffset, int64(len(trimmed)), ts)
+						ev.Seq = seq
+						out = append(out, *ev)
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, false, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, readErr)
+		}
+	}
+	if out == nil {
+		out = []store.TranscriptEvent{}
+	}
+	return out, hasMore, nil
+}
+
+func extractLineTimestampMs(provider string, rawLine []byte, fallback int64) int64 {
+	var obj map[string]any
+	if json.Unmarshal(rawLine, &obj) != nil {
+		return fallback
+	}
+	switch NormalizeDriverName(provider) {
+	case "antigravity":
+		return parseAntigravityTime(obj["created_at"], fallback)
+	case "claude-code", "claude-cowork":
+		return parseTimestampMs(obj["timestamp"], parseTimestampMs(obj["created_at"], fallback))
+	default:
+		return parseTimestampMs(obj["timestamp"], fallback)
+	}
+}
+
+// HydratedTranscriptEvent holds the live-verified untruncated text and file paths
+// recovered from the underlying disk transcript record.
+type HydratedTranscriptEvent struct {
+	Text         string
+	FilesTouched []string
+}
+
+// claudeRecordSessionMatches checks whether an individual Claude Code / Cowork JSONL
+// record's sessionId field is consistent with expectedID (accounting for legitimate
+// path-proven subagent parent-ID inheritance and Cowork desktop/CLI dual-ID pairing).
+func claudeRecordSessionMatches(filePath, expectedID string, rawLine []byte) bool {
+	var obj map[string]any
+	if json.Unmarshal(rawLine, &obj) != nil {
+		return false
+	}
+	recSID := stringFromMap(obj, "sessionId", "session_id")
+	if recSID == "" || recSID == expectedID {
+		return true
+	}
+	// Derive subagent lineage ONLY from the trusted filesystem path (never from the
+	// untrusted record's own sessionId / isSidechain fields) to prevent circular validation.
+	isSubPath, subID, parentID, _ := resolveClaudeSubagentLineage(filePath, "", "", "", false)
+	if isSubPath && subID == expectedID && parentID != "" && recSID == parentID {
+		return true
+	}
+	if strings.EqualFold(filepath.Base(filePath), "audit.jsonl") {
+		metaSID, deskID := deriveCoworkAuditSessionID(filePath)
+		if (expectedID == metaSID || expectedID == deskID) && (recSID == metaSID || recSID == deskID) {
+			return true
+		}
+	}
+	return false
+}
+
+func readExactRawSlice(ctx context.Context, rawFile string, offset, length int64) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(rawFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrRawSourceMissing
+		}
+		return nil, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, err)
+	}
+	defer f.Close()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, length)
+	n, readErr := f.ReadAt(buf, offset)
+	if readErr != nil && !errors.Is(readErr, io.EOF) && n == 0 {
+		return nil, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, readErr)
+	}
+	if int64(n) < length {
+		return nil, ErrRawSourceChanged
+	}
+	return buf[:n], nil
+}
+
+func hydrateOpenCodeSQLiteEvent(ctx context.Context, dbPath string, ev store.TranscriptEvent) (HydratedTranscriptEvent, error) {
+	_, sessionID, ok := ParseExactSessionURI(ev.SessionURI)
+	if !ok || strings.TrimSpace(ev.TurnID) == "" {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(200)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return HydratedTranscriptEvent{}, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, err)
+	}
+	defer db.Close()
+
+	var data string
+	err = db.QueryRowContext(ctx, `SELECT data FROM session_message WHERE id = ? AND session_id = ? LIMIT 1`, ev.TurnID, sessionID).Scan(&data)
+	if err != nil {
+		if ctx.Err() != nil {
+			return HydratedTranscriptEvent{}, ctx.Err()
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return HydratedTranscriptEvent{}, ErrRawSourceChanged
+		}
+		return HydratedTranscriptEvent{}, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, err)
+	}
+	full := strings.TrimSpace(extractOpenCodeMessageText(data))
+	if full == "" {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	if ev.TextSnippet != full && ev.TextSnippet != TruncateSnippet(full, maxSnippetBytes) {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	return HydratedTranscriptEvent{Text: full}, nil
+}
+
+func hydrateGrokBotReplicaEvent(ctx context.Context, blobPath string, fileSize int64, ev store.TranscriptEvent) (HydratedTranscriptEvent, error) {
+	if fileSize > maxWholeFileHydrateBytes {
+		return HydratedTranscriptEvent{}, ErrRawSourceUnavailable
+	}
+	data, err := readExactRawSlice(ctx, blobPath, 0, fileSize)
+	if err != nil {
+		return HydratedTranscriptEvent{}, err
+	}
+	events, _, _, parseErr := parseGrokBotReplicaEvents(data, 0, 0)
+	if parseErr != nil || len(events) == 0 {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	return matchWholeFileEvent(ev, events)
+}
+
+func hydrateGeminiChatEvent(ctx context.Context, filePath string, fileSize int64, ev store.TranscriptEvent) (HydratedTranscriptEvent, error) {
+	if fileSize > maxWholeFileHydrateBytes {
+		return HydratedTranscriptEvent{}, ErrRawSourceUnavailable
+	}
+	data, err := readExactRawSlice(ctx, filePath, 0, fileSize)
+	if err != nil {
+		return HydratedTranscriptEvent{}, err
+	}
+	docSessionID, _, events, _, parseErr := parseGeminiChatDocument(filePath, data, 0, 0)
+	if parseErr != nil || len(events) == 0 {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	if _, expectedID, ok := ParseExactSessionURI(ev.SessionURI); ok && docSessionID != "" && docSessionID != expectedID {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	return matchWholeFileEvent(ev, events)
+}
+
+func matchWholeFileEvent(ev store.TranscriptEvent, events []ParsedDiskEvent) (HydratedTranscriptEvent, error) {
+	idx := ev.Seq - 1
+	if idx < 0 || idx >= len(events) {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	matched := events[idx]
+	if ev.Role != "" && matched.Role != "" && ev.Role != matched.Role {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	if ev.Kind != "" && matched.Kind != "" && ev.Kind != matched.Kind {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	if ev.TurnID != "" && matched.TurnID != "" && ev.TurnID != matched.TurnID {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	expectedFull := strings.TrimSpace(matched.Text)
+	expectedTruncated := TruncateSnippet(matched.Text, maxSnippetBytes)
+	if ev.TextSnippet != expectedFull && ev.TextSnippet != expectedTruncated {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	return HydratedTranscriptEvent{Text: expectedFull}, nil
+}
+
+// HydrateTranscriptEventText reads the exact raw disk source referenced by ev,
+// verifies file existence, readability, session identity (file-level and per-record
+// for Claude), event metadata, snippet consistency, and touched files, and returns
+// the untruncated text and verified file list.
+func HydrateTranscriptEventText(ctx context.Context, provider string, ev store.TranscriptEvent, siblings []store.TranscriptLineSibling) (HydratedTranscriptEvent, error) {
+	if err := ctx.Err(); err != nil {
+		return HydratedTranscriptEvent{}, err
+	}
+	rawFile := strings.TrimSpace(ev.RawFile)
+	if rawFile == "" {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	fi, err := os.Stat(rawFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return HydratedTranscriptEvent{}, ErrRawSourceMissing
+		}
+		return HydratedTranscriptEvent{}, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+
+	normProvider := NormalizeDriverName(provider)
+	switch normProvider {
+	case "opencode":
+		return hydrateOpenCodeSQLiteEvent(ctx, rawFile, ev)
+	case "grok-bot":
+		return hydrateGrokBotReplicaEvent(ctx, rawFile, fi.Size(), ev)
+	case "gemini-cli":
+		return hydrateGeminiChatEvent(ctx, rawFile, fi.Size(), ev)
+	}
+
+	if ev.RawOffset < 0 || ev.RawLen <= 0 || fi.Size() < ev.RawOffset+ev.RawLen {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	if ev.RawLen > maxRawHydrateBytes {
+		return HydratedTranscriptEvent{}, ErrRawSourceUnavailable
+	}
+
+	switch normProvider {
+	case "codex", "claude-code", "claude-cowork", "antigravity":
+	default:
+		rawBytes, readErr := readExactRawSlice(ctx, rawFile, ev.RawOffset, ev.RawLen)
+		if readErr != nil {
+			return HydratedTranscriptEvent{}, readErr
+		}
+		if !rawFileContainsIndexedSnippet(rawBytes, ev.TextSnippet) {
+			return HydratedTranscriptEvent{}, ErrRawSourceChanged
+		}
+		return HydratedTranscriptEvent{}, ErrHydrationUnsupported
+	}
+
+	// Verify the underlying file's canonical session identity still matches ev.SessionURI
+	// so replacing a file with another session sharing the same offset/prefix cannot leak across sessions.
+	_, expectedID, hasExpectedID := ParseExactSessionURI(ev.SessionURI)
+	if hasExpectedID {
+		actualID := deriveCanonicalDiskSessionID(ctx, normProvider, rawFile)
+		if ctx != nil && ctx.Err() != nil {
+			return HydratedTranscriptEvent{}, ctx.Err()
+		}
+		if actualID == "" || actualID != expectedID {
+			return HydratedTranscriptEvent{}, ErrRawSourceChanged
+		}
+	}
+
+	rawBytes, readErr := readExactRawSlice(ctx, rawFile, ev.RawOffset, ev.RawLen)
+	if readErr != nil {
+		return HydratedTranscriptEvent{}, readErr
+	}
+	trimmed := bytesTrimRightCRLF(rawBytes)
+	if len(trimmed) == 0 {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+
+	// Per-record sessionId check for Claude Code / Cowork so injecting another session's
+	// record into the middle of an existing file is rejected even if line 1 is untouched.
+	if hasExpectedID && (normProvider == "claude-code" || normProvider == "claude-cowork") {
+		if !claudeRecordSessionMatches(rawFile, expectedID, trimmed) {
+			return HydratedTranscriptEvent{}, ErrRawSourceChanged
+		}
+	}
+
+	diskEvents, parseErr := ParseDiskLineEvents(normProvider, trimmed)
+	if parseErr != nil || len(diskEvents) == 0 {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+
+	var matched ParsedDiskEvent
+	if len(siblings) > 0 {
+		if len(siblings) != len(diskEvents) {
+			return HydratedTranscriptEvent{}, ErrRawSourceChanged
+		}
+		pos := -1
+		for i, sib := range siblings {
+			if ev.ID > 0 && sib.ID > 0 {
+				if sib.ID == ev.ID && sib.Seq == ev.Seq {
+					pos = i
+					break
+				}
+				continue
+			}
+			if sib.Seq == ev.Seq {
+				pos = i
+				break
+			}
+		}
+		if pos < 0 || pos >= len(diskEvents) {
+			return HydratedTranscriptEvent{}, ErrRawSourceChanged
+		}
+		matched = diskEvents[pos]
+	} else {
+		if len(diskEvents) != 1 {
+			return HydratedTranscriptEvent{}, ErrRawSourceChanged
+		}
+		matched = diskEvents[0]
+	}
+
+	// Ensure indexed metadata, raw snippet, and touched files match the exact indexer contract.
+	if ev.Role != "" && matched.Role != "" && ev.Role != matched.Role {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	if ev.Kind != "" && matched.Kind != "" && ev.Kind != matched.Kind {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	if ev.ToolName != "" && ev.ToolName != matched.ToolName {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	if strings.TrimSpace(ev.FilesTouched) != marshalFilesTouched(matched.FilesTouched) {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	expectedFull := strings.TrimSpace(matched.Text)
+	expectedTruncated := TruncateSnippet(matched.Text, maxSnippetBytes)
+	if ev.TextSnippet != expectedFull && ev.TextSnippet != expectedTruncated {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
+	}
+	return HydratedTranscriptEvent{
+		Text:         expectedFull,
+		FilesTouched: matched.FilesTouched,
+	}, nil
+}
+
+func rawFileContainsIndexedSnippet(raw []byte, snippet string) bool {
+	s := strings.TrimSpace(snippet)
+	if s == "" {
+		return true
+	}
+	if bytes.Contains(raw, []byte(s)) {
+		return true
+	}
+	// JSON-encoded strings escape quotes/newlines/backslashes; check JSON string encoding too.
+	if enc, err := json.Marshal(s); err == nil && len(enc) >= 2 {
+		if bytes.Contains(raw, enc[1:len(enc)-1]) {
+			return true
+		}
+	}
+	return false
 }
 
 func loadClaudeEventsFromDisk(ctx context.Context, sessionURI, filePath string) ([]store.TranscriptEvent, error) {

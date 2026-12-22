@@ -24,6 +24,14 @@ import (
 )
 
 func syncClaude(ctx context.Context, st *store.Store, opts SyncOptions, rep *SyncReport) {
+	syncClaudeCode(ctx, st, opts, rep)
+	if ctx.Err() != nil {
+		return
+	}
+	syncClaudeCowork(ctx, st, opts, rep)
+}
+
+func syncClaudeCode(ctx context.Context, st *store.Store, opts SyncOptions, rep *SyncReport) {
 	home := ClaudeHome()
 	if home != "" {
 		// Always sync real-time ~/.claude/sessions/*.json live descriptors (<1ms, zero subprocess).
@@ -37,10 +45,21 @@ func syncClaude(ctx context.Context, st *store.Store, opts SyncOptions, rep *Syn
 	if home != "" {
 		syncClaudeProjectJSONL(ctx, st, home, opts, maxFiles, rep)
 	}
-
+	if ctx.Err() != nil {
+		return
+	}
 	if appSupport := ClaudeAppSupport(); appSupport != "" {
 		syncClaudeDesktopMetadata(ctx, st, appSupport, "claude-code", "lap://claude-code/", "claude-code-sessions", "claude-desktop:watermark", opts, rep)
+	}
+}
+
+func syncClaudeCowork(ctx context.Context, st *store.Store, opts SyncOptions, rep *SyncReport) {
+	maxFiles := effectiveMaxFiles(opts)
+	if appSupport := ClaudeAppSupport(); appSupport != "" {
 		syncClaudeDesktopMetadata(ctx, st, appSupport, "claude-cowork", "lap://claude-cowork/", "local-agent-mode-sessions", "claude-cowork-meta:watermark", opts, rep)
+		if ctx.Err() != nil {
+			return
+		}
 		syncClaudeCoworkJSONL(ctx, st, appSupport, opts, maxFiles, rep)
 	}
 }
@@ -943,20 +962,6 @@ func syncClaudeProjectJSONL(ctx context.Context, st *store.Store, claudeHome str
 			}
 		}
 	}
-	if scanStartMs > maxMtime {
-		maxMtime = scanStartMs
-	}
-	if maxMtime > watermark {
-		_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
-			SourceID:    "claude-projects:watermark",
-			Driver:      "claude-code",
-			SessionURI:  "lap://claude-code/_watermark",
-			SourceKind:  "watermark",
-			Locator:     filepath.Join(claudeHome, "projects"),
-			CursorToken: strconv.FormatInt(maxMtime, 10),
-			MtimeMs:     maxMtime,
-		})
-	}
 
 	// 2. Eager full-text FTS5 body indexing on newest root/recent files (bounded unless --full).
 	var bodyFiles []fileWithMtime
@@ -979,11 +984,34 @@ func syncClaudeProjectJSONL(ctx context.Context, st *store.Store, claudeHome str
 	if maxBodyFiles > 0 && len(bodyFiles) > maxBodyFiles {
 		bodyFiles = bodyFiles[:maxBodyFiles]
 	}
+	allBodiesOK := true
 	for _, f := range bodyFiles {
 		if ctx.Err() != nil {
 			return
 		}
-		syncClaudeJSONLFile(ctx, st, f.path, "claude-code", "lap://claude-code/", rep)
+		if !syncClaudeJSONLFile(ctx, st, f.path, "claude-code", "lap://claude-code/", rep) {
+			allBodiesOK = false
+		}
+	}
+
+	// Persist watermark only after all body indexing succeeds without cancellation
+	// so failed or timed-out passes never permanently skip unindexed files on retry.
+	if ctx.Err() != nil || !allBodiesOK {
+		return
+	}
+	if scanStartMs > maxMtime {
+		maxMtime = scanStartMs
+	}
+	if maxMtime > watermark {
+		_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+			SourceID:    "claude-projects:watermark",
+			Driver:      "claude-code",
+			SessionURI:  "lap://claude-code/_watermark",
+			SourceKind:  "watermark",
+			Locator:     filepath.Join(claudeHome, "projects"),
+			CursorToken: strconv.FormatInt(maxMtime, 10),
+			MtimeMs:     maxMtime,
+		})
 	}
 }
 
@@ -1021,6 +1049,7 @@ func syncClaudeCoworkJSONL(ctx context.Context, st *store.Store, appSupport stri
 	if maxFiles > 0 && len(allFiles) > maxFiles {
 		allFiles = allFiles[:maxFiles]
 	}
+	allBodiesOK := true
 	for _, f := range allFiles {
 		if ctx.Err() != nil {
 			return
@@ -1028,7 +1057,12 @@ func syncClaudeCoworkJSONL(ctx context.Context, st *store.Store, appSupport stri
 		if !opts.FullScan && watermark > 0 && f.mtimeMs < watermark-2000 {
 			continue
 		}
-		syncClaudeJSONLFile(ctx, st, f.path, "claude-cowork", "lap://claude-cowork/", rep)
+		if !syncClaudeJSONLFile(ctx, st, f.path, "claude-cowork", "lap://claude-cowork/", rep) {
+			allBodiesOK = false
+		}
+	}
+	if ctx.Err() != nil || !allBodiesOK {
+		return
 	}
 	if scanStartMs > maxMtime {
 		maxMtime = scanStartMs
@@ -1058,14 +1092,14 @@ type claudeParsedEvent struct {
 	createdAt    int64
 }
 
-func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver, uriPrefix string, rep *SyncReport) {
+func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver, uriPrefix string, rep *SyncReport) bool {
 	rep.SourcesScanned++
 	sourceID := driver + ":jsonl:" + filePath
 
 	existingSrc, err := st.GetTranscriptSource(ctx, sourceID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s get source %s: %v", driver, filePath, err))
-		return
+		return false
 	}
 
 	// Self-heal pre-v0.1.7 subagent cursors where a `/subagents/agent-*.jsonl` file was previously
@@ -1075,7 +1109,7 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 	if isSubPath && existingSrc != nil && existingSrc.SessionURI != uriPrefix+expectedSubID {
 		if err := st.PurgeSessionTranscriptEventsByRawSubstr(ctx, existingSrc.SessionURI, filePath); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s repair transcript source: %v", driver, err))
-			return
+			return false
 		}
 		existingSrc = nil
 	}
@@ -1085,7 +1119,7 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 	lines, newOffset, mtimeMs, err := readJSONLLinesIncremental(ctx, filePath, startOffset)
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s read jsonl %s: %v", driver, filePath, err))
-		return
+		return false
 	}
 	if len(lines) == 0 && existingSrc != nil && newOffset == startOffset {
 		if isSubPath && expectedParentID != "" {
@@ -1097,11 +1131,12 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 					existingSess.CapabilitiesJSON = marshalCapsMap(c)
 					if err := st.UpsertSession(ctx, existingSess); err != nil {
 						rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s repair subagent lineage: %v", driver, err))
+						return false
 					}
 				}
 			}
 		}
-		return
+		return true
 	}
 
 	sessionID := ""
@@ -1115,7 +1150,7 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 
 	for _, ln := range lines {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		var obj map[string]any
 		if err := json.Unmarshal(ln.Data, &obj); err != nil {
@@ -1236,7 +1271,7 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 		}
 		if upserted, err := upsertSessionPreserving(ctx, st, sess, forceStatus); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s upsert session %s: %v", driver, sessionURI, err))
-			return
+			return false
 		} else if upserted && existingSess == nil {
 			rep.SessionsUpserted++
 		}
@@ -1245,7 +1280,7 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 	batch := make([]*store.TranscriptEvent, 0, len(events))
 	for _, pe := range events {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		batch = append(batch, &store.TranscriptEvent{
 			SessionURI:   sessionURI,
@@ -1272,9 +1307,10 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 	}, batch)
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s commit transcript delta %s: %v", driver, sessionURI, err))
-	} else {
-		rep.EventsIndexed += inserted
+		return false
 	}
+	rep.EventsIndexed += inserted
+	return true
 }
 
 func parseClaudeLineEvents(obj map[string]any, lineType, turnID string, rawOffset, rawLen, ts int64) []claudeParsedEvent {

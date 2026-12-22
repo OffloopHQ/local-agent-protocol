@@ -35,7 +35,7 @@ func TestZeroWaitColdStartFallbacks(t *testing.T) {
 		t.Fatal(err)
 	}
 	rolloutPath := filepath.Join(codexHome, "sessions", "2026", "12", "06", "rollout-2026-12-06T08-00-00-aaaa1111-2222-3333-4444-555566667777.jsonl")
-	if err := os.WriteFile(rolloutPath, []byte(`{"type":"message","content":"Fix oauth refresh token race condition"}`+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(rolloutPath, []byte(`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix oauth refresh token race condition"}]}}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	codexDBPath := filepath.Join(codexHome, "state_1.sqlite")
@@ -57,7 +57,7 @@ func TestZeroWaitColdStartFallbacks(t *testing.T) {
 		t.Fatal(err)
 	}
 	claudeJSONL := filepath.Join(claudeProj, "bbbb9999-1111-2222-3333-444455556666.jsonl")
-	if err := os.WriteFile(claudeJSONL, []byte(`{"sessionId":"bbbb9999-1111-2222-3333-444455556666","cwd":"/work/web","content":"Investigating oauth token expiry"}`+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(claudeJSONL, []byte(`{"type":"user","sessionId":"bbbb9999-1111-2222-3333-444455556666","cwd":"/work/web","message":{"role":"user","content":"Investigating oauth token expiry"}}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 

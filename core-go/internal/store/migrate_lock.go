@@ -10,15 +10,16 @@ import (
 	"time"
 )
 
-var inProcessMigrateLocks sync.Map // map[string]*sync.Mutex
+var inProcessMigrateLocks sync.Map // map[string]chan struct{}
 
-func getInProcessMigrateMutex(key string) *sync.Mutex {
+func getInProcessMigrateSem(key string) chan struct{} {
 	if existing, ok := inProcessMigrateLocks.Load(key); ok {
-		return existing.(*sync.Mutex)
+		return existing.(chan struct{})
 	}
-	mu := &sync.Mutex{}
-	actual, _ := inProcessMigrateLocks.LoadOrStore(key, mu)
-	return actual.(*sync.Mutex)
+	sem := make(chan struct{}, 1)
+	sem <- struct{}{}
+	actual, _ := inProcessMigrateLocks.LoadOrStore(key, sem)
+	return actual.(chan struct{})
 }
 
 func isInMemoryDBPath(dbPath string) bool {
@@ -30,13 +31,21 @@ func isInMemoryDBPath(dbPath string) bool {
 // across both concurrent goroutines in the same process and separate OS processes
 // opening the same state.db concurrently (cold start or v1/v2 -> v3 upgrades).
 //
+// Both in-process and cross-process waits respect ctx cancellation/deadlines.
 // The lock file is placed at <dbPath>-migrate.lock (e.g. state.db-migrate.lock),
 // colocated with state.db alongside SQLite's own state.db-wal / state.db-shm files.
 func withMigrationLock(ctx context.Context, dbPath string, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("wait for migration lock: %w", err)
+	}
 	cleanKey := filepath.Clean(dbPath)
-	mu := getInProcessMigrateMutex(cleanKey)
-	mu.Lock()
-	defer mu.Unlock()
+	sem := getInProcessMigrateSem(cleanKey)
+	select {
+	case <-sem:
+		defer func() { sem <- struct{}{} }()
+	case <-ctx.Done():
+		return fmt.Errorf("wait for in-process migration lock %s: %w", cleanKey, ctx.Err())
+	}
 
 	if isInMemoryDBPath(dbPath) {
 		return fn()

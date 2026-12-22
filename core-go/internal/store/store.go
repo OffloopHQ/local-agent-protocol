@@ -108,34 +108,53 @@ type TranscriptEvent struct {
 	CreatedAt     int64  `bun:"created_at,notnull" json:"createdAt"`
 }
 
-// Open initializes state.db lazily (creating parent dir 0700), configures WAL mode, and runs Goose v3 migrations.
-func Open(ctx context.Context, dbPath string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
-		return nil, fmt.Errorf("create lap home dir: %w", err)
+func openSQLiteRW(dbPath string, busyMs int) (*sql.DB, error) {
+	if busyMs <= 0 {
+		busyMs = 10000
 	}
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(1000)&_pragma=journal_size_limit(16777216)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(ON)&_txlock=immediate", dbPath)
+	dsn := fmt.Sprintf(
+		"file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(1000)&_pragma=journal_size_limit(16777216)&_pragma=busy_timeout(%d)&_pragma=foreign_keys(ON)&_txlock=immediate",
+		dbPath, busyMs,
+	)
 	sqldb, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	sqldb.SetMaxOpenConns(1)
+	return sqldb, nil
+}
 
+func applyMigrationsNoLock(ctx context.Context, sqldb *sql.DB) error {
 	migFS, err := fs.Sub(spec.MigrationsFS, "v0.1/migrations")
 	if err != nil {
-		_ = sqldb.Close()
-		return nil, fmt.Errorf("load embedded migrations: %w", err)
+		return fmt.Errorf("load embedded migrations: %w", err)
 	}
+	provider, err := goose.NewProvider(goose.DialectSQLite3, sqldb, migFS)
+	if err != nil {
+		return fmt.Errorf("init goose provider: %w", err)
+	}
+	if _, err := provider.Up(ctx); err != nil {
+		return fmt.Errorf("apply migrations: %w", err)
+	}
+	return nil
+}
+
+// Open initializes state.db lazily (creating parent dir 0700), configures WAL mode, and runs Goose v3 migrations.
+func Open(ctx context.Context, dbPath string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		return nil, fmt.Errorf("create lap home dir: %w", err)
+	}
+	sqldb, err := openSQLiteRW(dbPath, 10000)
+	if err != nil {
+		return nil, err
+	}
+
 	migErr := withMigrationLock(ctx, dbPath, func() error {
-		provider, err := goose.NewProvider(goose.DialectSQLite3, sqldb, migFS)
-		if err != nil {
-			return fmt.Errorf("init goose provider: %w", err)
-		}
-		_, err = provider.Up(ctx)
-		return err
+		return applyMigrationsNoLock(ctx, sqldb)
 	})
 	if migErr != nil {
 		_ = sqldb.Close()
-		return nil, fmt.Errorf("apply migrations: %w", migErr)
+		return nil, migErr
 	}
 
 	bunDB := bun.NewDB(sqldb, sqlitedialect.New())
@@ -966,6 +985,7 @@ func insertTranscriptEvents(ctx context.Context, tx bun.Tx, events []*Transcript
 type SearchOpts struct {
 	Query             string
 	Driver            string
+	Drivers           []string
 	CwdSubstring      string
 	SessionURI        string
 	UpdatedAfterMs    int64
@@ -976,9 +996,10 @@ type SearchOpts struct {
 // SearchHit enriches a matched TranscriptEvent with session metadata (driver, title, cwd).
 type SearchHit struct {
 	TranscriptEvent
-	Driver string `json:"driver,omitempty"`
-	Title  string `json:"title,omitempty"`
-	Cwd    string `json:"cwd,omitempty"`
+	Driver     string `json:"driver,omitempty"`
+	Title      string `json:"title,omitempty"`
+	Cwd        string `json:"cwd,omitempty"`
+	MatchedVia string `json:"matchedVia,omitempty"`
 }
 
 func (s *Store) SearchTranscripts(ctx context.Context, query string, limit int) ([]TranscriptEvent, error) {
@@ -1042,24 +1063,7 @@ func (s *Store) SearchTranscriptsRich(ctx context.Context, opts SearchOpts) ([]S
 		}
 		// since refers to the session, including old events of a recently
 		// resumed session. Never infer an event timestamp or rowid cutoff.
-		var filters []string
-		if d := strings.TrimSpace(opts.Driver); d != "" {
-			filters = append(filters, "driver = ?")
-			args = append(args, d)
-		}
-		if c := strings.TrimSpace(opts.CwdSubstring); c != "" {
-			filters = append(filters, "cwd LIKE ?")
-			args = append(args, "%"+c+"%")
-		}
-		if opts.UpdatedAfterMs > 0 {
-			filters = append(filters, "updated_at >= ?")
-			args = append(args, opts.UpdatedAfterMs)
-		}
-		if len(filters) != 0 {
-			b.WriteString(` AND te.session_uri IN (SELECT session_uri FROM sessions WHERE `)
-			b.WriteString(strings.Join(filters, " AND "))
-			b.WriteByte(')')
-		}
+		appendSessionSearchFilters(&b, &args, opts)
 		b.WriteString(`
 				ORDER BY score, te.created_at DESC, fts.rowid LIMIT ?
 			)
@@ -1107,6 +1111,7 @@ func (s *Store) SearchTranscriptsRich(ctx context.Context, opts SearchOpts) ([]S
 					h.Title = singleLineTruncate(capString(caps, "title"), 100)
 				}
 			}
+			h.MatchedVia = "fts"
 			out = append(out, h)
 			if len(out) >= limit {
 				break
@@ -1124,10 +1129,193 @@ func (s *Store) SearchTranscriptsRich(ctx context.Context, opts SearchOpts) ([]S
 	hits, err := runQuery(opts.Query)
 	if err != nil && isFTS5SyntaxError(err) {
 		if sanitized := sanitizeFTS5Query(opts.Query); sanitized != "" && sanitized != opts.Query {
-			return runQuery(sanitized)
+			hits, err = runQuery(sanitized)
 		}
 	}
-	return hits, err
+	if err != nil {
+		return hits, err
+	}
+	if ctx.Err() == nil && (len(hits) == 0 || (len(hits) < limit && containsNonASCII(opts.Query))) {
+		if extra, extraErr := s.searchTranscriptsLiteralFallback(ctx, opts, hits, limit, maxPerSession); extraErr == nil && len(extra) > 0 {
+			hits = append(hits, extra...)
+		}
+	}
+	return hits, nil
+}
+
+func appendSessionSearchFilters(b *strings.Builder, args *[]any, opts SearchOpts) {
+	var filters []string
+	driverSet := make([]string, 0, len(opts.Drivers)+1)
+	seenDriver := make(map[string]struct{}, len(opts.Drivers)+1)
+	addDriver := func(raw string) {
+		d := strings.TrimSpace(raw)
+		if d == "" {
+			return
+		}
+		if _, ok := seenDriver[d]; ok {
+			return
+		}
+		seenDriver[d] = struct{}{}
+		driverSet = append(driverSet, d)
+	}
+	addDriver(opts.Driver)
+	for _, d := range opts.Drivers {
+		addDriver(d)
+	}
+	if len(driverSet) == 1 {
+		filters = append(filters, "driver = ?")
+		*args = append(*args, driverSet[0])
+	} else if len(driverSet) > 1 {
+		placeholders := make([]string, len(driverSet))
+		for i, d := range driverSet {
+			placeholders[i] = "?"
+			*args = append(*args, d)
+		}
+		filters = append(filters, "driver IN ("+strings.Join(placeholders, ",")+")")
+	}
+	if c := strings.TrimSpace(opts.CwdSubstring); c != "" {
+		filters = append(filters, "cwd LIKE ?")
+		*args = append(*args, "%"+c+"%")
+	}
+	if opts.UpdatedAfterMs > 0 {
+		filters = append(filters, "updated_at >= ?")
+		*args = append(*args, opts.UpdatedAfterMs)
+	}
+	if len(filters) > 0 {
+		b.WriteString(` AND te.session_uri IN (SELECT session_uri FROM sessions WHERE `)
+		b.WriteString(strings.Join(filters, " AND "))
+		b.WriteByte(')')
+	}
+}
+
+func containsNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+// SearchTranscriptsLiteral runs the bounded recent-row literal substring scan directly
+// (used when callers need to supplement zero live-verified FTS hits).
+func (s *Store) SearchTranscriptsLiteral(ctx context.Context, opts SearchOpts) ([]SearchHit, error) {
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	maxPerSession := opts.MaxHitsPerSession
+	if opts.SessionURI != "" {
+		maxPerSession = 0
+	}
+	return s.searchTranscriptsLiteralFallback(ctx, opts, nil, limit, maxPerSession)
+}
+
+// searchTranscriptsLiteralFallback supplements FTS5 unicode61 tokenization for continuous CJK
+// queries and zero-hit substring lookups (e.g. "Token" inside "refreshToken") with a bounded
+// recent-row INSTR scan, reusing the exact session filters of SearchOpts.
+func (s *Store) searchTranscriptsLiteralFallback(ctx context.Context, opts SearchOpts, existing []SearchHit, limit, maxPerSession int) ([]SearchHit, error) {
+	needle := strings.ToLower(strings.Trim(strings.TrimSpace(opts.Query), `"`))
+	if needle == "" || len(existing) >= limit {
+		return nil, nil
+	}
+
+	seenID := make(map[int64]struct{}, len(existing))
+	perSession := make(map[string]int, len(existing))
+	for _, h := range existing {
+		seenID[h.ID] = struct{}{}
+		perSession[h.SessionURI]++
+	}
+
+	var b strings.Builder
+	var args []any
+	b.WriteString(`
+		WITH recent AS (
+			SELECT
+				te.id, te.session_uri, te.turn_id, te.seq, te.role, te.kind,
+				te.tool_name, te.files_touched, te.text_snippet, te.raw_file,
+				te.raw_offset, te.raw_len, te.created_at,
+				COALESCE(s.driver, '') AS s_driver,
+				COALESCE(s.cwd, '') AS s_cwd,
+				COALESCE(s.capabilities_json, '{}') AS s_caps
+			FROM transcript_events te
+			LEFT JOIN sessions s ON s.session_uri = te.session_uri
+			WHERE 1=1`)
+	if u := strings.TrimSpace(opts.SessionURI); u != "" {
+		b.WriteString(` AND te.session_uri = ?`)
+		args = append(args, u)
+	}
+	appendSessionSearchFilters(&b, &args, opts)
+	b.WriteString(`
+			ORDER BY te.id DESC
+			LIMIT 5000
+		)
+		SELECT
+			id, session_uri, turn_id, seq, role, kind,
+			tool_name, files_touched, text_snippet, raw_file,
+			raw_offset, raw_len, created_at,
+			s_driver, s_cwd, s_caps
+		FROM recent
+		WHERE INSTR(LOWER(COALESCE(text_snippet, '')), ?) > 0
+		   OR INSTR(LOWER(COALESCE(files_touched, '')), ?) > 0
+		ORDER BY created_at DESC, id DESC
+		LIMIT ?`)
+	fetchLimit := max(limit*4, 40)
+	args = append(args, needle, needle, fetchLimit)
+
+	rows, err := s.sqldb.QueryContext(ctx, b.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var extra []SearchHit
+	for rows.Next() {
+		var h SearchHit
+		var capsJSON string
+		if err := rows.Scan(
+			&h.ID, &h.SessionURI, &h.TurnID, &h.Seq, &h.Role, &h.Kind,
+			&h.ToolName, &h.FilesTouched, &h.TextSnippet, &h.RawFile,
+			&h.RawOffset, &h.RawLen, &h.CreatedAt,
+			&h.Driver, &h.Cwd, &capsJSON,
+		); err != nil {
+			return nil, err
+		}
+		if _, dup := seenID[h.ID]; dup {
+			continue
+		}
+		if maxPerSession > 0 && perSession[h.SessionURI] >= maxPerSession {
+			continue
+		}
+		seenID[h.ID] = struct{}{}
+		perSession[h.SessionURI]++
+		if capsJSON != "" && capsJSON != "{}" {
+			var caps map[string]any
+			if json.Unmarshal([]byte(capsJSON), &caps) == nil {
+				h.Title = singleLineTruncate(capString(caps, "title"), 100)
+			}
+		}
+		inSnippet := strings.Contains(strings.ToLower(h.TextSnippet), needle)
+		inFiles := strings.Contains(strings.ToLower(h.FilesTouched), needle)
+		if inFiles && !inSnippet {
+			h.MatchedVia = "file_substr"
+		} else {
+			h.MatchedVia = "snippet_substr"
+		}
+		extra = append(extra, h)
+		if len(existing)+len(extra) >= limit {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return extra, nil
+}
+
+// IsFTS5SyntaxError reports whether err is a SQLite FTS5 query syntax error.
+func IsFTS5SyntaxError(err error) bool {
+	return isFTS5SyntaxError(err)
 }
 
 func isFTS5SyntaxError(err error) bool {
