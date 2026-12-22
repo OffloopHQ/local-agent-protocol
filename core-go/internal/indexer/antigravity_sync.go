@@ -746,60 +746,21 @@ func syncAntigravityTranscriptFile(ctx context.Context, st *store.Store, filePat
 		return
 	}
 
-	type parsedEvent struct {
-		turnID       string
-		role         string
-		kind         string
-		toolName     string
-		filesTouched []string
-		text         string
-		rawOffset    int64
-		rawLen       int64
-		createdAt    int64
-	}
-	var events []parsedEvent
-
+	batch := make([]*store.TranscriptEvent, 0, len(lines))
 	for _, ln := range lines {
+		if ctx.Err() != nil {
+			return
+		}
 		var obj map[string]any
 		if err := json.Unmarshal(ln.Data, &obj); err != nil {
 			continue
 		}
 		ts := parseAntigravityTime(obj["created_at"], mtimeMs)
-		turnID := antigravityTurnID(obj)
 		for _, ev := range parseAntigravityLineEvents(obj, maxSnippetBytes) {
-			events = append(events, parsedEvent{
-				turnID:       turnID,
-				role:         ev.Role,
-				kind:         ev.Kind,
-				toolName:     ev.ToolName,
-				filesTouched: ev.FilesTouched,
-				text:         ev.Text,
-				rawOffset:    ln.RawOffset,
-				rawLen:       ln.RawLen,
-				createdAt:    ts,
-			})
+			batch = append(batch, newTranscriptEventFromParsed(sessionURI, filePath, ev, ln.RawOffset, ln.RawLen, ts))
 		}
 	}
 
-	batch := make([]*store.TranscriptEvent, 0, len(events))
-	for _, pe := range events {
-		if ctx.Err() != nil {
-			return
-		}
-		batch = append(batch, &store.TranscriptEvent{
-			SessionURI:   sessionURI,
-			TurnID:       pe.turnID,
-			Role:         pe.role,
-			Kind:         pe.kind,
-			ToolName:     pe.toolName,
-			FilesTouched: marshalFilesTouched(pe.filesTouched),
-			TextSnippet:  pe.text,
-			RawFile:      filePath,
-			RawOffset:    pe.rawOffset,
-			RawLen:       pe.rawLen,
-			CreatedAt:    pe.createdAt,
-		})
-	}
 	inserted, err := st.CommitTranscriptDelta(ctx, existingSrc, &store.TranscriptSource{
 		SourceID:    sourceID,
 		Driver:      "antigravity",

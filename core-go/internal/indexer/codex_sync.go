@@ -824,20 +824,11 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 	}
 
 	var cwd, gitBranch, gitRepo string
-	type parsedEvent struct {
-		turnID       string
-		role         string
-		kind         string
-		toolName     string
-		filesTouched []string
-		text         string
-		rawOffset    int64
-		rawLen       int64
-		createdAt    int64
-	}
-	var events []parsedEvent
-
+	batch := make([]*store.TranscriptEvent, 0, len(lines))
 	for _, ln := range lines {
+		if ctx.Err() != nil {
+			return
+		}
 		var obj map[string]any
 		if err := json.Unmarshal(ln.Data, &obj); err != nil {
 			continue
@@ -869,17 +860,7 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 		}
 
 		for _, ev := range parseCodexLineEvents(obj, maxSnippetBytes) {
-			events = append(events, parsedEvent{
-				turnID:       ev.TurnID,
-				role:         ev.Role,
-				kind:         ev.Kind,
-				toolName:     ev.ToolName,
-				filesTouched: ev.FilesTouched,
-				text:         ev.Text,
-				rawOffset:    ln.RawOffset,
-				rawLen:       ln.RawLen,
-				createdAt:    ts,
-			})
+			batch = append(batch, newTranscriptEventFromParsed("", filePath, ev, ln.RawOffset, ln.RawLen, ts))
 		}
 	}
 
@@ -887,6 +868,9 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 		sessionID = deriveSessionIDFromFilename(filePath)
 	}
 	sessionURI := "lap://codex/" + sessionID
+	for _, ev := range batch {
+		ev.SessionURI = sessionURI
+	}
 
 	// Upsert session if missing (or enrich cwd/git metadata without clobbering attached status).
 	existingSess, _ := st.GetSession(ctx, sessionURI)
@@ -903,30 +887,12 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 		}
 		if upserted, err := upsertSessionPreserving(ctx, st, sess, false); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex upsert session %s: %v", sessionURI, err))
+			return
 		} else if upserted && existingSess == nil {
 			rep.SessionsUpserted++
 		}
 	}
 
-	batch := make([]*store.TranscriptEvent, 0, len(events))
-	for _, pe := range events {
-		if ctx.Err() != nil {
-			return
-		}
-		batch = append(batch, &store.TranscriptEvent{
-			SessionURI:   sessionURI,
-			TurnID:       pe.turnID,
-			Role:         pe.role,
-			Kind:         pe.kind,
-			ToolName:     pe.toolName,
-			FilesTouched: marshalFilesTouched(pe.filesTouched),
-			TextSnippet:  pe.text,
-			RawFile:      filePath,
-			RawOffset:    pe.rawOffset,
-			RawLen:       pe.rawLen,
-			CreatedAt:    pe.createdAt,
-		})
-	}
 	inserted, err := st.CommitTranscriptDelta(ctx, existingSrc, &store.TranscriptSource{
 		SourceID:    sourceID,
 		Driver:      "codex",

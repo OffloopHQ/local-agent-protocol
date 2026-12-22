@@ -1142,7 +1142,7 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 		}
 
 		ts := parseTimestampMs(obj["timestamp"], parseTimestampMs(obj["created_at"], mtimeMs))
-		turnID := stringFromMap(obj, "uuid", "turn_id", "turnId", "id")
+		turnID := claudeLineTurnID(obj)
 		lineType := strings.ToLower(stringFromMap(obj, "type"))
 
 		parsed := parseClaudeLineEvents(obj, lineType, turnID, ln.RawOffset, ln.RawLen, ts)

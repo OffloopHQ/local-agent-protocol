@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 )
 
 // ParsedDiskEvent is the canonical, ordered event extracted from a single raw JSONL line.
-// Both transcript indexers (with maxBytes = maxSnippetBytes) and pkg/reader source verification
-// (with maxBytes = 0 for untruncated disk text) share this exact extraction logic so indexed
-// rows and verified disk events cannot drift.
+// Transcript indexers (maxBytes = maxSnippetBytes), disk fallback readers, and downstream
+// source verifiers (maxBytes = 0 for untruncated disk text) share this exact extraction logic
+// so indexed rows and verified disk events cannot drift.
 type ParsedDiskEvent struct {
 	TurnID       string
 	Role         string
@@ -23,6 +25,26 @@ type ParsedDiskEvent struct {
 // maxBytes <= 0 returns strings.TrimSpace(s) without truncation.
 func TruncateSnippet(s string, maxBytes int) string {
 	return truncateSnippet(s, maxBytes)
+}
+
+func claudeLineTurnID(obj map[string]any) string {
+	return stringFromMap(obj, "uuid", "turn_id", "turnId", "id")
+}
+
+func newTranscriptEventFromParsed(sessionURI, filePath string, ev ParsedDiskEvent, rawOffset, rawLen, createdAt int64) *store.TranscriptEvent {
+	return &store.TranscriptEvent{
+		SessionURI:   sessionURI,
+		TurnID:       ev.TurnID,
+		Role:         ev.Role,
+		Kind:         ev.Kind,
+		ToolName:     ev.ToolName,
+		FilesTouched: marshalFilesTouched(ev.FilesTouched),
+		TextSnippet:  ev.Text,
+		RawFile:      filePath,
+		RawOffset:    rawOffset,
+		RawLen:       rawLen,
+		CreatedAt:    createdAt,
+	}
 }
 
 // ParseDiskLineEvents re-parses one raw JSONL line for provider using the exact
@@ -40,7 +62,7 @@ func ParseDiskLineEvents(provider string, rawLine []byte) ([]ParsedDiskEvent, er
 		return parseCodexLineEvents(obj, 0), nil
 	case "claude-code", "claude", "claude-cowork":
 		lineType := strings.ToLower(stringFromMap(obj, "type"))
-		turnID := stringFromMap(obj, "uuid", "id", "requestId")
+		turnID := claudeLineTurnID(obj)
 		evs := parseClaudeLineEventsWithCap(obj, lineType, turnID, 0, 0, 0, 0)
 		out := make([]ParsedDiskEvent, 0, len(evs))
 		for _, ev := range evs {
@@ -61,6 +83,7 @@ func ParseDiskLineEvents(provider string, rawLine []byte) ([]ParsedDiskEvent, er
 
 func parseAntigravityLineEvents(obj map[string]any, maxBytes int) []ParsedDiskEvent {
 	evType := strings.ToUpper(stringFromMap(obj, "type"))
+	turnID := antigravityTurnID(obj)
 	var events []ParsedDiskEvent
 
 	switch evType {
@@ -68,18 +91,20 @@ func parseAntigravityLineEvents(obj map[string]any, maxBytes int) []ParsedDiskEv
 		text := stringFromMap(obj, "content")
 		if text != "" {
 			events = append(events, ParsedDiskEvent{
-				Role: "user",
-				Kind: "message",
-				Text: truncateSnippet(text, maxBytes),
+				TurnID: turnID,
+				Role:   "user",
+				Kind:   "message",
+				Text:   truncateSnippet(text, maxBytes),
 			})
 		}
 
 	case "PLANNER_RESPONSE":
 		if content := stringFromMap(obj, "content"); content != "" {
 			events = append(events, ParsedDiskEvent{
-				Role: "assistant",
-				Kind: "message",
-				Text: truncateSnippet(content, maxBytes),
+				TurnID: turnID,
+				Role:   "assistant",
+				Kind:   "message",
+				Text:   truncateSnippet(content, maxBytes),
 			})
 		}
 		if tcs, ok := obj["tool_calls"].([]any); ok {
@@ -106,6 +131,7 @@ func parseAntigravityLineEvents(obj map[string]any, maxBytes int) []ParsedDiskEv
 				snippet := strings.TrimSpace(toolName + " " + argText)
 				if toolName != "" || snippet != "" {
 					events = append(events, ParsedDiskEvent{
+						TurnID:       turnID,
 						Role:         "assistant",
 						Kind:         "tool_call",
 						ToolName:     toolName,
@@ -128,9 +154,10 @@ func parseAntigravityLineEvents(obj map[string]any, maxBytes int) []ParsedDiskEv
 				text = status
 			}
 			events = append(events, ParsedDiskEvent{
-				Role: "tool",
-				Kind: kind,
-				Text: truncateSnippet(text, maxBytes),
+				TurnID: turnID,
+				Role:   "tool",
+				Kind:   kind,
+				Text:   truncateSnippet(text, maxBytes),
 			})
 		}
 	}
