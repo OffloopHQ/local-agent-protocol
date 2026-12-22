@@ -195,6 +195,9 @@ func (b *SessionReadBatch) ensureSessionIndexed(ctx context.Context, st *store.S
 				_ = st.UpsertSession(ctx, sess)
 			}
 			syncCodexJSONLFile(ctx, st, rolloutPath, rep)
+			if ctx.Err() == nil && len(rep.Warnings) != 0 {
+				return errors.New("failed to refresh Codex transcript index")
+			}
 		}
 	case "claude-code", "claude", "claude-cowork":
 		drv := sess.Driver
@@ -311,6 +314,9 @@ func (b *SessionReadBatch) ensureSessionIndexed(ctx context.Context, st *store.S
 		}
 
 		syncAntigravityTranscriptFile(ctx, st, resolvedPath, sess.SessionURI, rep)
+		if ctx.Err() == nil && len(rep.Warnings) != 0 {
+			return errors.New("failed to refresh Antigravity transcript index")
+		}
 	}
 	return ctx.Err()
 }

@@ -1278,10 +1278,14 @@ func syncClaudeJSONLFile(ctx context.Context, st *store.Store, filePath, driver,
 }
 
 func parseClaudeLineEvents(obj map[string]any, lineType, turnID string, rawOffset, rawLen, ts int64) []claudeParsedEvent {
+	return parseClaudeLineEventsWithCap(obj, lineType, turnID, rawOffset, rawLen, ts, maxSnippetBytes)
+}
+
+func parseClaudeLineEventsWithCap(obj map[string]any, lineType, turnID string, rawOffset, rawLen, ts int64, maxBytes int) []claudeParsedEvent {
 	// Standard Claude Code / Cowork message envelope: {type: "user"|"assistant"|"system", message: {role, content}}
 	if msg, ok := obj["message"].(map[string]any); ok {
 		role := normalizeRole(stringFromMap(msg, "role"), normalizeRole(lineType, "assistant"))
-		return parseClaudeMessageContent(msg["content"], role, turnID, rawOffset, rawLen, ts)
+		return parseClaudeMessageContentWithCap(msg["content"], role, turnID, rawOffset, rawLen, ts, maxBytes)
 	}
 
 	// Fallback for flat audit lines (e.g., Cowork audit JSONL or system lines without nested message).
@@ -1289,7 +1293,7 @@ func parseClaudeLineEvents(obj map[string]any, lineType, turnID string, rawOffse
 	case "user", "assistant", "system", "tool", "tool_use", "tool_result", "error", "message":
 		role := normalizeRole(stringFromMap(obj, "role"), normalizeRole(lineType, "system"))
 		if content, hasContent := obj["content"]; hasContent {
-			if evs := parseClaudeMessageContent(content, role, turnID, rawOffset, rawLen, ts); len(evs) > 0 {
+			if evs := parseClaudeMessageContentWithCap(content, role, turnID, rawOffset, rawLen, ts, maxBytes); len(evs) > 0 {
 				return evs
 			}
 		}
@@ -1318,7 +1322,7 @@ func parseClaudeLineEvents(obj map[string]any, lineType, turnID string, rawOffse
 			kind:         kind,
 			toolName:     toolName,
 			filesTouched: files,
-			text:         truncateSnippet(text, maxSnippetBytes),
+			text:         truncateSnippet(text, maxBytes),
 			rawOffset:    rawOffset,
 			rawLen:       rawLen,
 			createdAt:    ts,
@@ -1328,14 +1332,14 @@ func parseClaudeLineEvents(obj map[string]any, lineType, turnID string, rawOffse
 		if roleRaw := stringFromMap(obj, "role"); roleRaw != "" {
 			role := normalizeRole(roleRaw, "assistant")
 			if content, ok := obj["content"]; ok {
-				return parseClaudeMessageContent(content, role, turnID, rawOffset, rawLen, ts)
+				return parseClaudeMessageContentWithCap(content, role, turnID, rawOffset, rawLen, ts, maxBytes)
 			}
 			if text := stringFromMap(obj, "text", "message"); text != "" {
 				return []claudeParsedEvent{{
 					turnID:    turnID,
 					role:      role,
 					kind:      "message",
-					text:      truncateSnippet(text, maxSnippetBytes),
+					text:      truncateSnippet(text, maxBytes),
 					rawOffset: rawOffset,
 					rawLen:    rawLen,
 					createdAt: ts,
@@ -1346,10 +1350,10 @@ func parseClaudeLineEvents(obj map[string]any, lineType, turnID string, rawOffse
 	return nil
 }
 
-func parseClaudeMessageContent(content any, role, turnID string, rawOffset, rawLen, ts int64) []claudeParsedEvent {
+func parseClaudeMessageContentWithCap(content any, role, turnID string, rawOffset, rawLen, ts int64, maxBytes int) []claudeParsedEvent {
 	switch c := content.(type) {
 	case string:
-		text := truncateSnippet(c, maxSnippetBytes)
+		text := truncateSnippet(c, maxBytes)
 		if text == "" {
 			return nil
 		}
@@ -1373,7 +1377,7 @@ func parseClaudeMessageContent(content any, role, turnID string, rawOffset, rawL
 			blkType := strings.ToLower(stringFromMap(blk, "type"))
 			switch blkType {
 			case "text":
-				if text := truncateSnippet(stringFromMap(blk, "text"), maxSnippetBytes); text != "" {
+				if text := truncateSnippet(stringFromMap(blk, "text"), maxBytes); text != "" {
 					out = append(out, claudeParsedEvent{
 						turnID:    turnID,
 						role:      role,
@@ -1386,7 +1390,7 @@ func parseClaudeMessageContent(content any, role, turnID string, rawOffset, rawL
 				}
 
 			case "thinking":
-				if text := truncateSnippet(stringFromMap(blk, "thinking", "text"), maxSnippetBytes); text != "" {
+				if text := truncateSnippet(stringFromMap(blk, "thinking", "text"), maxBytes); text != "" {
 					out = append(out, claudeParsedEvent{
 						turnID:    turnID,
 						role:      role,
@@ -1415,7 +1419,7 @@ func parseClaudeMessageContent(content any, role, turnID string, rawOffset, rawL
 					kind:         "tool_call",
 					toolName:     toolName,
 					filesTouched: files,
-					text:         truncateSnippet(snippet, maxSnippetBytes),
+					text:         truncateSnippet(snippet, maxBytes),
 					rawOffset:    rawOffset,
 					rawLen:       rawLen,
 					createdAt:    ts,
@@ -1431,7 +1435,7 @@ func parseClaudeMessageContent(content any, role, turnID string, rawOffset, rawL
 					turnID:    turnID,
 					role:      "tool",
 					kind:      kind,
-					text:      truncateSnippet(resText, maxSnippetBytes),
+					text:      truncateSnippet(resText, maxBytes),
 					rawOffset: rawOffset,
 					rawLen:    rawLen,
 					createdAt: ts,
