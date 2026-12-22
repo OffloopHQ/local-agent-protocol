@@ -1,0 +1,718 @@
+package reader_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base32"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pressly/goose/v3"
+	_ "modernc.org/sqlite"
+
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/indexer"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+	"github.com/OffloopHQ/local-agent-protocol/core-go/pkg/reader"
+	"github.com/OffloopHQ/local-agent-protocol/spec"
+)
+
+func isolateReaderEnv(t *testing.T) (tmp, dbPath, codexHome, claudeHome, agyHome string) {
+	t.Helper()
+	tmp = t.TempDir()
+	dbPath = filepath.Join(tmp, "lap", "state.db")
+	codexHome = filepath.Join(tmp, "codex")
+	claudeHome = filepath.Join(tmp, "claude")
+	agyHome = filepath.Join(tmp, "gemini")
+	t.Setenv("CODEX_HOME", codexHome)
+	t.Setenv("LAP_CLAUDE_HOME", claudeHome)
+	t.Setenv("LAP_CLAUDE_APPSUPPORT", filepath.Join(tmp, "claude-app"))
+	t.Setenv("LAP_GEMINI_HOME", agyHome)
+	t.Setenv("LAP_ANTIGRAVITY_HOME", agyHome)
+	t.Setenv("LAP_OPENCODE_DATA_DIR", filepath.Join(tmp, "opencode"))
+	t.Setenv("LAP_GROK_HOME", filepath.Join(tmp, "grok"))
+	t.Setenv("LAP_DISABLE_LIVE_CLI_PROBE", "1")
+	t.Setenv("LAP_TRANSCRIPT_RETENTION_DAYS", "")
+	return
+}
+
+func TestReader_FullHydrationAbove4096WhitespaceBoundariesAndMultiToolCall(t *testing.T) {
+	_, dbPath, codexHome, _, agyHome := isolateReaderEnv(t)
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	// Cover exact 4096-byte truncation boundaries:
+	// 1. 8000-byte normal text
+	// 2. Single space at byte 4096 (Round 2 P1-5 exact reproducer!)
+	// 3. Consecutive spaces + newline straddling byte 4096
+	// 4. Multi-byte UTF-8 CJK straddling byte 4096
+	longMsg1 := "START_8K_" + strings.Repeat("A", 7980) + "_END_8K"
+	spaceBoundary := strings.Repeat("A", 4095) + " " + "SPACE_END"
+	multiSpaceBoundary := strings.Repeat("B", 4090) + "   \n  " + "MULTISPACE_END"
+	utf8Boundary := strings.Repeat("C", 4094) + "中文字界_UTF8_END"
+
+	codexDir := filepath.Join(codexHome, "sessions", "2026", "12", "22")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexFile := filepath.Join(codexDir, "rollout-2026-12-22T10-00-00-long-codex-1.jsonl")
+	codexLines := strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":"long-codex-1","cwd":"/repo/demo"}}`, nowISO),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`, nowISO, longMsg1),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":%q}]}}`, nowISO, spaceBoundary),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`, nowISO, multiSpaceBoundary),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":%q}]}}`, nowISO, utf8Boundary),
+	}, "\n") + "\n"
+	if err := os.WriteFile(codexFile, []byte(codexLines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	agyDir := filepath.Join(agyHome, "antigravity-cli", "brain", "long-agy-1", ".system_generated", "logs")
+	if err := os.MkdirAll(agyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shared := strings.Repeat("B", 4200)
+	agyRec := map[string]any{
+		"type":       "PLANNER_RESPONSE",
+		"step_index": 1,
+		"created_at": nowISO,
+		"content":    "two large edits",
+		"tool_calls": []any{
+			map[string]any{"name": "edit_file", "args": map[string]any{"path": "/a.go", "content": shared + "_TAIL_ONE"}},
+			map[string]any{"name": "edit_file", "args": map[string]any{"path": "/a.go", "content": shared + "_TAIL_TWO"}},
+		},
+	}
+	b, _ := json.Marshal(agyRec)
+	if err := os.WriteFile(filepath.Join(agyDir, "transcript.jsonl"), append(b, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	rdr := reader.New(reader.Config{DBPath: dbPath})
+
+	if _, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "START_8K", Providers: []string{"codex"}}); err != nil {
+		t.Fatalf("Search error: %v", err)
+	}
+
+	// Sequential pagination via NextSeq across all 4 boundary messages.
+	expected := []string{longMsg1, spaceBoundary, multiSpaceBoundary, utf8Boundary}
+	fromSeq := 1
+	for i, want := range expected {
+		resp, err := rdr.Read(ctx, reader.ReadRequest{
+			V:          1,
+			SessionURI: "lap://codex/long-codex-1",
+			FromSeq:    fromSeq,
+			Limit:      1,
+			MaxChars:   16_000,
+		})
+		if err != nil {
+			t.Fatalf("Read seq=%d failed: %v", fromSeq, err)
+		}
+		if len(resp.Events) != 1 || resp.Events[0].Text != want || resp.Events[0].Truncated || resp.Partial {
+			t.Fatalf("seq=%d hydration mismatch: gotLen=%d wantLen=%d truncated=%v partial=%v", fromSeq, len(resp.Events[0].Text), len(want), resp.Events[0].Truncated, resp.Partial)
+		}
+		if i < len(expected)-1 {
+			if resp.NextSeq == nil || *resp.NextSeq != fromSeq+1 {
+				t.Fatalf("expected NextSeq=%d, got %v", fromSeq+1, resp.NextSeq)
+			}
+			fromSeq = *resp.NextSeq
+		} else if resp.NextSeq != nil {
+			t.Fatalf("expected nil NextSeq on last event, got %d", *resp.NextSeq)
+		}
+	}
+
+	// Antigravity multi-event >4200B edit_file exact hydration on isolated page.
+	if _, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "two large edits", Providers: []string{"antigravity"}}); err != nil {
+		t.Fatalf("Search antigravity error: %v", err)
+	}
+	p3, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://antigravity/long-agy-1", FromSeq: 3, Limit: 1, MaxChars: 16_000})
+	if err != nil || len(p3.Events) != 1 || !strings.Contains(p3.Events[0].Text, "_TAIL_TWO") || strings.Contains(p3.Events[0].Text, "_TAIL_ONE") {
+		t.Fatalf("expected exact second >4200B edit_file call, got resp=%+v err=%v", p3, err)
+	}
+
+	// Deleting raw file fails Read with ErrSourceChanged.
+	if err := os.Remove(codexFile); err != nil {
+		t.Fatal(err)
+	}
+	_, err = rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://codex/long-codex-1", FromSeq: 1, Limit: 1})
+	var rErr *reader.Error
+	if !errors.As(err, &rErr) || rErr.Code != reader.ErrSourceChanged {
+		t.Fatalf("expected ErrSourceChanged after deleting raw file, got %v", err)
+	}
+}
+
+func TestReader_FTSErrorsGeminiTruncationAndFilesMentionedOnly(t *testing.T) {
+	tmp, dbPath, _, _, _ := isolateReaderEnv(t)
+	ctx := context.Background()
+
+	// Real Gemini chat JSON file on disk (no nonexistent fake.json!).
+	geminiTrunc := "geminiNeedle " + strings.Repeat("G", 4075) + "        "
+	if len(geminiTrunc) != 4096 {
+		t.Fatalf("expected 4096-byte raw gemini snippet, got %d", len(geminiTrunc))
+	}
+	geminiFile := filepath.Join(tmp, "gemini-chat.json")
+	geminiFull := geminiTrunc + "MORE_TAIL"
+	geminiBody, _ := json.Marshal(map[string]any{"sessionId": "gem-1", "messages": []any{map[string]any{"role": "assistant", "content": geminiFull}}})
+	if err := os.WriteFile(geminiFile, geminiBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertSession(ctx, &store.Session{
+		SessionURI:       "lap://gemini-cli/gem-1",
+		Driver:           "gemini-cli",
+		Ownership:        "observed",
+		Status:           "stopped",
+		CapabilitiesJSON: `{"title":"Gemini Session"}`,
+		UpdatedAt:        time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertTranscriptEventsBatch(ctx, []*store.TranscriptEvent{
+		{
+			SessionURI:   "lap://gemini-cli/gem-1",
+			Seq:          1,
+			Role:         "assistant",
+			Kind:         "message",
+			ToolName:     "edit_file",
+			FilesTouched: `["/repo/main.go"]`,
+			TextSnippet:  geminiTrunc,
+			RawFile:      geminiFile,
+			RawOffset:    0,
+			RawLen:       int64(len(geminiBody)),
+			CreatedAt:    time.Now().UnixMilli(),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	rdr := reader.New(reader.Config{DBPath: dbPath})
+
+	// P1-8: Unsearchable quote-only queries return ErrInvalidRequest.
+	for _, badQ := range []string{`"`, `""`, `"""`} {
+		_, err = rdr.Search(ctx, reader.SearchRequest{V: 1, Query: badQ})
+		var rErr *reader.Error
+		if !errors.As(err, &rErr) || rErr.Code != reader.ErrInvalidRequest {
+			t.Fatalf("expected ErrInvalidRequest for %q, got %v", badQ, err)
+		}
+	}
+
+	// P1-3 & P2-2: Gemini alias matches driver="gemini-cli", files_modified stays omitted without verified write proof.
+	sResp, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "geminiNeedle", Providers: []string{"gemini"}})
+	if err != nil || len(sResp.Hits) != 1 || sResp.Hits[0].Provider != "gemini-cli" {
+		t.Fatalf("expected 1 gemini-cli hit, got resp=%+v err=%v", sResp, err)
+	}
+	if len(sResp.Hits[0].FilesModified) != 0 {
+		t.Fatalf("expected no unverified files_modified: %+v", sResp.Hits[0])
+	}
+
+	// Gemini now hydrates full untruncated text from its JSON chat file (even >4096B with trailing spaces at cut boundary!).
+	gRead, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://gemini-cli/gem-1", FromSeq: 1, Limit: 1, MaxChars: 16_000})
+	if err != nil || len(gRead.Events) != 1 || gRead.Events[0].Text != geminiFull || gRead.Events[0].Truncated {
+		t.Fatalf("expected full hydrated Gemini text, got resp=%+v err=%v", gRead, err)
+	}
+
+	// Deleting the Gemini JSON file MUST filter Search hits and reject Read with ErrSourceChanged!
+	if err := os.Remove(geminiFile); err != nil {
+		t.Fatal(err)
+	}
+	gDelSearch, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "geminiNeedle", Providers: []string{"gemini-cli"}})
+	if err != nil || len(gDelSearch.Hits) != 0 {
+		t.Fatalf("expected 0 hits after deleting Gemini JSON file, got resp=%+v err=%v", gDelSearch, err)
+	}
+	_, err = rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://gemini-cli/gem-1", FromSeq: 1, Limit: 1})
+	var delErr *reader.Error
+	if !errors.As(err, &delErr) || delErr.Code != reader.ErrSourceChanged {
+		t.Fatalf("expected ErrSourceChanged after deleting Gemini JSON file, got %v", err)
+	}
+
+	// P1-8 & P2-3: Actual SQLite FTS execution failure (e.g. broken transcript_fts) MUST return ErrInternalError, NOT ok=true hits=[].
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`DROP TABLE transcript_fts; CREATE TABLE transcript_fts(id);`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+	_, err = rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "geminiNeedle", Providers: []string{"gemini-cli"}})
+	var rErr *reader.Error
+	if !errors.As(err, &rErr) || (rErr.Code != reader.ErrInternalError && rErr.Code != reader.ErrInvalidRequest) {
+		t.Fatalf("expected typed error on real FTS execution failure, got %v", err)
+	}
+}
+
+func TestReader_RealV4ReadOnlyContinuousPaginationIntoDiskTail(t *testing.T) {
+	_, dbPath, codexHome, _, _ := isolateReaderEnv(t)
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	// Build a REAL v4 database using Goose UpTo(4).
+	sqldb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migFS, err := fs.Sub(spec.MigrationsFS, "v0.1/migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov, err := goose.NewProvider(goose.DialectSQLite3, sqldb, migFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prov.UpTo(context.Background(), 4); err != nil {
+		t.Fatalf("UpTo(4): %v", err)
+	}
+
+	// Disk has 3 events (seq 1, 2, 3), while frozen v4 DB only has seq 1.
+	codexID := "v4-codex-exact-1"
+	codexDir := filepath.Join(codexHome, "sessions", "2026", "12", "22")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexFile := filepath.Join(codexDir, "rollout-2026-12-22T10-00-00-"+codexID+".jsonl")
+	l1 := fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":%q,"cwd":"/repo/v4"}}`, nowISO, codexID)
+	l2 := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"olderEventInV4"}]}}`, nowISO)
+	l3 := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"newerEventTwoOnDisk"}]}}`, nowISO)
+	l4 := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"newerEventThreeOnDisk"}]}}`, nowISO)
+	if err := os.WriteFile(codexFile, []byte(strings.Join([]string{l1, l2, l3, l4}, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = sqldb.Exec(`INSERT INTO sessions (session_uri, driver, ownership, status, capabilities_json, updated_at) VALUES (?, 'codex', 'observed', 'stopped', '{}', 1000)`, "lap://codex/"+codexID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = sqldb.Exec(`INSERT INTO transcript_events (session_uri, turn_id, seq, role, kind, tool_name, files_touched, text_snippet, raw_file, raw_offset, raw_len, created_at) VALUES (?, '', 1, 'user', 'message', '', '', 'olderEventInV4', ?, ?, ?, 1001)`,
+		"lap://codex/"+codexID, codexFile, len(l1)+1, len(l2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqldb.Close()
+
+	ctx := context.Background()
+	rdr := reader.New(reader.Config{DBPath: dbPath})
+
+	// P1-4 Case A: Single wide Read(FromSeq=1, Limit=5) fills DB event + disk tail events (all 3!).
+	wide, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://codex/" + codexID, FromSeq: 1, Limit: 5})
+	if err != nil {
+		t.Fatalf("ro_compat wide Read error: %v", err)
+	}
+	if len(wide.Events) != 3 || wide.Events[0].Text != "olderEventInV4" || wide.Events[1].Text != "newerEventTwoOnDisk" || wide.Events[2].Text != "newerEventThreeOnDisk" || wide.NextSeq != nil {
+		t.Fatalf("expected all 3 events seamlessly across DB+disk tail, got %+v", wide)
+	}
+
+	// P1-4 Case B: Page-by-page Read(Limit=1) advances NextSeq from DB (1 -> 2) into disk tail (2 -> 3 -> nil)!
+	p1, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://codex/" + codexID, FromSeq: 1, Limit: 1})
+	if err != nil || len(p1.Events) != 1 || p1.NextSeq == nil || *p1.NextSeq != 2 {
+		t.Fatalf("expected page 1 NextSeq=2 into disk tail, got resp=%+v err=%v", p1, err)
+	}
+	p2, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://codex/" + codexID, FromSeq: *p1.NextSeq, Limit: 1})
+	if err != nil || len(p2.Events) != 1 || p2.Events[0].Text != "newerEventTwoOnDisk" || p2.NextSeq == nil || *p2.NextSeq != 3 {
+		t.Fatalf("expected page 2 NextSeq=3, got resp=%+v err=%v", p2, err)
+	}
+	p3, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://codex/" + codexID, FromSeq: *p2.NextSeq, Limit: 1})
+	if err != nil || len(p3.Events) != 1 || p3.Events[0].Text != "newerEventThreeOnDisk" || p3.NextSeq != nil {
+		t.Fatalf("expected page 3 terminal, got resp=%+v err=%v", p3, err)
+	}
+
+	// P1-2: Disk Search jump directly to seq=3 works.
+	sResp, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "newerEventThreeOnDisk", Providers: []string{"codex"}})
+	if err != nil || len(sResp.Hits) != 1 || sResp.Hits[0].Seq != 3 {
+		t.Fatalf("expected ro_compat disk hit at seq=3, got resp=%+v err=%v", sResp, err)
+	}
+
+	// P1-7: Cancelled context during Read maps cleanly to retryable ErrTimeout.
+	cCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = rdr.Read(cCtx, reader.ReadRequest{V: 1, SessionURI: "lap://codex/" + codexID, FromSeq: 2, Limit: 1})
+	var rErr *reader.Error
+	if !errors.As(err, &rErr) || rErr.Code != reader.ErrTimeout || !rErr.Retryable {
+		t.Fatalf("expected retryable ErrTimeout on cancelled Read, got %v", err)
+	}
+
+	// Verify real v4 remained unmigrated.
+	verifyDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var maxVer int64
+	if err := verifyDB.QueryRow(`SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`).Scan(&maxVer); err != nil {
+		t.Fatal(err)
+	}
+	verifyDB.Close()
+	if maxVer != 4 {
+		t.Fatalf("expected real v4 to remain unmigrated, got %d", maxVer)
+	}
+}
+
+func TestReader_SyncLockBusyPartialReason(t *testing.T) {
+	_, dbPath, codexHome, _, _ := isolateReaderEnv(t)
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	codexDir := filepath.Join(codexHome, "sessions", "2026", "12", "22")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "rollout-2026-12-22T10-00-00-lock-codex-1.jsonl"), []byte(
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":"lock-codex-1","cwd":"/repo/l"}}`+"\n", nowISO)+
+			fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"lockToken check"}]}}`+"\n", nowISO),
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := indexer.SyncAll(ctx, st, indexer.SyncOptions{Drivers: []string{"codex"}}); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	lock, acquired := indexer.TryAcquireSyncLock(filepath.Dir(dbPath))
+	if !acquired {
+		t.Fatalf("expected to acquire sync.lock")
+	}
+	defer lock.Release()
+
+	rdr := reader.New(reader.Config{DBPath: dbPath})
+	resp, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "lockToken", Providers: []string{"codex"}})
+	if err != nil {
+		t.Fatalf("Search under sync.lock error: %v", err)
+	}
+	if !resp.Partial || len(resp.PartialReasons) == 0 || resp.PartialReasons[0] != "sync_lock_busy" {
+		t.Fatalf("expected sync_lock_busy partial reason, got %+v", resp)
+	}
+}
+
+func TestReader_SearchVerifiesLiveSourceSessionIDAndSubstrMatchedVia(t *testing.T) {
+	_, dbPath, codexHome, _, _ := isolateReaderEnv(t)
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	codexDir := filepath.Join(codexHome, "sessions", "2026", "12", "22")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexID := "id-verify-1111"
+	codexFile := filepath.Join(codexDir, "rollout-2026-12-22T10-00-00-"+codexID+".jsonl")
+	original := strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":%q,"cwd":"/repo/v"}}`, nowISO, codexID),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"secretRefreshToken uniqueAlpha"}]}}`, nowISO),
+	}, "\n") + "\n"
+	if err := os.WriteFile(codexFile, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	rdr := reader.New(reader.Config{DBPath: dbPath})
+
+	// P2-1: ASCII substring "RefreshToken" hits "secretRefreshToken" with matched_via == "snippet_substr".
+	subResp, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "RefreshToken", Providers: []string{"codex"}})
+	if err != nil || len(subResp.Hits) != 1 || subResp.Hits[0].MatchedVia != "snippet_substr" {
+		t.Fatalf("expected snippet_substr hit for ASCII substring, got resp=%+v err=%v", subResp, err)
+	}
+
+	// P1-2: Replace ONLY session_meta.id with same-length other ID while keeping event offset/len/content identical!
+	swappedID := strings.Replace(original, codexID, "id-verify-9999", 1)
+	if len(swappedID) != len(original) {
+		t.Fatalf("expected equal-length session ID swap")
+	}
+	if err := os.WriteFile(codexFile, []byte(swappedID), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://codex/" + codexID, FromSeq: 1, Limit: 5})
+	var rErr *reader.Error
+	if !errors.As(err, &rErr) || rErr.Code != reader.ErrSourceChanged {
+		t.Fatalf("Read must reject file whose session_meta.id was swapped to another session, got %v", err)
+	}
+	swappedSearch, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "uniqueAlpha", Providers: []string{"codex"}})
+	if err != nil {
+		t.Fatalf("Search error: %v", err)
+	}
+	for _, h := range swappedSearch.Hits {
+		if h.SessionURI == "lap://codex/"+codexID {
+			t.Fatalf("Search must NOT return stale session %s after session_meta.id changed", codexID)
+		}
+	}
+
+	// Restore original, then test same-length content overwrite -> Search MUST NOT replay overwritten secret!
+	if err := os.WriteFile(codexFile, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overwritten := strings.Replace(original, "secretRefreshToken", "xxxxxxxxxxxxxxxxxx", 1)
+	if len(overwritten) != len(original) {
+		t.Fatalf("expected equal-length overwrite")
+	}
+	if err := os.WriteFile(codexFile, []byte(overwritten), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	owResp, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "secretRefreshToken", Providers: []string{"codex"}})
+	if err != nil {
+		t.Fatalf("Search after overwrite error: %v", err)
+	}
+	if len(owResp.Hits) != 0 {
+		t.Fatalf("Search must NOT replay overwritten content from cache, got %+v", owResp.Hits)
+	}
+
+	// Delete file -> Search MUST NOT return deleted file's cached hits!
+	if err := os.Remove(codexFile); err != nil {
+		t.Fatal(err)
+	}
+	delResp, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "uniqueAlpha", Providers: []string{"codex"}})
+	if err != nil {
+		t.Fatalf("Search after delete error: %v", err)
+	}
+	if len(delResp.Hits) != 0 {
+		t.Fatalf("Search must NOT return deleted file's cached hits, got %+v", delResp.Hits)
+	}
+}
+
+func TestReader_ClaudePerRecordSessionIDAndFilesPathOverwriteAndPostVerifyFallback(t *testing.T) {
+	_, dbPath, codexHome, claudeHome, _ := isolateReaderEnv(t)
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	// 1. Claude session with 2 records: line 1 stays claude-sess-A, line 2 gets swapped to claude-sess-B!
+	claudeDir := filepath.Join(claudeHome, "projects", "-tmp-c")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeFile := filepath.Join(claudeDir, "claude-sess-A.jsonl")
+	cLine1 := fmt.Sprintf(`{"type":"user","sessionId":"claude-sess-A","cwd":"/tmp/c","uuid":"u1","timestamp":%q,"message":{"role":"user","content":"first record in A"}}`, nowISO)
+	cLine2 := fmt.Sprintf(`{"type":"assistant","sessionId":"claude-sess-A","cwd":"/tmp/c","uuid":"u2","timestamp":%q,"message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"edit_file","input":{"file_path":"/repo/secret.go","content":"claudePerRecordNeedle"}}]}}`, nowISO)
+	if err := os.WriteFile(claudeFile, []byte(cLine1+"\n"+cLine2+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	rdr := reader.New(reader.Config{DBPath: dbPath})
+
+	// Index Claude session via Search.
+	if resp, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "claudePerRecordNeedle", Providers: []string{"claude-code"}}); err != nil || len(resp.Hits) != 1 {
+		t.Fatalf("initial claude search failed: resp=%+v err=%v", resp, err)
+	}
+
+	// Swap ONLY line 2's sessionId to "claude-sess-B" AND set isSidechain:true (P1-1 circular-validation attack!).
+	swappedSidechain := strings.Replace(cLine2, `"sessionId":"claude-sess-A"`, `"sessionId":"claude-sess-B","isSidechain":true`, 1)
+	if err := os.WriteFile(claudeFile, []byte(cLine1+"\n"+swappedSidechain+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://claude-code/claude-sess-A", FromSeq: 2, Limit: 1})
+	var rErr *reader.Error
+	if !errors.As(err, &rErr) || rErr.Code != reader.ErrSourceChanged {
+		t.Fatalf("expected ErrSourceChanged when Claude line 2 carries isSidechain:true + sessionId:claude-sess-B, got %v", err)
+	}
+	swappedSearch, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "claudePerRecordNeedle", Providers: []string{"claude-code"}})
+	if err != nil || len(swappedSearch.Hits) != 0 {
+		t.Fatalf("Search must skip Claude record with forged isSidechain+other sessionId, got resp=%+v err=%v", swappedSearch, err)
+	}
+
+	// Restore sessionId, then perform equal-length overwrite of file_path ("/repo/secret.go" -> "/repo/public.go").
+	pathOverwritten := strings.Replace(cLine2, "/repo/secret.go", "/repo/public.go", 1)
+	if err := os.WriteFile(claudeFile, []byte(cLine1+"\n"+pathOverwritten+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pathSearch, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "secret.go", Providers: []string{"claude-code"}})
+	if err != nil || len(pathSearch.Hits) != 0 {
+		t.Fatalf("Search must NOT return overwritten cached file_path, got resp=%+v err=%v", pathSearch, err)
+	}
+
+	// 2. Post-verification ASCII substring fallback: FTS matches a deleted Codex file ("Token"),
+	// while a live Codex file only has "refreshToken". After filtering deleted FTS hit, literal supplement MUST find live file!
+	codexDir := filepath.Join(codexHome, "sessions", "2026", "12", "22")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deletedFile := filepath.Join(codexDir, "rollout-2026-12-22T10-00-00-deleted-fts-1.jsonl")
+	liveFile := filepath.Join(codexDir, "rollout-2026-12-22T10-00-01-live-substr-2.jsonl")
+	if err := os.WriteFile(deletedFile, []byte(
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":"deleted-fts-1","cwd":"/repo/d"}}`+"\n", nowISO)+
+			fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"exact Token match in deleted file"}]}}`+"\n", nowISO),
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(liveFile, []byte(
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":"live-substr-2","cwd":"/repo/l"}}`+"\n", nowISO)+
+			fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"only refreshToken exists in live file"}]}}`+"\n", nowISO),
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "Token", Providers: []string{"codex"}}); err != nil {
+		t.Fatalf("seed search error: %v", err)
+	}
+	if err := os.Remove(deletedFile); err != nil {
+		t.Fatal(err)
+	}
+	postResp, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "Token", Providers: []string{"codex"}})
+	if err != nil || len(postResp.Hits) != 1 || postResp.Hits[0].SessionURI != "lap://codex/live-substr-2" || postResp.Hits[0].MatchedVia != "snippet_substr" {
+		t.Fatalf("expected post-verification literal fallback to find live-substr-2, got resp=%+v err=%v", postResp, err)
+	}
+}
+
+func TestReader_OpenCodeSQLiteSearchReadAndDeleteProtection(t *testing.T) {
+	tmp, dbPath, _, _, _ := isolateReaderEnv(t)
+	ocDir := filepath.Join(tmp, "opencode")
+	if err := os.MkdirAll(ocDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ocDBPath := filepath.Join(ocDir, "opencode.db")
+	ocDB, err := sql.Open("sqlite", ocDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	longOC := "openCodeNeedle " + strings.Repeat("Z", 5000) + "_OC_TAIL"
+	msgData, _ := json.Marshal(map[string]any{"content": longOC})
+	_, err = ocDB.Exec(`
+		CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_updated INTEGER);
+		CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+		INSERT INTO session_v2 VALUES ('oc-sess-1', '/repo/oc', 'OpenCode Test', 1797940000000);
+		INSERT INTO session_message VALUES ('oc-msg-1', 'oc-sess-1', 'user', 1, 1797940000001, ?);
+	`, string(msgData))
+	ocDB.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	rdr := reader.New(reader.Config{DBPath: dbPath})
+
+	// 1. Search & Read succeed for OpenCode SQLite rows (RawLen==0) and hydrate full >4096B text!
+	sResp, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "openCodeNeedle", Providers: []string{"opencode"}})
+	if err != nil || len(sResp.Hits) != 1 || sResp.Hits[0].SessionURI != "lap://opencode/oc-sess-1" {
+		t.Fatalf("expected OpenCode SQLite Search hit, got resp=%+v err=%v", sResp, err)
+	}
+	rResp, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://opencode/oc-sess-1", FromSeq: 1, Limit: 5, MaxChars: 16_000})
+	if err != nil || len(rResp.Events) != 1 || rResp.Events[0].Text != longOC || rResp.Events[0].Truncated {
+		t.Fatalf("expected full hydrated OpenCode SQLite event, got resp=%+v err=%v", rResp, err)
+	}
+
+	// 2. Deleting the row from OpenCode SQLite filters Search and fails Read with ErrSourceChanged!
+	ocDB, err = sql.Open("sqlite", ocDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ocDB.Exec(`DELETE FROM session_message WHERE id = 'oc-msg-1'`); err != nil {
+		ocDB.Close()
+		t.Fatal(err)
+	}
+	ocDB.Close()
+
+	delRowSearch, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "openCodeNeedle", Providers: []string{"opencode"}})
+	if err != nil || len(delRowSearch.Hits) != 0 {
+		t.Fatalf("expected 0 hits after deleting OpenCode SQLite row, got resp=%+v err=%v", delRowSearch, err)
+	}
+	_, err = rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://opencode/oc-sess-1", FromSeq: 1, Limit: 5})
+	var rErr *reader.Error
+	if !errors.As(err, &rErr) || rErr.Code != reader.ErrSourceChanged {
+		t.Fatalf("expected ErrSourceChanged after deleting OpenCode row, got %v", err)
+	}
+
+	// 3. Deleting the OpenCode DB file itself also fails Read with ErrSourceChanged.
+	if err := os.Remove(ocDBPath); err != nil {
+		t.Fatal(err)
+	}
+	_, err = rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://opencode/oc-sess-1", FromSeq: 1, Limit: 5})
+	if !errors.As(err, &rErr) || rErr.Code != reader.ErrSourceChanged {
+		t.Fatalf("expected ErrSourceChanged after deleting OpenCode DB, got %v", err)
+	}
+}
+
+func TestReader_GeminiLongSessionMultipartAndGrokBotReplica(t *testing.T) {
+	tmp, dbPath, _, _, geminiHome := isolateReaderEnv(t)
+
+	// 1. Real Gemini chat >1 MiB (260 messages x 4200B) + multi-part content array.
+	gemChatDir := filepath.Join(geminiHome, "tmp", "proj-hash", "chats")
+	if err := os.MkdirAll(gemChatDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	msgs := []any{
+		map[string]any{
+			"type": "user",
+			"content": []any{
+				map[string]any{"text": "geminiMultipartNeedle"},
+				map[string]any{"text": "secondPartContext"},
+			},
+		},
+	}
+	filler := strings.Repeat("F", 4200)
+	for i := 0; i < 260; i++ {
+		msgs = append(msgs, map[string]any{"type": "assistant", "content": fmt.Sprintf("msg-%d %s", i, filler)})
+	}
+	gemDoc, _ := json.Marshal(map[string]any{"sessionId": "gem-long-1", "cwd": "/repo/gem", "messages": msgs})
+	if len(gemDoc) <= 1024*1024 {
+		t.Fatalf("expected >1 MiB Gemini chat file, got %d bytes", len(gemDoc))
+	}
+	gemFile := filepath.Join(gemChatDir, "session-gem-long-1.json")
+	if err := os.WriteFile(gemFile, gemDoc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Real Grok Bot replica JSON blob (RawOffset=0, RawLen=0 in SQLite).
+	grokAppSupport := filepath.Join(tmp, "grok-app")
+	grokHome := filepath.Join(tmp, "grok-home")
+	persistDir := filepath.Join(grokAppSupport, "sand-client-persistence")
+	if err := os.MkdirAll(persistDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agentID := "grok-agent-1"
+	replicaKey := "sand.client.slice.account.grok%7Cuser_1.transcript.replicas." + agentID
+	replicaName := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte(replicaKey))) + ".blob"
+	replicaPath := filepath.Join(persistDir, replicaName)
+	replicaJSON := `{"schemaVersion":1,"value":{"persistedAt":1796726001000,"entries":[{"kind":"message","id":"m1","role":"user","content":"Check grokStagingDeploy","timestampMs":1796726000100,"requestId":"req-1","seq":1},{"kind":"send-message","id":"m2","message":{"type":"text","content":"Grok staging deploy is green."},"timestampMs":1796726000200,"requestId":"req-2","seq":2}]}}`
+	if err := os.WriteFile(replicaPath, []byte(replicaJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LAP_GROKBOT_APP_SUPPORT", grokAppSupport)
+	t.Setenv("LAP_GROKBOT_HOME", grokHome)
+	t.Setenv("LAP_GROKBOT_SKIP_APP_BUNDLE", "1")
+
+	ctx := context.Background()
+	rdr := reader.New(reader.Config{DBPath: dbPath})
+
+	// Gemini >1 MiB + multi-part Search & Read succeed!
+	gSearch, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "geminiMultipartNeedle", Providers: []string{"gemini"}})
+	if err != nil || len(gSearch.Hits) != 1 || gSearch.Hits[0].SessionURI != "lap://gemini-cli/gem-long-1" {
+		t.Fatalf("expected >1MiB multi-part Gemini Search hit, got resp=%+v err=%v", gSearch, err)
+	}
+	gRead, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://gemini-cli/gem-long-1", FromSeq: 1, Limit: 2, MaxChars: 16_000})
+	if err != nil || len(gRead.Events) != 2 || gRead.Events[0].Text != "geminiMultipartNeedle\nsecondPartContext" || !strings.HasSuffix(gRead.Events[1].Text, filler) {
+		t.Fatalf("expected >1MiB multi-part Gemini Read to succeed, got resp=%+v err=%v", gRead, err)
+	}
+
+	// Grok Bot Search & Read succeed despite RawLen==0!
+	gbSearch, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "grokStagingDeploy", Providers: []string{"grok-bot"}})
+	if err != nil || len(gbSearch.Hits) != 1 || gbSearch.Hits[0].SessionURI != "lap://grok-bot/"+agentID {
+		t.Fatalf("expected Grok Bot Search hit, got resp=%+v err=%v", gbSearch, err)
+	}
+	gbRead, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://grok-bot/" + agentID, FromSeq: 1, Limit: 5})
+	if err != nil || len(gbRead.Events) != 2 || gbRead.Events[0].Text != "Check grokStagingDeploy" || gbRead.Events[1].Text != "Grok staging deploy is green." {
+		t.Fatalf("expected Grok Bot Read to return both events, got resp=%+v err=%v", gbRead, err)
+	}
+
+	// Deleting Grok Bot replica blob filters Search and fails Read with ErrSourceChanged.
+	if err := os.Remove(replicaPath); err != nil {
+		t.Fatal(err)
+	}
+	gbDelSearch, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "grokStagingDeploy", Providers: []string{"grok-bot"}})
+	if err != nil || len(gbDelSearch.Hits) != 0 {
+		t.Fatalf("expected 0 Grok Bot hits after deleting replica, got resp=%+v err=%v", gbDelSearch, err)
+	}
+	_, err = rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://grok-bot/" + agentID, FromSeq: 1, Limit: 5})
+	var rErr *reader.Error
+	if !errors.As(err, &rErr) || rErr.Code != reader.ErrSourceChanged {
+		t.Fatalf("expected ErrSourceChanged after deleting Grok Bot replica, got %v", err)
+	}
+}
