@@ -824,20 +824,11 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 	}
 
 	var cwd, gitBranch, gitRepo string
-	type parsedEvent struct {
-		turnID       string
-		role         string
-		kind         string
-		toolName     string
-		filesTouched []string
-		text         string
-		rawOffset    int64
-		rawLen       int64
-		createdAt    int64
-	}
-	var events []parsedEvent
-
+	batch := make([]*store.TranscriptEvent, 0, len(lines))
 	for _, ln := range lines {
+		if ctx.Err() != nil {
+			return
+		}
 		var obj map[string]any
 		if err := json.Unmarshal(ln.Data, &obj); err != nil {
 			continue
@@ -846,8 +837,7 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 		ts := parseTimestampMs(obj["timestamp"], mtimeMs)
 		payload, _ := obj["payload"].(map[string]any)
 
-		switch evType {
-		case "session_meta":
+		if evType == "session_meta" {
 			meta := payload
 			if meta == nil {
 				meta = obj
@@ -866,167 +856,11 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 					gitRepo = u
 				}
 			}
+			continue
+		}
 
-		case "response_item":
-			item := payload
-			if item == nil {
-				item = obj
-			}
-			itemType := stringFromMap(item, "type")
-			turnID := stringFromMap(item, "id", "call_id", "turn_id")
-
-			switch itemType {
-			case "function_call", "custom_tool_call":
-				toolName := stringFromMap(item, "name")
-				argsRaw := item["arguments"]
-				var files []string
-				var argText string
-				switch a := argsRaw.(type) {
-				case string:
-					argText = a
-					var argMap map[string]any
-					if json.Unmarshal([]byte(a), &argMap) == nil {
-						files = append(files, extractFilesFromMap(argMap)...)
-					}
-				case map[string]any:
-					files = append(files, extractFilesFromMap(a)...)
-					if b, err := json.Marshal(a); err == nil {
-						argText = string(b)
-					}
-				}
-				snippet := strings.TrimSpace(toolName + " " + argText)
-				events = append(events, parsedEvent{
-					turnID:       turnID,
-					role:         "assistant",
-					kind:         "tool_call",
-					toolName:     toolName,
-					filesTouched: files,
-					text:         truncateSnippet(snippet, maxSnippetBytes),
-					rawOffset:    ln.RawOffset,
-					rawLen:       ln.RawLen,
-					createdAt:    ts,
-				})
-
-			case "function_call_output", "custom_tool_call_output":
-				outText := stringFromMap(item, "output", "text")
-				events = append(events, parsedEvent{
-					turnID:    turnID,
-					role:      "tool",
-					kind:      "tool_result",
-					text:      truncateSnippet(outText, maxSnippetBytes),
-					rawOffset: ln.RawOffset,
-					rawLen:    ln.RawLen,
-					createdAt: ts,
-				})
-
-			case "reasoning":
-				text := extractCodexText(item)
-				if text != "" {
-					events = append(events, parsedEvent{
-						turnID:    turnID,
-						role:      "assistant",
-						kind:      "thinking",
-						text:      truncateSnippet(text, maxSnippetBytes),
-						rawOffset: ln.RawOffset,
-						rawLen:    ln.RawLen,
-						createdAt: ts,
-					})
-				}
-
-			default:
-				role := normalizeRole(stringFromMap(item, "role"), "assistant")
-				text := extractCodexText(item)
-				toolName := stringFromMap(item, "tool_name", "name")
-				files := extractFilesFromMap(item)
-				kind := "message"
-				if toolName != "" {
-					kind = "tool_call"
-				}
-				if text != "" || toolName != "" {
-					events = append(events, parsedEvent{
-						turnID:       turnID,
-						role:         role,
-						kind:         kind,
-						toolName:     toolName,
-						filesTouched: files,
-						text:         truncateSnippet(text, maxSnippetBytes),
-						rawOffset:    ln.RawOffset,
-						rawLen:       ln.RawLen,
-						createdAt:    ts,
-					})
-				}
-			}
-
-		case "event_msg":
-			msg := payload
-			if msg == nil {
-				msg = obj
-			}
-			subType := stringFromMap(msg, "type")
-			turnID := stringFromMap(msg, "turn_id", "call_id", "id")
-			role := normalizeRole(stringFromMap(msg, "role"), "")
-			kind := "message"
-			toolName := stringFromMap(msg, "tool_name", "name")
-			files := extractFilesFromMap(msg)
-			text := extractCodexText(msg)
-
-			switch subType {
-			case "user_message":
-				role = "user"
-				kind = "message"
-			case "agent_message":
-				role = "assistant"
-				kind = "message"
-			case "agent_reasoning":
-				role = "assistant"
-				kind = "thinking"
-			case "exec_command_begin", "mcp_tool_call_begin", "patch_apply_begin":
-				if role == "" {
-					role = "assistant"
-				}
-				kind = "tool_call"
-				if toolName == "" {
-					toolName = subType
-				}
-				if cmdArr, ok := msg["command"].([]any); ok && text == "" {
-					parts := make([]string, 0, len(cmdArr))
-					for _, p := range cmdArr {
-						if s, ok := p.(string); ok {
-							parts = append(parts, s)
-						}
-					}
-					text = strings.Join(parts, " ")
-				}
-			case "exec_command_end", "mcp_tool_call_end", "patch_apply_end":
-				role = "tool"
-				kind = "tool_result"
-			case "error":
-				if role == "" {
-					role = "system"
-				}
-				kind = "error"
-			default:
-				if role == "" {
-					role = "assistant"
-				}
-				if toolName != "" {
-					kind = "tool_call"
-				}
-			}
-
-			if text != "" || toolName != "" {
-				events = append(events, parsedEvent{
-					turnID:       turnID,
-					role:         role,
-					kind:         kind,
-					toolName:     toolName,
-					filesTouched: files,
-					text:         truncateSnippet(text, maxSnippetBytes),
-					rawOffset:    ln.RawOffset,
-					rawLen:       ln.RawLen,
-					createdAt:    ts,
-				})
-			}
+		for _, ev := range parseCodexLineEvents(obj, maxSnippetBytes) {
+			batch = append(batch, newTranscriptEventFromParsed("", filePath, ev, ln.RawOffset, ln.RawLen, ts))
 		}
 	}
 
@@ -1034,6 +868,9 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 		sessionID = deriveSessionIDFromFilename(filePath)
 	}
 	sessionURI := "lap://codex/" + sessionID
+	for _, ev := range batch {
+		ev.SessionURI = sessionURI
+	}
 
 	// Upsert session if missing (or enrich cwd/git metadata without clobbering attached status).
 	existingSess, _ := st.GetSession(ctx, sessionURI)
@@ -1050,43 +887,13 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 		}
 		if upserted, err := upsertSessionPreserving(ctx, st, sess, false); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex upsert session %s: %v", sessionURI, err))
+			return
 		} else if upserted && existingSess == nil {
 			rep.SessionsUpserted++
 		}
 	}
 
-	if len(events) > 0 {
-		seq, err := st.NextTranscriptSeq(ctx, sessionURI)
-		if err != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex next seq %s: %v", sessionURI, err))
-			return
-		}
-		batch := make([]*store.TranscriptEvent, 0, len(events))
-		for _, pe := range events {
-			batch = append(batch, &store.TranscriptEvent{
-				SessionURI:   sessionURI,
-				TurnID:       pe.turnID,
-				Seq:          seq,
-				Role:         pe.role,
-				Kind:         pe.kind,
-				ToolName:     pe.toolName,
-				FilesTouched: marshalFilesTouched(pe.filesTouched),
-				TextSnippet:  pe.text,
-				RawFile:      filePath,
-				RawOffset:    pe.rawOffset,
-				RawLen:       pe.rawLen,
-				CreatedAt:    pe.createdAt,
-			})
-			seq++
-		}
-		if err := st.InsertTranscriptEventsBatch(ctx, batch); err != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex insert events %s: %v", sessionURI, err))
-		} else {
-			rep.EventsIndexed += len(batch)
-		}
-	}
-
-	if err := st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+	inserted, err := st.CommitTranscriptDelta(ctx, existingSrc, &store.TranscriptSource{
 		SourceID:    sourceID,
 		Driver:      "codex",
 		SessionURI:  sessionURI,
@@ -1094,8 +901,11 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 		Locator:     filePath,
 		CursorToken: strconv.FormatInt(newOffset, 10),
 		MtimeMs:     mtimeMs,
-	}); err != nil {
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex upsert source %s: %v", filePath, err))
+	}, batch)
+	if err != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex commit transcript delta %s: %v", sessionURI, err))
+	} else {
+		rep.EventsIndexed += inserted
 	}
 }
 

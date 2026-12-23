@@ -210,7 +210,7 @@ func syncAntigravity(ctx context.Context, st *store.Store, opts SyncOptions, rep
 				candidates = append(candidates, antigravityTranscriptCandidate{
 					path:       p,
 					sessionURI: uri,
-					mtime:      fi.ModTime().UnixNano(),
+					mtime:      fi.ModTime().UnixMilli(),
 				})
 			}
 			if _, ok := seenSessions[uri]; ok {
@@ -412,7 +412,7 @@ func syncAntigravitySQLite(
 				*candidates = append(*candidates, antigravityTranscriptCandidate{
 					path:       transcriptPath,
 					sessionURI: sessionURI,
-					mtime:      fi.ModTime().UnixNano(),
+					mtime:      fi.ModTime().UnixMilli(),
 				})
 			}
 		} else if existing, getErr := st.GetSession(ctx, sessionURI); getErr == nil && existing != nil {
@@ -746,149 +746,22 @@ func syncAntigravityTranscriptFile(ctx context.Context, st *store.Store, filePat
 		return
 	}
 
-	type parsedEvent struct {
-		turnID       string
-		role         string
-		kind         string
-		toolName     string
-		filesTouched []string
-		text         string
-		rawOffset    int64
-		rawLen       int64
-		createdAt    int64
-	}
-	var events []parsedEvent
-
+	batch := make([]*store.TranscriptEvent, 0, len(lines))
 	for _, ln := range lines {
+		if ctx.Err() != nil {
+			return
+		}
 		var obj map[string]any
 		if err := json.Unmarshal(ln.Data, &obj); err != nil {
 			continue
 		}
-		evType := strings.ToUpper(stringFromMap(obj, "type"))
 		ts := parseAntigravityTime(obj["created_at"], mtimeMs)
-		turnID := antigravityTurnID(obj)
-
-		switch evType {
-		case "USER_INPUT":
-			text := stringFromMap(obj, "content")
-			if text != "" {
-				events = append(events, parsedEvent{
-					turnID:    turnID,
-					role:      "user",
-					kind:      "message",
-					text:      truncateSnippet(text, maxSnippetBytes),
-					rawOffset: ln.RawOffset,
-					rawLen:    ln.RawLen,
-					createdAt: ts,
-				})
-			}
-
-		case "PLANNER_RESPONSE":
-			if content := stringFromMap(obj, "content"); content != "" {
-				events = append(events, parsedEvent{
-					turnID:    turnID,
-					role:      "assistant",
-					kind:      "message",
-					text:      truncateSnippet(content, maxSnippetBytes),
-					rawOffset: ln.RawOffset,
-					rawLen:    ln.RawLen,
-					createdAt: ts,
-				})
-			}
-			if tcs, ok := obj["tool_calls"].([]any); ok {
-				for _, item := range tcs {
-					tc, ok := item.(map[string]any)
-					if !ok {
-						continue
-					}
-					toolName := stringFromMap(tc, "name", "tool_name")
-					var files []string
-					var argText string
-					if argsMap, ok := tc["args"].(map[string]any); ok {
-						files = extractAntigravityFiles(argsMap)
-						if b, err := json.Marshal(argsMap); err == nil {
-							argText = string(b)
-						}
-					} else if argsStr, ok := tc["args"].(string); ok {
-						argText = argsStr
-						var parsed map[string]any
-						if json.Unmarshal([]byte(argsStr), &parsed) == nil {
-							files = extractAntigravityFiles(parsed)
-						}
-					}
-					snippet := strings.TrimSpace(toolName + " " + argText)
-					if toolName != "" || snippet != "" {
-						events = append(events, parsedEvent{
-							turnID:       turnID,
-							role:         "assistant",
-							kind:         "tool_call",
-							toolName:     toolName,
-							filesTouched: files,
-							text:         truncateSnippet(snippet, maxSnippetBytes),
-							rawOffset:    ln.RawOffset,
-							rawLen:       ln.RawLen,
-							createdAt:    ts,
-						})
-					}
-				}
-			}
-
-		case "GENERIC":
-			status := strings.ToUpper(stringFromMap(obj, "status"))
-			kind := "tool_result"
-			if strings.Contains(status, "ERR") || strings.Contains(status, "FAIL") {
-				kind = "error"
-			}
-			text := stringFromMap(obj, "content")
-			if text != "" || kind == "error" {
-				if text == "" {
-					text = status
-				}
-				events = append(events, parsedEvent{
-					turnID:    turnID,
-					role:      "tool",
-					kind:      kind,
-					text:      truncateSnippet(text, maxSnippetBytes),
-					rawOffset: ln.RawOffset,
-					rawLen:    ln.RawLen,
-					createdAt: ts,
-				})
-			}
+		for _, ev := range parseAntigravityLineEvents(obj, maxSnippetBytes) {
+			batch = append(batch, newTranscriptEventFromParsed(sessionURI, filePath, ev, ln.RawOffset, ln.RawLen, ts))
 		}
 	}
 
-	if len(events) > 0 {
-		seq, err := st.NextTranscriptSeq(ctx, sessionURI)
-		if err != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity next seq %s: %v", sessionURI, err))
-			return
-		}
-		batch := make([]*store.TranscriptEvent, 0, len(events))
-		for _, pe := range events {
-			batch = append(batch, &store.TranscriptEvent{
-				SessionURI:   sessionURI,
-				TurnID:       pe.turnID,
-				Seq:          seq,
-				Role:         pe.role,
-				Kind:         pe.kind,
-				ToolName:     pe.toolName,
-				FilesTouched: marshalFilesTouched(pe.filesTouched),
-				TextSnippet:  pe.text,
-				RawFile:      filePath,
-				RawOffset:    pe.rawOffset,
-				RawLen:       pe.rawLen,
-				CreatedAt:    pe.createdAt,
-			})
-			seq++
-		}
-		if err := st.InsertTranscriptEventsBatch(ctx, batch); err != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity insert events %s: %v", sessionURI, err))
-		} else {
-			rep.EventsIndexed += len(batch)
-		}
-	}
-
-	if err := st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+	inserted, err := st.CommitTranscriptDelta(ctx, existingSrc, &store.TranscriptSource{
 		SourceID:    sourceID,
 		Driver:      "antigravity",
 		SessionURI:  sessionURI,
@@ -896,8 +769,11 @@ func syncAntigravityTranscriptFile(ctx context.Context, st *store.Store, filePat
 		Locator:     filePath,
 		CursorToken: strconv.FormatInt(newOffset, 10),
 		MtimeMs:     mtimeMs,
-	}); err != nil {
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity upsert source %s: %v", filePath, err))
+	}, batch)
+	if err != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity commit transcript delta %s: %v", sessionURI, err))
+	} else {
+		rep.EventsIndexed += inserted
 	}
 }
 
