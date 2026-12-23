@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/uptrace/bun"
@@ -44,15 +45,37 @@ type OpenForReaderOpts struct {
 	MigrationLockTimeout time.Duration
 	// BusyTimeoutMs sets SQLite busy_timeout pragma (default 1500ms).
 	BusyTimeoutMs int
+	// ReadOnly opens an existing state.db strictly read-only without creating a new database,
+	// running migrations, or writing <dbPath>-migrate.lock. Returns os.ErrNotExist if absent.
+	ReadOnly bool
+}
+
+// EscapeSQLiteURIPath percent-encodes characters with special meaning in SQLite file: URIs
+// ('%', '?', '#') so arbitrary filesystem paths never corrupt query parameters like mode=ro.
+func EscapeSQLiteURIPath(p string) string {
+	p = filepath.ToSlash(p)
+	p = strings.ReplaceAll(p, "%", "%25")
+	p = strings.ReplaceAll(p, "?", "%3F")
+	p = strings.ReplaceAll(p, "#", "%23")
+	return p
 }
 
 // OpenForReader opens state.db safely without unintentionally migrating an older user database:
-//   - If dbPath does not exist: creates parent dir (0700), initializes the latest schema, returns rw_indexed.
+//   - If opts.ReadOnly is true: never creates state.db or <dbPath>-migrate.lock; returns os.ErrNotExist
+//     when absent, or opens an existing v4..v8 database strictly read-only.
+//   - If dbPath does not exist: creates parent dir (0700), atomically initializes up to CurrentReaderSchemaVersion,
+//     returns rw_indexed.
 //   - If dbPath exists at CurrentReaderSchemaVersion: opens read-write without running migrations, returns rw_indexed.
 //   - If dbPath exists at [MinReadOnlyCompatSchemaVersion..CurrentReaderSchemaVersion): opens strictly read-only
 //     (mode=ro + query_only=ON) without running migrations, returns ro_compat.
 //   - Otherwise (older/newer/corrupt): returns ErrDBIncompatible so callers can fall back to disk scan.
 func OpenForReader(ctx context.Context, dbPath string, opts OpenForReaderOpts) (*Store, ReaderDBMode, error) {
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, ReaderDBModeDiskFallback, fmt.Errorf("%w: %w", ErrDBLockTimeout, err)
+		}
+		return nil, ReaderDBModeDiskFallback, err
+	}
 	lockTimeout := opts.MigrationLockTimeout
 	if lockTimeout <= 0 {
 		lockTimeout = time.Second
@@ -60,6 +83,10 @@ func OpenForReader(ctx context.Context, dbPath string, opts OpenForReaderOpts) (
 	busyMs := opts.BusyTimeoutMs
 	if busyMs <= 0 {
 		busyMs = 1500
+	}
+
+	if opts.ReadOnly {
+		return openExistingReadOnlyForReader(ctx, dbPath, busyMs, false)
 	}
 
 	lockCtx, cancel := context.WithTimeout(ctx, lockTimeout)
@@ -115,27 +142,99 @@ func OpenForReader(ctx context.Context, dbPath string, opts OpenForReaderOpts) (
 		}
 	})
 	if lockErr != nil {
+		if isReadOnlyOrPermissionErr(lockErr) {
+			if st, roMode, roErr := openExistingReadOnlyForReader(ctx, dbPath, busyMs, true); roErr == nil {
+				return st, roMode, nil
+			}
+		}
+		if errors.Is(lockErr, context.Canceled) {
+			return nil, ReaderDBModeDiskFallback, lockErr
+		}
 		if errors.Is(lockErr, context.DeadlineExceeded) || isSQLiteBusyErr(lockErr) {
-			return nil, ReaderDBModeDiskFallback, fmt.Errorf("%w: %v", ErrDBLockTimeout, lockErr)
+			return nil, ReaderDBModeDiskFallback, fmt.Errorf("%w: %w", ErrDBLockTimeout, lockErr)
 		}
 		return nil, ReaderDBModeDiskFallback, lockErr
 	}
 	return opened, mode, nil
 }
 
+func openExistingReadOnlyForReader(ctx context.Context, dbPath string, busyMs int, forceROCompat bool) (*Store, ReaderDBMode, error) {
+	info, statErr := os.Stat(dbPath)
+	if statErr != nil {
+		return nil, ReaderDBModeDiskFallback, statErr
+	}
+	if info.IsDir() {
+		return nil, ReaderDBModeDiskFallback, fmt.Errorf("%w: db path is a directory", ErrDBIncompatible)
+	}
+	roStore, version, probeErr := openReadOnlyAndInspect(ctx, dbPath, busyMs)
+	if probeErr != nil {
+		return nil, ReaderDBModeDiskFallback, probeErr
+	}
+	switch {
+	case version == CurrentReaderSchemaVersion:
+		if forceROCompat {
+			return roStore, ReaderDBModeROCompat, nil
+		}
+		return roStore, ReaderDBModeRWIndexed, nil
+	case version >= MinReadOnlyCompatSchemaVersion && version < CurrentReaderSchemaVersion:
+		return roStore, ReaderDBModeROCompat, nil
+	default:
+		_ = roStore.Close()
+		return nil, ReaderDBModeDiskFallback, fmt.Errorf("%w: schema version %d", ErrDBIncompatible, version)
+	}
+}
+
+func isReadOnlyOrPermissionErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EACCES)
+}
+
 func openFreshNoLock(ctx context.Context, dbPath string, busyMs int) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+	dir := filepath.Dir(dbPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create lap home dir: %w", err)
 	}
-	sqldb, err := openSQLiteRW(dbPath, busyMs)
+	// Initialize in a sibling temp file and rename atomically so cancellation or
+	// migration errors never leave a half-migrated state.db that poisons future opens.
+	tmpFile, err := os.CreateTemp(dir, ".lap-init-*.db")
 	if err != nil {
+		return nil, fmt.Errorf("create temp state.db: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	cleanupTmp := func() {
+		_ = os.Remove(tmpPath)
+		_ = os.Remove(tmpPath + "-wal")
+		_ = os.Remove(tmpPath + "-shm")
+	}
+
+	tmpSQLDB, err := openSQLiteRW(tmpPath, busyMs)
+	if err != nil {
+		cleanupTmp()
 		return nil, err
 	}
-	if err := applyMigrationsNoLock(ctx, sqldb); err != nil {
-		_ = sqldb.Close()
+	if err := applyMigrationsUpToNoLock(ctx, tmpSQLDB, CurrentReaderSchemaVersion); err != nil {
+		_ = tmpSQLDB.Close()
+		cleanupTmp()
 		return nil, err
 	}
-	return &Store{dbPath: dbPath, sqldb: sqldb, db: bun.NewDB(sqldb, sqlitedialect.New())}, nil
+	// Switch out of WAL before renaming so no -wal/-shm sidecar is left behind.
+	if _, err := tmpSQLDB.ExecContext(ctx, `PRAGMA journal_mode=DELETE`); err != nil {
+		_ = tmpSQLDB.Close()
+		cleanupTmp()
+		return nil, err
+	}
+	if err := tmpSQLDB.Close(); err != nil {
+		cleanupTmp()
+		return nil, err
+	}
+	_ = os.Remove(tmpPath + "-wal")
+	_ = os.Remove(tmpPath + "-shm")
+
+	if err := os.Rename(tmpPath, dbPath); err != nil {
+		cleanupTmp()
+		return nil, fmt.Errorf("publish initialized state.db: %w", err)
+	}
+	return openExistingRWNoMigrate(ctx, dbPath, busyMs)
 }
 
 func openExistingRWNoMigrate(ctx context.Context, dbPath string, busyMs int) (*Store, error) {
@@ -151,12 +250,28 @@ func openExistingRWNoMigrate(ctx context.Context, dbPath string, busyMs int) (*S
 }
 
 func openReadOnlyAndInspect(ctx context.Context, dbPath string, busyMs int) (*Store, int64, error) {
-	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(%d)", dbPath, busyMs)
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(%d)", EscapeSQLiteURIPath(dbPath), busyMs)
 	sqldb, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return nil, 0, fmt.Errorf("%w: %v", ErrDBIncompatible, err)
+		return nil, 0, fmt.Errorf("%w: %w", ErrDBIncompatible, err)
 	}
 	sqldb.SetMaxOpenConns(1)
+
+	classifyProbeErr := func(stage string, err error) error {
+		if ctx != nil && ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return fmt.Errorf("%w: %w", ErrDBLockTimeout, ctx.Err())
+			}
+			return ctx.Err()
+		}
+		if errors.Is(err, context.Canceled) {
+			return err
+		}
+		if errors.Is(err, context.DeadlineExceeded) || isSQLiteBusyErr(err) {
+			return fmt.Errorf("%w: %w", ErrDBLockTimeout, err)
+		}
+		return fmt.Errorf("%w: %s: %w", ErrDBIncompatible, stage, err)
+	}
 
 	var version int64
 	if err := sqldb.QueryRowContext(
@@ -164,31 +279,26 @@ func openReadOnlyAndInspect(ctx context.Context, dbPath string, busyMs int) (*St
 		`SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`,
 	).Scan(&version); err != nil {
 		_ = sqldb.Close()
-		if isSQLiteBusyErr(err) {
-			return nil, 0, fmt.Errorf("%w: %v", ErrDBLockTimeout, err)
-		}
-		return nil, 0, fmt.Errorf("%w: read goose_db_version: %v", ErrDBIncompatible, err)
+		return nil, 0, classifyProbeErr("read goose_db_version", err)
 	}
 
 	var tableCount int
 	if err := sqldb.QueryRowContext(
 		ctx,
 		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sessions', 'transcript_events', 'transcript_sources', 'transcript_fts')`,
-	).Scan(&tableCount); err != nil || tableCount < 4 {
+	).Scan(&tableCount); err != nil {
 		_ = sqldb.Close()
-		if err != nil && isSQLiteBusyErr(err) {
-			return nil, 0, fmt.Errorf("%w: %v", ErrDBLockTimeout, err)
-		}
+		return nil, 0, classifyProbeErr("check required transcript tables", err)
+	}
+	if tableCount < 4 {
+		_ = sqldb.Close()
 		return nil, 0, fmt.Errorf("%w: missing required transcript tables (%d/4)", ErrDBIncompatible, tableCount)
 	}
 
 	var probe int
 	if err := sqldb.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM transcript_events`).Scan(&probe); err != nil {
 		_ = sqldb.Close()
-		if isSQLiteBusyErr(err) {
-			return nil, 0, fmt.Errorf("%w: %v", ErrDBLockTimeout, err)
-		}
-		return nil, 0, fmt.Errorf("%w: probe transcript_events: %v", ErrDBIncompatible, err)
+		return nil, 0, classifyProbeErr("probe transcript_events", err)
 	}
 
 	return &Store{dbPath: dbPath, sqldb: sqldb, db: bun.NewDB(sqldb, sqlitedialect.New())}, version, nil
@@ -204,5 +314,8 @@ func isSQLiteBusyErr(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "database is locked")
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "sqlite_locked") ||
+		strings.Contains(msg, "database table is locked")
 }

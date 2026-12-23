@@ -238,7 +238,9 @@ func (b *SessionReadBatch) ensureSessionIndexed(ctx context.Context, st *store.S
 			if stringFromMap(caps, "rolloutPath") != rolloutPath {
 				caps["rolloutPath"] = rolloutPath
 				sess.CapabilitiesJSON = marshalCapsMap(caps)
-				_ = st.UpsertSession(ctx, sess)
+				if err := st.UpsertSession(ctx, sess); err != nil {
+					return err
+				}
 			}
 			syncCodexJSONLFile(ctx, st, rolloutPath, rep)
 			if ctx.Err() == nil && len(rep.Warnings) != 0 {
@@ -356,7 +358,9 @@ func (b *SessionReadBatch) ensureSessionIndexed(ctx context.Context, st *store.S
 		}
 		if changed {
 			sess.CapabilitiesJSON = marshalCapsMap(caps)
-			_ = st.UpsertSession(ctx, sess)
+			if err := st.UpsertSession(ctx, sess); err != nil {
+				return err
+			}
 		}
 
 		syncAntigravityTranscriptFile(ctx, st, resolvedPath, sess.SessionURI, rep)
@@ -655,9 +659,65 @@ func truncateSnippet(s string, maxBytes int) string {
 	return s[:n]
 }
 
-func marshalFilesTouched(files []string) string {
+func isPermanentSourceReadErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrRawSourceUnavailable) || os.IsNotExist(err) || os.IsPermission(err)
+}
+
+func deriveCodexFilenameSessionID(filePath string) string {
+	base := deriveSessionIDFromFilename(filePath)
+	if len(base) >= 36 {
+		cand := base[len(base)-36:]
+		if strings.Count(cand, "-") == 4 {
+			return cand
+		}
+	}
+	return base
+}
+
+// ExtractAuthorizedNativeIDs extracts canonical native session/conversation IDs bound
+// to a managed session via sessions.capabilities_json so live disk hydration can verify
+// coalesced managed-to-native transcripts without weakening anti-spoofing checks.
+func ExtractAuthorizedNativeIDs(capabilitiesJSON string) []string {
+	caps := parseCapsMap(capabilitiesJSON)
+	if len(caps) == 0 {
+		return nil
+	}
+	keys := []string{
+		"nativeConversationId",
+		"nativeThreadId",
+		"nativeSessionId",
+		"nativeSessionUri",
+		"desktopSessionId",
+		"hostSessionId",
+	}
+	seen := make(map[string]struct{}, len(keys))
+	var out []string
+	for _, k := range keys {
+		raw := strings.TrimSpace(stringFromMap(caps, k))
+		if raw == "" {
+			continue
+		}
+		if _, sid, ok := ParseExactSessionURI(raw); ok {
+			raw = sid
+		}
+		if raw == "" {
+			continue
+		}
+		if _, dup := seen[raw]; dup {
+			continue
+		}
+		seen[raw] = struct{}{}
+		out = append(out, raw)
+	}
+	return out
+}
+
+func normalizeFilesTouched(files []string) []string {
 	if len(files) == 0 {
-		return ""
+		return nil
 	}
 	seen := make(map[string]struct{}, len(files))
 	uniq := make([]string, 0, len(files))
@@ -673,9 +733,17 @@ func marshalFilesTouched(files []string) string {
 		uniq = append(uniq, f)
 	}
 	if len(uniq) == 0 {
-		return ""
+		return nil
 	}
 	sort.Strings(uniq)
+	return uniq
+}
+
+func marshalFilesTouched(files []string) string {
+	uniq := normalizeFilesTouched(files)
+	if len(uniq) == 0 {
+		return ""
+	}
 	b, err := json.Marshal(uniq)
 	if err != nil {
 		return ""

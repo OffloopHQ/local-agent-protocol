@@ -744,8 +744,10 @@ func syncAntigravityTranscriptFile(ctx context.Context, st *store.Store, filePat
 
 	lines, newOffset, mtimeMs, err := readJSONLLinesIncremental(ctx, filePath, startOffset)
 	if err != nil {
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity read jsonl %s: %v", filePath, err))
-		return false
+		if !os.IsNotExist(err) {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity read jsonl %s: %v", filePath, err))
+		}
+		return isPermanentSourceReadErr(err)
 	}
 	if len(lines) == 0 && existingSrc != nil && newOffset == startOffset {
 		return true

@@ -112,9 +112,13 @@ func openSQLiteRW(dbPath string, busyMs int) (*sql.DB, error) {
 	if busyMs <= 0 {
 		busyMs = 10000
 	}
+	uriPath := dbPath
+	if !isInMemoryDBPath(dbPath) {
+		uriPath = EscapeSQLiteURIPath(dbPath)
+	}
 	dsn := fmt.Sprintf(
 		"file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(1000)&_pragma=journal_size_limit(16777216)&_pragma=busy_timeout(%d)&_pragma=foreign_keys(ON)&_txlock=immediate",
-		dbPath, busyMs,
+		uriPath, busyMs,
 	)
 	sqldb, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -125,6 +129,10 @@ func openSQLiteRW(dbPath string, busyMs int) (*sql.DB, error) {
 }
 
 func applyMigrationsNoLock(ctx context.Context, sqldb *sql.DB) error {
+	return applyMigrationsUpToNoLock(ctx, sqldb, 0)
+}
+
+func applyMigrationsUpToNoLock(ctx context.Context, sqldb *sql.DB, targetVersion int64) error {
 	migFS, err := fs.Sub(spec.MigrationsFS, "v0.1/migrations")
 	if err != nil {
 		return fmt.Errorf("load embedded migrations: %w", err)
@@ -132,6 +140,12 @@ func applyMigrationsNoLock(ctx context.Context, sqldb *sql.DB) error {
 	provider, err := goose.NewProvider(goose.DialectSQLite3, sqldb, migFS)
 	if err != nil {
 		return fmt.Errorf("init goose provider: %w", err)
+	}
+	if targetVersion > 0 {
+		if _, err := provider.UpTo(ctx, targetVersion); err != nil {
+			return fmt.Errorf("apply migrations up to %d: %w", targetVersion, err)
+		}
+		return nil
 	}
 	if _, err := provider.Up(ctx); err != nil {
 		return fmt.Errorf("apply migrations: %w", err)
@@ -1136,7 +1150,12 @@ func (s *Store) SearchTranscriptsRich(ctx context.Context, opts SearchOpts) ([]S
 		return hits, err
 	}
 	if ctx.Err() == nil && (len(hits) == 0 || (len(hits) < limit && containsNonASCII(opts.Query))) {
-		if extra, extraErr := s.searchTranscriptsLiteralFallback(ctx, opts, hits, limit, maxPerSession); extraErr == nil && len(extra) > 0 {
+		extra, extraErr := s.searchTranscriptsLiteralFallback(ctx, opts, hits, limit, maxPerSession)
+		if extraErr != nil {
+			if len(hits) == 0 || isSQLiteBusyErr(extraErr) || ctx.Err() != nil {
+				return hits, extraErr
+			}
+		} else if len(extra) > 0 {
 			hits = append(hits, extra...)
 		}
 	}
@@ -1174,8 +1193,8 @@ func appendSessionSearchFilters(b *strings.Builder, args *[]any, opts SearchOpts
 		filters = append(filters, "driver IN ("+strings.Join(placeholders, ",")+")")
 	}
 	if c := strings.TrimSpace(opts.CwdSubstring); c != "" {
-		filters = append(filters, "cwd LIKE ?")
-		*args = append(*args, "%"+c+"%")
+		filters = append(filters, `cwd LIKE ? ESCAPE '\'`)
+		*args = append(*args, "%"+escapeSQLiteLike(c)+"%")
 	}
 	if opts.UpdatedAfterMs > 0 {
 		filters = append(filters, "updated_at >= ?")
@@ -1211,11 +1230,23 @@ func (s *Store) SearchTranscriptsLiteral(ctx context.Context, opts SearchOpts) (
 	return s.searchTranscriptsLiteralFallback(ctx, opts, nil, limit, maxPerSession)
 }
 
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i := range b {
+		if b[i] >= 'A' && b[i] <= 'Z' {
+			b[i] += 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
 // searchTranscriptsLiteralFallback supplements FTS5 unicode61 tokenization for continuous CJK
 // queries and zero-hit substring lookups (e.g. "Token" inside "refreshToken") with a bounded
 // recent-row INSTR scan, reusing the exact session filters of SearchOpts.
 func (s *Store) searchTranscriptsLiteralFallback(ctx context.Context, opts SearchOpts, existing []SearchHit, limit, maxPerSession int) ([]SearchHit, error) {
-	needle := strings.ToLower(strings.Trim(strings.TrimSpace(opts.Query), `"`))
+	rawNeedle := strings.Trim(strings.TrimSpace(opts.Query), `"`)
+	needle := strings.ToLower(rawNeedle)
+	asciiNeedle := asciiLower(rawNeedle)
 	if needle == "" || len(existing) >= limit {
 		return nil, nil
 	}
@@ -1257,11 +1288,20 @@ func (s *Store) searchTranscriptsLiteralFallback(ctx context.Context, opts Searc
 			s_driver, s_cwd, s_caps
 		FROM recent
 		WHERE INSTR(LOWER(COALESCE(text_snippet, '')), ?) > 0
-		   OR INSTR(LOWER(COALESCE(files_touched, '')), ?) > 0
+		   OR INSTR(LOWER(COALESCE(files_touched, '')), ?) > 0`)
+	args = append(args, asciiNeedle, asciiNeedle)
+	if asciiNeedle != needle {
+		// SQLite LOWER() only folds ASCII A-Z; match Unicode-lowercased needle as well.
+		b.WriteString(`
+		   OR INSTR(COALESCE(text_snippet, ''), ?) > 0
+		   OR INSTR(COALESCE(files_touched, ''), ?) > 0`)
+		args = append(args, needle, needle)
+	}
+	b.WriteString(`
 		ORDER BY created_at DESC, id DESC
 		LIMIT ?`)
 	fetchLimit := max(limit*4, 40)
-	args = append(args, needle, needle, fetchLimit)
+	args = append(args, fetchLimit)
 
 	rows, err := s.sqldb.QueryContext(ctx, b.String(), args...)
 	if err != nil {
@@ -1323,9 +1363,24 @@ func isFTS5SyntaxError(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "no such table") ||
+		strings.Contains(msg, "transcript_fts") ||
+		strings.Contains(msg, "transcript_events") ||
+		strings.Contains(msg, "database disk image is malformed") {
+		return false
+	}
+	if strings.Contains(msg, "no such column") {
+		// Schema column errors (e.g. te.text_snippet / broken transcript_fts schema) are internal DB errors,
+		// not user FTS5 column-filter syntax mistakes.
+		for _, schemaCol := range []string{"te.", "fts.", "s.", "text_snippet", "tool_name", "files_touched", "session_uri"} {
+			if strings.Contains(msg, schemaCol) {
+				return false
+			}
+		}
+		return true
+	}
 	return strings.Contains(msg, "fts5") ||
 		strings.Contains(msg, "syntax error") ||
-		strings.Contains(msg, "no such column") ||
 		strings.Contains(msg, "unterminated string")
 }
 

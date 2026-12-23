@@ -817,8 +817,12 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 
 	lines, newOffset, mtimeMs, err := readJSONLLinesIncremental(ctx, filePath, startOffset)
 	if err != nil {
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex read jsonl %s: %v", filePath, err))
-		return false
+		if !os.IsNotExist(err) {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex read jsonl %s: %v", filePath, err))
+		}
+		// Permanent per-file source limitations (e.g. >1 MiB line, permission, vanished file)
+		// must not permanently wedge the directory watermark for all other sessions.
+		return isPermanentSourceReadErr(err)
 	}
 	if len(lines) == 0 && existingSrc != nil && newOffset == startOffset {
 		return true
@@ -843,12 +847,12 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 		ts := parseTimestampMs(obj["timestamp"], mtimeMs)
 		payload, _ := obj["payload"].(map[string]any)
 
-		if evType == "session_meta" {
+		if strings.EqualFold(evType, "session_meta") {
 			meta := payload
 			if meta == nil {
 				meta = obj
 			}
-			if id := stringFromMap(meta, "id", "session_id", "sessionId"); id != "" {
+			if id := stringFromMap(meta, "id", "session_id", "sessionId", "thread_id"); id != "" {
 				sessionID = id
 			}
 			if c := stringFromMap(meta, "cwd"); c != "" {
@@ -871,7 +875,7 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 	}
 
 	if sessionID == "" {
-		sessionID = deriveSessionIDFromFilename(filePath)
+		sessionID = deriveCodexFilenameSessionID(filePath)
 	}
 	sessionURI := "lap://codex/" + sessionID
 	for _, ev := range batch {

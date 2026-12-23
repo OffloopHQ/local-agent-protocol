@@ -137,14 +137,7 @@ func deriveCanonicalDiskSessionID(ctx context.Context, driver, filePath string) 
 		if unreadable {
 			return ""
 		}
-		base := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
-		if len(base) >= 36 {
-			cand := base[len(base)-36:]
-			if strings.Count(cand, "-") == 4 {
-				return cand
-			}
-		}
-		return base
+		return deriveCodexFilenameSessionID(filePath)
 
 	case "claude-code", "claude-cowork":
 		return deriveClaudeDiskSessionID(ctx, filePath)
@@ -318,73 +311,84 @@ func resolveExactCodexRolloutPath(ctx context.Context, threadID string) (string,
 	if codexHome == "" {
 		return "", nil
 	}
-	// 1. Context-bounded exact ID lookup in Codex state_*.sqlite when present.
-	if dbPaths, _ := filepath.Glob(filepath.Join(codexHome, "state_*.sqlite")); len(dbPaths) > 0 {
-		for _, dbPath := range dbPaths {
-			if err := ctx.Err(); err != nil {
-				return "", err
+	// 1. Context-bounded exact ID lookup in Codex state_*.sqlite when present (newest first).
+	var dbPaths []string
+	if newest := findNewestCodexStateDB(codexHome); newest != "" {
+		dbPaths = append(dbPaths, newest)
+	}
+	if globPaths, _ := filepath.Glob(filepath.Join(codexHome, "state_*.sqlite")); len(globPaths) > 0 {
+		for _, p := range globPaths {
+			if len(dbPaths) == 0 || p != dbPaths[0] {
+				dbPaths = append(dbPaths, p)
 			}
-			dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(200)", dbPath)
-			db, err := sql.Open("sqlite", dsn)
-			if err != nil {
-				continue
-			}
-			var rp sql.NullString
-			err = db.QueryRowContext(ctx, "SELECT rollout_path FROM threads WHERE id = ? LIMIT 1", threadID).Scan(&rp)
-			_ = db.Close()
-			if ctx.Err() != nil {
-				return "", ctx.Err()
-			}
-			if err == nil && rp.Valid {
-				cand := strings.TrimSpace(rp.String)
-				if fi, sErr := os.Stat(cand); sErr == nil && fi.Mode().IsRegular() {
-					if deriveCanonicalDiskSessionID(ctx, "codex", cand) == threadID {
-						return cand, nil
-					}
-					if ctx.Err() != nil {
-						return "", ctx.Err()
-					}
+		}
+	}
+	for _, dbPath := range dbPaths {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(200)", store.EscapeSQLiteURIPath(dbPath))
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			continue
+		}
+		var rp sql.NullString
+		err = db.QueryRowContext(ctx, "SELECT rollout_path FROM threads WHERE id = ? LIMIT 1", threadID).Scan(&rp)
+		_ = db.Close()
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if err == nil && rp.Valid {
+			cand := strings.TrimSpace(rp.String)
+			if fi, sErr := os.Stat(cand); sErr == nil && fi.Mode().IsRegular() {
+				if deriveCanonicalDiskSessionID(ctx, "codex", cand) == threadID {
+					return cand, nil
+				}
+				if ctx.Err() != nil {
+					return "", ctx.Err()
 				}
 			}
 		}
 	}
 
-	// 2. Context-aware walk verifying exact canonical identity (handles both long >4KB headers
-	// and non-UUID filenames where session_meta.payload.id != filename).
-	sessionsDir := filepath.Join(codexHome, "sessions")
-	if fi, err := os.Stat(sessionsDir); err != nil || !fi.IsDir() {
-		return "", nil
-	}
+	// 2. Context-aware walk verifying exact canonical identity (handles both long >4KB headers,
+	// non-UUID filenames, and archived_sessions/).
 	var bestPath string
 	var bestMtime int64
-	walkErr := filepath.WalkDir(sessionsDir, func(p string, d fs.DirEntry, err error) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	for _, sub := range []string{"sessions", "archived_sessions"} {
+		sessionsDir := filepath.Join(codexHome, sub)
+		if fi, err := os.Stat(sessionsDir); err != nil || !fi.IsDir() {
+			continue
 		}
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
-			return nil
-		}
-		fi, sErr := d.Info()
-		if sErr != nil || !fi.Mode().IsRegular() {
-			return nil
-		}
-		if deriveCanonicalDiskSessionID(ctx, "codex", p) != threadID {
+		walkErr := filepath.WalkDir(sessionsDir, func(p string, d fs.DirEntry, err error) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+				return nil
+			}
+			fi, sErr := d.Info()
+			if sErr != nil || !fi.Mode().IsRegular() {
+				return nil
+			}
+			if deriveCanonicalDiskSessionID(ctx, "codex", p) != threadID {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return nil
+			}
+			if mt := fi.ModTime().UnixNano(); bestPath == "" || mt > bestMtime {
+				bestPath = p
+				bestMtime = mt
+			}
 			return nil
+		})
+		if walkErr != nil {
+			return "", walkErr
 		}
-		if mt := fi.ModTime().UnixNano(); bestPath == "" || mt > bestMtime {
-			bestPath = p
-			bestMtime = mt
-		}
-		return nil
-	})
-	if walkErr != nil {
-		return "", walkErr
 	}
 	return bestPath, nil
 }
@@ -578,31 +582,144 @@ type HydratedTranscriptEvent struct {
 	FilesTouched []string
 }
 
+// HydrateOptions customizes per-event live source hydration.
+type HydrateOptions struct {
+	// AuthorizedIDs lists additional canonical native session IDs bound to the
+	// session via sessions.capabilities_json (e.g. managed Antigravity sessions).
+	AuthorizedIDs []string
+	// Cache optionally reuses parsed whole-file transcripts (gemini-cli, grok-bot)
+	// and read-only SQLite handles (opencode) across events in a single request.
+	Cache *HydrationCache
+}
+
+type cachedWholeFileDoc struct {
+	docSessionID string
+	events       []ParsedDiskEvent
+}
+
+// HydrationCache holds request-scoped parsed whole-file documents and read-only
+// SQLite handles so paging 50 events never re-reads a 20 MiB JSON file 50 times.
+// Not safe for concurrent use across goroutines; call Close() when finished.
+type HydrationCache struct {
+	wholeFiles map[string]cachedWholeFileDoc
+	sqliteDBs  map[string]*sql.DB
+}
+
+// NewHydrationCache allocates a request-scoped HydrationCache.
+func NewHydrationCache() *HydrationCache {
+	return &HydrationCache{
+		wholeFiles: make(map[string]cachedWholeFileDoc),
+		sqliteDBs:  make(map[string]*sql.DB),
+	}
+}
+
+// Close releases any cached read-only SQLite handles.
+func (c *HydrationCache) Close() {
+	if c == nil {
+		return
+	}
+	for k, db := range c.sqliteDBs {
+		if db != nil {
+			_ = db.Close()
+		}
+		delete(c.sqliteDBs, k)
+	}
+}
+
+func (c *HydrationCache) getOpenCodeDB(dbPath string) (*sql.DB, bool, error) {
+	if c != nil {
+		if db, ok := c.sqliteDBs[dbPath]; ok {
+			return db, false, nil
+		}
+	}
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(200)", store.EscapeSQLiteURIPath(dbPath))
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, err)
+	}
+	db.SetMaxOpenConns(1)
+	if c != nil {
+		c.sqliteDBs[dbPath] = db
+		return db, false, nil
+	}
+	return db, true, nil
+}
+
 // claudeRecordSessionMatches checks whether an individual Claude Code / Cowork JSONL
 // record's sessionId field is consistent with expectedID (accounting for legitimate
-// path-proven subagent parent-ID inheritance and Cowork desktop/CLI dual-ID pairing).
-func claudeRecordSessionMatches(filePath, expectedID string, rawLine []byte) bool {
+// path-proven subagent parent-ID inheritance, Cowork desktop/CLI dual-ID pairing,
+// and authorized managed-session bindings). Malformed JSON lines return true so
+// ParseDiskLineEvents skips them consistently with syncClaudeJSONLFile.
+func claudeRecordSessionMatches(filePath, expectedID string, rawLine []byte, authorizedIDs ...string) bool {
 	var obj map[string]any
 	if json.Unmarshal(rawLine, &obj) != nil {
-		return false
+		return true
 	}
 	recSID := stringFromMap(obj, "sessionId", "session_id")
-	if recSID == "" || recSID == expectedID {
+	if recSID == "" || recSID == expectedID || idInSet(recSID, authorizedIDs) {
 		return true
 	}
 	// Derive subagent lineage ONLY from the trusted filesystem path (never from the
 	// untrusted record's own sessionId / isSidechain fields) to prevent circular validation.
 	isSubPath, subID, parentID, _ := resolveClaudeSubagentLineage(filePath, "", "", "", false)
-	if isSubPath && subID == expectedID && parentID != "" && recSID == parentID {
+	if isSubPath && (subID == expectedID || idInSet(subID, authorizedIDs)) && parentID != "" && recSID == parentID {
 		return true
 	}
 	if strings.EqualFold(filepath.Base(filePath), "audit.jsonl") {
 		metaSID, deskID := deriveCoworkAuditSessionID(filePath)
-		if (expectedID == metaSID || expectedID == deskID) && (recSID == metaSID || recSID == deskID) {
+		if (expectedID == metaSID || expectedID == deskID || idInSet(metaSID, authorizedIDs) || idInSet(deskID, authorizedIDs)) &&
+			(recSID == metaSID || recSID == deskID) {
 			return true
 		}
 	}
 	return false
+}
+
+func idInSet(target string, allowed []string) bool {
+	if target == "" {
+		return false
+	}
+	for _, id := range allowed {
+		if id == target {
+			return true
+		}
+	}
+	return false
+}
+
+func readBoundedWholeFile(ctx context.Context, path string, maxBytes int64) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrRawSourceMissing
+		}
+		return nil, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, err)
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, ErrRawSourceChanged
+	}
+	if maxBytes > 0 && fi.Size() > maxBytes {
+		return nil, ErrRawSourceUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, ErrRawSourceUnavailable
+	}
+	return data, nil
 }
 
 func readExactRawSlice(ctx context.Context, rawFile string, offset, length int64) ([]byte, error) {
@@ -617,6 +734,16 @@ func readExactRawSlice(ctx context.Context, rawFile string, offset, length int64
 		return nil, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, err)
 	}
 	defer f.Close()
+	fi, statErr := f.Stat()
+	if statErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, statErr)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, ErrRawSourceChanged
+	}
+	if offset < 0 || length <= 0 || offset > fi.Size()-length {
+		return nil, ErrRawSourceChanged
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -631,17 +758,18 @@ func readExactRawSlice(ctx context.Context, rawFile string, offset, length int64
 	return buf[:n], nil
 }
 
-func hydrateOpenCodeSQLiteEvent(ctx context.Context, dbPath string, ev store.TranscriptEvent) (HydratedTranscriptEvent, error) {
+func hydrateOpenCodeSQLiteEvent(ctx context.Context, dbPath string, ev store.TranscriptEvent, cache *HydrationCache) (HydratedTranscriptEvent, error) {
 	_, sessionID, ok := ParseExactSessionURI(ev.SessionURI)
 	if !ok || strings.TrimSpace(ev.TurnID) == "" {
 		return HydratedTranscriptEvent{}, ErrRawSourceChanged
 	}
-	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(200)", dbPath)
-	db, err := sql.Open("sqlite", dsn)
+	db, shouldClose, err := cache.getOpenCodeDB(dbPath)
 	if err != nil {
-		return HydratedTranscriptEvent{}, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, err)
+		return HydratedTranscriptEvent{}, err
 	}
-	defer db.Close()
+	if shouldClose {
+		defer db.Close()
+	}
 
 	var data string
 	err = db.QueryRowContext(ctx, `SELECT data FROM session_message WHERE id = ? AND session_id = ? LIMIT 1`, ev.TurnID, sessionID).Scan(&data)
@@ -664,11 +792,24 @@ func hydrateOpenCodeSQLiteEvent(ctx context.Context, dbPath string, ev store.Tra
 	return HydratedTranscriptEvent{Text: full}, nil
 }
 
-func hydrateGrokBotReplicaEvent(ctx context.Context, blobPath string, fileSize int64, ev store.TranscriptEvent) (HydratedTranscriptEvent, error) {
-	if fileSize > maxWholeFileHydrateBytes {
-		return HydratedTranscriptEvent{}, ErrRawSourceUnavailable
+func hydrateGrokBotReplicaEvent(ctx context.Context, blobPath string, ev store.TranscriptEvent, opts HydrateOptions) (HydratedTranscriptEvent, error) {
+	if _, expectedID, ok := ParseExactSessionURI(ev.SessionURI); ok {
+		if sliceKey, decoded := decodeGrokBotSliceKey(filepath.Base(blobPath)); decoded {
+			if idx := strings.Index(sliceKey, ".transcript.replicas."); idx >= 0 {
+				blobAgentID := strings.TrimSpace(sliceKey[idx+len(".transcript.replicas."):])
+				if blobAgentID != "" && blobAgentID != expectedID && !idInSet(blobAgentID, opts.AuthorizedIDs) {
+					return HydratedTranscriptEvent{}, ErrRawSourceChanged
+				}
+			}
+		}
 	}
-	data, err := readExactRawSlice(ctx, blobPath, 0, fileSize)
+	cacheKey := "grok-bot:" + blobPath
+	if opts.Cache != nil {
+		if doc, ok := opts.Cache.wholeFiles[cacheKey]; ok {
+			return matchWholeFileEvent(ev, doc.events)
+		}
+	}
+	data, err := readBoundedWholeFile(ctx, blobPath, maxWholeFileHydrateBytes)
 	if err != nil {
 		return HydratedTranscriptEvent{}, err
 	}
@@ -676,25 +817,37 @@ func hydrateGrokBotReplicaEvent(ctx context.Context, blobPath string, fileSize i
 	if parseErr != nil || len(events) == 0 {
 		return HydratedTranscriptEvent{}, ErrRawSourceChanged
 	}
+	if opts.Cache != nil {
+		opts.Cache.wholeFiles[cacheKey] = cachedWholeFileDoc{events: events}
+	}
 	return matchWholeFileEvent(ev, events)
 }
 
-func hydrateGeminiChatEvent(ctx context.Context, filePath string, fileSize int64, ev store.TranscriptEvent) (HydratedTranscriptEvent, error) {
-	if fileSize > maxWholeFileHydrateBytes {
-		return HydratedTranscriptEvent{}, ErrRawSourceUnavailable
+func hydrateGeminiChatEvent(ctx context.Context, filePath string, ev store.TranscriptEvent, opts HydrateOptions) (HydratedTranscriptEvent, error) {
+	cacheKey := "gemini-cli:" + filePath
+	var doc cachedWholeFileDoc
+	var hit bool
+	if opts.Cache != nil {
+		doc, hit = opts.Cache.wholeFiles[cacheKey]
 	}
-	data, err := readExactRawSlice(ctx, filePath, 0, fileSize)
-	if err != nil {
-		return HydratedTranscriptEvent{}, err
+	if !hit {
+		data, err := readBoundedWholeFile(ctx, filePath, maxWholeFileHydrateBytes)
+		if err != nil {
+			return HydratedTranscriptEvent{}, err
+		}
+		docSessionID, _, events, _, parseErr := parseGeminiChatDocument(filePath, data, 0, 0)
+		if parseErr != nil || len(events) == 0 {
+			return HydratedTranscriptEvent{}, ErrRawSourceChanged
+		}
+		doc = cachedWholeFileDoc{docSessionID: docSessionID, events: events}
+		if opts.Cache != nil {
+			opts.Cache.wholeFiles[cacheKey] = doc
+		}
 	}
-	docSessionID, _, events, _, parseErr := parseGeminiChatDocument(filePath, data, 0, 0)
-	if parseErr != nil || len(events) == 0 {
+	if _, expectedID, ok := ParseExactSessionURI(ev.SessionURI); ok && doc.docSessionID != "" && doc.docSessionID != expectedID && !idInSet(doc.docSessionID, opts.AuthorizedIDs) {
 		return HydratedTranscriptEvent{}, ErrRawSourceChanged
 	}
-	if _, expectedID, ok := ParseExactSessionURI(ev.SessionURI); ok && docSessionID != "" && docSessionID != expectedID {
-		return HydratedTranscriptEvent{}, ErrRawSourceChanged
-	}
-	return matchWholeFileEvent(ev, events)
+	return matchWholeFileEvent(ev, doc.events)
 }
 
 func matchWholeFileEvent(ev store.TranscriptEvent, events []ParsedDiskEvent) (HydratedTranscriptEvent, error) {
@@ -725,6 +878,12 @@ func matchWholeFileEvent(ev store.TranscriptEvent, events []ParsedDiskEvent) (Hy
 // for Claude), event metadata, snippet consistency, and touched files, and returns
 // the untruncated text and verified file list.
 func HydrateTranscriptEventText(ctx context.Context, provider string, ev store.TranscriptEvent, siblings []store.TranscriptLineSibling) (HydratedTranscriptEvent, error) {
+	return HydrateTranscriptEventTextWithOptions(ctx, provider, ev, siblings, HydrateOptions{})
+}
+
+// HydrateTranscriptEventTextWithOptions is the cache- and managed-binding-aware variant
+// of HydrateTranscriptEventText.
+func HydrateTranscriptEventTextWithOptions(ctx context.Context, provider string, ev store.TranscriptEvent, siblings []store.TranscriptLineSibling, opts HydrateOptions) (HydratedTranscriptEvent, error) {
 	if err := ctx.Err(); err != nil {
 		return HydratedTranscriptEvent{}, err
 	}
@@ -746,18 +905,18 @@ func HydrateTranscriptEventText(ctx context.Context, provider string, ev store.T
 	normProvider := NormalizeDriverName(provider)
 	switch normProvider {
 	case "opencode":
-		return hydrateOpenCodeSQLiteEvent(ctx, rawFile, ev)
+		return hydrateOpenCodeSQLiteEvent(ctx, rawFile, ev, opts.Cache)
 	case "grok-bot":
-		return hydrateGrokBotReplicaEvent(ctx, rawFile, fi.Size(), ev)
+		return hydrateGrokBotReplicaEvent(ctx, rawFile, ev, opts)
 	case "gemini-cli":
-		return hydrateGeminiChatEvent(ctx, rawFile, fi.Size(), ev)
+		return hydrateGeminiChatEvent(ctx, rawFile, ev, opts)
 	}
 
-	if ev.RawOffset < 0 || ev.RawLen <= 0 || fi.Size() < ev.RawOffset+ev.RawLen {
-		return HydratedTranscriptEvent{}, ErrRawSourceChanged
-	}
 	if ev.RawLen > maxRawHydrateBytes {
 		return HydratedTranscriptEvent{}, ErrRawSourceUnavailable
+	}
+	if ev.RawOffset < 0 || ev.RawLen <= 0 || ev.RawOffset > fi.Size()-ev.RawLen {
+		return HydratedTranscriptEvent{}, ErrRawSourceChanged
 	}
 
 	switch normProvider {
@@ -774,14 +933,15 @@ func HydrateTranscriptEventText(ctx context.Context, provider string, ev store.T
 	}
 
 	// Verify the underlying file's canonical session identity still matches ev.SessionURI
-	// so replacing a file with another session sharing the same offset/prefix cannot leak across sessions.
+	// (or an authorized native binding for managed sessions) so replacing a file with another
+	// session sharing the same offset/prefix cannot leak across sessions.
 	_, expectedID, hasExpectedID := ParseExactSessionURI(ev.SessionURI)
 	if hasExpectedID {
 		actualID := deriveCanonicalDiskSessionID(ctx, normProvider, rawFile)
 		if ctx != nil && ctx.Err() != nil {
 			return HydratedTranscriptEvent{}, ctx.Err()
 		}
-		if actualID == "" || actualID != expectedID {
+		if actualID == "" || (actualID != expectedID && !idInSet(actualID, opts.AuthorizedIDs)) {
 			return HydratedTranscriptEvent{}, ErrRawSourceChanged
 		}
 	}
@@ -798,7 +958,7 @@ func HydrateTranscriptEventText(ctx context.Context, provider string, ev store.T
 	// Per-record sessionId check for Claude Code / Cowork so injecting another session's
 	// record into the middle of an existing file is rejected even if line 1 is untouched.
 	if hasExpectedID && (normProvider == "claude-code" || normProvider == "claude-cowork") {
-		if !claudeRecordSessionMatches(rawFile, expectedID, trimmed) {
+		if !claudeRecordSessionMatches(rawFile, expectedID, trimmed, opts.AuthorizedIDs...) {
 			return HydratedTranscriptEvent{}, ErrRawSourceChanged
 		}
 	}
