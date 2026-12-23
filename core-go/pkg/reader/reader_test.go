@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,13 +31,16 @@ func isolateReaderEnv(t *testing.T) (tmp, dbPath, codexHome, claudeHome, agyHome
 	codexHome = filepath.Join(tmp, "codex")
 	claudeHome = filepath.Join(tmp, "claude")
 	agyHome = filepath.Join(tmp, "gemini")
+	t.Setenv("LAP_HOME", filepath.Join(tmp, "lap"))
 	t.Setenv("CODEX_HOME", codexHome)
 	t.Setenv("LAP_CLAUDE_HOME", claudeHome)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("LAP_CLAUDE_APPSUPPORT", filepath.Join(tmp, "claude-app"))
 	t.Setenv("LAP_GEMINI_HOME", agyHome)
 	t.Setenv("LAP_ANTIGRAVITY_HOME", agyHome)
 	t.Setenv("LAP_OPENCODE_DATA_DIR", filepath.Join(tmp, "opencode"))
-	t.Setenv("LAP_GROK_HOME", filepath.Join(tmp, "grok"))
+	t.Setenv("LAP_GROKBOT_HOME", filepath.Join(tmp, "grok"))
+	t.Setenv("LAP_GROKBOT_APP_SUPPORT", filepath.Join(tmp, "grok-as"))
 	t.Setenv("LAP_DISABLE_LIVE_CLI_PROBE", "1")
 	t.Setenv("LAP_TRANSCRIPT_RETENTION_DAYS", "")
 	return
@@ -247,8 +251,8 @@ func TestReader_FTSErrorsGeminiTruncationAndFilesMentionedOnly(t *testing.T) {
 	rawDB.Close()
 	_, err = rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "geminiNeedle", Providers: []string{"gemini-cli"}})
 	var rErr *reader.Error
-	if !errors.As(err, &rErr) || (rErr.Code != reader.ErrInternalError && rErr.Code != reader.ErrInvalidRequest) {
-		t.Fatalf("expected typed error on real FTS execution failure, got %v", err)
+	if !errors.As(err, &rErr) || rErr.Code != reader.ErrInternalError {
+		t.Fatalf("expected ErrInternalError on real FTS execution failure, got %v", err)
 	}
 }
 
@@ -714,5 +718,156 @@ func TestReader_GeminiLongSessionMultipartAndGrokBotReplica(t *testing.T) {
 	var rErr *reader.Error
 	if !errors.As(err, &rErr) || rErr.Code != reader.ErrSourceChanged {
 		t.Fatalf("expected ErrSourceChanged after deleting Grok Bot replica, got %v", err)
+	}
+}
+
+func TestReader_PR6ReviewFixes_ColdReadTailContinuationBudgetErrorsValidationAndRace(t *testing.T) {
+	ctx := context.Background()
+	tmp, dbPath, codexHome, _, _ := isolateReaderEnv(t)
+
+	codexDir := filepath.Join(codexHome, "sessions", "2026", "12", "22")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sid := "55555555-6666-7777-8888-999999999999"
+	sessionURI := "lap://codex/" + sid
+	rolloutPath := filepath.Join(codexDir, "rollout-2026-12-22T10-00-00-"+sid+".jsonl")
+	initial := strings.Join([]string{
+		`{"timestamp":"2026-12-22T10:00:00Z","type":"session_meta","payload":{"id":"` + sid + `","cwd":"/repo/pr6"}}`,
+		`{"timestamp":"2026-12-22T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"pr6FirstEvent"}]}}`,
+		`{"timestamp":"2026-12-22T10:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"pr6SecondEvent"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(rolloutPath, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rdr := reader.New(reader.Config{DBPath: dbPath})
+
+	// 1. Cold Read without state.db must NOT create state.db or parent dir, and must NOT set db_version_unsupported.
+	coldResp, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: sessionURI, FromSeq: 1, Limit: 5})
+	if err != nil {
+		t.Fatalf("cold Read error: %v", err)
+	}
+	if coldResp.DBMode != "disk_fallback" || len(coldResp.Events) != 2 || coldResp.Partial {
+		t.Fatalf("unexpected cold Read response: %+v", coldResp)
+	}
+	if _, statErr := os.Stat(filepath.Dir(dbPath)); !os.IsNotExist(statErr) {
+		t.Fatalf("cold Read must not create state.db directory, stat err=%v", statErr)
+	}
+
+	// 2. Empty existing session (session_meta only, 0 events) returns Ok=true Events=[] at fromSeq=1;
+	// truly missing session returns ErrSessionNotFound.
+	emptyID := "eeeeeeee-1111-2222-3333-444444444444"
+	emptyPath := filepath.Join(codexDir, "rollout-2026-12-22T10-00-00-"+emptyID+".jsonl")
+	if err := os.WriteFile(emptyPath, []byte(`{"type":"session_meta","payload":{"id":"`+emptyID+`","cwd":"/repo/empty"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	emptyResp, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://codex/" + emptyID, FromSeq: 1, Limit: 5})
+	if err != nil || !emptyResp.Ok || len(emptyResp.Events) != 0 {
+		t.Fatalf("expected empty existing session to return ok=true events=[], got resp=%+v err=%v", emptyResp, err)
+	}
+	_, err = rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://codex/does-not-exist-9999", FromSeq: 1, Limit: 5})
+	var rErr *reader.Error
+	if !errors.As(err, &rErr) || rErr.Code != reader.ErrSessionNotFound {
+		t.Fatalf("expected ErrSessionNotFound for missing session, got %v", err)
+	}
+
+	// 3. Normal rw_indexed Read must also continue into newly appended disk tail events past DB maxSeq.
+	sResp, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "pr6FirstEvent", Providers: []string{"codex"}})
+	if err != nil || len(sResp.Hits) != 1 {
+		t.Fatalf("initial Search failed: resp=%+v err=%v", sResp, err)
+	}
+	f, err := os.OpenFile(rolloutPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"timestamp":"2026-12-22T10:05:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"pr6AppendedTailEvent"}]}}` + "\n"); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	rwTailResp, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: sessionURI, FromSeq: 1, Limit: 10})
+	if err != nil || rwTailResp.DBMode != "rw_indexed" || len(rwTailResp.Events) != 3 || rwTailResp.Events[2].Text != "pr6AppendedTailEvent" {
+		t.Fatalf("expected rw_indexed Read to continue into disk tail, got resp=%+v err=%v", rwTailResp, err)
+	}
+	rwPastResp, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: sessionURI, FromSeq: 3, Limit: 5})
+	if err != nil || len(rwPastResp.Events) != 1 || rwPastResp.Events[0].Text != "pr6AppendedTailEvent" {
+		t.Fatalf("expected rw_indexed Read(from_seq=3) to read disk tail, got resp=%+v err=%v", rwPastResp, err)
+	}
+
+	// 4. Short deadline (<= 400ms) skips sync rather than starving Search and returns indexed hits with sync_budget_exceeded.
+	shortResp, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "pr6FirstEvent", Providers: []string{"codex"}, DeadlineMs: 250})
+	if err != nil || len(shortResp.Hits) != 1 || !shortResp.Partial {
+		t.Fatalf("expected short-deadline Search to return indexed hits with sync_budget_exceeded, got resp=%+v err=%v", shortResp, err)
+	}
+	foundBudgetReason := false
+	for _, reason := range shortResp.PartialReasons {
+		if reason == "sync_budget_exceeded" {
+			foundBudgetReason = true
+		}
+	}
+	if !foundBudgetReason {
+		t.Fatalf("expected sync_budget_exceeded in PartialReasons, got %v", shortResp.PartialReasons)
+	}
+
+	// 5. Incompatible DB + non-JSONL provider (opencode) returns ErrAllSourcesUnavailable (not ErrSessionNotFound).
+	corruptDB := filepath.Join(tmp, "corrupt.db")
+	if err := os.WriteFile(corruptDB, []byte("not sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corruptRdr := reader.New(reader.Config{DBPath: corruptDB})
+	_, err = corruptRdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: "lap://opencode/oc-1", FromSeq: 1, Limit: 5})
+	if !errors.As(err, &rErr) || rErr.Code != reader.ErrAllSourcesUnavailable {
+		t.Fatalf("expected ErrAllSourcesUnavailable for non-JSONL provider on corrupt DB, got %v", err)
+	}
+
+	// 6. Validation errors (unsupported version, negative bounds) + MaxChars clipping + zero-value &Reader{}.
+	for _, bad := range []error{
+		func() error { _, e := rdr.Search(ctx, reader.SearchRequest{V: 2, Query: "ok"}); return e }(),
+		func() error { _, e := rdr.Read(ctx, reader.ReadRequest{V: 0, SessionURI: sessionURI}); return e }(),
+	} {
+		if !errors.As(bad, &rErr) || rErr.Code != reader.ErrUnsupportedVersion {
+			t.Fatalf("expected ErrUnsupportedVersion, got %v", bad)
+		}
+	}
+	for _, bad := range []error{
+		func() error { _, e := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "ok", Limit: -1}); return e }(),
+		func() error { _, e := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: sessionURI, MaxChars: -10}); return e }(),
+		func() error { _, e := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: sessionURI, DeadlineMs: -5}); return e }(),
+	} {
+		if !errors.As(bad, &rErr) || rErr.Code != reader.ErrInvalidRequest {
+			t.Fatalf("expected ErrInvalidRequest for negative parameter, got %v", bad)
+		}
+	}
+
+	// Zero-value Reader uses default 8s timeout (does not silently clamp to 100ms).
+	zeroRdr := &reader.Reader{}
+	if _, err := zeroRdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: sessionURI, FromSeq: 1, Limit: 1}); err != nil {
+		t.Fatalf("zero-value Reader Read error: %v", err)
+	}
+
+	// 7. Concurrent Search + Read race check.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, e := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "pr6FirstEvent", Providers: []string{"codex"}}); e != nil {
+				errs <- e
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if _, e := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: sessionURI, FromSeq: 1, Limit: 5}); e != nil {
+				errs <- e
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("concurrent Search/Read error: %v", e)
 	}
 }

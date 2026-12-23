@@ -35,14 +35,29 @@ type Error struct {
 	Code      ErrorCode `json:"code"`
 	Message   string    `json:"message"`
 	Retryable bool      `json:"retryable"`
+	cause     error
 }
 
 func (e *Error) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
 	return fmt.Sprintf("%s: %s", e.Code, e.Message)
+}
+
+func (e *Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
 }
 
 func newError(code ErrorCode, msg string, retryable bool) *Error {
 	return &Error{Code: code, Message: msg, Retryable: retryable}
+}
+
+func wrapError(code ErrorCode, msg string, retryable bool, cause error) *Error {
+	return &Error{Code: code, Message: msg, Retryable: retryable, cause: cause}
 }
 
 // Config configures a Reader instance. Paths are never accepted from untrusted requests.
