@@ -39,6 +39,11 @@ func withMigrationLock(ctx context.Context, dbPath string, fn func() error) erro
 		return fmt.Errorf("wait for migration lock: %w", err)
 	}
 	cleanKey := filepath.Clean(dbPath)
+	if !isInMemoryDBPath(dbPath) {
+		if abs, absErr := filepath.Abs(cleanKey); absErr == nil {
+			cleanKey = abs
+		}
+	}
 	sem := getInProcessMigrateSem(cleanKey)
 	select {
 	case <-sem:
@@ -64,6 +69,8 @@ func withMigrationLock(ctx context.Context, dbPath string, fn func() error) erro
 		_ = f.Close()
 	}()
 
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		acquired, lockErr := tryLockFile(f)
 		if lockErr != nil {
@@ -75,7 +82,7 @@ func withMigrationLock(ctx context.Context, dbPath string, fn func() error) erro
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("wait for migration lock %s: %w", lockPath, ctx.Err())
-		case <-time.After(5 * time.Millisecond):
+		case <-ticker.C:
 		}
 	}
 	defer func() {

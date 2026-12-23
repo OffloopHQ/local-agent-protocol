@@ -327,24 +327,29 @@ func syncGrokBotTranscriptReplica(ctx context.Context, st *store.Store, agentID,
 		return
 	}
 
-	data, err := os.ReadFile(blobPath)
-	if err != nil || len(data) == 0 {
+	data, err := readBoundedWholeFile(ctx, blobPath, maxWholeFileHydrateBytes)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("grok-bot read replica %s: %v", blobPath, err))
+		}
+		return
+	}
+	if len(data) == 0 {
 		return
 	}
 	rep.SourcesScanned++
 
-	allEvents, timestamps, totalEntries, parseErr := parseGrokBotReplicaEvents(data, mtimeMs, maxSnippetBytes)
-	if parseErr != nil {
+	var env struct {
+		Value struct {
+			PersistedAt any              `json:"persistedAt"`
+			Entries     []map[string]any `json:"entries"`
+		} `json:"value"`
+	}
+	if parseErr := json.Unmarshal(data, &env); parseErr != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("grok-bot parse replica %s: %v", blobPath, parseErr))
 		return
 	}
-
-	var envMeta struct {
-		Value struct {
-			PersistedAt any `json:"persistedAt"`
-		} `json:"value"`
-	}
-	_ = json.Unmarshal(data, &envMeta)
+	totalEntries := len(env.Value.Entries)
 
 	sessionURI := "lap://grok-bot/" + agentID
 	existingSess, _ := st.GetSession(ctx, sessionURI)
@@ -361,7 +366,7 @@ func syncGrokBotTranscriptReplica(ctx context.Context, st *store.Store, agentID,
 			Ownership:        "observed",
 			Status:           "stopped",
 			CapabilitiesJSON: marshalCapsMap(caps),
-			UpdatedAt:        parseTimestampMs(envMeta.Value.PersistedAt, mtimeMs),
+			UpdatedAt:        parseTimestampMs(env.Value.PersistedAt, mtimeMs),
 		}
 		if upserted, uErr := upsertSessionPreserving(ctx, st, sess, false); uErr != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("grok-bot upsert replica session %s: %v", sessionURI, uErr))
@@ -378,14 +383,7 @@ func syncGrokBotTranscriptReplica(ctx context.Context, st *store.Store, agentID,
 		startIdx = 0
 	}
 
-	var events []ParsedDiskEvent
-	var evTimes []int64
-	if startIdx == 0 {
-		events = allEvents
-		evTimes = timestamps
-	} else {
-		events, evTimes, _, _ = parseGrokBotReplicaEventsFrom(data, mtimeMs, startIdx, maxSnippetBytes)
-	}
+	events, evTimes := extractGrokBotReplicaEntries(env.Value.Entries, mtimeMs, startIdx, maxSnippetBytes)
 
 	if len(events) > 0 {
 		seq, sErr := st.NextTranscriptSeq(ctx, sessionURI)
@@ -411,9 +409,9 @@ func syncGrokBotTranscriptReplica(ctx context.Context, st *store.Store, agentID,
 		}
 		if err := st.InsertTranscriptEventsBatch(ctx, batch); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("grok-bot insert events %s: %v", sessionURI, err))
-		} else {
-			rep.EventsIndexed += len(batch)
+			return
 		}
+		rep.EventsIndexed += len(batch)
 	}
 
 	_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
@@ -440,14 +438,19 @@ func parseGrokBotReplicaEventsFrom(data []byte, mtimeMs int64, startIdx, maxByte
 	if err := json.Unmarshal(data, &env); err != nil {
 		return nil, nil, 0, err
 	}
-	totalEntries := len(env.Value.Entries)
+	events, timestamps := extractGrokBotReplicaEntries(env.Value.Entries, mtimeMs, startIdx, maxBytes)
+	return events, timestamps, len(env.Value.Entries), nil
+}
+
+func extractGrokBotReplicaEntries(entries []map[string]any, mtimeMs int64, startIdx, maxBytes int) ([]ParsedDiskEvent, []int64) {
+	totalEntries := len(entries)
 	if startIdx < 0 {
 		startIdx = 0
 	}
 	var events []ParsedDiskEvent
 	var timestamps []int64
 	for i := startIdx; i < totalEntries; i++ {
-		entry := env.Value.Entries[i]
+		entry := entries[i]
 		kindRaw := strings.ToLower(stringFromMap(entry, "kind"))
 		ts := parseTimestampMs(entry["timestampMs"], mtimeMs)
 		turnID := stringFromMap(entry, "requestId", "id")
@@ -505,5 +508,5 @@ func parseGrokBotReplicaEventsFrom(data []byte, mtimeMs int64, startIdx, maxByte
 			}
 		}
 	}
-	return events, timestamps, totalEntries, nil
+	return events, timestamps
 }

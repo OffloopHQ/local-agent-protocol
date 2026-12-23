@@ -139,8 +139,10 @@ func TestWithMigrationLock_RespectsInProcessContextTimeout(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "lock-cancel.db")
 	held := make(chan struct{})
 	release := make(chan struct{})
+	done := make(chan struct{})
 
 	go func() {
+		defer close(done)
 		_ = withMigrationLock(context.Background(), dbPath, func() error {
 			close(held)
 			<-release
@@ -148,7 +150,10 @@ func TestWithMigrationLock_RespectsInProcessContextTimeout(t *testing.T) {
 		})
 	}()
 	<-held
-	defer close(release)
+	defer func() {
+		close(release)
+		<-done
+	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
@@ -282,5 +287,110 @@ func TestGetSessionExactAndListTranscriptEventsPage(t *testing.T) {
 	got := sibs[RawLineSiblingKey{RawFile: "/tmp/a.jsonl", RawOffset: 11}]
 	if len(got) != 2 || got[0].Seq != 2 || got[1].Seq != 3 {
 		t.Fatalf("unexpected siblings: %+v", got)
+	}
+}
+
+func TestOpenForReader_ReadOnlyNoSideEffectsSpecialPathAndCancelClassification(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// 1. ReadOnly: true on missing DB returns os.ErrNotExist without creating parent dirs, DB, or lock file.
+	missingPath := filepath.Join(tmp, "cold", "state.db")
+	if _, mode, err := OpenForReader(ctx, missingPath, OpenForReaderOpts{ReadOnly: true}); !errors.Is(err, os.ErrNotExist) || mode != ReaderDBModeDiskFallback {
+		t.Fatalf("expected os.ErrNotExist+disk_fallback on cold ReadOnly open, got mode=%s err=%v", mode, err)
+	}
+	if _, err := os.Stat(filepath.Dir(missingPath)); !os.IsNotExist(err) {
+		t.Fatalf("ReadOnly open must not create parent directory, stat err=%v", err)
+	}
+
+	// 2. DB path containing '#' and '?' must preserve SQLite URI query parameters (mode=ro, query_only=ON).
+	specialDir := filepath.Join(tmp, "dir#1?q")
+	if err := os.MkdirAll(specialDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	specialPath := filepath.Join(specialDir, "state#v4.db")
+	createRealSchemaVersionDB(t, specialPath, 4)
+
+	stRO, mode, err := OpenForReader(ctx, specialPath, OpenForReaderOpts{ReadOnly: true})
+	if err != nil || mode != ReaderDBModeROCompat {
+		t.Fatalf("expected ro_compat on #/? path, got mode=%s err=%v", mode, err)
+	}
+	defer stRO.Close()
+	if err := stRO.UpsertSession(ctx, &Session{SessionURI: "lap://codex/no-write", Driver: "codex", Ownership: "observed", Status: "stopped", CapabilitiesJSON: "{}", UpdatedAt: 1}); err == nil {
+		t.Fatalf("expected read-only enforcement on #/? path")
+	}
+	if _, err := os.Stat(specialPath + "-migrate.lock"); !os.IsNotExist(err) {
+		t.Fatalf("ReadOnly open must not create -migrate.lock")
+	}
+
+	// 3. Pre-cancelled context must return context.Canceled, never ErrDBIncompatible.
+	cCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := OpenForReader(cCtx, specialPath, OpenForReaderOpts{ReadOnly: true}); !errors.Is(err, context.Canceled) || errors.Is(err, ErrDBIncompatible) {
+		t.Fatalf("expected context.Canceled (not ErrDBIncompatible), got %v", err)
+	}
+
+	// 4. Atomic fresh open cleans up on pre-cancelled context (leaves no half-migrated file).
+	cancelledFresh := filepath.Join(tmp, "cancelled-fresh.db")
+	if _, _, err := OpenForReader(cCtx, cancelledFresh, OpenForReaderOpts{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on fresh open, got %v", err)
+	}
+	if _, err := os.Stat(cancelledFresh); !os.IsNotExist(err) {
+		t.Fatalf("cancelled fresh open must not leave state.db behind")
+	}
+
+	// 5. IsFTS5SyntaxError does not misclassify broken transcript_fts schema errors as syntax errors.
+	if IsFTS5SyntaxError(errors.New("SQL logic error: no such table: transcript_fts")) {
+		t.Fatalf("no such table: transcript_fts must not be classified as FTS5 syntax error")
+	}
+	if IsFTS5SyntaxError(errors.New("SQL logic error: no such column: text_snippet")) {
+		t.Fatalf("no such column: text_snippet must not be classified as FTS5 syntax error")
+	}
+	if !IsFTS5SyntaxError(errors.New("SQL logic error: fts5: syntax error near \"(\"")) {
+		t.Fatalf("real fts5 syntax error should still be classified as FTS5 syntax error")
+	}
+}
+
+func TestSearchTranscriptsRich_UnicodeCaseAndEscapedCwdLike(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "unicode.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	for _, s := range []*Session{
+		{SessionURI: "lap://codex/u1", Driver: "codex", Ownership: "observed", Status: "stopped", Cwd: "/work/foo_bar", CapabilitiesJSON: "{}", UpdatedAt: 1000},
+		{SessionURI: "lap://codex/u2", Driver: "codex", Ownership: "observed", Status: "stopped", Cwd: "/work/fooXbar", CapabilitiesJSON: "{}", UpdatedAt: 1001},
+	} {
+		if err := st.UpsertSession(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.InsertTranscriptEvent(ctx, &TranscriptEvent{
+		SessionURI: "lap://codex/u1", Seq: 1, Role: "user", Kind: "message",
+		TextSnippet: "meeting at café_special_token today", RawFile: "/tmp/u1.jsonl", RawOffset: 0, RawLen: 10, CreatedAt: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertTranscriptEvent(ctx, &TranscriptEvent{
+		SessionURI: "lap://codex/u2", Seq: 1, Role: "user", Kind: "message",
+		TextSnippet: "meeting at café_special_token today", RawFile: "/tmp/u2.jsonl", RawOffset: 0, RawLen: 10, CreatedAt: 1001,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-ASCII uppercase query ("Café") must still recall lowercase "café" via literal fallback,
+	// and CwdSubstring "foo_bar" must NOT wildcard-match "fooXbar".
+	hits, err := st.SearchTranscriptsRich(ctx, SearchOpts{
+		Query:        "Café_special",
+		CwdSubstring: "foo_bar",
+		Limit:        5,
+	})
+	if err != nil {
+		t.Fatalf("SearchTranscriptsRich error: %v", err)
+	}
+	if len(hits) != 1 || hits[0].SessionURI != "lap://codex/u1" {
+		t.Fatalf("expected only lap://codex/u1 (escaped '_' + Unicode fallback), got %+v", hits)
 	}
 }

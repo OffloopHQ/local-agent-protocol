@@ -25,13 +25,15 @@ func TestSyncAll_DriversScopedAndClaudeCoworkIsolation(t *testing.T) {
 	claudeHome := filepath.Join(tmp, "claude")
 	claudeApp := filepath.Join(tmp, "claude-app")
 	agyBase := filepath.Join(tmp, "gemini")
+	t.Setenv("LAP_HOME", filepath.Join(tmp, "lap"))
 	t.Setenv("CODEX_HOME", codexHome)
 	t.Setenv("LAP_CLAUDE_HOME", claudeHome)
 	t.Setenv("LAP_CLAUDE_APPSUPPORT", claudeApp)
 	t.Setenv("LAP_GEMINI_HOME", agyBase)
 	t.Setenv("LAP_ANTIGRAVITY_HOME", agyBase)
 	t.Setenv("LAP_OPENCODE_DATA_DIR", filepath.Join(tmp, "opencode"))
-	t.Setenv("LAP_GROK_HOME", filepath.Join(tmp, "grok"))
+	t.Setenv("LAP_GROKBOT_HOME", filepath.Join(tmp, "grok"))
+	t.Setenv("LAP_GROKBOT_APP_SUPPORT", filepath.Join(tmp, "grok-as"))
 	t.Setenv("LAP_DISABLE_LIVE_CLI_PROBE", "1")
 	t.Setenv("LAP_TRANSCRIPT_RETENTION_DAYS", "")
 
@@ -575,5 +577,152 @@ func TestOversizedLineConsistencyCodexWatermarkAndInFlightCancel(t *testing.T) {
 	}
 	if evs, err := st.ListTranscriptEvents(ctx, "lap://codex/codex-fail-A"); err != nil || len(evs) != 1 {
 		t.Fatalf("expected codex-fail-A recovered on retry, got len=%d err=%v", len(evs), err)
+	}
+}
+
+func TestPR7ReviewFixes_CodexNoMetaOversizedWatermarkManagedAgyArchivedAndFallback(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	codexHome := filepath.Join(tmp, "codex")
+	claudeHome := filepath.Join(tmp, "claude")
+	agyBase := filepath.Join(tmp, "gemini")
+	t.Setenv("LAP_HOME", filepath.Join(tmp, "lap"))
+	t.Setenv("CODEX_HOME", codexHome)
+	t.Setenv("LAP_CLAUDE_HOME", claudeHome)
+	t.Setenv("LAP_CLAUDE_APPSUPPORT", filepath.Join(tmp, "claude-app"))
+	t.Setenv("LAP_GEMINI_HOME", agyBase)
+	t.Setenv("LAP_ANTIGRAVITY_HOME", agyBase)
+	t.Setenv("LAP_OPENCODE_DATA_DIR", filepath.Join(tmp, "opencode"))
+	t.Setenv("LAP_GROKBOT_HOME", filepath.Join(tmp, "grok"))
+	t.Setenv("LAP_GROKBOT_APP_SUPPORT", filepath.Join(tmp, "grok-as"))
+	t.Setenv("LAP_DISABLE_LIVE_CLI_PROBE", "1")
+	t.Setenv("LAP_TRANSCRIPT_RETENTION_DAYS", "")
+
+	// 1. Codex rollout without session_meta: sync + HydrateTranscriptEventText must agree on trailing UUID.
+	codexDir := filepath.Join(codexHome, "sessions", "2026", "12", "22")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	noMetaUUID := "aaaa1111-2222-3333-4444-555566667777"
+	noMetaFile := filepath.Join(codexDir, "rollout-2026-12-22T10-00-00-"+noMetaUUID+".jsonl")
+	if err := os.WriteFile(noMetaFile, []byte(
+		`{"timestamp":"2026-12-22T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"codexNoMetaHydrateNeedle"}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Oversized (>1 MiB) Codex file alongside normal file must NOT wedge codex:jsonl:dirwatermark.
+	overFile := filepath.Join(codexDir, "rollout-2026-12-22T10-00-02-bbbb1111-2222-3333-4444-555566667777.jsonl")
+	if err := os.WriteFile(overFile, []byte(
+		fmt.Sprintf(`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`, strings.Repeat("X", maxRawHydrateBytes+256))+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Codex archived_sessions/ must be discovered by ResolveExactSessionDiskPath and FallbackSearchTranscripts.
+	archDir := filepath.Join(codexHome, "archived_sessions")
+	if err := os.MkdirAll(archDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	archID := "cccc1111-2222-3333-4444-555566667777"
+	archFile := filepath.Join(archDir, "rollout-2026-12-20T10-00-00-"+archID+".jsonl")
+	if err := os.WriteFile(archFile, []byte(
+		`{"type":"session_meta","payload":{"id":"`+archID+`","cwd":"/repo/arch"}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"archivedCodexNeedle"}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "pr7-fixes.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := SyncAll(ctx, st, SyncOptions{Drivers: []string{"codex"}}); err != nil {
+		t.Fatalf("SyncAll(codex) error: %v", err)
+	}
+	noMetaURI := "lap://codex/" + noMetaUUID
+	evs, err := st.ListTranscriptEvents(ctx, noMetaURI)
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("expected no-meta Codex event under %s, got len=%d err=%v", noMetaURI, len(evs), err)
+	}
+	hydrated, err := HydrateTranscriptEventText(ctx, "codex", evs[0], nil)
+	if err != nil || hydrated.Text != "codexNoMetaHydrateNeedle" {
+		t.Fatalf("expected no-meta Codex hydration to succeed, got %+v err=%v", hydrated, err)
+	}
+	if wm, err := st.GetTranscriptSource(ctx, "codex:jsonl:dirwatermark"); err != nil || wm == nil {
+		t.Fatalf("codex:jsonl:dirwatermark must advance despite permanent >1 MiB line in sibling file, wm=%+v err=%v", wm, err)
+	}
+
+	if got, err := ResolveExactSessionDiskPath(ctx, "codex", archID); err != nil || got != archFile {
+		t.Fatalf("expected archived_sessions Codex file resolved, got=%q err=%v", got, err)
+	}
+	archHits, _, err := FallbackSearchTranscripts(ctx, store.SearchOpts{Query: "archivedCodexNeedle", Drivers: []string{"codex"}, Limit: 5})
+	if err != nil || len(archHits) != 1 || archHits[0].SessionURI != "lap://codex/"+archID {
+		t.Fatalf("expected fallback hit in archived_sessions, got hits=%+v err=%v", archHits, err)
+	}
+
+	// 4. Managed Antigravity session hydration with ExtractAuthorizedNativeIDs.
+	nativeConvID := "conv-native-999"
+	managedURI := "lap://antigravity/sess-managed-1"
+	agyDir := filepath.Join(agyBase, "antigravity-cli", "brain", nativeConvID, ".system_generated", "logs")
+	if err := os.MkdirAll(agyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agyFile := filepath.Join(agyDir, "transcript.jsonl")
+	if err := os.WriteFile(agyFile, []byte(
+		`{"type":"USER_INPUT","step_index":1,"created_at":"2026-12-22T10:00:00Z","content":"managedAgyHydrateOk"}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertSession(ctx, &store.Session{
+		SessionURI:       managedURI,
+		Driver:           "antigravity",
+		Ownership:        "managed",
+		Status:           "idle",
+		CapabilitiesJSON: fmt.Sprintf(`{"nativeConversationId":%q,"transcriptPath":%q}`, nativeConvID, agyFile),
+		UpdatedAt:        time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureSessionIndexed(ctx, st, managedURI); err != nil {
+		t.Fatalf("EnsureSessionIndexed managed agy: %v", err)
+	}
+	mEvs, err := st.ListTranscriptEvents(ctx, managedURI)
+	if err != nil || len(mEvs) != 1 {
+		t.Fatalf("expected 1 managed agy event, got len=%d err=%v", len(mEvs), err)
+	}
+	if _, err := HydrateTranscriptEventText(ctx, "antigravity", mEvs[0], nil); !errors.Is(err, ErrRawSourceChanged) {
+		t.Fatalf("expected unauthorized managed agy hydration to fail with ErrRawSourceChanged, got %v", err)
+	}
+	mSess, _ := st.GetSessionExact(ctx, managedURI)
+	authIDs := ExtractAuthorizedNativeIDs(mSess.CapabilitiesJSON)
+	mHydrated, err := HydrateTranscriptEventTextWithOptions(ctx, "antigravity", mEvs[0], nil, HydrateOptions{AuthorizedIDs: authIDs})
+	if err != nil || mHydrated.Text != "managedAgyHydrateOk" {
+		t.Fatalf("expected authorized managed agy hydration to succeed, got %+v err=%v", mHydrated, err)
+	}
+
+	// 5. Malformed Claude line is skipped (not fatal) and JSON-escaped query matches in pure-Go scan.
+	claudeDir := filepath.Join(claudeHome, "projects", "-tmp-malformed")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeID := "claude-malformed-1"
+	claudeFile := filepath.Join(claudeDir, claudeID+".jsonl")
+	if err := os.WriteFile(claudeFile, []byte(
+		"{not valid json\n"+
+			`{"type":"user","sessionId":"`+claudeID+`","uuid":"u1","message":{"role":"user","content":"escaped \"quoted\" needle"}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	page, _, err := LoadTranscriptEventsPageFromDisk(ctx, "claude-code", "lap://claude-code/"+claudeID, claudeID, 1, 5)
+	if err != nil || len(page) != 1 || page[0].TextSnippet != `escaped "quoted" needle` {
+		t.Fatalf("expected malformed Claude line to be skipped cleanly, got page=%+v err=%v", page, err)
+	}
+	t.Setenv("PATH", "")
+	escHits, _, err := FallbackSearchTranscripts(ctx, store.SearchOpts{Query: `escaped "quoted"`, Drivers: []string{"claude-code"}, Limit: 5})
+	if err != nil || len(escHits) != 1 || escHits[0].Seq != 1 {
+		t.Fatalf("expected pure-Go scan to match JSON-escaped quote needle, got hits=%+v err=%v", escHits, err)
 	}
 }

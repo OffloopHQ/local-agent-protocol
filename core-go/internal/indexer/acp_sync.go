@@ -71,9 +71,11 @@ func syncGeminiChatFile(ctx context.Context, st *store.Store, filePath string, m
 		return
 	}
 
-	data, err := os.ReadFile(filePath)
+	data, err := readBoundedWholeFile(ctx, filePath, maxWholeFileHydrateBytes)
 	if err != nil {
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("gemini read %s: %v", filePath, err))
+		if !os.IsNotExist(err) {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("gemini read %s: %v", filePath, err))
+		}
 		return
 	}
 
@@ -147,9 +149,9 @@ func syncGeminiChatFile(ctx context.Context, st *store.Store, filePath string, m
 	if len(batch) > 0 {
 		if err := st.InsertTranscriptEventsBatch(ctx, batch); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("gemini insert events %s: %v", sessionURI, err))
-		} else {
-			rep.EventsIndexed += len(batch)
+			return
 		}
+		rep.EventsIndexed += len(batch)
 	}
 
 	if err := st.UpsertTranscriptSource(ctx, &store.TranscriptSource{

@@ -22,11 +22,16 @@ func (s *Store) GetSessionExact(ctx context.Context, sessionURI string) (*Sessio
 // ListTranscriptEventsPage reads a single seq-ordered page of transcript events without loading
 // the entire session into memory. Returns (events, hasMore, maxSeq, err).
 func (s *Store) ListTranscriptEventsPage(ctx context.Context, sessionURI string, fromSeq, limit int) ([]TranscriptEvent, bool, int, error) {
+	sessionURI = strings.TrimSpace(sessionURI)
 	if fromSeq < 1 {
 		fromSeq = 1
 	}
 	if limit < 1 {
 		limit = 10
+	}
+	const maxPageLimit = 10000
+	if limit > maxPageLimit {
+		limit = maxPageLimit
 	}
 
 	var events []TranscriptEvent

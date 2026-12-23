@@ -314,7 +314,7 @@ func fastDiscoverCodexJSONL(codexHome string, limit int) []store.Session {
 		}
 		id, cwd := peekCodexJSONLHeader(fp)
 		if id == "" {
-			id = strings.TrimSuffix(filepath.Base(fp), ".jsonl")
+			id = deriveCodexFilenameSessionID(fp)
 		}
 		uri := "lap://codex/" + id
 		if _, dup := seen[uri]; dup {
@@ -693,6 +693,7 @@ func fallbackSearchRoots(driverFilter string, drivers []string) []fallbackRoot {
 	if match("codex") {
 		if h := CodexHome(); h != "" {
 			addIfExists("codex", filepath.Join(h, "sessions"))
+			addIfExists("codex", filepath.Join(h, "archived_sessions"))
 		}
 	}
 	if match("claude-code") {
@@ -755,10 +756,8 @@ func fallbackSearchWithRipgrep(ctx context.Context, rgBin string, roots []fallba
 	}
 
 	type cand struct {
-		driver string
-		uri    string
-		path   string
-		mtime  int64
+		path  string
+		mtime int64
 	}
 	var files []cand
 	sc := bufio.NewScanner(bytes.NewReader(out))
@@ -771,15 +770,11 @@ func fallbackSearchWithRipgrep(ctx context.Context, rgBin string, roots []fallba
 		if fp == "" {
 			continue
 		}
-		driver, uri := deriveSessionFromFallbackPath(ctx, fp, roots)
-		if driver == "" || uri == "" {
+		fi, sErr := os.Stat(fp)
+		if sErr != nil || !fi.Mode().IsRegular() {
 			continue
 		}
-		var mt int64
-		if fi, sErr := os.Stat(fp); sErr == nil {
-			mt = fi.ModTime().UnixMilli()
-		}
-		files = append(files, cand{driver: driver, uri: uri, path: fp, mtime: mt})
+		files = append(files, cand{path: fp, mtime: fi.ModTime().UnixMilli()})
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mtime > files[j].mtime })
 
@@ -789,25 +784,29 @@ func fallbackSearchWithRipgrep(ctx context.Context, rgBin string, roots []fallba
 		if ctx.Err() != nil || len(hits) >= limit {
 			break
 		}
-		if opts.SessionURI != "" && f.uri != opts.SessionURI && !strings.HasSuffix(f.uri, "/"+opts.SessionURI) {
+		driver, uri := deriveSessionFromFallbackPath(ctx, f.path, roots)
+		if driver == "" || uri == "" {
 			continue
 		}
-		if maxPerSession > 0 && perSession[f.uri] >= maxPerSession {
+		if opts.SessionURI != "" && uri != opts.SessionURI && !strings.HasSuffix(uri, "/"+opts.SessionURI) {
 			continue
 		}
-		remaining := maxPerSession - perSession[f.uri]
+		if maxPerSession > 0 && perSession[uri] >= maxPerSession {
+			continue
+		}
+		remaining := maxPerSession - perSession[uri]
 		if maxPerSession <= 0 {
 			remaining = limit - len(hits)
 		}
-		fileHits := scanFallbackFileEvents(ctx, f.driver, f.uri, f.path, needleLower, remaining)
+		fileHits := scanFallbackFileEvents(ctx, driver, uri, f.path, needleLower, remaining)
 		for _, h := range fileHits {
 			if len(hits) >= limit {
 				break
 			}
-			if maxPerSession > 0 && perSession[f.uri] >= maxPerSession {
+			if maxPerSession > 0 && perSession[uri] >= maxPerSession {
 				break
 			}
-			perSession[f.uri]++
+			perSession[uri]++
 			hits = append(hits, h)
 		}
 	}
@@ -848,12 +847,8 @@ func scanFallbackFileEvents(ctx context.Context, driver, uri, filePath string, n
 			}
 			parsed, pErr := ParseDiskLineEvents(driver, trimmed)
 			if pErr == nil && len(parsed) > 0 {
-				matchedLine := bytes.Contains(bytes.ToLower(trimmed), needleLower)
 				for _, pe := range parsed {
 					eventSeq++
-					if !matchedLine {
-						continue
-					}
 					if !bytes.Contains(bytes.ToLower([]byte(pe.Text)), needleLower) {
 						continue
 					}
@@ -902,13 +897,22 @@ func fallbackSearchGoScan(ctx context.Context, roots []fallbackRoot, query strin
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if err != nil || d.IsDir() {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if r.driver == "claude-cowork" {
+					switch strings.ToLower(d.Name()) {
+					case "skills-plugin", "rpm", "fonts", "outputs", "node_modules", ".git":
+						return filepath.SkipDir
+					}
+				}
 				return nil
 			}
 			if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
 				return nil
 			}
-			if fi, statErr := d.Info(); statErr == nil && fi.Size() <= 20*1024*1024 {
+			if fi, statErr := d.Info(); statErr == nil && fi.Mode().IsRegular() && fi.Size() <= 20*1024*1024 {
 				files = append(files, cand{driver: r.driver, path: p, mtime: fi.ModTime().UnixMilli()})
 			}
 			return nil
@@ -987,8 +991,10 @@ func fallbackSearchGoScan(ctx context.Context, roots []fallbackRoot, query strin
 }
 
 func deriveSessionFromFallbackPath(ctx context.Context, filePath string, roots []fallbackRoot) (driver, uri string) {
+	cleanPath := filepath.Clean(filePath)
 	for _, r := range roots {
-		if strings.HasPrefix(filePath, r.dir) {
+		cleanRoot := filepath.Clean(r.dir)
+		if cleanPath == cleanRoot || strings.HasPrefix(cleanPath, cleanRoot+string(filepath.Separator)) {
 			driver = r.driver
 			break
 		}
