@@ -221,8 +221,13 @@ func TestParseDiskLineEventsMatchesIndexersAcrossProviders(t *testing.T) {
 	t.Setenv("LAP_HOME", filepath.Join(tmp, "lap"))
 	t.Setenv("CODEX_HOME", filepath.Join(tmp, ".codex"))
 	t.Setenv("LAP_CLAUDE_HOME", filepath.Join(tmp, ".claude"))
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("LAP_CLAUDE_APPSUPPORT", filepath.Join(tmp, "empty-claude-as"))
 	t.Setenv("LAP_ANTIGRAVITY_HOME", filepath.Join(tmp, ".gemini"))
+	t.Setenv("LAP_GEMINI_HOME", filepath.Join(tmp, ".gemini"))
+	t.Setenv("LAP_OPENCODE_DATA_DIR", filepath.Join(tmp, "opencode"))
+	t.Setenv("LAP_GROKBOT_HOME", filepath.Join(tmp, "grok"))
+	t.Setenv("LAP_GROKBOT_APP_SUPPORT", filepath.Join(tmp, "grok-as"))
 	t.Setenv("LAP_DISABLE_LIVE_CLI_PROBE", "1")
 	t.Setenv("LAP_TRANSCRIPT_RETENTION_DAYS", "")
 
@@ -308,9 +313,13 @@ func TestParseDiskLineEventsMatchesIndexersAcrossProviders(t *testing.T) {
 			}
 			parsed = append(parsed, lineEvs...)
 		}
+		if err := sc.Err(); err != nil {
+			t.Fatalf("%s: scanner error: %v", provider, err)
+		}
 		if len(parsed) != len(indexed) {
 			t.Fatalf("%s: event count mismatch: parsed=%d indexed=%d", provider, len(parsed), len(indexed))
 		}
+		sawUntruncatedLongBody := false
 		for i := range indexed {
 			p := parsed[i]
 			ix := indexed[i]
@@ -323,6 +332,12 @@ func TestParseDiskLineEventsMatchesIndexersAcrossProviders(t *testing.T) {
 			if TruncateSnippet(p.Text, maxSnippetBytes) != ix.TextSnippet {
 				t.Fatalf("%s[%d]: truncated text mismatch: len(parsed)=%d len(indexed)=%d", provider, i, len(TruncateSnippet(p.Text, maxSnippetBytes)), len(ix.TextSnippet))
 			}
+			if p.Text == longBody && len(p.Text) > maxSnippetBytes && len(ix.TextSnippet) == maxSnippetBytes {
+				sawUntruncatedLongBody = true
+			}
+		}
+		if !sawUntruncatedLongBody {
+			t.Fatalf("%s: expected ParseDiskLineEvents to preserve full untruncated longBody (>%d bytes)", provider, maxSnippetBytes)
 		}
 
 		// Verify disk fallback LoadTranscriptEventsFromDisk also matches DB indexed rows.
@@ -368,7 +383,16 @@ func TestCodexSessionUpsertFailureDoesNotAdvanceCursorAndRecoversOnRetry(t *test
 	t.Setenv("HOME", tmp)
 	t.Setenv("LAP_HOME", filepath.Join(tmp, "lap"))
 	t.Setenv("CODEX_HOME", filepath.Join(tmp, ".codex"))
+	t.Setenv("LAP_CLAUDE_HOME", filepath.Join(tmp, ".claude"))
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("LAP_CLAUDE_APPSUPPORT", filepath.Join(tmp, "empty-claude-as"))
+	t.Setenv("LAP_ANTIGRAVITY_HOME", filepath.Join(tmp, ".gemini"))
+	t.Setenv("LAP_GEMINI_HOME", filepath.Join(tmp, ".gemini"))
+	t.Setenv("LAP_OPENCODE_DATA_DIR", filepath.Join(tmp, "opencode"))
+	t.Setenv("LAP_GROKBOT_HOME", filepath.Join(tmp, "grok"))
+	t.Setenv("LAP_GROKBOT_APP_SUPPORT", filepath.Join(tmp, "grok-as"))
 	t.Setenv("LAP_DISABLE_LIVE_CLI_PROBE", "1")
+	t.Setenv("LAP_TRANSCRIPT_RETENTION_DAYS", "")
 
 	codexID := "c0de2222-3333-4444-5555-666666666666"
 	codexURI := "lap://codex/" + codexID
@@ -448,7 +472,14 @@ func TestCodexAndAntigravityCommitTranscriptDeltaRollbackAndRetry(t *testing.T) 
 	t.Setenv("HOME", tmp)
 	t.Setenv("LAP_HOME", filepath.Join(tmp, "lap"))
 	t.Setenv("CODEX_HOME", filepath.Join(tmp, ".codex"))
+	t.Setenv("LAP_CLAUDE_HOME", filepath.Join(tmp, ".claude"))
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("LAP_CLAUDE_APPSUPPORT", filepath.Join(tmp, "empty-claude-as"))
 	t.Setenv("LAP_ANTIGRAVITY_HOME", filepath.Join(tmp, ".gemini"))
+	t.Setenv("LAP_GEMINI_HOME", filepath.Join(tmp, ".gemini"))
+	t.Setenv("LAP_OPENCODE_DATA_DIR", filepath.Join(tmp, "opencode"))
+	t.Setenv("LAP_GROKBOT_HOME", filepath.Join(tmp, "grok"))
+	t.Setenv("LAP_GROKBOT_APP_SUPPORT", filepath.Join(tmp, "grok-as"))
 	t.Setenv("LAP_DISABLE_LIVE_CLI_PROBE", "1")
 	t.Setenv("LAP_TRANSCRIPT_RETENTION_DAYS", "")
 
@@ -494,16 +525,18 @@ func TestCodexAndAntigravityCommitTranscriptDeltaRollbackAndRetry(t *testing.T) 
 		{"type": "PLANNER_RESPONSE", "created_at": "2026-12-22T10:01:00Z", "content": "AgyAppendedAfterFail"},
 	})
 
-	// Inject a write failure on transcript_events via a temporary SQLite trigger.
-	rawDB, err := sql.Open("sqlite", "file:"+dbPath)
+	// Inject a write failure on transcript_sources UPDATE (which runs AFTER transcript_events INSERT inside
+	// CommitTranscriptDelta) to prove already-inserted transcript_events truly roll back with cursor_token.
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatalf("open raw sqlite: %v", err)
 	}
-	if _, err := rawDB.Exec(`CREATE TRIGGER abort_events_insert BEFORE INSERT ON transcript_events BEGIN SELECT RAISE(ABORT, 'injected_write_fail'); END;`); err != nil {
+	defer rawDB.Close()
+	if _, err := rawDB.Exec(`CREATE TRIGGER abort_sources_update BEFORE UPDATE ON transcript_sources BEGIN SELECT RAISE(ABORT, 'injected_source_update_fail'); END;`); err != nil {
 		t.Fatalf("create trigger: %v", err)
 	}
 
-	// Both EnsureSessionIndexed calls MUST propagate failure and NOT advance cursor_token.
+	// Both EnsureSessionIndexed calls MUST propagate failure, roll back transcript_events, and NOT advance cursor_token.
 	if err := EnsureSessionIndexed(ctx, st, codexURI); err == nil {
 		t.Fatalf("expected Codex EnsureSessionIndexed to fail under write abort")
 	}
@@ -511,6 +544,12 @@ func TestCodexAndAntigravityCommitTranscriptDeltaRollbackAndRetry(t *testing.T) 
 		t.Fatalf("expected Antigravity EnsureSessionIndexed to fail under write abort")
 	}
 
+	if evs, _ := st.ListTranscriptEvents(ctx, codexURI); len(evs) != 1 {
+		t.Fatalf("codex transcript_events were not rolled back on cursor update failure: got %d", len(evs))
+	}
+	if evs, _ := st.ListTranscriptEvents(ctx, agyURI); len(evs) != 1 {
+		t.Fatalf("antigravity transcript_events were not rolled back on cursor update failure: got %d", len(evs))
+	}
 	codexSrcFailed, _ := st.GetTranscriptSource(ctx, "codex:jsonl:"+codexPath)
 	agySrcFailed, _ := st.GetTranscriptSource(ctx, "antigravity:jsonl:"+agyPath)
 	if codexSrcFailed.CursorToken != codexSrcBefore.CursorToken {
@@ -521,10 +560,9 @@ func TestCodexAndAntigravityCommitTranscriptDeltaRollbackAndRetry(t *testing.T) 
 	}
 
 	// Remove the trigger and retry -> both appended events must be indexed cleanly with zero loss/duplicates.
-	if _, err := rawDB.Exec(`DROP TRIGGER abort_events_insert;`); err != nil {
+	if _, err := rawDB.Exec(`DROP TRIGGER abort_sources_update;`); err != nil {
 		t.Fatalf("drop trigger: %v", err)
 	}
-	_ = rawDB.Close()
 
 	if err := EnsureSessionIndexed(ctx, st, codexURI); err != nil {
 		t.Fatalf("codex retry EnsureSessionIndexed failed: %v", err)

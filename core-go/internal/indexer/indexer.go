@@ -33,7 +33,33 @@ type SyncOptions struct {
 	IncludeCloud      bool
 	FullScan          bool
 	MaxFilesPerDriver int
-	OnProgress        func(driver, message string, current, total int)
+	// Drivers optionally restricts SyncAll to a subset of provider drivers
+	// (e.g. ["codex", "claude-code"]). Empty preserves the default all-driver scan.
+	Drivers    []string
+	OnProgress func(driver, message string, current, total int)
+}
+
+// NormalizeDriverName canonicalizes provider/driver aliases used across CLI, MCP,
+// and external callers to LAP's canonical driver names.
+func NormalizeDriverName(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "codex":
+		return "codex"
+	case "claude", "claude-code", "claude_code":
+		return "claude-code"
+	case "claude-cowork", "claude_cowork":
+		return "claude-cowork"
+	case "gemini", "gemini-cli", "gemini_cli":
+		return "gemini-cli"
+	case "opencode":
+		return "opencode"
+	case "antigravity", "agy":
+		return "antigravity"
+	case "grok-bot", "grokbot", "grok_bot":
+		return "grok-bot"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
 }
 
 func emitProgress(opts SyncOptions, driver, message string, current, total int) {
@@ -86,46 +112,66 @@ type SyncReport struct {
 	Warnings         []string `json:"warnings,omitempty"`
 }
 
-// SyncAll scans all supported local agent harnesses and updates the LAP store incrementally.
+// SyncAll scans supported local agent harnesses (or only opts.Drivers when non-empty)
+// and updates the LAP store incrementally.
 func SyncAll(ctx context.Context, st *store.Store, opts SyncOptions) (*SyncReport, error) {
 	rep := &SyncReport{}
 	if err := ctx.Err(); err != nil {
 		return rep, err
 	}
 
-	const totalDrivers = 6
-	emitProgress(opts, "codex", "Syncing codex sessions", 1, totalDrivers)
-	syncCodex(ctx, st, opts, rep)
-	if err := ctx.Err(); err != nil {
-		return rep, err
+	type driverTask struct {
+		name    string
+		message string
+		run     func(context.Context, *store.Store, SyncOptions, *SyncReport)
+	}
+	allTasks := []driverTask{
+		{name: "codex", message: "Syncing codex sessions", run: syncCodex},
+		{name: "claude-code", message: "Syncing claude-code sessions", run: syncClaudeCode},
+		{name: "claude-cowork", message: "Syncing claude-cowork sessions", run: syncClaudeCowork},
+		{name: "gemini", message: "Syncing gemini sessions", run: syncGemini},
+		{name: "opencode", message: "Syncing opencode sessions", run: syncOpenCode},
+		{name: "antigravity", message: "Syncing antigravity sessions", run: syncAntigravity},
+		{name: "grok-bot", message: "Syncing grok-bot sessions", run: syncGrokBot},
 	}
 
-	emitProgress(opts, "claude", "Syncing claude sessions", 2, totalDrivers)
-	syncClaude(ctx, st, opts, rep)
-	if err := ctx.Err(); err != nil {
-		return rep, err
+	tasks := allTasks
+	if len(opts.Drivers) > 0 {
+		allowed := make(map[string]bool, len(opts.Drivers))
+		for _, raw := range opts.Drivers {
+			switch NormalizeDriverName(raw) {
+			case "codex":
+				allowed["codex"] = true
+			case "claude-code":
+				allowed["claude-code"] = true
+			case "claude-cowork":
+				allowed["claude-cowork"] = true
+			case "gemini-cli":
+				allowed["gemini"] = true
+			case "opencode":
+				allowed["opencode"] = true
+			case "antigravity":
+				allowed["antigravity"] = true
+			case "grok-bot":
+				allowed["grok-bot"] = true
+			}
+		}
+		tasks = make([]driverTask, 0, len(allowed))
+		for _, t := range allTasks {
+			if allowed[t.name] {
+				tasks = append(tasks, t)
+			}
+		}
 	}
 
-	emitProgress(opts, "gemini", "Syncing gemini sessions", 3, totalDrivers)
-	syncGemini(ctx, st, opts, rep)
-	if err := ctx.Err(); err != nil {
-		return rep, err
+	totalDrivers := len(tasks)
+	for i, task := range tasks {
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
+		emitProgress(opts, task.name, task.message, i+1, totalDrivers)
+		task.run(ctx, st, opts, rep)
 	}
-
-	emitProgress(opts, "opencode", "Syncing opencode sessions", 4, totalDrivers)
-	syncOpenCode(ctx, st, opts, rep)
-	if err := ctx.Err(); err != nil {
-		return rep, err
-	}
-
-	emitProgress(opts, "antigravity", "Syncing antigravity sessions", 5, totalDrivers)
-	syncAntigravity(ctx, st, opts, rep)
-	if err := ctx.Err(); err != nil {
-		return rep, err
-	}
-
-	emitProgress(opts, "grok-bot", "Syncing grok-bot sessions", 6, totalDrivers)
-	syncGrokBot(ctx, st, opts, rep)
 	return rep, ctx.Err()
 }
 
@@ -192,7 +238,9 @@ func (b *SessionReadBatch) ensureSessionIndexed(ctx context.Context, st *store.S
 			if stringFromMap(caps, "rolloutPath") != rolloutPath {
 				caps["rolloutPath"] = rolloutPath
 				sess.CapabilitiesJSON = marshalCapsMap(caps)
-				_ = st.UpsertSession(ctx, sess)
+				if err := st.UpsertSession(ctx, sess); err != nil {
+					return err
+				}
 			}
 			syncCodexJSONLFile(ctx, st, rolloutPath, rep)
 			if ctx.Err() == nil && len(rep.Warnings) != 0 {
@@ -310,7 +358,9 @@ func (b *SessionReadBatch) ensureSessionIndexed(ctx context.Context, st *store.S
 		}
 		if changed {
 			sess.CapabilitiesJSON = marshalCapsMap(caps)
-			_ = st.UpsertSession(ctx, sess)
+			if err := st.UpsertSession(ctx, sess); err != nil {
+				return err
+			}
 		}
 
 		syncAntigravityTranscriptFile(ctx, st, resolvedPath, sess.SessionURI, rep)
@@ -419,18 +469,22 @@ func readJSONLLinesIncremental(ctx context.Context, path string, startOffset int
 			return nil, startOffset, mtimeMs, err
 		}
 		lineOffset := curOffset
-		chunk, readErr := r.ReadBytes('\n')
-		if len(chunk) > 0 {
-			hasNewline := chunk[len(chunk)-1] == '\n'
-			trimmed := bytesTrimRightCRLF(chunk)
-			if !hasNewline && readErr == io.EOF {
+		trimmed, rawByteLen, hasNewline, tooLong, readErr := readBoundedLine(ctx, r, maxRawHydrateBytes, true)
+		if err := ctx.Err(); err != nil {
+			return nil, startOffset, mtimeMs, err
+		}
+		if tooLong {
+			return nil, startOffset, mtimeMs, ErrRawSourceUnavailable
+		}
+		if rawByteLen > 0 {
+			if !hasNewline && errors.Is(readErr, io.EOF) {
 				// Accept final line without trailing newline only if it is valid JSON;
 				// otherwise leave cursor before it in case a writer is mid-flush.
 				if len(trimmed) > 0 && !json.Valid(trimmed) {
 					break
 				}
 			}
-			curOffset += int64(len(chunk))
+			curOffset += rawByteLen
 			if len(trimmed) > 0 {
 				lines = append(lines, rawLine{
 					Data:      trimmed,
@@ -605,9 +659,65 @@ func truncateSnippet(s string, maxBytes int) string {
 	return s[:n]
 }
 
-func marshalFilesTouched(files []string) string {
+func isPermanentSourceReadErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrRawSourceUnavailable) || os.IsNotExist(err) || os.IsPermission(err)
+}
+
+func deriveCodexFilenameSessionID(filePath string) string {
+	base := deriveSessionIDFromFilename(filePath)
+	if len(base) >= 36 {
+		cand := base[len(base)-36:]
+		if strings.Count(cand, "-") == 4 {
+			return cand
+		}
+	}
+	return base
+}
+
+// ExtractAuthorizedNativeIDs extracts canonical native session/conversation IDs bound
+// to a managed session via sessions.capabilities_json so live disk hydration can verify
+// coalesced managed-to-native transcripts without weakening anti-spoofing checks.
+func ExtractAuthorizedNativeIDs(capabilitiesJSON string) []string {
+	caps := parseCapsMap(capabilitiesJSON)
+	if len(caps) == 0 {
+		return nil
+	}
+	keys := []string{
+		"nativeConversationId",
+		"nativeThreadId",
+		"nativeSessionId",
+		"nativeSessionUri",
+		"desktopSessionId",
+		"hostSessionId",
+	}
+	seen := make(map[string]struct{}, len(keys))
+	var out []string
+	for _, k := range keys {
+		raw := strings.TrimSpace(stringFromMap(caps, k))
+		if raw == "" {
+			continue
+		}
+		if _, sid, ok := ParseExactSessionURI(raw); ok {
+			raw = sid
+		}
+		if raw == "" {
+			continue
+		}
+		if _, dup := seen[raw]; dup {
+			continue
+		}
+		seen[raw] = struct{}{}
+		out = append(out, raw)
+	}
+	return out
+}
+
+func normalizeFilesTouched(files []string) []string {
 	if len(files) == 0 {
-		return ""
+		return nil
 	}
 	seen := make(map[string]struct{}, len(files))
 	uniq := make([]string, 0, len(files))
@@ -623,9 +733,17 @@ func marshalFilesTouched(files []string) string {
 		uniq = append(uniq, f)
 	}
 	if len(uniq) == 0 {
-		return ""
+		return nil
 	}
 	sort.Strings(uniq)
+	return uniq
+}
+
+func marshalFilesTouched(files []string) string {
+	uniq := normalizeFilesTouched(files)
+	if len(uniq) == 0 {
+		return ""
+	}
 	b, err := json.Marshal(uniq)
 	if err != nil {
 		return ""

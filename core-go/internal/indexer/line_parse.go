@@ -55,18 +55,19 @@ func ParseDiskLineEvents(provider string, rawLine []byte) ([]ParsedDiskEvent, er
 	if err := json.Unmarshal(rawLine, &obj); err != nil {
 		return nil, fmt.Errorf("invalid JSONL record: %w", err)
 	}
+	var parsed []ParsedDiskEvent
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "antigravity", "agy":
-		return parseAntigravityLineEvents(obj, 0), nil
+		parsed = parseAntigravityLineEvents(obj, 0)
 	case "codex":
-		return parseCodexLineEvents(obj, 0), nil
+		parsed = parseCodexLineEvents(obj, 0)
 	case "claude-code", "claude", "claude-cowork":
 		lineType := strings.ToLower(stringFromMap(obj, "type"))
 		turnID := claudeLineTurnID(obj)
 		evs := parseClaudeLineEventsWithCap(obj, lineType, turnID, 0, 0, 0, 0)
-		out := make([]ParsedDiskEvent, 0, len(evs))
+		parsed = make([]ParsedDiskEvent, 0, len(evs))
 		for _, ev := range evs {
-			out = append(out, ParsedDiskEvent{
+			parsed = append(parsed, ParsedDiskEvent{
 				TurnID:       ev.turnID,
 				Role:         ev.role,
 				Kind:         ev.kind,
@@ -75,10 +76,13 @@ func ParseDiskLineEvents(provider string, rawLine []byte) ([]ParsedDiskEvent, er
 				Text:         ev.text,
 			})
 		}
-		return out, nil
 	default:
 		return nil, fmt.Errorf("unsupported provider for disk line verification: %q", provider)
 	}
+	for i := range parsed {
+		parsed[i].FilesTouched = normalizeFilesTouched(parsed[i].FilesTouched)
+	}
+	return parsed, nil
 }
 
 func parseAntigravityLineEvents(obj map[string]any, maxBytes int) []ParsedDiskEvent {

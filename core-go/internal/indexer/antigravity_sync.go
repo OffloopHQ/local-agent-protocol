@@ -153,6 +153,7 @@ func syncAntigravity(ctx context.Context, st *store.Store, opts SyncOptions, rep
 	seenSessions := make(map[string]struct{})
 	seenTranscripts := make(map[string]struct{})
 	var candidates []antigravityTranscriptCandidate
+	var pendingMarkers []*store.TranscriptSource
 
 	// Phase A: Uncapped metadata discovery across all Antigravity roots.
 	for _, root := range roots {
@@ -166,7 +167,11 @@ func syncAntigravity(ctx context.Context, st *store.Store, opts SyncOptions, rep
 		dbPath := filepath.Join(root.Dir, "conversation_summaries.db")
 		dbSkipped := false
 		if _, err := os.Stat(dbPath); err == nil {
-			dbSkipped = syncAntigravitySQLite(ctx, st, root, dbPath, opts, seenSessions, seenTranscripts, &candidates, rep)
+			var pendingSig *store.TranscriptSource
+			dbSkipped, pendingSig = syncAntigravitySQLite(ctx, st, root, dbPath, opts, seenSessions, seenTranscripts, &candidates, rep)
+			if pendingSig != nil {
+				pendingMarkers = append(pendingMarkers, pendingSig)
+			}
 		}
 
 		// Fallback scan of <root>/brain/*/.system_generated/logs/transcript.jsonl
@@ -249,7 +254,7 @@ func syncAntigravity(ctx context.Context, st *store.Store, opts SyncOptions, rep
 			}
 		}
 		if maxBrainMtime > brainWM {
-			_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+			pendingMarkers = append(pendingMarkers, &store.TranscriptSource{
 				SourceID:    brainWMID,
 				Driver:      "antigravity",
 				SessionURI:  "lap://antigravity/_brain_" + root.Surface,
@@ -274,6 +279,7 @@ func syncAntigravity(ctx context.Context, st *store.Store, opts SyncOptions, rep
 	}
 
 	cutoffMs := eagerRetentionCutoffMs(opts)
+	allBodiesOK := true
 	for _, cand := range candidates {
 		if ctx.Err() != nil {
 			return
@@ -281,7 +287,18 @@ func syncAntigravity(ctx context.Context, st *store.Store, opts SyncOptions, rep
 		if cutoffMs > 0 && cand.mtime > 0 && cand.mtime < cutoffMs {
 			continue
 		}
-		syncAntigravityTranscriptFile(ctx, st, cand.path, cand.sessionURI, rep)
+		if !syncAntigravityTranscriptFile(ctx, st, cand.path, cand.sessionURI, rep) {
+			allBodiesOK = false
+		}
+	}
+
+	// Persist watermarks and SQLite signatures only after Phase B finishes cleanly
+	// without cancellation or per-file failures so retries recover unindexed transcripts.
+	if ctx.Err() != nil || !allBodiesOK {
+		return
+	}
+	for _, marker := range pendingMarkers {
+		_ = st.UpsertTranscriptSource(ctx, marker)
 	}
 }
 
@@ -295,13 +312,13 @@ func syncAntigravitySQLite(
 	seenTranscripts map[string]struct{},
 	candidates *[]antigravityTranscriptCandidate,
 	rep *SyncReport,
-) bool {
+) (bool, *store.TranscriptSource) {
 	sigSourceID := "antigravity:sqlite:" + root.Surface + ":sig"
 	sig := sqliteDBSignature(dbPath)
 	if !opts.FullScan {
 		if prev, err := st.GetTranscriptSource(ctx, sigSourceID); err == nil && prev != nil && prev.CursorToken == sig && prev.Locator == dbPath {
 			reconcileActiveAntigravitySessions(ctx, st, root, dbPath, rep)
-			return true
+			return true, nil
 		}
 	}
 	rep.SourcesScanned++
@@ -310,7 +327,7 @@ func syncAntigravitySQLite(
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity sqlite open %s: %v", dbPath, err))
-		return false
+		return false, nil
 	}
 	defer db.Close()
 
@@ -320,10 +337,10 @@ func syncAntigravitySQLite(
 	colSet, err := sqliteTableColumns(ctx, db, "conversation_summaries")
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity sqlite inspect conversation_summaries: %v", err))
-		return false
+		return false, nil
 	}
 	if len(colSet) == 0 || !colSet["conversation_id"] {
-		return false
+		return false, nil
 	}
 
 	desiredCols := []string{
@@ -355,14 +372,14 @@ func syncAntigravitySQLite(
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity sqlite query conversation_summaries: %v", err))
-		return false
+		return false, nil
 	}
 	defer rows.Close()
 
 	batch := make([]*store.Session, 0, 256)
 	for rows.Next() {
 		if ctx.Err() != nil {
-			return false
+			return false, nil
 		}
 		rawVals := make([]any, len(selectCols))
 		ptrs := make([]any, len(selectCols))
@@ -493,7 +510,7 @@ func syncAntigravitySQLite(
 			rep.SessionsUpserted += len(batch)
 		}
 	}
-	_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
+	return false, &store.TranscriptSource{
 		SourceID:    sigSourceID,
 		Driver:      "antigravity",
 		SessionURI:  "lap://antigravity/_sqlite_" + root.Surface,
@@ -501,8 +518,7 @@ func syncAntigravitySQLite(
 		Locator:     dbPath,
 		CursorToken: sig,
 		MtimeMs:     time.Now().UnixMilli(),
-	})
-	return false
+	}
 }
 
 func loadAntigravityParents(ctx context.Context, db *sql.DB) map[string]string {
@@ -707,7 +723,7 @@ func refreshAntigravityDirectChildren(ctx context.Context, st *store.Store, root
 	}
 }
 
-func syncAntigravityTranscriptFile(ctx context.Context, st *store.Store, filePath, sessionURI string, rep *SyncReport) {
+func syncAntigravityTranscriptFile(ctx context.Context, st *store.Store, filePath, sessionURI string, rep *SyncReport) bool {
 	rep.SourcesScanned++
 	convID := antigravityConvIDFromTranscriptPath(filePath)
 	nativeURI := ""
@@ -722,17 +738,19 @@ func syncAntigravityTranscriptFile(ctx context.Context, st *store.Store, filePat
 	existingSrc, err := st.GetTranscriptSource(ctx, sourceID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity get source %s: %v", filePath, err))
-		return
+		return false
 	}
 	startOffset := parseOffsetCursor(existingSrc)
 
 	lines, newOffset, mtimeMs, err := readJSONLLinesIncremental(ctx, filePath, startOffset)
 	if err != nil {
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity read jsonl %s: %v", filePath, err))
-		return
+		if !os.IsNotExist(err) {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity read jsonl %s: %v", filePath, err))
+		}
+		return isPermanentSourceReadErr(err)
 	}
 	if len(lines) == 0 && existingSrc != nil && newOffset == startOffset {
-		return
+		return true
 	}
 
 	if sessionURI == "" {
@@ -743,13 +761,13 @@ func syncAntigravityTranscriptFile(ctx context.Context, st *store.Store, filePat
 		}
 	}
 	if sessionURI == "" {
-		return
+		return true
 	}
 
 	batch := make([]*store.TranscriptEvent, 0, len(lines))
 	for _, ln := range lines {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		var obj map[string]any
 		if err := json.Unmarshal(ln.Data, &obj); err != nil {
@@ -772,9 +790,10 @@ func syncAntigravityTranscriptFile(ctx context.Context, st *store.Store, filePat
 	}, batch)
 	if err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("antigravity commit transcript delta %s: %v", sessionURI, err))
-	} else {
-		rep.EventsIndexed += inserted
+		return false
 	}
+	rep.EventsIndexed += inserted
+	return true
 }
 
 func antigravityConvIDFromTranscriptPath(p string) string {

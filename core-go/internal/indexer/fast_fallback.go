@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -248,41 +247,55 @@ func fastDiscoverCodex(ctx context.Context, limit int) []store.Session {
 }
 
 func peekCodexJSONLHeader(fp string) (id, cwd string) {
+	id, cwd, _ = peekCodexJSONLHeaderCtx(context.Background(), fp)
+	return id, cwd
+}
+
+// peekCodexJSONLHeaderCtx inspects only `type == "session_meta"` records (matching
+// formal Codex indexing) using bounded, context-cancellable reads so ordinary message
+// or tool_call payload IDs can never impersonate a session ID.
+// unreadable is true when an oversized record or cancellation prevented verifying the header.
+func peekCodexJSONLHeaderCtx(ctx context.Context, fp string) (id, cwd string, unreadable bool) {
 	f, err := os.Open(fp)
 	if err != nil {
-		return "", ""
+		return "", "", false
 	}
 	defer f.Close()
-	buf := make([]byte, 4096)
-	n, _ := f.Read(buf)
-	if n == 0 {
-		return "", ""
-	}
-	for _, line := range strings.Split(string(buf[:n]), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || !strings.HasPrefix(line, "{") {
-			continue
+	r := bufio.NewReaderSize(f, 32*1024)
+	for i := 0; i < 8; i++ {
+		trimmed, _, _, tooLong, readErr := readBoundedLine(ctx, r, maxRawHydrateBytes, true)
+		if ctx != nil && ctx.Err() != nil {
+			return "", "", true
 		}
-		var obj map[string]any
-		if json.Unmarshal([]byte(line), &obj) != nil {
-			continue
+		if tooLong {
+			return "", "", true
 		}
-		if payload, ok := obj["payload"].(map[string]any); ok {
-			if id == "" {
-				id = stringFromMap(payload, "id", "thread_id", "session_id")
+		trimmed = bytes.TrimSpace(trimmed)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var obj map[string]any
+			if json.Unmarshal(trimmed, &obj) == nil {
+				if strings.EqualFold(stringFromMap(obj, "type"), "session_meta") {
+					meta, _ := obj["payload"].(map[string]any)
+					if meta == nil {
+						meta = obj
+					}
+					if id == "" {
+						id = stringFromMap(meta, "id", "session_id", "sessionId", "thread_id")
+					}
+					if cwd == "" {
+						cwd = stringFromMap(meta, "cwd")
+					}
+					if id != "" {
+						return id, cwd, false
+					}
+				}
 			}
-			if cwd == "" {
-				cwd = stringFromMap(payload, "cwd")
-			}
 		}
-		if id == "" {
-			id = stringFromMap(obj, "thread_id", "session_id", "id")
-		}
-		if id != "" {
-			return id, cwd
+		if readErr != nil {
+			break
 		}
 	}
-	return id, cwd
+	return id, cwd, false
 }
 
 func fastDiscoverCodexJSONL(codexHome string, limit int) []store.Session {
@@ -301,7 +314,7 @@ func fastDiscoverCodexJSONL(codexHome string, limit int) []store.Session {
 		}
 		id, cwd := peekCodexJSONLHeader(fp)
 		if id == "" {
-			id = strings.TrimSuffix(filepath.Base(fp), ".jsonl")
+			id = deriveCodexFilenameSessionID(fp)
 		}
 		uri := "lap://codex/" + id
 		if _, dup := seen[uri]; dup {
@@ -626,7 +639,7 @@ func FallbackSearchTranscripts(ctx context.Context, opts store.SearchOpts) ([]st
 		maxPerSession = 3
 	}
 
-	roots := fallbackSearchRoots(opts.Driver)
+	roots := fallbackSearchRoots(opts.Driver, opts.Drivers)
 	if len(roots) == 0 {
 		return nil, "live_scan_fallback", nil
 	}
@@ -649,9 +662,23 @@ type fallbackRoot struct {
 	dir    string
 }
 
-func fallbackSearchRoots(driverFilter string) []fallbackRoot {
-	want := strings.ToLower(strings.TrimSpace(driverFilter))
-	match := func(d string) bool { return want == "" || want == d }
+// HasReadableFallbackRoots reports whether at least one local provider transcript
+// root exists on disk for the requested drivers (or any supported provider when empty).
+func HasReadableFallbackRoots(drivers []string) bool {
+	return len(fallbackSearchRoots("", drivers)) > 0
+}
+
+func fallbackSearchRoots(driverFilter string, drivers []string) []fallbackRoot {
+	allowed := map[string]bool{}
+	if d := NormalizeDriverName(driverFilter); d != "" {
+		allowed[d] = true
+	}
+	for _, raw := range drivers {
+		if d := NormalizeDriverName(raw); d != "" {
+			allowed[d] = true
+		}
+	}
+	match := func(d string) bool { return len(allowed) == 0 || allowed[d] }
 
 	var roots []fallbackRoot
 	addIfExists := func(driver, dir string) {
@@ -666,11 +693,17 @@ func fallbackSearchRoots(driverFilter string) []fallbackRoot {
 	if match("codex") {
 		if h := CodexHome(); h != "" {
 			addIfExists("codex", filepath.Join(h, "sessions"))
+			addIfExists("codex", filepath.Join(h, "archived_sessions"))
 		}
 	}
 	if match("claude-code") {
 		if h := ClaudeHome(); h != "" {
 			addIfExists("claude-code", filepath.Join(h, "projects"))
+		}
+	}
+	if match("claude-cowork") {
+		if app := ClaudeAppSupport(); app != "" {
+			addIfExists("claude-cowork", filepath.Join(app, "local-agent-mode-sessions"))
 		}
 	}
 	if match("antigravity") {
@@ -687,20 +720,21 @@ func fallbackSearchWithRipgrep(ctx context.Context, rgBin string, roots []fallba
 
 	// Strip wrapping FTS5 quotes if caller passed `"foo bar"`.
 	needle := strings.Trim(query, `"`)
-	perFileMax := maxPerSession
-	if perFileMax <= 0 {
-		perFileMax = 5
+	needleLower := bytes.ToLower([]byte(needle))
+	if len(needleLower) == 0 {
+		return []store.SearchHit{}, nil
 	}
+
+	// Use ripgrep purely as a fast candidate file pre-filter (--files-with-matches) so
+	// metadata matches never consume per-file match quotas and final event matching +
+	// 1-based Seq numbering share the exact same single-pass parser as pure-Go scan.
 	args := []string{
-		"--no-heading",
-		"--with-filename",
-		"--line-number",
+		"--files-with-matches",
+		"--hidden",
+		"--no-ignore",
 		"--ignore-case",
 		"--fixed-strings",
-		"--max-count", strconv.Itoa(perFileMax),
 		"--max-filesize", "20M",
-		"--max-columns", "600",
-		"--max-columns-preview",
 		"--glob", "*.jsonl",
 		"--",
 		needle,
@@ -716,71 +750,134 @@ func fallbackSearchWithRipgrep(ctx context.Context, rgBin string, roots []fallba
 		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
 			return []store.SearchHit{}, nil
 		}
-		// Partial output on timeout is still useful.
 		if len(out) == 0 {
 			return nil, err
 		}
 	}
 
-	return parseFallbackMatchLines(out, roots, opts, limit, maxPerSession), nil
-}
+	type cand struct {
+		path  string
+		mtime int64
+	}
+	var files []cand
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	sc.Buffer(make([]byte, 32*1024), 256*1024)
+	for sc.Scan() {
+		if ctx.Err() != nil {
+			break
+		}
+		fp := strings.TrimSpace(sc.Text())
+		if fp == "" {
+			continue
+		}
+		fi, sErr := os.Stat(fp)
+		if sErr != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		files = append(files, cand{path: fp, mtime: fi.ModTime().UnixMilli()})
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mtime > files[j].mtime })
 
-func parseFallbackMatchLines(raw []byte, roots []fallbackRoot, opts store.SearchOpts, limit, maxPerSession int) []store.SearchHit {
 	perSession := map[string]int{}
 	var hits []store.SearchHit
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 64*1024), 512*1024)
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		// Format: <path>:<lineNo>:<text>
-		pEnd := strings.IndexByte(line, ':')
-		if pEnd <= 0 {
-			continue
+	for _, f := range files {
+		if ctx.Err() != nil || len(hits) >= limit {
+			break
 		}
-		filePath := line[:pEnd]
-		rest := line[pEnd+1:]
-		nEnd := strings.IndexByte(rest, ':')
-		if nEnd <= 0 {
-			continue
-		}
-		lineNo, _ := strconv.Atoi(rest[:nEnd])
-		body := rest[nEnd+1:]
-
-		driver, uri := deriveSessionFromFallbackPath(filePath, roots)
-		if uri == "" {
+		driver, uri := deriveSessionFromFallbackPath(ctx, f.path, roots)
+		if driver == "" || uri == "" {
 			continue
 		}
 		if opts.SessionURI != "" && uri != opts.SessionURI && !strings.HasSuffix(uri, "/"+opts.SessionURI) {
 			continue
 		}
-		if maxPerSession > 0 {
-			if perSession[uri] >= maxPerSession {
-				continue
-			}
-			perSession[uri]++
-		}
-
-		snippet := extractFallbackSnippet(body)
-		if snippet == "" {
+		if maxPerSession > 0 && perSession[uri] >= maxPerSession {
 			continue
 		}
-		hits = append(hits, store.SearchHit{
-			TranscriptEvent: store.TranscriptEvent{
-				SessionURI:  uri,
-				Seq:         lineNo,
-				Role:        "message",
-				Kind:        "live_match",
-				TextSnippet: snippet,
-				RawFile:     filePath,
-			},
-			Driver: driver,
-		})
-		if len(hits) >= limit {
+		remaining := maxPerSession - perSession[uri]
+		if maxPerSession <= 0 {
+			remaining = limit - len(hits)
+		}
+		fileHits := scanFallbackFileEvents(ctx, driver, uri, f.path, needleLower, remaining)
+		for _, h := range fileHits {
+			if len(hits) >= limit {
+				break
+			}
+			if maxPerSession > 0 && perSession[uri] >= maxPerSession {
+				break
+			}
+			perSession[uri]++
+			hits = append(hits, h)
+		}
+	}
+	return hits, nil
+}
+
+// scanFallbackFileEvents streams a single JSONL file once using bounded, context-aware
+// line reads and ParseDiskLineEvents so both ripgrep and pure-Go fallback produce
+// identical 1-based event Seq values matching LoadTranscriptEventsPageFromDisk.
+// If a record exceeds maxRawHydrateBytes, scanning stops immediately for this file
+// so later lines are never emitted with shifted/distorted Seq numbers.
+func scanFallbackFileEvents(ctx context.Context, driver, uri, filePath string, needleLower []byte, maxHits int) []store.SearchHit {
+	if maxHits <= 0 || len(needleLower) == 0 {
+		return nil
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	r := bufio.NewReaderSize(f, 64*1024)
+	eventSeq := 0
+	var out []store.SearchHit
+	for {
+		if ctx.Err() != nil {
+			break
+		}
+		trimmed, rawByteLen, _, tooLong, readErr := readBoundedLine(ctx, r, maxRawHydrateBytes, true)
+		if ctx.Err() != nil || tooLong {
+			break
+		}
+		if rawByteLen > 0 && len(trimmed) > 0 {
+			if normDrv := NormalizeDriverName(driver); normDrv == "claude-code" || normDrv == "claude-cowork" {
+				if _, expectedID, ok := ParseExactSessionURI(uri); ok && !claudeRecordSessionMatches(filePath, expectedID, trimmed) {
+					break
+				}
+			}
+			parsed, pErr := ParseDiskLineEvents(driver, trimmed)
+			if pErr == nil && len(parsed) > 0 {
+				for _, pe := range parsed {
+					eventSeq++
+					if !bytes.Contains(bytes.ToLower([]byte(pe.Text)), needleLower) {
+						continue
+					}
+					snip := truncateSnippet(pe.Text, 260)
+					if snip == "" {
+						continue
+					}
+					out = append(out, store.SearchHit{
+						TranscriptEvent: store.TranscriptEvent{
+							SessionURI:  uri,
+							Seq:         eventSeq,
+							Role:        pe.Role,
+							Kind:        pe.Kind,
+							TextSnippet: snip,
+							RawFile:     filePath,
+						},
+						Driver: driver,
+					})
+					if len(out) >= maxHits {
+						return out
+					}
+				}
+			}
+		}
+		if readErr != nil {
 			break
 		}
 	}
-	return hits
+	return out
 }
 
 func fallbackSearchGoScan(ctx context.Context, roots []fallbackRoot, query string, opts store.SearchOpts, limit, maxPerSession int) []store.SearchHit {
@@ -797,13 +894,25 @@ func fallbackSearchGoScan(ctx context.Context, roots []fallbackRoot, query strin
 	var files []cand
 	for _, r := range roots {
 		_ = filepath.WalkDir(r.dir, func(p string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if r.driver == "claude-cowork" {
+					switch strings.ToLower(d.Name()) {
+					case "skills-plugin", "rpm", "fonts", "outputs", "node_modules", ".git":
+						return filepath.SkipDir
+					}
+				}
 				return nil
 			}
 			if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
 				return nil
 			}
-			if fi, statErr := d.Info(); statErr == nil && fi.Size() <= 20*1024*1024 {
+			if fi, statErr := d.Info(); statErr == nil && fi.Mode().IsRegular() && fi.Size() <= 20*1024*1024 {
 				files = append(files, cand{driver: r.driver, path: p, mtime: fi.ModTime().UnixMilli()})
 			}
 			return nil
@@ -847,51 +956,33 @@ func fallbackSearchGoScan(ctx context.Context, roots []fallbackRoot, query strin
 				if done {
 					return
 				}
-				driver, uri := deriveSessionFromFallbackPath(c.path, roots)
+				driver, uri := deriveSessionFromFallbackPath(ctx, c.path, roots)
 				if uri == "" {
 					continue
 				}
-				f, err := os.Open(c.path)
-				if err != nil {
+				if opts.SessionURI != "" && uri != opts.SessionURI && !strings.HasSuffix(uri, "/"+opts.SessionURI) {
 					continue
 				}
-				sc := bufio.NewScanner(f)
-				sc.Buffer(make([]byte, 32*1024), 512*1024)
-				lineNo := 0
-				localFound := 0
-				for sc.Scan() {
-					lineNo++
-					rawLine := sc.Bytes()
-					if !bytes.Contains(bytes.ToLower(rawLine), needle) {
-						continue
-					}
-					snip := extractFallbackSnippet(string(rawLine))
-					if snip == "" {
-						continue
-					}
-					mu.Lock()
-					if len(hits) < limit && (maxPerSession <= 0 || perSession[uri] < maxPerSession) {
-						perSession[uri]++
-						hits = append(hits, store.SearchHit{
-							TranscriptEvent: store.TranscriptEvent{
-								SessionURI:  uri,
-								Seq:         lineNo,
-								Role:        "message",
-								Kind:        "live_match",
-								TextSnippet: snip,
-								RawFile:     c.path,
-							},
-							Driver: driver,
-						})
-						localFound++
-					}
-					stop := len(hits) >= limit || (maxPerSession > 0 && localFound >= maxPerSession)
-					mu.Unlock()
-					if stop {
+				perFileCap := maxPerSession
+				if perFileCap <= 0 {
+					perFileCap = limit
+				}
+				fileHits := scanFallbackFileEvents(ctx, driver, uri, c.path, needle, perFileCap)
+				if len(fileHits) == 0 {
+					continue
+				}
+				mu.Lock()
+				for _, h := range fileHits {
+					if len(hits) >= limit {
 						break
 					}
+					if maxPerSession > 0 && perSession[uri] >= maxPerSession {
+						break
+					}
+					perSession[uri]++
+					hits = append(hits, h)
 				}
-				_ = f.Close()
+				mu.Unlock()
 			}
 		}()
 	}
@@ -899,38 +990,20 @@ func fallbackSearchGoScan(ctx context.Context, roots []fallbackRoot, query strin
 	return hits
 }
 
-func deriveSessionFromFallbackPath(filePath string, roots []fallbackRoot) (driver, uri string) {
+func deriveSessionFromFallbackPath(ctx context.Context, filePath string, roots []fallbackRoot) (driver, uri string) {
+	cleanPath := filepath.Clean(filePath)
 	for _, r := range roots {
-		if strings.HasPrefix(filePath, r.dir) {
+		cleanRoot := filepath.Clean(r.dir)
+		if cleanPath == cleanRoot || strings.HasPrefix(cleanPath, cleanRoot+string(filepath.Separator)) {
 			driver = r.driver
 			break
 		}
 	}
-	switch driver {
-	case "antigravity":
-		if cid := antigravityConvIDFromTranscriptPath(filePath); cid != "" {
-			return "antigravity", "lap://antigravity/" + cid
-		}
-	case "claude-code":
-		id := deriveSessionIDFromFilename(filePath)
-		if id != "" {
-			return "claude-code", "lap://claude-code/" + id
-		}
-	case "codex":
-		base := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
-		// Codex rollout filenames end with UUID: rollout-2026-12-06T08-00-21-<uuid>
-		if len(base) >= 36 {
-			cand := base[len(base)-36:]
-			if strings.Count(cand, "-") == 4 {
-				return "codex", "lap://codex/" + cand
-			}
-		}
-		if hdrID, _ := peekCodexJSONLHeader(filePath); hdrID != "" {
-			return "codex", "lap://codex/" + hdrID
-		}
-		if base != "" {
-			return "codex", "lap://codex/" + base
-		}
+	if driver == "" {
+		return "", ""
+	}
+	if sid := deriveCanonicalDiskSessionID(ctx, driver, filePath); sid != "" {
+		return driver, "lap://" + driver + "/" + sid
 	}
 	return "", ""
 }

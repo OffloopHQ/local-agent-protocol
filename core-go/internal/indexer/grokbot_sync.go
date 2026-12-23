@@ -327,22 +327,29 @@ func syncGrokBotTranscriptReplica(ctx context.Context, st *store.Store, agentID,
 		return
 	}
 
-	data, err := os.ReadFile(blobPath)
-	if err != nil || len(data) == 0 {
+	data, err := readBoundedWholeFile(ctx, blobPath, maxWholeFileHydrateBytes)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("grok-bot read replica %s: %v", blobPath, err))
+		}
+		return
+	}
+	if len(data) == 0 {
 		return
 	}
 	rep.SourcesScanned++
 
 	var env struct {
 		Value struct {
-			Entries     []map[string]any `json:"entries"`
 			PersistedAt any              `json:"persistedAt"`
+			Entries     []map[string]any `json:"entries"`
 		} `json:"value"`
 	}
-	if err := json.Unmarshal(data, &env); err != nil {
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("grok-bot parse replica %s: %v", blobPath, err))
+	if parseErr := json.Unmarshal(data, &env); parseErr != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("grok-bot parse replica %s: %v", blobPath, parseErr))
 		return
 	}
+	totalEntries := len(env.Value.Entries)
 
 	sessionURI := "lap://grok-bot/" + agentID
 	existingSess, _ := st.GetSession(ctx, sessionURI)
@@ -368,7 +375,6 @@ func syncGrokBotTranscriptReplica(ctx context.Context, st *store.Store, agentID,
 		}
 	}
 
-	totalEntries := len(env.Value.Entries)
 	startIdx := prevCount
 	if opts.FullScan || startIdx < 0 || startIdx > totalEntries {
 		if existingSrc != nil && prevCount > 0 {
@@ -377,73 +383,7 @@ func syncGrokBotTranscriptReplica(ctx context.Context, st *store.Store, agentID,
 		startIdx = 0
 	}
 
-	type parsedEvent struct {
-		turnID    string
-		role      string
-		kind      string
-		text      string
-		createdAt int64
-	}
-	var events []parsedEvent
-	for i := startIdx; i < totalEntries; i++ {
-		entry := env.Value.Entries[i]
-		kindRaw := strings.ToLower(stringFromMap(entry, "kind"))
-		ts := parseTimestampMs(entry["timestampMs"], mtimeMs)
-		turnID := stringFromMap(entry, "requestId", "id")
-
-		switch kindRaw {
-		case "message":
-			role := normalizeRole(stringFromMap(entry, "role"), "user")
-			text := stringFromMap(entry, "content", "richText")
-			if text == "" {
-				continue
-			}
-			events = append(events, parsedEvent{
-				turnID:    turnID,
-				role:      role,
-				kind:      "message",
-				text:      truncateSnippet(text, maxSnippetBytes),
-				createdAt: ts,
-			})
-		case "send-message":
-			var text string
-			if msgObj, ok := entry["message"].(map[string]any); ok {
-				text = stringFromMap(msgObj, "content", "text")
-			}
-			if text == "" {
-				text = stringFromMap(entry, "content")
-			}
-			if text == "" {
-				continue
-			}
-			events = append(events, parsedEvent{
-				turnID:    turnID,
-				role:      "assistant",
-				kind:      "message",
-				text:      truncateSnippet(text, maxSnippetBytes),
-				createdAt: ts,
-			})
-		case "event":
-			if evObj, ok := entry["event"].(map[string]any); ok {
-				evType := stringFromMap(evObj, "type")
-				from := stringFromMap(evObj, "from")
-				to := stringFromMap(evObj, "to")
-				text := strings.TrimSpace(evType)
-				if from != "" || to != "" {
-					text = strings.TrimSpace(fmt.Sprintf("%s (%s -> %s)", evType, from, to))
-				}
-				if text != "" {
-					events = append(events, parsedEvent{
-						turnID:    turnID,
-						role:      "system",
-						kind:      "message",
-						text:      truncateSnippet(text, maxSnippetBytes),
-						createdAt: ts,
-					})
-				}
-			}
-		}
-	}
+	events, evTimes := extractGrokBotReplicaEntries(env.Value.Entries, mtimeMs, startIdx, maxSnippetBytes)
 
 	if len(events) > 0 {
 		seq, sErr := st.NextTranscriptSeq(ctx, sessionURI)
@@ -452,26 +392,26 @@ func syncGrokBotTranscriptReplica(ctx context.Context, st *store.Store, agentID,
 			return
 		}
 		batch := make([]*store.TranscriptEvent, 0, len(events))
-		for _, pe := range events {
+		for i, pe := range events {
 			batch = append(batch, &store.TranscriptEvent{
 				SessionURI:  sessionURI,
-				TurnID:      pe.turnID,
+				TurnID:      pe.TurnID,
 				Seq:         seq,
-				Role:        pe.role,
-				Kind:        pe.kind,
-				TextSnippet: pe.text,
+				Role:        pe.Role,
+				Kind:        pe.Kind,
+				TextSnippet: pe.Text,
 				RawFile:     blobPath,
 				RawOffset:   0,
 				RawLen:      0,
-				CreatedAt:   pe.createdAt,
+				CreatedAt:   evTimes[i],
 			})
 			seq++
 		}
 		if err := st.InsertTranscriptEventsBatch(ctx, batch); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("grok-bot insert events %s: %v", sessionURI, err))
-		} else {
-			rep.EventsIndexed += len(batch)
+			return
 		}
+		rep.EventsIndexed += len(batch)
 	}
 
 	_ = st.UpsertTranscriptSource(ctx, &store.TranscriptSource{
@@ -483,4 +423,90 @@ func syncGrokBotTranscriptReplica(ctx context.Context, st *store.Store, agentID,
 		CursorToken: fmt.Sprintf("%d:%d:%d", size, mtimeMs, totalEntries),
 		MtimeMs:     mtimeMs,
 	})
+}
+
+func parseGrokBotReplicaEvents(data []byte, mtimeMs int64, maxBytes int) ([]ParsedDiskEvent, []int64, int, error) {
+	return parseGrokBotReplicaEventsFrom(data, mtimeMs, 0, maxBytes)
+}
+
+func parseGrokBotReplicaEventsFrom(data []byte, mtimeMs int64, startIdx, maxBytes int) ([]ParsedDiskEvent, []int64, int, error) {
+	var env struct {
+		Value struct {
+			Entries []map[string]any `json:"entries"`
+		} `json:"value"`
+	}
+	if err := json.Unmarshal(data, &env); err != nil {
+		return nil, nil, 0, err
+	}
+	events, timestamps := extractGrokBotReplicaEntries(env.Value.Entries, mtimeMs, startIdx, maxBytes)
+	return events, timestamps, len(env.Value.Entries), nil
+}
+
+func extractGrokBotReplicaEntries(entries []map[string]any, mtimeMs int64, startIdx, maxBytes int) ([]ParsedDiskEvent, []int64) {
+	totalEntries := len(entries)
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	var events []ParsedDiskEvent
+	var timestamps []int64
+	for i := startIdx; i < totalEntries; i++ {
+		entry := entries[i]
+		kindRaw := strings.ToLower(stringFromMap(entry, "kind"))
+		ts := parseTimestampMs(entry["timestampMs"], mtimeMs)
+		turnID := stringFromMap(entry, "requestId", "id")
+
+		switch kindRaw {
+		case "message":
+			role := normalizeRole(stringFromMap(entry, "role"), "user")
+			text := stringFromMap(entry, "content", "richText")
+			if text == "" {
+				continue
+			}
+			events = append(events, ParsedDiskEvent{
+				TurnID: turnID,
+				Role:   role,
+				Kind:   "message",
+				Text:   truncateSnippet(text, maxBytes),
+			})
+			timestamps = append(timestamps, ts)
+		case "send-message":
+			var text string
+			if msgObj, ok := entry["message"].(map[string]any); ok {
+				text = stringFromMap(msgObj, "content", "text")
+			}
+			if text == "" {
+				text = stringFromMap(entry, "content")
+			}
+			if text == "" {
+				continue
+			}
+			events = append(events, ParsedDiskEvent{
+				TurnID: turnID,
+				Role:   "assistant",
+				Kind:   "message",
+				Text:   truncateSnippet(text, maxBytes),
+			})
+			timestamps = append(timestamps, ts)
+		case "event":
+			if evObj, ok := entry["event"].(map[string]any); ok {
+				evType := stringFromMap(evObj, "type")
+				from := stringFromMap(evObj, "from")
+				to := stringFromMap(evObj, "to")
+				text := strings.TrimSpace(evType)
+				if from != "" || to != "" {
+					text = strings.TrimSpace(fmt.Sprintf("%s (%s -> %s)", evType, from, to))
+				}
+				if text != "" {
+					events = append(events, ParsedDiskEvent{
+						TurnID: turnID,
+						Role:   "system",
+						Kind:   "message",
+						Text:   truncateSnippet(text, maxBytes),
+					})
+					timestamps = append(timestamps, ts)
+				}
+			}
+		}
+	}
+	return events, timestamps
 }
