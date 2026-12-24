@@ -35,46 +35,35 @@ var (
 	ErrHydrationUnsupported = errors.New("raw line hydration unsupported for provider")
 )
 
-// readBoundedLine reads one newline-delimited record up to maxBytes into memory,
-// checking ctx cancellation on every ReadSlice chunk. When stopOnOverflow is true,
-// oversized records return immediately without draining the remainder of the line.
+// readBoundedLine reads one newline-delimited record up to maxBytes of content
+// (excluding at most one trailing \r\n), checking ctx cancellation on every
+// ReadSlice chunk. Preserves compatibility for callers that do not use oversized
+// record classification; when stopOnOverflow is false, drains up to oversizedLineSkipCapBytes.
 // Returns (trimmedLine, rawByteLen, hasNewline, tooLong, readErr).
 func readBoundedLine(ctx context.Context, r *bufio.Reader, maxBytes int, stopOnOverflow bool) ([]byte, int64, bool, bool, error) {
-	var buf bytes.Buffer
-	var totalBytes int64
-	tooLong := false
-	hasNewline := false
-
-	for {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return nil, totalBytes, hasNewline, false, err
+	if stopOnOverflow {
+		trimmed, rawByteLen, hasNewline, status, err := readBoundedLineClassified(ctx, r, maxBytes, 0, nil)
+		switch status {
+		case lineOK:
+			return trimmed, rawByteLen, hasNewline, false, err
+		case lineOversizedIncomplete:
+			return nil, rawByteLen, false, true, err
+		default:
+			if err != nil {
+				return nil, rawByteLen, hasNewline, false, err
 			}
+			return nil, rawByteLen, hasNewline, true, nil
 		}
-		frag, err := r.ReadSlice('\n')
-		totalBytes += int64(len(frag))
-		if len(frag) > 0 && frag[len(frag)-1] == '\n' {
-			hasNewline = true
-		}
-		if !tooLong {
-			if buf.Len()+len(frag) > maxBytes {
-				tooLong = true
-				buf.Reset()
-				if stopOnOverflow {
-					return nil, totalBytes, hasNewline, true, nil
-				}
-			} else {
-				buf.Write(frag)
-			}
-		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		if tooLong {
-			return nil, totalBytes, hasNewline, true, err
-		}
-		return bytesTrimRightCRLF(buf.Bytes()), totalBytes, hasNewline, false, err
 	}
+	trimmed, rawByteLen, hasNewline, status, err := readBoundedLineClassified(ctx, r, maxBytes, oversizedLineSkipCapBytes, func(s *oversizedLineStream) (bool, error) {
+		s.skipUTF8Check = true
+		_, copyErr := io.Copy(io.Discard, s)
+		return copyErr == nil, copyErr
+	})
+	if status == lineOK {
+		return trimmed, rawByteLen, hasNewline, false, err
+	}
+	return nil, rawByteLen, hasNewline, true, err
 }
 
 // ParseExactSessionURI validates and splits a canonical lap://<provider>/<id> URI,
@@ -125,92 +114,83 @@ func isSafeExactSessionID(id string) bool {
 // Codex, Claude Code (including subagents), Claude Cowork (dual-ID metadata + audit.jsonl),
 // and Antigravity.
 func deriveCanonicalDiskSessionID(ctx context.Context, driver, filePath string) string {
+	id, _ := deriveCanonicalDiskSessionIDWithStatus(ctx, driver, filePath)
+	return id
+}
+
+func deriveCanonicalDiskSessionIDWithStatus(ctx context.Context, driver, filePath string) (string, bool) {
 	switch NormalizeDriverName(driver) {
 	case "antigravity":
-		return antigravityConvIDFromTranscriptPath(filePath)
+		return antigravityConvIDFromTranscriptPath(filePath), false
 
 	case "codex":
 		hdrID, _, unreadable := peekCodexJSONLHeaderCtx(ctx, filePath)
 		if hdrID != "" {
-			return hdrID
+			return hdrID, false
 		}
 		if unreadable {
-			return ""
+			return "", true
 		}
-		return deriveCodexFilenameSessionID(filePath)
+		return deriveCodexFilenameSessionID(filePath), false
 
 	case "claude-code", "claude-cowork":
-		return deriveClaudeDiskSessionID(ctx, filePath)
+		return deriveClaudeDiskSessionIDWithStatus(ctx, filePath)
 
 	case "deepseek-harness":
 		if sid := filepath.Base(filepath.Dir(filePath)); sid != "" && sid != "." && sid != "sessions" {
-			return sid
+			return sid, false
 		}
 	}
-	return ""
+	return "", false
 }
 
 func deriveClaudeDiskSessionID(ctx context.Context, filePath string) string {
-	lineSID, lineParentID, agentName, isSidechain := peekClaudeDiskMeta(ctx, filePath)
+	id, _ := deriveClaudeDiskSessionIDWithStatus(ctx, filePath)
+	return id
+}
+
+func deriveClaudeDiskSessionIDWithStatus(ctx context.Context, filePath string) (string, bool) {
+	meta, openErr, unreadable := readClaudeJSONLHeaderFields(ctx, filePath, 12, false)
+	if meta.IdentityConflict {
+		return "", true
+	}
+	var lineSID, lineParentID, agentName string
+	var isSidechain bool
+	if openErr == nil {
+		lineSID, lineParentID, agentName, isSidechain = meta.SessionID, meta.ParentID, meta.AgentName, meta.IsSidechain
+	}
 	isSubagent, subagentID, _, _ := resolveClaudeSubagentLineage(filePath, lineSID, lineParentID, agentName, isSidechain)
 	if isSubagent && subagentID != "" {
-		return subagentID
+		return subagentID, unreadable
 	}
 	if strings.EqualFold(filepath.Base(filePath), "audit.jsonl") {
 		metaSID, deskID := deriveCoworkAuditSessionID(filePath)
 		if metaSID != "" {
-			return metaSID
+			return metaSID, unreadable
 		}
 		if lineSID != "" && !strings.EqualFold(lineSID, "audit") {
-			return lineSID
+			return lineSID, unreadable
 		}
-		return deskID
+		if unreadable {
+			return "", true
+		}
+		return deskID, false
 	}
 	if lineSID != "" {
-		return lineSID
+		return lineSID, unreadable
 	}
-	return deriveSessionIDFromFilename(filePath)
+	if unreadable {
+		return "", true
+	}
+	return deriveSessionIDFromFilename(filePath), false
 }
 
-func peekClaudeDiskMeta(ctx context.Context, filePath string) (lineSessionID, lineParentID, agentName string, isSidechain bool) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return "", "", "", false
+func peekClaudeDiskMeta(ctx context.Context, filePath string) (lineSessionID, lineParentID, agentName string, isSidechain, unreadable bool) {
+	meta, openErr, unrd := readClaudeJSONLHeaderFields(ctx, filePath, 12, false)
+	if openErr != nil {
+		return "", "", "", false, unrd
 	}
-	defer f.Close()
-
-	r := bufio.NewReaderSize(f, 32*1024)
-	for i := 0; i < 12; i++ {
-		trimmed, _, _, tooLong, readErr := readBoundedLine(ctx, r, maxRawHydrateBytes, true)
-		if tooLong || (ctx != nil && ctx.Err() != nil) {
-			break
-		}
-		trimmed = bytes.TrimSpace(trimmed)
-		if len(trimmed) > 0 && trimmed[0] == '{' {
-			var obj map[string]any
-			if json.Unmarshal(trimmed, &obj) == nil {
-				if lineSessionID == "" {
-					lineSessionID = stringFromMap(obj, "sessionId", "session_id")
-				}
-				if lineParentID == "" {
-					lineParentID = stringFromMap(obj, "parentSessionId", "parent_session_id", "parentUri")
-				}
-				if agentName == "" {
-					agentName = stringFromMap(obj, "agentName", "agent_name")
-				}
-				if sc, ok := obj["isSidechain"].(bool); ok && sc {
-					isSidechain = true
-				}
-				if lineSessionID != "" && (isSidechain || !strings.Contains(filepath.ToSlash(filePath), "/subagents/")) {
-					break
-				}
-			}
-		}
-		if readErr != nil {
-			break
-		}
-	}
-	return lineSessionID, lineParentID, agentName, isSidechain
+	return meta.SessionID, meta.ParentID, meta.AgentName, meta.IsSidechain, unrd
 }
 
 // LoadTranscriptEventsFromDisk parses a session's raw disk transcript file directly into
@@ -319,12 +299,9 @@ func ResolveExactSessionDiskPath(ctx context.Context, provider, sessionID string
 	}
 }
 
-func resolveExactCodexRolloutPath(ctx context.Context, threadID string) (string, error) {
-	codexHome := CodexHome()
-	if codexHome == "" {
-		return "", nil
-	}
-	// 1. Context-bounded exact ID lookup in Codex state_*.sqlite when present (newest first).
+var testOnCodexCanonicalWalk func()
+
+func findCodexStateDBPaths(codexHome string) []string {
 	var dbPaths []string
 	if newest := findNewestCodexStateDB(codexHome); newest != "" {
 		dbPaths = append(dbPaths, newest)
@@ -336,6 +313,10 @@ func resolveExactCodexRolloutPath(ctx context.Context, threadID string) (string,
 			}
 		}
 	}
+	return dbPaths
+}
+
+func resolveCodexJSONLPathFromSQLite(ctx context.Context, dbPaths []string, threadID string) (string, error) {
 	for _, dbPath := range dbPaths {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -363,9 +344,104 @@ func resolveExactCodexRolloutPath(ctx context.Context, threadID string) (string,
 			}
 		}
 	}
+	return "", nil
+}
 
-	// 2. Context-aware walk verifying exact canonical identity (handles both long >4KB headers,
-	// non-UUID filenames, and archived_sessions/).
+func scanAllCodexCanonicalPaths(ctx context.Context, codexHome string) (map[string]string, error) {
+	if testOnCodexCanonicalWalk != nil {
+		testOnCodexCanonicalWalk()
+	}
+	bestPaths := make(map[string]string)
+	bestMtimes := make(map[string]int64)
+	for _, sub := range []string{"sessions", "archived_sessions"} {
+		sessionsDir := filepath.Join(codexHome, sub)
+		if fi, err := os.Stat(sessionsDir); err != nil || !fi.IsDir() {
+			continue
+		}
+		walkErr := filepath.WalkDir(sessionsDir, func(p string, d fs.DirEntry, err error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+				return nil
+			}
+			fi, sErr := d.Info()
+			if sErr != nil || !fi.Mode().IsRegular() {
+				return nil
+			}
+			cid := deriveCanonicalDiskSessionID(ctx, "codex", p)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if cid == "" {
+				return nil
+			}
+			mt := fi.ModTime().UnixNano()
+			if prev, ok := bestMtimes[cid]; !ok || mt > prev {
+				bestPaths[cid] = p
+				bestMtimes[cid] = mt
+			}
+			return nil
+		})
+		if walkErr != nil {
+			return nil, walkErr
+		}
+	}
+	return bestPaths, nil
+}
+
+func resolveExactCodexRolloutPathCached(ctx context.Context, threadID string, cache *HydrationCache) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	sid := strings.TrimSpace(threadID)
+	if !isSafeExactSessionID(sid) {
+		return "", nil
+	}
+	if cache != nil {
+		if p, ok := cache.codexCanonicalPath[sid]; ok {
+			return p, nil
+		}
+	}
+	codexHome := CodexHome()
+	if codexHome == "" {
+		return "", nil
+	}
+	var dbPaths []string
+	if cache != nil {
+		if !cache.codexStateDBsLoaded {
+			cache.codexStateDBPaths = findCodexStateDBPaths(codexHome)
+			cache.codexStateDBsLoaded = true
+		}
+		dbPaths = cache.codexStateDBPaths
+	} else {
+		dbPaths = findCodexStateDBPaths(codexHome)
+	}
+	if cand, err := resolveCodexJSONLPathFromSQLite(ctx, dbPaths, sid); err != nil {
+		return "", err
+	} else if cand != "" {
+		if cache != nil {
+			cache.codexCanonicalPath[sid] = cand
+		}
+		return cand, nil
+	}
+	if cache != nil {
+		if !cache.codexWalkLoaded {
+			walkMap, err := scanAllCodexCanonicalPaths(ctx, codexHome)
+			if err != nil {
+				return "", err
+			}
+			cache.codexWalkPaths = walkMap
+			cache.codexWalkLoaded = true
+		}
+		cand := cache.codexWalkPaths[sid]
+		cache.codexCanonicalPath[sid] = cand
+		return cand, nil
+	}
+	// Uncached single-ID fallback walk.
 	var bestPath string
 	var bestMtime int64
 	for _, sub := range []string{"sessions", "archived_sessions"} {
@@ -387,7 +463,7 @@ func resolveExactCodexRolloutPath(ctx context.Context, threadID string) (string,
 			if sErr != nil || !fi.Mode().IsRegular() {
 				return nil
 			}
-			if deriveCanonicalDiskSessionID(ctx, "codex", p) != threadID {
+			if deriveCanonicalDiskSessionID(ctx, "codex", p) != sid {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
@@ -404,6 +480,10 @@ func resolveExactCodexRolloutPath(ctx context.Context, threadID string) (string,
 		}
 	}
 	return bestPath, nil
+}
+
+func resolveExactCodexRolloutPath(ctx context.Context, threadID string) (string, error) {
+	return resolveExactCodexRolloutPathCached(ctx, threadID, nil)
 }
 
 func resolveExactClaudePath(ctx context.Context, driver, rootDir, sid string) (string, error) {
@@ -504,68 +584,76 @@ func LoadTranscriptEventsPageFromDisk(ctx context.Context, provider, canonicalUR
 	defer f.Close()
 
 	mtimeMs := fi.ModTime().UnixMilli()
-	r := bufio.NewReaderSize(f, 64*1024)
+	normProv := NormalizeDriverName(provider)
+	isCodex := normProv == "codex"
+	var codexMetaCheck *codexSessionMetaChecker
+	if isCodex {
+		codexMetaCheck = &codexSessionMetaChecker{expectedID: sessionID}
+	}
+	sc := newJSONLStreamScanner(ctx, f, 0, isCodex, codexMetaCheck)
 	var (
-		curOffset int64
-		seq       int
-		out       []store.TranscriptEvent
-		hasMore   bool
+		seq     int
+		out     []store.TranscriptEvent
+		hasMore bool
 	)
 
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, false, err
+		ln, ok := sc.Next()
+		if !ok {
+			break
 		}
-		lineOffset := curOffset
-		trimmed, rawByteLen, hasNewline, tooLong, readErr := readBoundedLine(ctx, r, maxRawHydrateBytes, true)
+		if (normProv == "claude-code" || normProv == "claude-cowork") &&
+			!claudeRecordSessionMatches(filePath, sessionID, ln.Data) {
+			return nil, false, ErrRawSourceChanged
+		}
+		parsed, pErr := ParseDiskLineEvents(provider, ln.Data)
+		if pErr != nil || len(parsed) == 0 {
+			continue
+		}
+		ts := extractLineTimestampMs(provider, ln.Data, mtimeMs)
+		for _, pe := range parsed {
+			seq++
+			if seq < fromSeq {
+				continue
+			}
+			if len(out) >= limit {
+				hasMore = true
+				if err := sc.VerifyRemainingCodexIdentity(); err != nil {
+					return nil, false, err
+				}
+				return out, hasMore, nil
+			}
+			ev := newTranscriptEventFromParsed(canonicalURI, filePath, pe, ln.RawOffset, ln.RawLen, ts)
+			ev.Seq = seq
+			out = append(out, *ev)
+		}
+	}
+
+	switch sc.stop {
+	case scanStopEOF:
+		// clean EOF
+	case scanStopIdentityConflict:
+		return nil, false, ErrRawSourceChanged
+	case scanStopReadErr:
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()
 		}
-		if rawByteLen > 0 {
-			if tooLong {
-				// If we already parsed valid events for the requested page before hitting
-				// a later oversized line, return the valid page so Search hits preceding
-				// an oversized tail record remain readable; only fail when the oversized
-				// record itself is reached with no preceding events returned.
-				if len(out) > 0 {
-					return out, true, nil
-				}
-				return nil, false, ErrRawSourceUnavailable
-			}
-			if !hasNewline && errors.Is(readErr, io.EOF) && len(trimmed) > 0 && !json.Valid(trimmed) {
-				break
-			}
-			curOffset += rawByteLen
-			if len(trimmed) > 0 {
-				if (NormalizeDriverName(provider) == "claude-code" || NormalizeDriverName(provider) == "claude-cowork") &&
-					!claudeRecordSessionMatches(filePath, sessionID, trimmed) {
-					return nil, false, ErrRawSourceChanged
-				}
-				parsed, pErr := ParseDiskLineEvents(provider, trimmed)
-				if pErr == nil && len(parsed) > 0 {
-					ts := extractLineTimestampMs(provider, trimmed, mtimeMs)
-					for _, pe := range parsed {
-						seq++
-						if seq < fromSeq {
-							continue
-						}
-						if len(out) >= limit {
-							hasMore = true
-							return out, hasMore, nil
-						}
-						ev := newTranscriptEventFromParsed(canonicalURI, filePath, pe, lineOffset, int64(len(trimmed)), ts)
-						ev.Seq = seq
-						out = append(out, *ev)
-					}
-				}
-			}
+		return nil, false, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, sc.stopErr)
+	case scanStopTruncatedTail, scanStopOversizedIncomplete:
+		if codexMetaCheck != nil && !codexMetaCheck.primarySeen {
+			return nil, false, ErrRawSourceUnavailable
 		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return nil, false, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, readErr)
+	case scanStopDrainBudget, scanStopOversizedRejected:
+		if codexMetaCheck != nil && !codexMetaCheck.primarySeen {
+			return nil, false, ErrRawSourceUnavailable
 		}
+		// If we already parsed valid events (with verified session_meta) before
+		// hitting a rejected oversized record or cumulative drain limit, return
+		// the valid page; requesting the next page returns ErrRawSourceUnavailable.
+		if len(out) > 0 {
+			return out, true, nil
+		}
+		return nil, false, ErrRawSourceUnavailable
 	}
 	if out == nil {
 		out = []store.TranscriptEvent{}
@@ -638,6 +726,7 @@ type codexVerifiedFile struct {
 	rawFile           string
 	headerID          string
 	headerUnreadable  bool
+	headerTransient   bool
 	headerAncestors   map[string]struct{}
 	headerCopiedMetas map[string]struct{}
 	canonicalByID     map[string]codexCanonicalAuthStatus
@@ -679,25 +768,9 @@ func (h *codexVerifiedFile) classifyAuthorizedCanonical(ctx context.Context, exp
 	if st, seen := h.canonicalByID[actualID]; seen {
 		return st, nil
 	}
-	var canonPath string
-	var err error
-	if cache != nil {
-		if p, ok := cache.codexCanonicalPath[actualID]; ok {
-			canonPath = p
-		} else {
-			canonPath, err = ResolveExactSessionDiskPath(ctx, "codex", actualID)
-			if err != nil {
-				return codexCanonicalUnresolved, err
-			}
-			if canonPath != "" {
-				cache.codexCanonicalPath[actualID] = canonPath
-			}
-		}
-	} else {
-		canonPath, err = ResolveExactSessionDiskPath(ctx, "codex", actualID)
-		if err != nil {
-			return codexCanonicalUnresolved, err
-		}
+	canonPath, err := resolveExactCodexRolloutPathCached(ctx, actualID, cache)
+	if err != nil {
+		return codexCanonicalUnresolved, err
 	}
 	if canonPath == "" {
 		return codexCanonicalUnresolved, nil
@@ -807,6 +880,8 @@ func (h *codexVerifiedFile) verifyLineBoundaries(ctx context.Context, offset, le
 	}
 }
 
+var testBeforeCodexOpenHook func(rawFile string) error
+
 func openCodexVerifiedFile(ctx context.Context, rawFile string, cache *HydrationCache) (*codexVerifiedFile, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
@@ -815,6 +890,11 @@ func openCodexVerifiedFile(ctx context.Context, rawFile string, cache *Hydration
 	if cache != nil {
 		if h, ok := cache.codexFiles[cleanPath]; ok {
 			return h, false, nil
+		}
+	}
+	if testBeforeCodexOpenHook != nil {
+		if err := testBeforeCodexOpenHook(rawFile); err != nil {
+			return nil, false, err
 		}
 	}
 	f, fi, err := openRegularFileNonBlocking(rawFile)
@@ -833,6 +913,7 @@ func openCodexVerifiedFile(ctx context.Context, rawFile string, cache *Hydration
 		rawFile:           rawFile,
 		headerID:          hdr.ID,
 		headerUnreadable:  hdr.Unreadable,
+		headerTransient:   hdr.TransientErr,
 		headerAncestors:   hdr.AncestorIDs,
 		headerCopiedMetas: hdr.CopiedMetaIDs,
 	}
@@ -844,14 +925,19 @@ func openCodexVerifiedFile(ctx context.Context, rawFile string, cache *Hydration
 }
 
 // HydrationCache holds request-scoped parsed whole-file documents, read-only
-// SQLite handles, and verified open Codex file descriptors so paging 50 events
-// never re-opens/re-reads files or creates check-vs-read TOCTOU windows.
+// SQLite handles, verified open Codex file descriptors, and single-pass Codex
+// canonical path discovery maps so paging or multi-source sync never repeats
+// O(K*N) directory walks or creates check-vs-read TOCTOU windows.
 // Not safe for concurrent use across goroutines; call Close() when finished.
 type HydrationCache struct {
-	wholeFiles         map[string]cachedWholeFileDoc
-	sqliteDBs          map[string]*sql.DB
-	codexFiles         map[string]*codexVerifiedFile
-	codexCanonicalPath map[string]string
+	wholeFiles          map[string]cachedWholeFileDoc
+	sqliteDBs           map[string]*sql.DB
+	codexFiles          map[string]*codexVerifiedFile
+	codexCanonicalPath  map[string]string
+	codexStateDBsLoaded bool
+	codexStateDBPaths   []string
+	codexWalkLoaded     bool
+	codexWalkPaths      map[string]string
 }
 
 // NewHydrationCache allocates a request-scoped HydrationCache.
@@ -882,6 +968,10 @@ func (c *HydrationCache) Close() {
 	for k := range c.codexCanonicalPath {
 		delete(c.codexCanonicalPath, k)
 	}
+	c.codexStateDBsLoaded = false
+	c.codexStateDBPaths = nil
+	c.codexWalkLoaded = false
+	c.codexWalkPaths = nil
 }
 
 func (c *HydrationCache) getOpenCodeDB(dbPath string) (*sql.DB, bool, error) {
@@ -909,11 +999,23 @@ func (c *HydrationCache) getOpenCodeDB(dbPath string) (*sql.DB, bool, error) {
 // and authorized managed-session bindings). Malformed JSON lines return true so
 // ParseDiskLineEvents skips them consistently with syncClaudeJSONLFile.
 func claudeRecordSessionMatches(filePath, expectedID string, rawLine []byte, authorizedIDs ...string) bool {
-	var obj map[string]any
-	if json.Unmarshal(rawLine, &obj) != nil {
+	trimmed := bytes.TrimSpace(rawLine)
+	if len(trimmed) == 0 {
 		return true
 	}
-	recSID := stringFromMap(obj, "sessionId", "session_id")
+	parsed, ok, perr := parseClaudeHeaderObject(json.NewDecoder(bytes.NewReader(trimmed)), nil)
+	if errors.Is(perr, errClaudeHeaderIdentityConflict) {
+		return false
+	}
+	if !ok {
+		// Only allow ParseDiskLineEvents to skip lines that json.Unmarshal into a
+		// JSON object itself rejects (malformed or non-object JSON). Any valid JSON
+		// object that parseClaudeHeaderObject declined (e.g. nesting depth > 256)
+		// MUST fail closed so it cannot bypass session identity verification.
+		var obj map[string]any
+		return json.Unmarshal(trimmed, &obj) != nil || obj == nil
+	}
+	recSID := parsed.SessionID
 	if recSID == "" || recSID == expectedID || idInSet(recSID, authorizedIDs) {
 		return true
 	}
@@ -1502,15 +1604,24 @@ func loadClaudeEventsFromDisk(ctx context.Context, sessionURI, filePath string) 
 }
 
 func loadCodexEventsFromDisk(ctx context.Context, sessionURI, filePath string) ([]store.TranscriptEvent, error) {
-	lines, _, mtimeMs, err := readJSONLLinesIncremental(ctx, filePath, 0)
+	f, fi, err := openRegularFileNonBlocking(filePath)
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
+
+	mtimeMs := fi.ModTime().UnixMilli()
+	_, expectedID, _ := ParseExactSessionURI(sessionURI)
+	if expectedID == "" {
+		expectedID = deriveCodexFilenameSessionID(filePath)
+	}
+	sc := newJSONLStreamScanner(ctx, f, 0, true, &codexSessionMetaChecker{expectedID: expectedID})
 	var out []store.TranscriptEvent
 	seq := 0
-	for _, ln := range lines {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+	for {
+		ln, ok := sc.Next()
+		if !ok {
+			break
 		}
 		var obj map[string]any
 		if json.Unmarshal(ln.Data, &obj) != nil {
@@ -1524,7 +1635,19 @@ func loadCodexEventsFromDisk(ctx context.Context, sessionURI, filePath string) (
 			out = append(out, *ev)
 		}
 	}
-	return out, nil
+	switch sc.stop {
+	case scanStopEOF:
+		return out, nil
+	case scanStopIdentityConflict:
+		return nil, ErrRawSourceChanged
+	case scanStopReadErr:
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, sc.stopErr
+	default:
+		return nil, ErrRawSourceUnavailable
+	}
 }
 
 func loadAntigravityEventsFromDisk(ctx context.Context, sessionURI, filePath string) ([]store.TranscriptEvent, error) {

@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -759,63 +760,304 @@ func resolveClaudeSubagentLineage(filePath, lineSessionID, lineParentID, agentNa
 	return true, subagentID, parentSessionID, agentPath
 }
 
-func readClaudeJSONLHeaderMeta(filePath string, mtimeMs int64) *store.Session {
+type claudeHeaderMeta struct {
+	SessionID        string
+	ParentID         string
+	Cwd              string
+	GitBranch        string
+	AgentName        string
+	IsSidechain      bool
+	IdentityConflict bool
+}
+
+var errClaudeHeaderIdentityConflict = errors.New("claude header identity conflict")
+
+func (m *claudeHeaderMeta) merge(other claudeHeaderMeta) {
+	if m.SessionID == "" {
+		m.SessionID = other.SessionID
+	}
+	if m.ParentID == "" {
+		m.ParentID = other.ParentID
+	}
+	if m.Cwd == "" {
+		m.Cwd = other.Cwd
+	}
+	if m.GitBranch == "" {
+		m.GitBranch = other.GitBranch
+	}
+	if m.AgentName == "" {
+		m.AgentName = other.AgentName
+	}
+	if other.IsSidechain {
+		m.IsSidechain = true
+	}
+}
+
+// parseClaudeHeaderObject decodes a single top-level JSON object via json.Decoder
+// for BOTH <=1 MiB and >1 MiB Claude JSONL lines so field extraction, alias priority,
+// optional-field type tolerance, and identity-conflict rejection are identical across
+// the 1 MiB threshold.
+func parseClaudeHeaderObject(dec *json.Decoder, stream *oversizedLineStream) (claudeHeaderMeta, bool, error) {
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		if stream != nil {
+			return claudeHeaderMeta{}, false, classifyDecodeErr(stream, err)
+		}
+		return claudeHeaderMeta{}, false, nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return claudeHeaderMeta{}, false, nil
+	}
+
+	var (
+		rawSessionID      string
+		rawSessionIDSnake string
+		seenSessionID     bool
+		seenSessionSnake  bool
+		rawParentID       string
+		rawParentIDSnake  string
+		rawParentURI      string
+		rawCwd            string
+		rawProjectPath    string
+		rawWorkDir        string
+		rawGitBranch      string
+		rawGitBranchSnake string
+		rawAgentName      string
+		rawAgentNameSnake string
+		rawIsSidechain    bool
+		identityConflict  bool
+	)
+	recordSessionID := func(dst *string, seen *bool, val any, isContainer bool) {
+		if isContainer {
+			if *seen && *dst != "" {
+				identityConflict = true
+			}
+			*seen = true
+			return
+		}
+		s := ""
+		if sv, ok := val.(string); ok {
+			s = strings.TrimSpace(sv)
+		}
+		if *seen && *dst != s {
+			identityConflict = true
+		}
+		*seen = true
+		*dst = s
+	}
+	recordString := func(dst *string, val any) {
+		if s, ok := val.(string); ok {
+			*dst = strings.TrimSpace(s)
+		}
+	}
+
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			if stream != nil {
+				return claudeHeaderMeta{}, false, classifyDecodeErr(stream, err)
+			}
+			return claudeHeaderMeta{}, false, nil
+		}
+		k, ok := ktok.(string)
+		if !ok {
+			return claudeHeaderMeta{}, false, nil
+		}
+		switch k {
+		case "sessionId", "session_id",
+			"parentSessionId", "parent_session_id", "parentUri",
+			"cwd", "projectPath", "workingDirectory",
+			"gitBranch", "git_branch",
+			"agentName", "agent_name",
+			"isSidechain":
+			vtok, err := dec.Token()
+			if err != nil {
+				if stream != nil {
+					return claudeHeaderMeta{}, false, classifyDecodeErr(stream, err)
+				}
+				return claudeHeaderMeta{}, false, nil
+			}
+			if d, isDelim := vtok.(json.Delim); isDelim {
+				if err := skipDecoderContainer(dec, d, 1); err != nil {
+					if stream != nil {
+						return claudeHeaderMeta{}, false, classifyDecodeErr(stream, err)
+					}
+					return claudeHeaderMeta{}, false, nil
+				}
+				switch k {
+				case "sessionId":
+					recordSessionID(&rawSessionID, &seenSessionID, nil, true)
+				case "session_id":
+					recordSessionID(&rawSessionIDSnake, &seenSessionSnake, nil, true)
+				}
+				continue
+			}
+			switch k {
+			case "sessionId":
+				recordSessionID(&rawSessionID, &seenSessionID, vtok, false)
+			case "session_id":
+				recordSessionID(&rawSessionIDSnake, &seenSessionSnake, vtok, false)
+			case "parentSessionId":
+				recordString(&rawParentID, vtok)
+			case "parent_session_id":
+				recordString(&rawParentIDSnake, vtok)
+			case "parentUri":
+				recordString(&rawParentURI, vtok)
+			case "cwd":
+				recordString(&rawCwd, vtok)
+			case "projectPath":
+				recordString(&rawProjectPath, vtok)
+			case "workingDirectory":
+				recordString(&rawWorkDir, vtok)
+			case "gitBranch":
+				recordString(&rawGitBranch, vtok)
+			case "git_branch":
+				recordString(&rawGitBranchSnake, vtok)
+			case "agentName":
+				recordString(&rawAgentName, vtok)
+			case "agent_name":
+				recordString(&rawAgentNameSnake, vtok)
+			case "isSidechain":
+				if b, ok := vtok.(bool); ok {
+					rawIsSidechain = b
+				}
+			}
+		default:
+			if err := skipDecoderValue(dec, 1); err != nil {
+				if stream != nil {
+					return claudeHeaderMeta{}, false, classifyDecodeErr(stream, err)
+				}
+				return claudeHeaderMeta{}, false, nil
+			}
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		if stream != nil {
+			return claudeHeaderMeta{}, false, classifyDecodeErr(stream, err)
+		}
+		return claudeHeaderMeta{}, false, nil
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return claudeHeaderMeta{}, false, nil
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if stream != nil {
+			return claudeHeaderMeta{}, false, classifyDecodeErr(stream, err)
+		}
+		return claudeHeaderMeta{}, false, nil
+	}
+	if stream != nil && stream.invalidUTF8 {
+		return claudeHeaderMeta{}, false, nil
+	}
+	if identityConflict || (rawSessionID != "" && rawSessionIDSnake != "" && rawSessionID != rawSessionIDSnake) {
+		return claudeHeaderMeta{}, false, errClaudeHeaderIdentityConflict
+	}
+	return claudeHeaderMeta{
+		SessionID:   firstNonEmpty(rawSessionID, rawSessionIDSnake),
+		ParentID:    firstNonEmpty(rawParentID, rawParentIDSnake, rawParentURI),
+		Cwd:         firstNonEmpty(rawCwd, rawProjectPath, rawWorkDir),
+		GitBranch:   firstNonEmpty(rawGitBranch, rawGitBranchSnake),
+		AgentName:   firstNonEmpty(rawAgentName, rawAgentNameSnake),
+		IsSidechain: rawIsSidechain,
+	}, true, nil
+}
+
+// readClaudeJSONLHeaderFields scans up to maxLines of a Claude JSONL file to extract
+// top-level session metadata, safely decoding >1 MiB first-turn records (such as
+// pasted images) up to oversizedLineSkipCapBytes (16 MiB) without dropping the session.
+func readClaudeJSONLHeaderFields(ctx context.Context, filePath string, maxLines int, needCwd bool) (meta claudeHeaderMeta, openErr error, unreadable bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return meta, ctx.Err(), true
+	}
 	f, err := os.Open(filePath)
 	if err != nil {
-		return nil
+		return meta, err, !os.IsNotExist(err)
 	}
 	defer f.Close()
 
-	var lineSessionID, lineParentID, cwd, gitBranch, agentName string
-	isSidechain := false
-
-	r := bufio.NewReaderSize(f, 8*1024)
-	for i := 0; i < 6; i++ {
-		line, readErr := r.ReadBytes('\n')
-		if len(line) > 0 {
-			var hdr struct {
-				SessionID        string `json:"sessionId"`
-				SessionIDSnake   string `json:"session_id"`
-				ParentSessionID  string `json:"parentSessionId"`
-				ParentSessionSnk string `json:"parent_session_id"`
-				ParentURI        string `json:"parentUri"`
-				Cwd              string `json:"cwd"`
-				ProjectPath      string `json:"projectPath"`
-				WorkingDirectory string `json:"workingDirectory"`
-				GitBranch        string `json:"gitBranch"`
-				GitBranchSnake   string `json:"git_branch"`
-				IsSidechain      bool   `json:"isSidechain"`
-				AgentName        string `json:"agentName"`
-				AgentNameSnake   string `json:"agent_name"`
+	r := bufio.NewReaderSize(f, 32*1024)
+	isSubagentPath := strings.Contains(filepath.ToSlash(filePath), "/subagents/")
+	remainingDrain := oversizedLineSkipCapBytes
+	for i := 0; i < maxLines; i++ {
+		var oversizedMeta claudeHeaderMeta
+		var oversizedConflict bool
+		line, rawConsumed, _, status, readErr := readBoundedLineClassified(ctx, r, maxRawHydrateBytes, remainingDrain, func(s *oversizedLineStream) (bool, error) {
+			parsed, ok, perr := parseClaudeHeaderObject(json.NewDecoder(s), s)
+			if errors.Is(perr, errClaudeHeaderIdentityConflict) {
+				oversizedConflict = true
+				return false, nil
 			}
-			if json.Unmarshal(line, &hdr) == nil {
-				if lineSessionID == "" {
-					lineSessionID = firstNonEmpty(hdr.SessionID, hdr.SessionIDSnake)
+			if perr != nil || !ok {
+				return false, perr
+			}
+			oversizedMeta = parsed
+			return true, nil
+		})
+		if ctx != nil && ctx.Err() != nil {
+			return claudeHeaderMeta{}, ctx.Err(), true
+		}
+		switch status {
+		case lineOversizedSkipped:
+			remainingDrain -= rawConsumed
+			if remainingDrain < 0 {
+				remainingDrain = 0
+			}
+			if meta.SessionID != "" && oversizedMeta.SessionID != "" && meta.SessionID != oversizedMeta.SessionID {
+				return claudeHeaderMeta{IdentityConflict: true}, nil, true
+			}
+			meta.merge(oversizedMeta)
+		case lineOK:
+			if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+				parsed, ok, perr := parseClaudeHeaderObject(json.NewDecoder(bytes.NewReader(trimmed)), nil)
+				if errors.Is(perr, errClaudeHeaderIdentityConflict) {
+					return claudeHeaderMeta{IdentityConflict: true}, nil, true
 				}
-				if lineParentID == "" {
-					lineParentID = firstNonEmpty(hdr.ParentSessionID, hdr.ParentSessionSnk, hdr.ParentURI)
+				if ok {
+					if meta.SessionID != "" && parsed.SessionID != "" && meta.SessionID != parsed.SessionID {
+						return claudeHeaderMeta{IdentityConflict: true}, nil, true
+					}
+					meta.merge(parsed)
 				}
-				if cwd == "" {
-					cwd = firstNonEmpty(hdr.Cwd, hdr.ProjectPath, hdr.WorkingDirectory)
-				}
-				if gitBranch == "" {
-					gitBranch = firstNonEmpty(hdr.GitBranch, hdr.GitBranchSnake)
-				}
-				if hdr.IsSidechain {
-					isSidechain = true
-				}
-				if agentName == "" {
-					agentName = firstNonEmpty(hdr.AgentName, hdr.AgentNameSnake)
-				}
-				if lineSessionID != "" && cwd != "" && (!isSidechain || agentName != "") {
+			}
+		default:
+			if oversizedConflict {
+				return claudeHeaderMeta{IdentityConflict: true}, nil, true
+			}
+			unreadable = true
+			return meta, nil, unreadable
+		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			unreadable = true
+			return meta, nil, unreadable
+		}
+		if meta.SessionID != "" {
+			if needCwd {
+				if meta.Cwd != "" && (!meta.IsSidechain || meta.AgentName != "") {
 					break
 				}
+			} else if meta.IsSidechain || !isSubagentPath {
+				break
 			}
 		}
 		if readErr != nil {
 			break
 		}
 	}
+	return meta, nil, unreadable
+}
+
+func readClaudeJSONLHeaderMeta(filePath string, mtimeMs int64) *store.Session {
+	return readClaudeJSONLHeaderMetaCtx(context.Background(), filePath, mtimeMs)
+}
+
+func readClaudeJSONLHeaderMetaCtx(ctx context.Context, filePath string, mtimeMs int64) *store.Session {
+	meta, openErr, _ := readClaudeJSONLHeaderFields(ctx, filePath, 6, true)
+	if openErr != nil {
+		return nil
+	}
+	lineSessionID, lineParentID, cwd, gitBranch, agentName, isSidechain := meta.SessionID, meta.ParentID, meta.Cwd, meta.GitBranch, meta.AgentName, meta.IsSidechain
 
 	isSubagent, subagentID, parentSessionID, agentPath := resolveClaudeSubagentLineage(filePath, lineSessionID, lineParentID, agentName, isSidechain)
 	sessionID := lineSessionID
@@ -831,6 +1073,8 @@ func readClaudeJSONLHeaderMeta(filePath string, mtimeMs int64) *store.Session {
 			sessionID = deskID
 		}
 	} else if sessionID == "" {
+		// Always preserve filename fallback during session discovery so a Claude
+		// rollout whose first line exceeds 16 MiB is never silently dropped.
 		sessionID = deriveSessionIDFromFilename(filePath)
 	}
 
@@ -941,7 +1185,7 @@ func syncClaudeProjectJSONL(ctx context.Context, st *store.Store, claudeHome str
 					if ctx.Err() != nil {
 						return
 					}
-					if sess := readClaudeJSONLHeaderMeta(f.path, f.mtimeMs); sess != nil {
+					if sess := readClaudeJSONLHeaderMetaCtx(ctx, f.path, f.mtimeMs); sess != nil {
 						local = append(local, sess)
 					}
 				}

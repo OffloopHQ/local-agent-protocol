@@ -662,12 +662,15 @@ func syncCodexJSONL(ctx context.Context, st *store.Store, codexHome string, opts
 		files = files[:maxFiles]
 	}
 
+	syncCache := NewHydrationCache()
+	defer syncCache.Close()
+
 	allBodiesOK := true
 	for _, filePath := range files {
 		if ctx.Err() != nil {
 			return
 		}
-		if !syncCodexJSONLFile(ctx, st, filePath, rep) {
+		if !syncCodexJSONLFileWithCache(ctx, st, filePath, syncCache, rep) {
 			allBodiesOK = false
 		}
 	}
@@ -694,7 +697,7 @@ func syncCodexJSONL(ctx context.Context, st *store.Store, codexHome string, opts
 
 	// Drain historical Codex sources needing v2 in-place tool upgrade independently
 	// of codex:jsonl:dirwatermark and without starving new incremental sync.
-	upgradeStaleCodexSources(ctx, st, opts, rep)
+	upgradeStaleCodexSourcesWithCache(ctx, st, opts, syncCache, rep)
 }
 
 // collectCodexFilesWatermarked walks a Codex JSONL directory while pruning old YYYY/MM/DD
@@ -811,11 +814,14 @@ func isCodexDateDirOlderThan(rel string, cutoffDay time.Time) (older bool, isDat
 }
 
 type parsedCodexJSONL struct {
-	SessionID string
-	Cwd       string
-	GitBranch string
-	GitRepo   string
-	Batch     []*store.TranscriptEvent
+	SessionID        string
+	SawPrimaryMeta   bool
+	IdentityConflict bool
+	InvalidJSONLines int
+	Cwd              string
+	GitBranch        string
+	GitRepo          string
+	Batch            []*store.TranscriptEvent
 }
 
 func parseCodexJSONLLines(
@@ -827,9 +833,29 @@ func parseCodexJSONLLines(
 	mtimeMs int64,
 	rep *SyncReport,
 ) (parsedCodexJSONL, bool) {
+	return parseCodexJSONLLinesWithHeaderHint(ctx, filePath, existingBound, initialSessionID, "", lines, mtimeMs, rep)
+}
+
+// parseCodexJSONLLinesWithHeaderHint parses Codex JSONL records while enforcing
+// session_meta identity consistency. When existingBound is false and headerWindowID
+// is non-empty (meaning the 16-line header probe found no session_meta and resolved
+// identity via filename), any later session_meta declaring a conflicting ID is
+// rejected consistently with header peek, incremental sync, Disk Read, and Disk Search.
+func parseCodexJSONLLinesWithHeaderHint(
+	ctx context.Context,
+	filePath string,
+	existingBound bool,
+	initialSessionID string,
+	headerWindowID string,
+	lines []rawLine,
+	mtimeMs int64,
+	rep *SyncReport,
+) (parsedCodexJSONL, bool) {
 	sessionID := initialSessionID
 	var cwd, gitBranch, gitRepo string
 	primaryMetaSeen := existingBound
+	sawExplicitPrimaryMeta := false
+	invalidJSONLines := 0
 	allowedAncestors := make(map[string]struct{})
 	headerAncestorsLoaded := false
 	batch := make([]*store.TranscriptEvent, 0, len(lines))
@@ -840,6 +866,7 @@ func parseCodexJSONLLines(
 		}
 		var obj map[string]any
 		if err := json.Unmarshal(ln.Data, &obj); err != nil {
+			invalidJSONLines++
 			continue
 		}
 		evType := stringFromMap(obj, "type")
@@ -856,9 +883,16 @@ func parseCodexJSONLLines(
 
 			isCopiedAncestor := false
 			if !primaryMetaSeen {
+				if headerWindowID != "" && id != "" && id != headerWindowID {
+					if rep != nil {
+						rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex late session_meta identity conflict for %s: expected lap://codex/%s got lap://codex/%s", filePath, headerWindowID, id))
+					}
+					return parsedCodexJSONL{IdentityConflict: true}, false
+				}
 				primaryMetaSeen = true
 				if id != "" {
 					sessionID = id
+					sawExplicitPrimaryMeta = true
 				}
 				for _, anc := range ancestors {
 					if anc != sessionID {
@@ -889,7 +923,7 @@ func parseCodexJSONLLines(
 					if rep != nil {
 						rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex session_meta identity conflict for %s: expected lap://codex/%s got lap://codex/%s", filePath, sessionID, id))
 					}
-					return parsedCodexJSONL{}, false
+					return parsedCodexJSONL{IdentityConflict: true}, false
 				}
 			} else {
 				for _, anc := range ancestors {
@@ -938,15 +972,36 @@ func parseCodexJSONLLines(
 		sessionID = deriveCodexFilenameSessionID(filePath)
 	}
 	return parsedCodexJSONL{
-		SessionID: sessionID,
-		Cwd:       cwd,
-		GitBranch: gitBranch,
-		GitRepo:   gitRepo,
-		Batch:     batch,
+		SessionID:        sessionID,
+		SawPrimaryMeta:   sawExplicitPrimaryMeta,
+		InvalidJSONLines: invalidJSONLines,
+		Cwd:              cwd,
+		GitBranch:        gitBranch,
+		GitRepo:          gitRepo,
+		Batch:            batch,
 	}, true
 }
 
+// isPermanentSourceOpenErr classifies file-open / stat errors narrowly so transient
+// OS failures (e.g. EMFILE, EIO) wrapped with ErrRawSourceUnavailable do NOT advance
+// codex:jsonl:dirwatermark and remain retryable on subsequent warm syncs.
+func isPermanentSourceOpenErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrRawSourceMissing) ||
+		errors.Is(err, ErrRawSourceChanged) ||
+		errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, os.ErrPermission) ||
+		os.IsNotExist(err) ||
+		os.IsPermission(err)
+}
+
 func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, rep *SyncReport) bool {
+	return syncCodexJSONLFileWithCache(ctx, st, filePath, nil, rep)
+}
+
+func syncCodexJSONLFileWithCache(ctx context.Context, st *store.Store, filePath string, syncCache *HydrationCache, rep *SyncReport) bool {
 	rep.SourcesScanned++
 	sourceID := "codex:jsonl:" + filePath
 
@@ -958,30 +1013,137 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 	startOffset := parseOffsetCursor(existingSrc)
 
 	// Upgrade any already-indexed legacy prefix in place before appending new lines.
-	// Single-source upgrade failure must never block indexing newly appended delta lines.
+	// If source identity verification fails or legacy subagent re-attribution cannot
+	// complete atomically, block normal incremental append to prevent mixing sessions.
 	if existingSrc != nil && startOffset > 0 {
-		_, done, repaired := upgradeCodexSourceInPlace(ctx, st, filePath, rep)
-		if repaired {
-			if !done {
-				rep.CodexUpgradePending = true
-			}
-			return done
-		}
-		if !done {
+		_, outcome := upgradeCodexSourceInPlaceWithCache(ctx, st, filePath, syncCache, rep)
+		switch outcome {
+		case codexUpgradeRepaired:
+			return true
+		case codexUpgradeBlockedPermanent:
+			rep.CodexUpgradePending = true
+			return true
+		case codexUpgradeBlocked:
+			rep.CodexUpgradePending = true
+			return false
+		case codexUpgradeIncomplete:
 			rep.CodexUpgradePending = true
 		}
 	}
 
-	lines, newOffset, mtimeMs, err := readJSONLLinesIncremental(ctx, filePath, startOffset)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex read jsonl %s: %v", filePath, err))
+	if existingSrc != nil {
+		fi, statErr := os.Stat(filePath)
+		if statErr != nil {
+			if !os.IsNotExist(statErr) {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex stat jsonl %s: %v", filePath, statErr))
+			}
+			return isPermanentSourceOpenErr(statErr)
 		}
-		// Permanent per-file source limitations (e.g. >1 MiB line, permission, vanished file)
-		// must not permanently wedge the directory watermark for all other sessions.
-		return isPermanentSourceReadErr(err)
+		if startOffset >= 0 && fi.Size() == startOffset {
+			return true
+		}
 	}
-	if len(lines) == 0 && existingSrc != nil && newOffset == startOffset {
+
+	// Open a single verified file descriptor for BOTH initial binding and incremental
+	// append so both paths enforce the exact same header probe boundary (16 lines / 16 MiB)
+	// and read bytes from the exact same descriptor without TOCTOU gaps. Pass nil to
+	// openCodexVerifiedFile so each fd closes immediately when this function returns;
+	// pass syncCache only to verifyAuthorizedCanonical for single-pass canonical path reuse.
+	h, shouldClose, openErr := openCodexVerifiedFile(ctx, filePath, nil)
+	if openErr != nil {
+		if errors.Is(openErr, ErrRawSourceMissing) {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex open jsonl %s: %v", filePath, openErr))
+		return isPermanentSourceOpenErr(openErr)
+	}
+	if shouldClose {
+		defer h.close()
+	}
+
+	if h.headerUnreadable {
+		if ctx.Err() != nil || h.headerTransient {
+			// Cancellation, incomplete oversized tail at EOF, or non-permanent I/O error:
+			// refuse bind/append and preserve retry semantics without advancing dirwatermark.
+			return false
+		}
+		if existingSrc != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex unreadable header for %s: refusing incremental append", filePath))
+		} else {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex unidentifiable oversized header %s: header probe budget exceeded before session_meta", filePath))
+		}
+		// Deterministic header budget exhaustion or rejected oversized header record:
+		// refuse bind/append, preserve any existing cursor/events, and allow dirwatermark to advance.
+		return true
+	}
+
+	if existingSrc != nil {
+		prov, expectedID, hasExpectedID := ParseExactSessionURI(existingSrc.SessionURI)
+		if !hasExpectedID || prov != "codex" || expectedID == "" {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex invalid existing session URI for %s: %q", filePath, existingSrc.SessionURI))
+			// Deterministic malformed binding: refuse append, preserve cursor, and do not wedge dirwatermark.
+			return true
+		}
+		var authorizedIDs []string
+		if sess, sErr := st.GetSessionExact(ctx, existingSrc.SessionURI); sErr != nil {
+			if !errors.Is(sErr, sql.ErrNoRows) {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex get session %s: %v", existingSrc.SessionURI, sErr))
+				return false
+			}
+		} else if sess != nil {
+			authorizedIDs = ExtractAuthorizedNativeIDs(sess.CapabilitiesJSON)
+		}
+		// Match hydrateCodexJSONLEvent's O(1) single-fd identity check for normal
+		// incremental appends: avoids O(N) directory walks when Codex SQLite misses
+		// and avoids wedging dirwatermark on duplicate same-ID copies across sessions/
+		// and archived_sessions/. Full canonical path verification remains enforced on
+		// one-time legacy v1->v2 upgrades and forked-subagent re-attribution.
+		actualID := h.headerID
+		if actualID == "" {
+			actualID = deriveCodexFilenameSessionID(filePath)
+		}
+		if actualID == "" || (actualID != expectedID && !idInSet(actualID, authorizedIDs)) {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex header identity conflict for %s: expected %s got %q", filePath, existingSrc.SessionURI, actualID))
+			// Deterministic per-file identity conflict: refuse append, preserve cursor/events,
+			// and return true so this file does not wedge codex:jsonl:dirwatermark.
+			return true
+		}
+	}
+
+	effectiveStart := startOffset
+	if effectiveStart < 0 || effectiveStart > h.info.Size() {
+		effectiveStart = 0
+	}
+	if existingSrc != nil && effectiveStart == h.info.Size() {
+		return true
+	}
+	mtimeMs := h.info.ModTime().UnixMilli()
+	sr := io.NewSectionReader(h.file, effectiveStart, h.info.Size()-effectiveStart)
+	readRes, readErr := readJSONLLinesFromReaderWithOptions(ctx, sr, effectiveStart, true)
+	startOffset = effectiveStart
+	if rep != nil {
+		rep.OversizedCompactedSkipped += readRes.OversizedSkipped
+	}
+
+	hasProgress := len(readRes.Lines) > 0 || readRes.NextOffset > startOffset
+	if readErr != nil && !hasProgress {
+		if !os.IsNotExist(readErr) {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex read jsonl %s: %v", filePath, readErr))
+		}
+		// Permanent per-file source limitations (e.g. >1 MiB non-compacted line, >16 MiB line,
+		// permission, vanished file) must not permanently wedge the directory watermark.
+		return isPermanentSourceReadErr(readErr)
+	}
+	if !hasProgress && existingSrc != nil {
+		if readRes.HitDrainBudget {
+			if rep != nil {
+				rep.OversizedDrainPaused++
+			}
+			return false
+		}
 		return true
 	}
 
@@ -991,51 +1153,98 @@ func syncCodexJSONLFile(ctx context.Context, st *store.Store, filePath string, r
 		initialSessionID = strings.TrimPrefix(existingSrc.SessionURI, "lap://codex/")
 		existingBound = initialSessionID != ""
 	}
+	headerWindowID := ""
+	if !existingBound && h.headerID == "" {
+		headerWindowID = deriveCodexFilenameSessionID(filePath)
+	}
 
-	parsed, ok := parseCodexJSONLLines(ctx, filePath, existingBound, initialSessionID, lines, mtimeMs, rep)
+	parsed, ok := parseCodexJSONLLinesWithHeaderHint(ctx, filePath, existingBound, initialSessionID, headerWindowID, readRes.Lines, mtimeMs, rep)
 	if !ok {
+		// Deterministic session_meta identity conflict refuses binding/append
+		// without wedging codex:jsonl:dirwatermark; cancellation stays retryable.
+		if parsed.IdentityConflict {
+			return true
+		}
 		return false
 	}
-	sessionURI := "lap://codex/" + parsed.SessionID
-	for _, ev := range parsed.Batch {
-		ev.SessionURI = sessionURI
+
+	// For a brand-new source whose scan stopped early (budget pause, incomplete tail,
+	// or rejected oversized record) before observing session_meta, do not bind a
+	// filename-fallback session prematurely.
+	if !existingBound && !parsed.SawPrimaryMeta && (readRes.HitDrainBudget || readRes.IncompleteTail || readErr != nil) {
+		if readErr != nil {
+			if !os.IsNotExist(readErr) {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex read jsonl %s: %v", filePath, readErr))
+			}
+			return isPermanentSourceReadErr(readErr)
+		}
+		if readRes.HitDrainBudget {
+			// Exceeded cumulative drain budget before exposing any session_meta:
+			// treat as permanently unidentifiable header so it does not wedge
+			// dirwatermark for all other sessions across subsequent syncs.
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex unidentifiable oversized header %s: drain budget reached before session_meta", filePath))
+			return true
+		}
+		return true
 	}
 
-	// Upsert session if missing (or enrich cwd/git metadata without clobbering attached status).
-	existingSess, _ := st.GetSession(ctx, sessionURI)
-	if existingSess == nil || parsed.Cwd != "" || parsed.GitBranch != "" || parsed.GitRepo != "" {
-		sess := &store.Session{
-			SessionURI: sessionURI,
-			Driver:     "codex",
-			Ownership:  "observed",
-			Cwd:        parsed.Cwd,
-			GitRepo:    parsed.GitRepo,
-			GitBranch:  parsed.GitBranch,
-			Status:     "stopped",
-			UpdatedAt:  mtimeMs,
+	if rep != nil && readRes.HitDrainBudget {
+		rep.OversizedDrainPaused++
+	}
+
+	if hasProgress || existingSrc == nil {
+		sessionURI := "lap://codex/" + parsed.SessionID
+		for _, ev := range parsed.Batch {
+			ev.SessionURI = sessionURI
 		}
-		if upserted, err := upsertSessionPreserving(ctx, st, sess, false); err != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex upsert session %s: %v", sessionURI, err))
+
+		// Upsert session if missing (or enrich cwd/git metadata without clobbering attached status).
+		existingSess, _ := st.GetSession(ctx, sessionURI)
+		if existingSess == nil || parsed.Cwd != "" || parsed.GitBranch != "" || parsed.GitRepo != "" {
+			sess := &store.Session{
+				SessionURI: sessionURI,
+				Driver:     "codex",
+				Ownership:  "observed",
+				Cwd:        parsed.Cwd,
+				GitRepo:    parsed.GitRepo,
+				GitBranch:  parsed.GitBranch,
+				Status:     "stopped",
+				UpdatedAt:  mtimeMs,
+			}
+			if upserted, err := upsertSessionPreserving(ctx, st, sess, false); err != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex upsert session %s: %v", sessionURI, err))
+				return false
+			} else if upserted && existingSess == nil {
+				rep.SessionsUpserted++
+			}
+		}
+
+		inserted, err := st.CommitCodexTranscriptDelta(ctx, existingSrc, &store.TranscriptSource{
+			SourceID:    sourceID,
+			Driver:      "codex",
+			SessionURI:  sessionURI,
+			SourceKind:  "jsonl",
+			Locator:     filePath,
+			CursorToken: strconv.FormatInt(readRes.NextOffset, 10),
+			MtimeMs:     mtimeMs,
+		}, parsed.Batch)
+		if err != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex commit transcript delta %s: %v", sessionURI, err))
 			return false
-		} else if upserted && existingSess == nil {
-			rep.SessionsUpserted++
 		}
+		rep.EventsIndexed += inserted
 	}
 
-	inserted, err := st.CommitCodexTranscriptDelta(ctx, existingSrc, &store.TranscriptSource{
-		SourceID:    sourceID,
-		Driver:      "codex",
-		SessionURI:  sessionURI,
-		SourceKind:  "jsonl",
-		Locator:     filePath,
-		CursorToken: strconv.FormatInt(newOffset, 10),
-		MtimeMs:     mtimeMs,
-	}, parsed.Batch)
-	if err != nil {
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex commit transcript delta %s: %v", sessionURI, err))
+	if readErr != nil {
+		if !os.IsNotExist(readErr) {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex read jsonl %s: %v", filePath, readErr))
+		}
+		return isPermanentSourceReadErr(readErr)
+	}
+	if readRes.HitDrainBudget {
+		// Hold dirwatermark so the next sync resumes from committed readRes.NextOffset.
 		return false
 	}
-	rep.EventsIndexed += inserted
 	return true
 }
 
@@ -1056,6 +1265,10 @@ var (
 )
 
 func upgradeStaleCodexSources(ctx context.Context, st *store.Store, opts SyncOptions, rep *SyncReport) {
+	upgradeStaleCodexSourcesWithCache(ctx, st, opts, nil, rep)
+}
+
+func upgradeStaleCodexSourcesWithCache(ctx context.Context, st *store.Store, opts SyncOptions, syncCache *HydrationCache, rep *SyncReport) {
 	if ctx.Err() != nil {
 		rep.CodexUpgradePending = true
 		return
@@ -1205,11 +1418,11 @@ func upgradeStaleCodexSources(ctx context.Context, st *store.Store, opts SyncOpt
 				continue
 			}
 			scannedSources++
-			progressed, done, _ := upgradeCodexSourceInPlace(ctx, st, item.Source.Locator, rep)
+			progressed, outcome := upgradeCodexSourceInPlaceWithCache(ctx, st, item.Source.Locator, syncCache, rep)
 			if progressed {
 				upgradedSources++
 			}
-			if !done {
+			if outcome != codexUpgradeDone && outcome != codexUpgradeRepaired {
 				sawIncomplete = true
 			}
 			if testCodexUpgradeAfterItem != nil {
@@ -1349,6 +1562,16 @@ func HasPendingCodexUpgradeOnDisk(ctx context.Context, st *store.Store) (bool, e
 	return true, nil
 }
 
+type codexUpgradeOutcome int
+
+const (
+	codexUpgradeDone codexUpgradeOutcome = iota
+	codexUpgradeIncomplete
+	codexUpgradeRepaired
+	codexUpgradeBlocked
+	codexUpgradeBlockedPermanent
+)
+
 // reattributeLegacyForkedCodexSource reads and parses the already-open verified
 // forked-subagent file descriptor from offset 0 BEFORE mutating SQLite, then
 // atomically purges the polluted parent binding and commits the child session
@@ -1358,13 +1581,14 @@ func reattributeLegacyForkedCodexSource(ctx context.Context, st *store.Store, h 
 		return false
 	}
 	mtimeMs := h.info.ModTime().UnixMilli()
-	sr := io.NewSectionReader(h.file, 0, h.info.Size())
-	lines, newOffset, err := readJSONLLinesFromReader(ctx, sr, 0)
-	if err != nil {
+	snapshotSize := h.info.Size()
+	sr := io.NewSectionReader(h.file, 0, snapshotSize)
+	readRes, err := readJSONLLinesFromReaderWithOptions(ctx, sr, 0, true)
+	if err != nil || readRes.IncompleteTail || readRes.HitDrainBudget || readRes.NextOffset != snapshotSize {
 		return false
 	}
-	parsed, ok := parseCodexJSONLLines(ctx, filePath, false, "", lines, mtimeMs, rep)
-	if !ok || parsed.SessionID != h.headerID {
+	parsed, ok := parseCodexJSONLLines(ctx, filePath, false, "", readRes.Lines, mtimeMs, rep)
+	if !ok || parsed.InvalidJSONLines > 0 || parsed.SessionID != h.headerID {
 		return false
 	}
 	childURI := "lap://codex/" + parsed.SessionID
@@ -1410,7 +1634,7 @@ func reattributeLegacyForkedCodexSource(ctx context.Context, st *store.Store, h 
 		SessionURI:  childURI,
 		SourceKind:  "jsonl",
 		Locator:     filePath,
-		CursorToken: strconv.FormatInt(newOffset, 10),
+		CursorToken: strconv.FormatInt(readRes.NextOffset, 10),
 		MtimeMs:     mtimeMs,
 	}, parsed.Batch)
 	if err != nil {
@@ -1421,6 +1645,7 @@ func reattributeLegacyForkedCodexSource(ctx context.Context, st *store.Store, h 
 	}
 	if rep != nil {
 		rep.EventsIndexed += inserted
+		rep.OversizedCompactedSkipped += readRes.OversizedSkipped
 	}
 	return true
 }
@@ -1429,27 +1654,39 @@ func reattributeLegacyForkedCodexSource(ctx context.Context, st *store.Store, h 
 // rows for a single JSONL file in bounded CAS transactions without altering id, seq,
 // offsets, or SQLite schema. Reuses the same single-fd canonical source authorization
 // and line boundary framing as live hydration.
-func upgradeCodexSourceInPlace(ctx context.Context, st *store.Store, filePath string, rep *SyncReport) (progressed bool, done bool, repaired bool) {
+func upgradeCodexSourceInPlace(ctx context.Context, st *store.Store, filePath string, rep *SyncReport) (progressed bool, outcome codexUpgradeOutcome) {
+	return upgradeCodexSourceInPlaceWithCache(ctx, st, filePath, nil, rep)
+}
+
+func upgradeCodexSourceInPlaceWithCache(ctx context.Context, st *store.Store, filePath string, cache *HydrationCache, rep *SyncReport) (progressed bool, outcome codexUpgradeOutcome) {
 	if ctx.Err() != nil || strings.TrimSpace(filePath) == "" {
-		return false, false, false
+		return false, codexUpgradeIncomplete
 	}
 	srcState, err := st.GetCodexUpgradeSourceState(ctx, filePath)
 	if err != nil {
-		return false, errors.Is(err, sql.ErrNoRows), false
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, codexUpgradeDone
+		}
+		return false, codexUpgradeIncomplete
 	}
 	if srcState.SourceCursor <= 0 || (srcState.HasValidMarker && srcState.ValidUpgradeOffset == srcState.SourceCursor) {
-		return false, true, false
+		return false, codexUpgradeDone
 	}
 
-	cache := NewHydrationCache()
-	defer cache.Close()
+	if cache == nil {
+		localCache := NewHydrationCache()
+		defer localCache.Close()
+		cache = localCache
+	}
 
-	h, shouldClose, openErr := openCodexVerifiedFile(ctx, filePath, cache)
+	// Open fd without caching the open handle in cache.codexFiles so batch
+	// upgrades across many files never accumulate open file descriptors.
+	h, shouldClose, openErr := openCodexVerifiedFile(ctx, filePath, nil)
 	if openErr != nil {
 		if errors.Is(openErr, ErrRawSourceMissing) && isCodexPathTrulyMissing(filePath) {
-			return false, true, false
+			return false, codexUpgradeDone
 		}
-		return false, false, false
+		return false, codexUpgradeIncomplete
 	}
 	if shouldClose {
 		defer h.close()
@@ -1458,40 +1695,58 @@ func upgradeCodexSourceInPlace(ctx context.Context, st *store.Store, filePath st
 		testCodexAfterUpgradeOpen(filePath)
 	}
 
+	if h.headerUnreadable {
+		if ctx.Err() != nil || h.headerTransient {
+			return false, codexUpgradeBlocked
+		}
+		if rep != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex unreadable header for %s: refusing upgrade and incremental append", filePath))
+		}
+		return false, codexUpgradeBlockedPermanent
+	}
+
+	prov, expectedID, hasExpectedID := ParseExactSessionURI(srcState.Source.SessionURI)
+	if !hasExpectedID || prov != "codex" || expectedID == "" {
+		if rep != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex invalid existing session URI for %s: %q", filePath, srcState.Source.SessionURI))
+		}
+		return false, codexUpgradeBlockedPermanent
+	}
 	var authorizedIDs []string
 	if sess, sErr := st.GetSessionExact(ctx, srcState.Source.SessionURI); sErr != nil {
 		if !errors.Is(sErr, sql.ErrNoRows) {
-			return false, false, false
+			return false, codexUpgradeBlocked
 		}
 	} else if sess != nil {
 		authorizedIDs = ExtractAuthorizedNativeIDs(sess.CapabilitiesJSON)
 	}
-	_, expectedID, _ := ParseExactSessionURI(srcState.Source.SessionURI)
 	authSt, authErr := h.classifyAuthorizedCanonical(ctx, expectedID, authorizedIDs, cache)
 	if authErr != nil || authSt == codexCanonicalUnresolved {
-		return false, false, false
+		return false, codexUpgradeBlocked
 	}
 	if authSt != codexCanonicalMatch && authSt != codexCanonicalConfirmedDuplicate {
 		if isLegacyMisattributedForkedCodexFile(ctx, h, filePath, expectedID, cache) {
 			if reattributeLegacyForkedCodexSource(ctx, st, h, filePath, srcState, rep) {
-				return true, true, true
+				return true, codexUpgradeRepaired
 			}
-			return false, false, false
+			return false, codexUpgradeBlocked
 		}
-		return false, false, false
+		// Deterministic identity mismatch (cross-session spoof or file outside CODEX_HOME):
+		// refuse upgrade and append without wedging codex:jsonl:dirwatermark for other files.
+		return false, codexUpgradeBlockedPermanent
 	}
 
 	retries := 0
 	for {
 		if ctx.Err() != nil {
-			return progressed, false, false
+			return progressed, codexUpgradeIncomplete
 		}
 		if srcState.SourceCursor <= 0 || (srcState.HasValidMarker && srcState.ValidUpgradeOffset == srcState.SourceCursor) {
-			return progressed, true, false
+			return progressed, codexUpgradeDone
 		}
 		snapshotCursor := srcState.SourceCursor
 		if h.info.Size() < snapshotCursor {
-			return progressed, false, false
+			return progressed, codexUpgradeIncomplete
 		}
 		minOffset := int64(0)
 		if srcState.HasValidMarker {
@@ -1500,7 +1755,7 @@ func upgradeCodexSourceInPlace(ctx context.Context, st *store.Store, filePath st
 
 		candidates, listErr := st.ListCodexUpgradeCandidateEvents(ctx, srcState.Source.SessionURI, filePath, minOffset, snapshotCursor, codexUpgradeEventBatchSize)
 		if listErr != nil {
-			return progressed, false, false
+			return progressed, codexUpgradeIncomplete
 		}
 
 		if len(candidates) == 0 {
@@ -1517,15 +1772,15 @@ func upgradeCodexSourceInPlace(ctx context.Context, st *store.Store, filePath st
 				retries++
 				fresh, rErr := st.GetCodexUpgradeSourceState(ctx, filePath)
 				if rErr != nil {
-					return progressed, false, false
+					return progressed, codexUpgradeIncomplete
 				}
 				srcState = fresh
 				continue
 			}
 			if commitErr != nil {
-				return progressed, false, false
+				return progressed, codexUpgradeIncomplete
 			}
-			return true, true, false
+			return true, codexUpgradeDone
 		}
 
 		truncatedByLimit := len(candidates) == codexUpgradeEventBatchSize
@@ -1550,7 +1805,7 @@ func upgradeCodexSourceInPlace(ctx context.Context, st *store.Store, filePath st
 		}
 		sibsMap, sibErr := st.ListTranscriptLineSiblings(ctx, srcState.Source.SessionURI, offsets)
 		if sibErr != nil {
-			return progressed, false, false
+			return progressed, codexUpgradeIncomplete
 		}
 
 		updates := make([]store.CodexEventUpgrade, 0, len(candidates))
@@ -1569,7 +1824,7 @@ func upgradeCodexSourceInPlace(ctx context.Context, st *store.Store, filePath st
 
 		for _, ev := range candidates {
 			if ctx.Err() != nil {
-				return progressed, false, false
+				return progressed, codexUpgradeIncomplete
 			}
 			if ev.RawLen > maxRawHydrateBytes {
 				advanceSkipped(ev, 0)
@@ -1581,7 +1836,7 @@ func upgradeCodexSourceInPlace(ctx context.Context, st *store.Store, filePath st
 					advanceSkipped(ev, 0)
 					continue
 				}
-				return progressed, false, false
+				return progressed, codexUpgradeIncomplete
 			}
 			rawBytes, rErr := h.readExactSlice(ctx, ev.RawOffset, ev.RawLen)
 			if rErr != nil {
@@ -1589,7 +1844,7 @@ func upgradeCodexSourceInPlace(ctx context.Context, st *store.Store, filePath st
 					advanceSkipped(ev, lineEnd)
 					continue
 				}
-				return progressed, false, false
+				return progressed, codexUpgradeIncomplete
 			}
 			trimmed := bytesTrimRightCRLF(rawBytes)
 			var obj map[string]any
@@ -1654,7 +1909,7 @@ func upgradeCodexSourceInPlace(ctx context.Context, st *store.Store, filePath st
 			nextUpgradeOffset = trimmedBoundaryOffset
 		} else if truncatedByLimit {
 			if lastLineEnd <= minOffset {
-				return progressed, false, false
+				return progressed, codexUpgradeIncomplete
 			}
 			if lastLineEnd < snapshotCursor {
 				nextUpgradeOffset = lastLineEnd
@@ -1674,13 +1929,13 @@ func upgradeCodexSourceInPlace(ctx context.Context, st *store.Store, filePath st
 			retries++
 			fresh, rErr := st.GetCodexUpgradeSourceState(ctx, filePath)
 			if rErr != nil {
-				return progressed, false, false
+				return progressed, codexUpgradeIncomplete
 			}
 			srcState = fresh
 			continue
 		}
 		if commitErr != nil {
-			return progressed, false, false
+			return progressed, codexUpgradeIncomplete
 		}
 		progressed = true
 		if rep != nil {
@@ -1692,11 +1947,14 @@ func upgradeCodexSourceInPlace(ctx context.Context, st *store.Store, filePath st
 		retries = 0
 		fresh, rErr := st.GetCodexUpgradeSourceState(ctx, filePath)
 		if rErr != nil {
-			return progressed, nextUpgradeOffset >= snapshotCursor, false
+			if nextUpgradeOffset >= snapshotCursor {
+				return progressed, codexUpgradeDone
+			}
+			return progressed, codexUpgradeIncomplete
 		}
 		srcState = fresh
 		if nextUpgradeOffset >= snapshotCursor && srcState.HasValidMarker && srcState.ValidUpgradeOffset == srcState.SourceCursor {
-			return progressed, true, false
+			return progressed, codexUpgradeDone
 		}
 	}
 }
