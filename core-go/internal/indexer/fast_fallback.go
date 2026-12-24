@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -263,19 +264,76 @@ func peekCodexJSONLHeader(fp string) (id, cwd string) {
 // or tool_call payload IDs can never impersonate a session ID.
 // unreadable is true when an oversized record or cancellation prevented verifying the header.
 func peekCodexJSONLHeaderCtx(ctx context.Context, fp string) (id, cwd string, unreadable bool) {
-	f, err := os.Open(fp)
+	f, _, err := openRegularFileNonBlocking(fp)
 	if err != nil {
 		return "", "", false
 	}
 	defer f.Close()
-	r := bufio.NewReaderSize(f, 32*1024)
+	return peekCodexJSONLHeaderFromReader(ctx, f)
+}
+
+type codexJSONLHeaderMeta struct {
+	ID            string
+	Cwd           string
+	AncestorIDs   map[string]struct{}
+	CopiedMetaIDs map[string]struct{}
+	Unreadable    bool
+}
+
+func codexSessionMetaAncestorIDs(meta map[string]any) []string {
+	if meta == nil {
+		return nil
+	}
+	var out []string
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		for _, prev := range out {
+			if prev == v {
+				return
+			}
+		}
+		out = append(out, v)
+	}
+	add(stringFromMap(meta, "forked_from_id"))
+	add(stringFromMap(meta, "parent_thread_id"))
+	if src, ok := meta["source"].(map[string]any); ok {
+		if sub, ok := src["subagent"].(map[string]any); ok {
+			add(stringFromMap(sub, "parent_thread_id"))
+			if ts, ok := sub["thread_spawn"].(map[string]any); ok {
+				add(stringFromMap(ts, "parent_thread_id"))
+			}
+		}
+	}
+	return out
+}
+
+func peekCodexJSONLHeaderMetaCtx(ctx context.Context, fp string) codexJSONLHeaderMeta {
+	f, _, err := openRegularFileNonBlocking(fp)
+	if err != nil {
+		return codexJSONLHeaderMeta{}
+	}
+	defer f.Close()
+	return peekCodexJSONLHeaderMetaFromReader(ctx, f)
+}
+
+func peekCodexJSONLHeaderMetaFromReader(ctx context.Context, src io.Reader) codexJSONLHeaderMeta {
+	var out codexJSONLHeaderMeta
+	r := bufio.NewReaderSize(src, 32*1024)
 	for i := 0; i < 8; i++ {
 		trimmed, _, _, tooLong, readErr := readBoundedLine(ctx, r, maxRawHydrateBytes, true)
 		if ctx != nil && ctx.Err() != nil {
-			return "", "", true
+			out.Unreadable = true
+			return out
 		}
 		if tooLong {
-			return "", "", true
+			if out.ID != "" {
+				return out
+			}
+			out.Unreadable = true
+			return out
 		}
 		trimmed = bytes.TrimSpace(trimmed)
 		if len(trimmed) > 0 && trimmed[0] == '{' {
@@ -286,23 +344,57 @@ func peekCodexJSONLHeaderCtx(ctx context.Context, fp string) (id, cwd string, un
 					if meta == nil {
 						meta = obj
 					}
-					if id == "" {
-						id = stringFromMap(meta, "id", "session_id", "sessionId", "thread_id")
+					lineID := stringFromMap(meta, "id", "session_id", "sessionId", "thread_id")
+					if out.ID == "" {
+						out.ID = lineID
+						if out.Cwd == "" {
+							out.Cwd = stringFromMap(meta, "cwd")
+						}
+						for _, anc := range codexSessionMetaAncestorIDs(meta) {
+							if anc != out.ID {
+								if out.AncestorIDs == nil {
+									out.AncestorIDs = make(map[string]struct{})
+								}
+								out.AncestorIDs[anc] = struct{}{}
+							}
+						}
+						if out.ID != "" && len(out.AncestorIDs) == 0 {
+							return out
+						}
+					} else {
+						if _, isAnc := out.AncestorIDs[lineID]; isAnc {
+							if out.CopiedMetaIDs == nil {
+								out.CopiedMetaIDs = make(map[string]struct{})
+							}
+							out.CopiedMetaIDs[lineID] = struct{}{}
+							for _, anc := range codexSessionMetaAncestorIDs(meta) {
+								if anc != out.ID {
+									out.AncestorIDs[anc] = struct{}{}
+								}
+							}
+						} else if lineID != "" && lineID != out.ID {
+							break
+						}
 					}
-					if cwd == "" {
-						cwd = stringFromMap(meta, "cwd")
-					}
-					if id != "" {
-						return id, cwd, false
-					}
+				} else if out.ID != "" {
+					break
 				}
+			} else if out.ID != "" {
+				break
 			}
+		} else if out.ID != "" && len(trimmed) > 0 {
+			break
 		}
 		if readErr != nil {
 			break
 		}
 	}
-	return id, cwd, false
+	return out
+}
+
+func peekCodexJSONLHeaderFromReader(ctx context.Context, src io.Reader) (id, cwd string, unreadable bool) {
+	hdr := peekCodexJSONLHeaderMetaFromReader(ctx, src)
+	return hdr.ID, hdr.Cwd, hdr.Unreadable
 }
 
 func fastDiscoverCodexJSONL(codexHome string, limit int) []store.Session {
@@ -834,7 +926,7 @@ func scanFallbackFileEvents(ctx context.Context, driver, uri, filePath string, n
 	if maxHits <= 0 || len(needleLower) == 0 {
 		return nil
 	}
-	f, err := os.Open(filePath)
+	f, _, err := openRegularFileNonBlocking(filePath)
 	if err != nil {
 		return nil
 	}
@@ -842,15 +934,18 @@ func scanFallbackFileEvents(ctx context.Context, driver, uri, filePath string, n
 
 	r := bufio.NewReaderSize(f, 64*1024)
 	eventSeq := 0
+	var curOffset int64
 	var out []store.SearchHit
 	for {
 		if ctx.Err() != nil {
 			break
 		}
+		lineOffset := curOffset
 		trimmed, rawByteLen, _, tooLong, readErr := readBoundedLine(ctx, r, maxRawHydrateBytes, true)
 		if ctx.Err() != nil || tooLong {
 			break
 		}
+		curOffset += rawByteLen
 		if rawByteLen > 0 && len(trimmed) > 0 {
 			if normDrv := NormalizeDriverName(driver); normDrv == "claude-code" || normDrv == "claude-cowork" {
 				if _, expectedID, ok := ParseExactSessionURI(uri); ok && !claudeRecordSessionMatches(filePath, expectedID, trimmed) {
@@ -870,12 +965,17 @@ func scanFallbackFileEvents(ctx context.Context, driver, uri, filePath string, n
 					}
 					out = append(out, store.SearchHit{
 						TranscriptEvent: store.TranscriptEvent{
-							SessionURI:  uri,
-							Seq:         eventSeq,
-							Role:        pe.Role,
-							Kind:        pe.Kind,
-							TextSnippet: snip,
-							RawFile:     filePath,
+							SessionURI:   uri,
+							TurnID:       pe.TurnID,
+							Seq:          eventSeq,
+							Role:         pe.Role,
+							Kind:         pe.Kind,
+							ToolName:     pe.ToolName,
+							FilesTouched: marshalFilesTouched(pe.FilesTouched),
+							TextSnippet:  snip,
+							RawFile:      filePath,
+							RawOffset:    lineOffset,
+							RawLen:       int64(len(trimmed)),
 						},
 						Driver: driver,
 					})
