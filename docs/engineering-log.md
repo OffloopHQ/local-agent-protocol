@@ -2,6 +2,13 @@
 
 This log tracks Milestone delivery, real-workstation verification results, and concrete engineering lessons discovered while building LAP v0.1.
 
+## 2026-12-25 — Codex Tool-Call Text, Oversized Compacted Records & In-Place Index Upgrade (v0.1.21)
+
+- **Codex custom tool calls and array outputs are searchable (#8)**: The parser reads `custom_tool_call.input` and array-shaped tool outputs (allowlisted text parts only). Rows from older versions are repaired in place per source, guarded by a compare-and-swap on the cursor, with no schema migration. Forked-subagent rollouts indexed under the parent session are moved to their own session.
+- **Oversized `compacted` lines no longer stop a transcript (#9)**: Sync, paged read, full read, and fallback search share one JSONL scanner that skips strictly verified top-level `compacted` records up to 16 MiB. Other oversized records are still refused.
+- **Directory watermark**: One bad file must not hold back every other session. Identity mismatches and fork rollouts that cannot be parsed as they stand are refused per file with a warning and retried later; only cancellation, I/O, and SQLite failures hold `codex:jsonl:dirwatermark`.
+- **Known limit**: Legacy rows that were already duplicated are skipped with a warning and still cannot be hydrated, as before.
+
 ## 2026-12-24 — DeepSeek Harness (`dsh`) Driver, Pure-Go Zstd Indexer, Headless Runtime & Setup (v0.1.20)
 
 - **DeepSeek Harness First-Class Driver (`deepseek-harness`, aliases `dsh` / `deepseek`)**: Added full presence detection (`driver/deepseek_harness.go`), declarative ACP manifest (`drivers/manifests/deepseek-harness.yaml`), schema enum registration (`spec/v0.1/schema.json` + `validate/validate.go`), and delivery readiness reporting (`cli/doctor_readiness.go`).
