@@ -108,10 +108,12 @@ func eagerRetentionCutoffMs(opts SyncOptions) int64 {
 
 // SyncReport summarizes the outcome of a SyncAll pass.
 type SyncReport struct {
-	SessionsUpserted int      `json:"sessionsUpserted"`
-	EventsIndexed    int      `json:"eventsIndexed"`
-	SourcesScanned   int      `json:"sourcesScanned"`
-	Warnings         []string `json:"warnings,omitempty"`
+	SessionsUpserted    int      `json:"sessionsUpserted"`
+	EventsIndexed       int      `json:"eventsIndexed"`
+	SourcesScanned      int      `json:"sourcesScanned"`
+	CodexEventsUpgraded int      `json:"codexEventsUpgraded,omitempty"`
+	CodexUpgradePending bool     `json:"codexUpgradePending,omitempty"`
+	Warnings            []string `json:"warnings,omitempty"`
 }
 
 // SyncAll scans supported local agent harnesses (or only opts.Drivers when non-empty)
@@ -467,21 +469,26 @@ func readJSONLLinesIncremental(ctx context.Context, path string, startOffset int
 		return nil, startOffset, mtimeMs, err
 	}
 
-	r := bufio.NewReaderSize(f, 64*1024)
+	lines, curOffset, err := readJSONLLinesFromReader(ctx, f, startOffset)
+	return lines, curOffset, mtimeMs, err
+}
+
+func readJSONLLinesFromReader(ctx context.Context, src io.Reader, startOffset int64) ([]rawLine, int64, error) {
+	r := bufio.NewReaderSize(src, 64*1024)
 	curOffset := startOffset
 	var lines []rawLine
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, startOffset, mtimeMs, err
+			return nil, startOffset, err
 		}
 		lineOffset := curOffset
 		trimmed, rawByteLen, hasNewline, tooLong, readErr := readBoundedLine(ctx, r, maxRawHydrateBytes, true)
 		if err := ctx.Err(); err != nil {
-			return nil, startOffset, mtimeMs, err
+			return nil, startOffset, err
 		}
 		if tooLong {
-			return nil, startOffset, mtimeMs, ErrRawSourceUnavailable
+			return nil, startOffset, ErrRawSourceUnavailable
 		}
 		if rawByteLen > 0 {
 			if !hasNewline && errors.Is(readErr, io.EOF) {
@@ -504,11 +511,11 @@ func readJSONLLinesIncremental(ctx context.Context, path string, startOffset int
 			if errors.Is(readErr, io.EOF) {
 				break
 			}
-			return lines, curOffset, mtimeMs, readErr
+			return lines, curOffset, readErr
 		}
 	}
 
-	return lines, curOffset, mtimeMs, nil
+	return lines, curOffset, nil
 }
 
 func bytesTrimRightCRLF(b []byte) []byte {
@@ -778,37 +785,44 @@ func extractFilesFromMap(m map[string]any) []string {
 	return out
 }
 
-func parseTimestampMs(v any, fallback int64) int64 {
-	if fallback == 0 {
-		fallback = time.Now().UnixMilli()
-	}
+func parseStrictTimestampMs(v any) (int64, bool) {
 	switch t := v.(type) {
 	case string:
 		t = strings.TrimSpace(t)
 		if t == "" {
-			return fallback
+			return 0, false
 		}
 		if parsed, err := time.Parse(time.RFC3339Nano, t); err == nil {
-			return parsed.UnixMilli()
+			return parsed.UnixMilli(), true
 		}
 		if parsed, err := time.Parse(time.RFC3339, t); err == nil {
-			return parsed.UnixMilli()
+			return parsed.UnixMilli(), true
 		}
-		if n, err := strconv.ParseInt(t, 10, 64); err == nil {
-			return normalizeEpochMs(n)
+		if n, err := strconv.ParseInt(t, 10, 64); err == nil && n > 0 {
+			return normalizeEpochMs(n), true
 		}
 	case float64:
 		if t > 0 {
-			return normalizeEpochMs(int64(t))
+			return normalizeEpochMs(int64(t)), true
 		}
 	case int64:
 		if t > 0 {
-			return normalizeEpochMs(t)
+			return normalizeEpochMs(t), true
 		}
 	case json.Number:
 		if n, err := t.Int64(); err == nil && n > 0 {
-			return normalizeEpochMs(n)
+			return normalizeEpochMs(n), true
 		}
+	}
+	return 0, false
+}
+
+func parseTimestampMs(v any, fallback int64) int64 {
+	if ts, ok := parseStrictTimestampMs(v); ok {
+		return ts
+	}
+	if fallback == 0 {
+		return time.Now().UnixMilli()
 	}
 	return fallback
 }

@@ -133,14 +133,30 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 	}
 
 	partialReasons := []string{}
+	codexInScope := len(providers) == 0 || containsStr(providers, "codex")
+	codexUpgradePending := false
 	st, dbMode, openErr := r.openStore(reqCtx, dbPath, false, &partialReasons)
 	if openErr != nil {
 		return nil, openErr
 	}
 	if st != nil {
 		defer st.Close()
+		syncRan := false
 		if dbMode == store.ReaderDBModeRWIndexed {
-			r.tryBoundedSync(reqCtx, st, dbPath, providers, &partialReasons)
+			if syncRep, ran := r.tryBoundedSync(reqCtx, st, dbPath, providers, &partialReasons); ran {
+				syncRan = true
+				if codexInScope && syncRep != nil && syncRep.CodexUpgradePending {
+					codexUpgradePending = true
+				}
+			}
+		}
+		// Check pending Codex upgrade BEFORE running FTS so a concurrent upgrade
+		// finishing mid-query cannot cause a silent false-negative miss.
+		// Ignore stale sources whose files are genuinely absent on disk (fail-closed on errors).
+		if codexInScope && !syncRan && reqCtx.Err() == nil {
+			if pending, pErr := indexer.HasPendingCodexUpgradeOnDisk(reqCtx, st); pErr != nil || pending {
+				codexUpgradePending = true
+			}
 		}
 	}
 
@@ -152,6 +168,11 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 
 	hCache := indexer.NewHydrationCache()
 	defer hCache.Close()
+	codexUpgradedCache := map[codexUpgradeCacheKey]codexUpgradeCacheEntry{}
+	codexFallbackCache := map[codexUpgradeCacheKey]store.CodexFallbackSourceCheck{}
+	seenDBEventIDs := map[int64]bool{}
+	legacyRejectedOrder := make([]string, 0, 4)
+	legacyRejectedSet := map[string]bool{}
 	authIDsByURI := map[string][]string{}
 	getAuthorizedIDs := func(uri string) []string {
 		if ids, ok := authIDsByURI[uri]; ok {
@@ -207,6 +228,15 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 			if len(hits) >= limit {
 				break
 			}
+			if h.ID > 0 {
+				if seenDBEventIDs[h.ID] {
+					continue
+				}
+				seenDBEventIDs[h.ID] = true
+			}
+			if perSession[h.SessionURI] >= maxPerSession {
+				continue
+			}
 			if reqCtx.Err() != nil {
 				if len(hits) > 0 {
 					pushUnique(&partialReasons, "deadline_exceeded")
@@ -222,13 +252,77 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 			}]
 			verifiedText := strings.TrimSpace(h.TextSnippet)
 			verifiedFiles := parseFilesTouched(h.FilesTouched)
+			via := fallbackString(h.MatchedVia, "fts")
 			hOpts := indexer.HydrateOptions{
 				AuthorizedIDs: getAuthorizedIDs(h.SessionURI),
 				Cache:         hCache,
 			}
-			if hydrated, hErr := indexer.HydrateTranscriptEventTextWithOptions(reqCtx, hitProvider, h.TranscriptEvent, sibs, hOpts); hErr == nil {
+			var codexUpOff *int64
+			if hitProvider == "codex" {
+				upOff, upErr := loadCodexUpgradedThrough(reqCtx, st, codexUpgradedCache, h.SessionURI, h.RawFile)
+				if upErr != nil {
+					if errors.Is(upErr, context.DeadlineExceeded) || errors.Is(upErr, context.Canceled) || reqCtx.Err() != nil {
+						if len(hits) > 0 {
+							pushUnique(&partialReasons, "deadline_exceeded")
+							return nil
+						}
+						return wrapError(ErrTimeout, "search timed out", true, upErr)
+					}
+					if store.IsSQLiteBusyError(upErr) {
+						pushUnique(&partialReasons, "db_busy_fallback")
+					}
+					// Fail closed on watermark lookup error: keep strict v2 verification only.
+				} else {
+					codexUpOff = upOff
+					hOpts.AllowLegacyCodexProjection = true
+					hOpts.CodexUpgradedThrough = upOff
+				}
+			}
+			hydrated, hErr := indexer.HydrateTranscriptEventTextWithOptions(reqCtx, hitProvider, h.TranscriptEvent, sibs, hOpts)
+			recheckQueryMatch := false
+			if hErr != nil && hitProvider == "codex" && errors.Is(hErr, indexer.ErrRawSourceChanged) &&
+				codexUpOff != nil && h.ID > 0 && h.RawOffset+h.RawLen <= *codexUpOff {
+				// A concurrent in-place upgrade may have committed between SearchTranscriptsRich
+				// and loadCodexUpgradedThrough. Re-read event + watermark in one consistent snapshot.
+				if snap, refErr := st.GetTranscriptEventSnapshot(reqCtx, h.ID); refErr == nil && snap != nil &&
+					(snap.Event.TextSnippet != h.TextSnippet || snap.Event.FilesTouched != h.FilesTouched) {
+					strictOpts := indexer.HydrateOptions{
+						AuthorizedIDs:              hOpts.AuthorizedIDs,
+						Cache:                      hCache,
+						AllowLegacyCodexProjection: false,
+						CodexUpgradedThrough:       snap.CodexUpgradeOffset,
+					}
+					if h2, hErr2 := indexer.HydrateTranscriptEventTextWithOptions(reqCtx, hitProvider, snap.Event, snap.Siblings, strictOpts); hErr2 == nil {
+						hydrated = h2
+						hErr = nil
+						recheckQueryMatch = true
+					}
+				}
+			}
+			if hErr == nil {
 				verifiedText = hydrated.Text
 				verifiedFiles = hydrated.FilesTouched
+				if hydrated.LegacyProjection || recheckQueryMatch {
+					filesJSON := marshalFilesSliceJSON(verifiedFiles)
+					matched, mErr := store.MatchTranscriptQuery(reqCtx, query, via, verifiedText, h.ToolName, filesJSON)
+					if mErr != nil {
+						if errors.Is(mErr, context.DeadlineExceeded) || errors.Is(mErr, context.Canceled) || reqCtx.Err() != nil {
+							if len(hits) > 0 {
+								pushUnique(&partialReasons, "deadline_exceeded")
+								return nil
+							}
+							return wrapError(ErrTimeout, "search timed out", true, mErr)
+						}
+						continue
+					}
+					if !matched {
+						if !legacyRejectedSet[h.SessionURI] {
+							legacyRejectedSet[h.SessionURI] = true
+							legacyRejectedOrder = append(legacyRejectedOrder, h.SessionURI)
+						}
+						continue
+					}
+				}
 			} else if errors.Is(hErr, context.DeadlineExceeded) || errors.Is(hErr, context.Canceled) || reqCtx.Err() != nil {
 				if len(hits) > 0 {
 					pushUnique(&partialReasons, "deadline_exceeded")
@@ -244,7 +338,6 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 				pushUnique(&partialReasons, "source_unreadable")
 				continue
 			}
-			via := fallbackString(h.MatchedVia, "fts")
 			addHit(buildSearchHit(h, hitProvider, verifiedText, verifiedFiles, via))
 		}
 		return nil
@@ -252,11 +345,12 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 
 	if st != nil {
 		fetchLimit := max(limit*6, 40)
+		initialMaxPerSession := maxPerSession * 2
 		searchOpts := store.SearchOpts{
 			Query:             query,
 			Drivers:           providers,
 			Limit:             fetchLimit,
-			MaxHitsPerSession: maxPerSession * 2,
+			MaxHitsPerSession: initialMaxPerSession,
 		}
 		ftsHits, ftsErr := st.SearchTranscriptsRich(reqCtx, searchOpts)
 		if ftsErr != nil {
@@ -276,8 +370,70 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 			}
 		} else {
 			anySourceAccessible = true
+			initialSessionCounts := make(map[string]int, len(ftsHits))
+			for _, c := range ftsHits {
+				initialSessionCounts[c.SessionURI]++
+			}
 			if vErr := verifyDBHits(ftsHits); vErr != nil {
 				return nil, vErr
+			}
+			// If legacy projection re-verification rejected pre-capped candidates for a
+			// session before its quota was filled, perform a bounded per-session refill
+			// ONLY for sessions that actually reached the initial MaxHitsPerSession*2 pre-cap.
+			// Eligible sessions are already bounded by fetchLimit/initialMaxPerSession; bound
+			// total refill work by actually-new (unseen) candidates verified and reqCtx deadline
+			// so empty refills cannot starve later sessions.
+			maxRefillCandidates := max(fetchLimit*2, 80)
+			refillCandidatesVerified := 0
+			for _, sessURI := range legacyRejectedOrder {
+				if len(hits) >= limit || reqCtx.Err() != nil || refillCandidatesVerified >= maxRefillCandidates {
+					break
+				}
+				if perSession[sessURI] >= maxPerSession {
+					continue
+				}
+				if initialSessionCounts[sessURI] < initialMaxPerSession {
+					continue
+				}
+				extraHits, extraErr := st.SearchTranscriptsRich(reqCtx, store.SearchOpts{
+					Query:      query,
+					SessionURI: sessURI,
+					Drivers:    providers,
+					Limit:      fetchLimit,
+				})
+				if extraErr != nil {
+					if reqCtx.Err() != nil {
+						if len(hits) > 0 {
+							pushUnique(&partialReasons, "deadline_exceeded")
+							break
+						}
+						return nil, wrapError(ErrTimeout, "search timed out", true, extraErr)
+					}
+					if store.IsSQLiteBusyError(extraErr) {
+						pushUnique(&partialReasons, "db_busy_fallback")
+						needDiskFallback = true
+						break
+					}
+					continue
+				}
+				unseen := make([]store.SearchHit, 0, len(extraHits))
+				for _, eh := range extraHits {
+					if eh.ID > 0 && seenDBEventIDs[eh.ID] {
+						continue
+					}
+					unseen = append(unseen, eh)
+				}
+				if len(unseen) == 0 {
+					continue
+				}
+				remainingBudget := maxRefillCandidates - refillCandidatesVerified
+				if len(unseen) > remainingBudget {
+					unseen = unseen[:remainingBudget]
+				}
+				refillCandidatesVerified += len(unseen)
+				if vErr := verifyDBHits(unseen); vErr != nil {
+					return nil, vErr
+				}
 			}
 			// If all FTS candidates were filtered out as deleted/stale (leaving 0 live hits)
 			// and candidates included FTS matches (not already an exhausted literal scan),
@@ -308,12 +464,27 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 		}
 	}
 
+	fallbackProviders := providers
+	codexOnlyFallback := false
+	if !needDiskFallback && codexUpgradePending && reqCtx.Err() == nil {
+		if len(hits) < limit {
+			needDiskFallback = true
+			codexOnlyFallback = true
+			fallbackProviders = []string{"codex"}
+		} else {
+			pushUnique(&partialReasons, "codex_index_upgrade_pending")
+		}
+	}
+
 	if needDiskFallback && reqCtx.Err() == nil {
-		if indexer.HasReadableFallbackRoots(providers) {
+		if indexer.HasReadableFallbackRoots(fallbackProviders) {
 			anySourceAccessible = true
+			if codexOnlyFallback {
+				pushUnique(&partialReasons, "disk_fallback")
+			}
 			fbHits, _, fbErr := indexer.FallbackSearchTranscripts(reqCtx, store.SearchOpts{
 				Query:             query,
-				Drivers:           providers,
+				Drivers:           fallbackProviders,
 				Limit:             limit * 4,
 				MaxHitsPerSession: maxPerSession,
 			})
@@ -326,7 +497,50 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 					if len(hits) >= limit {
 						break
 					}
-					addHit(buildSearchHit(h, canonicalHitProvider(h), strings.TrimSpace(h.TextSnippet), parseFilesTouched(h.FilesTouched), "disk_fallback"))
+					fbProvider := canonicalHitProvider(h)
+					fbText := strings.TrimSpace(h.TextSnippet)
+					fbFiles := parseFilesTouched(h.FilesTouched)
+					if fbProvider == "codex" && st != nil && strings.TrimSpace(h.RawFile) != "" {
+						fbKey := codexUpgradeCacheKey{sessionURI: h.SessionURI, rawFile: strings.TrimSpace(h.RawFile)}
+						check, cached := codexFallbackCache[fbKey]
+						if !cached {
+							var checkErr error
+							check, checkErr = st.CheckCodexSourceForFallback(reqCtx, h.SessionURI, h.RawFile)
+							if checkErr != nil {
+								if errors.Is(checkErr, context.DeadlineExceeded) || errors.Is(checkErr, context.Canceled) || reqCtx.Err() != nil {
+									break
+								}
+								// Fail closed: cannot verify persisted source binding/upgrade state.
+								continue
+							}
+							codexFallbackCache[fbKey] = check
+						}
+						if check.SessionConflict {
+							// File path is registered under a different session_uri (e.g. tampered session_meta.id).
+							continue
+						}
+						if check.UpgradedThrough != nil && h.RawOffset < *check.UpgradedThrough {
+							// Event falls inside or straddles an already-upgraded prefix:
+							// never bypass strict v2 verification via disk_fallback.
+							snap, sErr := st.GetCodexEventByRawOffsetSnapshot(reqCtx, h.SessionURI, h.RawFile, h.RawOffset, h.Seq)
+							if sErr != nil || snap == nil {
+								continue
+							}
+							strictOpts := indexer.HydrateOptions{
+								AuthorizedIDs:              getAuthorizedIDs(h.SessionURI),
+								Cache:                      hCache,
+								AllowLegacyCodexProjection: false,
+								CodexUpgradedThrough:       snap.CodexUpgradeOffset,
+							}
+							hydrated, hErr := indexer.HydrateTranscriptEventTextWithOptions(reqCtx, "codex", snap.Event, snap.Siblings, strictOpts)
+							if hErr != nil {
+								continue
+							}
+							fbText = hydrated.Text
+							fbFiles = hydrated.FilesTouched
+						}
+					}
+					addHit(buildSearchHit(h, fbProvider, fbText, fbFiles, "disk_fallback"))
 				}
 			}
 		}
@@ -403,41 +617,40 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (*ReadResponse, erro
 	}
 
 	var (
-		rawEvents     []store.TranscriptEvent
-		dbEventCount  int
-		hasMore       bool
-		maxSeq        int
-		pageSiblings  map[eventLineKey][]store.TranscriptLineSibling
-		authorizedIDs []string
-		loadedFromDB  bool
+		rawEvents         []store.TranscriptEvent
+		dbEventCount      int
+		hasMore           bool
+		maxSeq            int
+		pageSiblings      map[eventLineKey][]store.TranscriptLineSibling
+		codexPageUpgrades map[string]*int64
+		authorizedIDs     []string
+		loadedFromDB      bool
 	)
 
 	if st != nil {
 		if sess, gErr := st.GetSessionExact(reqCtx, canonicalURI); gErr == nil && sess != nil {
 			authorizedIDs = indexer.ExtractAuthorizedNativeIDs(sess.CapabilitiesJSON)
-			evs, more, totalMax, lErr := st.ListTranscriptEventsPage(reqCtx, canonicalURI, fromSeq, limit)
-			if lErr != nil {
+			// Read events, line siblings, and (for Codex) per-file upgrade watermarks
+			// inside a single read-only SQLite snapshot so a concurrent in-place upgrade
+			// cannot pair pre-upgrade events with a post-upgrade watermark.
+			snap, snapErr := st.ListTranscriptEventsPageSnapshot(reqCtx, canonicalURI, provider, fromSeq, limit)
+			if snapErr != nil {
 				if reqCtx.Err() != nil {
-					return nil, wrapError(ErrTimeout, "read timed out", true, lErr)
+					return nil, wrapError(ErrTimeout, "read timed out", true, snapErr)
 				}
-				if store.IsSQLiteBusyError(lErr) {
+				if store.IsSQLiteBusyError(snapErr) {
 					pushUnique(&partialReasons, "db_busy_fallback")
 				} else {
-					return nil, wrapError(ErrInternalError, "failed reading transcript events", false, lErr)
+					return nil, wrapError(ErrInternalError, "failed reading transcript events", false, snapErr)
 				}
 			} else {
-				// Load siblings before committing to DB path so transient SQLITE_BUSY falls back to disk cleanly.
-				sibs, sibErr := loadEventSiblingsMap(reqCtx, st, evs)
-				if sibErr != nil {
-					if reqCtx.Err() != nil {
-						return nil, wrapError(ErrTimeout, "read timed out", true, sibErr)
-					}
-					if store.IsSQLiteBusyError(sibErr) {
-						pushUnique(&partialReasons, "db_busy_fallback")
-					} else {
-						return nil, wrapError(ErrInternalError, "failed loading transcript line siblings", false, sibErr)
-					}
-				} else if len(evs) > 0 {
+				evs, more, totalMax := snap.Events, snap.HasMore, snap.MaxSeq
+				sibs := make(map[eventLineKey][]store.TranscriptLineSibling, len(snap.Siblings))
+				for k, v := range snap.Siblings {
+					sibs[eventLineKey{sessionURI: canonicalURI, rawFile: k.RawFile, rawOffset: k.RawOffset}] = v
+				}
+				codexPageUpgrades = snap.CodexUpgradeOffsets
+				if len(evs) > 0 {
 					rawEvents, hasMore, maxSeq, loadedFromDB = evs, more, totalMax, true
 					dbEventCount = len(evs)
 					pageSiblings = sibs
@@ -543,6 +756,12 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (*ReadResponse, erro
 			hOpts := indexer.HydrateOptions{
 				AuthorizedIDs: authorizedIDs,
 				Cache:         hCache,
+			}
+			if provider == "codex" {
+				hOpts.AllowLegacyCodexProjection = true
+				if codexPageUpgrades != nil {
+					hOpts.CodexUpgradedThrough = codexPageUpgrades[strings.TrimSpace(rawEv.RawFile)]
+				}
 			}
 			hydrated, hErr := indexer.HydrateTranscriptEventTextWithOptions(reqCtx, provider, rawEv, sibs, hOpts)
 			if hErr == nil {
@@ -672,14 +891,60 @@ func canonicalHitProvider(h store.SearchHit) string {
 	return "unknown"
 }
 
-func (r *Reader) tryBoundedSync(ctx context.Context, st *store.Store, dbPath string, providers []string, partialReasons *[]string) {
+type codexUpgradeCacheKey struct {
+	sessionURI string
+	rawFile    string
+}
+
+type codexUpgradeCacheEntry struct {
+	offset *int64
+}
+
+func loadCodexUpgradedThrough(ctx context.Context, st *store.Store, cache map[codexUpgradeCacheKey]codexUpgradeCacheEntry, sessionURI, rawFile string) (*int64, error) {
+	if st == nil {
+		return nil, nil
+	}
+	rawFile = strings.TrimSpace(rawFile)
+	if rawFile == "" {
+		return nil, nil
+	}
+	key := codexUpgradeCacheKey{sessionURI: sessionURI, rawFile: rawFile}
+	if entry, ok := cache[key]; ok {
+		return entry.offset, nil
+	}
+	off, valid, err := st.GetCodexSourceUpgradeOffset(ctx, sessionURI, rawFile)
+	if err != nil {
+		// Never cache query errors as "un-upgraded" (nil).
+		return nil, err
+	}
+	var ptr *int64
+	if valid {
+		v := off
+		ptr = &v
+	}
+	cache[key] = codexUpgradeCacheEntry{offset: ptr}
+	return ptr, nil
+}
+
+func marshalFilesSliceJSON(files []string) string {
+	if len(files) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(files)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func (r *Reader) tryBoundedSync(ctx context.Context, st *store.Store, dbPath string, providers []string, partialReasons *[]string) (*indexer.SyncReport, bool) {
 	syncCtx := ctx
 	var syncCancel context.CancelFunc
 	if dl, ok := ctx.Deadline(); ok {
 		remaining := time.Until(dl)
 		if remaining <= minSyncRemainingBudget {
 			pushUnique(partialReasons, "sync_budget_exceeded")
-			return
+			return nil, false
 		}
 		syncBudget := time.Duration(float64(remaining) * 0.6)
 		if maxAllow := remaining - minQueryReserveAfterSync; syncBudget > maxAllow {
@@ -687,7 +952,7 @@ func (r *Reader) tryBoundedSync(ctx context.Context, st *store.Store, dbPath str
 		}
 		if syncBudget <= 0 {
 			pushUnique(partialReasons, "sync_budget_exceeded")
-			return
+			return nil, false
 		}
 		syncCtx, syncCancel = context.WithTimeout(ctx, syncBudget)
 		defer syncCancel()
@@ -696,7 +961,7 @@ func (r *Reader) tryBoundedSync(ctx context.Context, st *store.Store, dbPath str
 	lock, acquired := indexer.TryAcquireSyncLock(filepath.Dir(dbPath))
 	if !acquired {
 		pushUnique(partialReasons, "sync_lock_busy")
-		return
+		return nil, false
 	}
 	defer lock.Release()
 
@@ -709,6 +974,7 @@ func (r *Reader) tryBoundedSync(ctx context.Context, st *store.Store, dbPath str
 	} else if syncErr != nil || (syncRep != nil && len(syncRep.Warnings) > 0) {
 		pushUnique(partialReasons, "sync_failed")
 	}
+	return syncRep, true
 }
 
 func buildSearchHit(h store.SearchHit, provider, snippetText string, filesMentioned []string, matchedVia string) SearchHit {
