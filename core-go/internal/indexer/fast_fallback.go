@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -156,7 +157,7 @@ func fastDiscoverCodex(ctx context.Context, limit int) []store.Session {
 	}
 	dbPath := findNewestCodexStateDB(home)
 	if dbPath == "" {
-		return fastDiscoverCodexJSONL(home, limit)
+		return fastDiscoverCodexJSONL(ctx, home, limit)
 	}
 	writerLocks, _ := probeCodexWriterLocks(home)
 	loaded := loadCodexLoadedThreads(home)
@@ -278,6 +279,7 @@ type codexJSONLHeaderMeta struct {
 	AncestorIDs   map[string]struct{}
 	CopiedMetaIDs map[string]struct{}
 	Unreadable    bool
+	TransientErr  bool
 }
 
 func codexSessionMetaAncestorIDs(meta map[string]any) []string {
@@ -322,17 +324,71 @@ func peekCodexJSONLHeaderMetaCtx(ctx context.Context, fp string) codexJSONLHeade
 func peekCodexJSONLHeaderMetaFromReader(ctx context.Context, src io.Reader) codexJSONLHeaderMeta {
 	var out codexJSONLHeaderMeta
 	r := bufio.NewReaderSize(src, 32*1024)
-	for i := 0; i < 8; i++ {
-		trimmed, _, _, tooLong, readErr := readBoundedLine(ctx, r, maxRawHydrateBytes, true)
+	var headerDrained int64
+	headerCap := headerOversizedDrainCapBytes
+	if sourceOversizedDrainCapBytes < headerCap {
+		headerCap = sourceOversizedDrainCapBytes
+	}
+headerLoop:
+	for i := 0; i < maxHeaderSkipLines; i++ {
+		var (
+			trimmed    []byte
+			rawByteLen int64
+			status     boundedLineStatus
+			readErr    error
+		)
+		if out.ID == "" {
+			rem := headerCap - headerDrained
+			if rem < 0 {
+				rem = 0
+			}
+			lineCap := oversizedLineSkipCapBytes
+			if rem < lineCap {
+				lineCap = rem
+			}
+			trimmed, rawByteLen, _, status, readErr = readBoundedLineClassified(ctx, r, maxRawHydrateBytes, lineCap, classifyOversizedCodexCompacted)
+		} else {
+			trimmed, rawByteLen, _, status, readErr = readBoundedLineClassified(ctx, r, maxRawHydrateBytes, 0, nil)
+		}
 		if ctx != nil && ctx.Err() != nil {
 			out.Unreadable = true
+			out.TransientErr = true
 			return out
 		}
-		if tooLong {
+		switch status {
+		case lineOversizedSkipped:
+			headerDrained += rawByteLen
+			if readErr != nil && errors.Is(readErr, io.EOF) {
+				break headerLoop
+			}
+			continue
+		case lineOK:
+			// handled below
+		case lineOversizedIncomplete:
 			if out.ID != "" {
 				return out
 			}
 			out.Unreadable = true
+			out.TransientErr = true
+			return out
+		default:
+			if out.ID != "" {
+				return out
+			}
+			out.Unreadable = true
+			if readErr != nil && !errors.Is(readErr, io.EOF) && !isPermanentSourceReadErr(readErr) {
+				out.TransientErr = true
+			}
+			return out
+		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			if out.ID != "" {
+				return out
+			}
+			out.Unreadable = true
+			if !isPermanentSourceReadErr(readErr) {
+				out.TransientErr = true
+			}
 			return out
 		}
 		trimmed = bytes.TrimSpace(trimmed)
@@ -397,7 +453,7 @@ func peekCodexJSONLHeaderFromReader(ctx context.Context, src io.Reader) (id, cwd
 	return hdr.ID, hdr.Cwd, hdr.Unreadable
 }
 
-func fastDiscoverCodexJSONL(codexHome string, limit int) []store.Session {
+func fastDiscoverCodexJSONL(ctx context.Context, codexHome string, limit int) []store.Session {
 	files := collectFiles(filepath.Join(codexHome, "sessions"), ".jsonl", limit)
 	if len(files) == 0 {
 		return nil
@@ -407,12 +463,18 @@ func fastDiscoverCodexJSONL(codexHome string, limit int) []store.Session {
 	var out []store.Session
 	seen := map[string]struct{}{}
 	for _, fp := range files {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
 		fi, statErr := os.Stat(fp)
 		if statErr != nil || fi.IsDir() {
 			continue
 		}
-		id, cwd := peekCodexJSONLHeader(fp)
+		id, cwd, unreadable := peekCodexJSONLHeaderCtx(ctx, fp)
 		if id == "" {
+			if unreadable {
+				continue
+			}
 			id = deriveCodexFilenameSessionID(fp)
 		}
 		uri := "lap://codex/" + id
@@ -714,20 +776,37 @@ func fastDiscoverClaude(ctx context.Context, limit int) []store.Session {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if sess := readClaudeJSONLHeaderMeta(f.path, f.mtimeMs); sess != nil {
+		if sess := readClaudeJSONLHeaderMetaCtx(ctx, f.path, f.mtimeMs); sess != nil {
 			out = append(out, *sess)
 		}
 	}
 	return out
 }
 
+// FallbackSearchResult holds hits from direct disk fallback search along with
+// the scanner mode and whether any scanned file stopped early due to a rejected
+// oversized record, drain budget ceiling, or unreadable tail.
+type FallbackSearchResult struct {
+	Hits       []store.SearchHit
+	Mode       string
+	Incomplete bool
+}
+
 // FallbackSearchTranscripts searches local harness transcript files directly (via ripgrep when
 // available, or a bounded parallel Go scanner fallback) so sessions_search / agents search
 // returns instant hits even while the cold SQLite FTS5 index is still building in the background.
 func FallbackSearchTranscripts(ctx context.Context, opts store.SearchOpts) ([]store.SearchHit, string, error) {
+	res, err := FallbackSearchTranscriptsWithReport(ctx, opts)
+	return res.Hits, res.Mode, err
+}
+
+// FallbackSearchTranscriptsWithReport executes FallbackSearchTranscripts and also
+// reports whether any candidate file scan was truncated by a rejected oversized
+// record or drain budget limit (cleanly skipped Codex compacted lines do NOT set Incomplete).
+func FallbackSearchTranscriptsWithReport(ctx context.Context, opts store.SearchOpts) (FallbackSearchResult, error) {
 	q := strings.TrimSpace(opts.Query)
 	if q == "" {
-		return nil, "live_scan_fallback", nil
+		return FallbackSearchResult{Mode: "live_scan_fallback"}, nil
 	}
 	limit := opts.Limit
 	if limit <= 0 {
@@ -740,20 +819,20 @@ func FallbackSearchTranscripts(ctx context.Context, opts store.SearchOpts) ([]st
 
 	roots := fallbackSearchRoots(opts.Driver, opts.Drivers)
 	if len(roots) == 0 {
-		return nil, "live_scan_fallback", nil
+		return FallbackSearchResult{Mode: "live_scan_fallback"}, nil
 	}
 
 	// Tier A: ripgrep fast path (searches GBs of JSONL in ~40-150ms).
 	if rgBin, err := exec.LookPath("rg"); err == nil {
-		hits, rgErr := fallbackSearchWithRipgrep(ctx, rgBin, roots, q, opts, limit, maxPerSession)
+		hits, incomplete, rgErr := fallbackSearchWithRipgrep(ctx, rgBin, roots, q, opts, limit, maxPerSession)
 		if rgErr == nil {
-			return hits, "live_ripgrep_fallback", nil
+			return FallbackSearchResult{Hits: hits, Mode: "live_ripgrep_fallback", Incomplete: incomplete}, nil
 		}
 	}
 
 	// Tier B: pure-Go parallel streaming scanner over newest JSONL files.
-	hits := fallbackSearchGoScan(ctx, roots, q, opts, limit, maxPerSession)
-	return hits, "live_scan_fallback", nil
+	hits, incomplete := fallbackSearchGoScan(ctx, roots, q, opts, limit, maxPerSession)
+	return FallbackSearchResult{Hits: hits, Mode: "live_scan_fallback", Incomplete: incomplete}, nil
 }
 
 type fallbackRoot struct {
@@ -818,7 +897,7 @@ func fallbackSearchRoots(driverFilter string, drivers []string) []fallbackRoot {
 	return roots
 }
 
-func fallbackSearchWithRipgrep(ctx context.Context, rgBin string, roots []fallbackRoot, query string, opts store.SearchOpts, limit, maxPerSession int) ([]store.SearchHit, error) {
+func fallbackSearchWithRipgrep(ctx context.Context, rgBin string, roots []fallbackRoot, query string, opts store.SearchOpts, limit, maxPerSession int) ([]store.SearchHit, bool, error) {
 	rgCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
 	defer cancel()
 
@@ -826,7 +905,7 @@ func fallbackSearchWithRipgrep(ctx context.Context, rgBin string, roots []fallba
 	needle := strings.Trim(query, `"`)
 	needleLower := bytes.ToLower([]byte(needle))
 	if len(needleLower) == 0 {
-		return []store.SearchHit{}, nil
+		return []store.SearchHit{}, false, nil
 	}
 
 	// Use ripgrep purely as a fast candidate file pre-filter (--files-with-matches) so
@@ -852,10 +931,10 @@ func fallbackSearchWithRipgrep(ctx context.Context, rgBin string, roots []fallba
 	if err != nil {
 		// Exit code 1 means "no matches", not an execution failure.
 		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
-			return []store.SearchHit{}, nil
+			return []store.SearchHit{}, false, nil
 		}
 		if len(out) == 0 {
-			return nil, err
+			return nil, false, err
 		}
 	}
 
@@ -884,11 +963,15 @@ func fallbackSearchWithRipgrep(ctx context.Context, rgBin string, roots []fallba
 
 	perSession := map[string]int{}
 	var hits []store.SearchHit
+	anyIncomplete := false
 	for _, f := range files {
 		if ctx.Err() != nil || len(hits) >= limit {
 			break
 		}
-		driver, uri := deriveSessionFromFallbackPath(ctx, f.path, roots)
+		driver, uri, unreadable := deriveSessionFromFallbackPath(ctx, f.path, roots)
+		if unreadable {
+			anyIncomplete = true
+		}
 		if driver == "" || uri == "" {
 			continue
 		}
@@ -902,7 +985,10 @@ func fallbackSearchWithRipgrep(ctx context.Context, rgBin string, roots []fallba
 		if maxPerSession <= 0 {
 			remaining = limit - len(hits)
 		}
-		fileHits := scanFallbackFileEvents(ctx, driver, uri, f.path, needleLower, remaining)
+		fileHits, fileIncomplete := scanFallbackFileEventsWithStatus(ctx, driver, uri, f.path, needleLower, remaining)
+		if fileIncomplete {
+			anyIncomplete = true
+		}
 		for _, h := range fileHits {
 			if len(hits) >= limit {
 				break
@@ -914,88 +1000,157 @@ func fallbackSearchWithRipgrep(ctx context.Context, rgBin string, roots []fallba
 			hits = append(hits, h)
 		}
 	}
-	return hits, nil
+	return hits, anyIncomplete, nil
 }
 
 // scanFallbackFileEvents streams a single JSONL file once using bounded, context-aware
 // line reads and ParseDiskLineEvents so both ripgrep and pure-Go fallback produce
 // identical 1-based event Seq values matching LoadTranscriptEventsPageFromDisk.
-// If a record exceeds maxRawHydrateBytes, scanning stops immediately for this file
-// so later lines are never emitted with shifted/distorted Seq numbers.
 func scanFallbackFileEvents(ctx context.Context, driver, uri, filePath string, needleLower []byte, maxHits int) []store.SearchHit {
+	hits, _ := scanFallbackFileEventsWithStatus(ctx, driver, uri, filePath, needleLower, maxHits)
+	return hits
+}
+
+type codexSessionMetaChecker struct {
+	expectedID       string
+	primarySeen      bool
+	allowedAncestors map[string]struct{}
+}
+
+// checkLine verifies that any Codex session_meta record encountered while scanning
+// a file from disk is consistent with expectedID (or a declared forked-subagent
+// ancestor chain). Decodes JSON directly (never relying on raw-byte substring
+// pre-filters that Unicode escapes such as \u0073ession_meta could bypass) so
+// Sync, Disk Read, and Disk Search enforce identical identity rules.
+func (c *codexSessionMetaChecker) checkLine(trimmed []byte) bool {
+	if c == nil || c.expectedID == "" || len(trimmed) == 0 {
+		return true
+	}
+	var obj map[string]any
+	if json.Unmarshal(trimmed, &obj) != nil {
+		return true
+	}
+	if !strings.EqualFold(stringFromMap(obj, "type"), "session_meta") {
+		return true
+	}
+	meta, _ := obj["payload"].(map[string]any)
+	if meta == nil {
+		meta = obj
+	}
+	id := stringFromMap(meta, "id", "session_id", "sessionId", "thread_id")
+	ancestors := codexSessionMetaAncestorIDs(meta)
+	if id != "" && id != c.expectedID {
+		if _, ok := c.allowedAncestors[id]; !ok {
+			return false
+		}
+	}
+	if id != "" && id == c.expectedID {
+		c.primarySeen = true
+	}
+	for _, anc := range ancestors {
+		if anc != c.expectedID {
+			if c.allowedAncestors == nil {
+				c.allowedAncestors = make(map[string]struct{})
+			}
+			c.allowedAncestors[anc] = struct{}{}
+		}
+	}
+	return true
+}
+
+func scanFallbackFileEventsWithStatus(ctx context.Context, driver, uri, filePath string, needleLower []byte, maxHits int) ([]store.SearchHit, bool) {
 	if maxHits <= 0 || len(needleLower) == 0 {
-		return nil
+		return nil, false
 	}
 	f, _, err := openRegularFileNonBlocking(filePath)
 	if err != nil {
-		return nil
+		return nil, !errors.Is(err, ErrRawSourceMissing)
 	}
 	defer f.Close()
 
-	r := bufio.NewReaderSize(f, 64*1024)
+	normDrv := NormalizeDriverName(driver)
+	isCodex := normDrv == "codex"
+	var codexMetaCheck *codexSessionMetaChecker
+	if isCodex {
+		prov, expectedID, ok := ParseExactSessionURI(uri)
+		if !ok || prov != "codex" || expectedID == "" {
+			return nil, true
+		}
+		codexMetaCheck = &codexSessionMetaChecker{expectedID: expectedID}
+	}
+	sc := newJSONLStreamScanner(ctx, f, 0, isCodex, codexMetaCheck)
 	eventSeq := 0
-	var curOffset int64
 	var out []store.SearchHit
 	for {
-		if ctx.Err() != nil {
+		ln, ok := sc.Next()
+		if !ok {
 			break
 		}
-		lineOffset := curOffset
-		trimmed, rawByteLen, _, tooLong, readErr := readBoundedLine(ctx, r, maxRawHydrateBytes, true)
-		if ctx.Err() != nil || tooLong {
-			break
-		}
-		curOffset += rawByteLen
-		if rawByteLen > 0 && len(trimmed) > 0 {
-			if normDrv := NormalizeDriverName(driver); normDrv == "claude-code" || normDrv == "claude-cowork" {
-				if _, expectedID, ok := ParseExactSessionURI(uri); ok && !claudeRecordSessionMatches(filePath, expectedID, trimmed) {
-					break
-				}
-			}
-			parsed, pErr := ParseDiskLineEvents(driver, trimmed)
-			if pErr == nil && len(parsed) > 0 {
-				for _, pe := range parsed {
-					eventSeq++
-					if !bytes.Contains(bytes.ToLower([]byte(pe.Text)), needleLower) {
-						continue
-					}
-					snip := truncateSnippet(pe.Text, 260)
-					if snip == "" {
-						continue
-					}
-					out = append(out, store.SearchHit{
-						TranscriptEvent: store.TranscriptEvent{
-							SessionURI:   uri,
-							TurnID:       pe.TurnID,
-							Seq:          eventSeq,
-							Role:         pe.Role,
-							Kind:         pe.Kind,
-							ToolName:     pe.ToolName,
-							FilesTouched: marshalFilesTouched(pe.FilesTouched),
-							TextSnippet:  snip,
-							RawFile:      filePath,
-							RawOffset:    lineOffset,
-							RawLen:       int64(len(trimmed)),
-						},
-						Driver: driver,
-					})
-					if len(out) >= maxHits {
-						return out
-					}
-				}
+		if normDrv == "claude-code" || normDrv == "claude-cowork" {
+			if _, expectedID, ok := ParseExactSessionURI(uri); ok && !claudeRecordSessionMatches(filePath, expectedID, ln.Data) {
+				return out, false
 			}
 		}
-		if readErr != nil {
-			break
+		parsed, pErr := ParseDiskLineEvents(driver, ln.Data)
+		if pErr != nil || len(parsed) == 0 {
+			continue
+		}
+		for _, pe := range parsed {
+			eventSeq++
+			if !bytes.Contains(bytes.ToLower([]byte(pe.Text)), needleLower) {
+				continue
+			}
+			snip := truncateSnippet(pe.Text, 260)
+			if snip == "" {
+				continue
+			}
+			out = append(out, store.SearchHit{
+				TranscriptEvent: store.TranscriptEvent{
+					SessionURI:   uri,
+					TurnID:       pe.TurnID,
+					Seq:          eventSeq,
+					Role:         pe.Role,
+					Kind:         pe.Kind,
+					ToolName:     pe.ToolName,
+					FilesTouched: marshalFilesTouched(pe.FilesTouched),
+					TextSnippet:  snip,
+					RawFile:      filePath,
+					RawOffset:    ln.RawOffset,
+					RawLen:       ln.RawLen,
+				},
+				Driver: driver,
+			})
+			if len(out) >= maxHits {
+				if err := sc.VerifyRemainingCodexIdentity(); err != nil {
+					return nil, true
+				}
+				return out, false
+			}
 		}
 	}
-	return out
+
+	switch sc.stop {
+	case scanStopEOF:
+		return out, false
+	case scanStopIdentityConflict:
+		return nil, true
+	case scanStopTruncatedTail:
+		if codexMetaCheck != nil && !codexMetaCheck.primarySeen {
+			return nil, true
+		}
+		return out, false
+	default:
+		if codexMetaCheck != nil && !codexMetaCheck.primarySeen {
+			return nil, true
+		}
+		return out, true
+	}
 }
 
-func fallbackSearchGoScan(ctx context.Context, roots []fallbackRoot, query string, opts store.SearchOpts, limit, maxPerSession int) []store.SearchHit {
+func fallbackSearchGoScan(ctx context.Context, roots []fallbackRoot, query string, opts store.SearchOpts, limit, maxPerSession int) ([]store.SearchHit, bool) {
 	needle := bytes.ToLower([]byte(strings.Trim(query, `"`)))
 	if len(needle) == 0 {
-		return nil
+		return nil, false
 	}
 
 	type cand struct {
@@ -1052,6 +1207,7 @@ func fallbackSearchGoScan(ctx context.Context, roots []fallbackRoot, query strin
 	var mu sync.Mutex
 	var hits []store.SearchHit
 	perSession := map[string]int{}
+	anyIncomplete := false
 
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
@@ -1068,7 +1224,12 @@ func fallbackSearchGoScan(ctx context.Context, roots []fallbackRoot, query strin
 				if done {
 					return
 				}
-				driver, uri := deriveSessionFromFallbackPath(ctx, c.path, roots)
+				driver, uri, unreadable := deriveSessionFromFallbackPath(ctx, c.path, roots)
+				if unreadable {
+					mu.Lock()
+					anyIncomplete = true
+					mu.Unlock()
+				}
 				if uri == "" {
 					continue
 				}
@@ -1079,11 +1240,14 @@ func fallbackSearchGoScan(ctx context.Context, roots []fallbackRoot, query strin
 				if perFileCap <= 0 {
 					perFileCap = limit
 				}
-				fileHits := scanFallbackFileEvents(ctx, driver, uri, c.path, needle, perFileCap)
-				if len(fileHits) == 0 {
+				fileHits, fileIncomplete := scanFallbackFileEventsWithStatus(ctx, driver, uri, c.path, needle, perFileCap)
+				if len(fileHits) == 0 && !fileIncomplete {
 					continue
 				}
 				mu.Lock()
+				if fileIncomplete {
+					anyIncomplete = true
+				}
 				for _, h := range fileHits {
 					if len(hits) >= limit {
 						break
@@ -1099,10 +1263,10 @@ func fallbackSearchGoScan(ctx context.Context, roots []fallbackRoot, query strin
 		}()
 	}
 	wg.Wait()
-	return hits
+	return hits, anyIncomplete
 }
 
-func deriveSessionFromFallbackPath(ctx context.Context, filePath string, roots []fallbackRoot) (driver, uri string) {
+func deriveSessionFromFallbackPath(ctx context.Context, filePath string, roots []fallbackRoot) (driver, uri string, unreadable bool) {
 	cleanPath := filepath.Clean(filePath)
 	for _, r := range roots {
 		cleanRoot := filepath.Clean(r.dir)
@@ -1112,12 +1276,17 @@ func deriveSessionFromFallbackPath(ctx context.Context, filePath string, roots [
 		}
 	}
 	if driver == "" {
-		return "", ""
+		return "", "", false
 	}
-	if sid := deriveCanonicalDiskSessionID(ctx, driver, filePath); sid != "" {
-		return driver, "lap://" + driver + "/" + sid
+	sid, hdrUnreadable := deriveCanonicalDiskSessionIDWithStatus(ctx, driver, filePath)
+	if sid != "" {
+		candidateURI := "lap://" + driver + "/" + sid
+		if _, parsedID, ok := ParseExactSessionURI(candidateURI); !ok || parsedID != sid {
+			return driver, "", true
+		}
+		return driver, candidateURI, hdrUnreadable
 	}
-	return "", ""
+	return driver, "", hdrUnreadable
 }
 
 func extractFallbackSnippet(raw string) string {

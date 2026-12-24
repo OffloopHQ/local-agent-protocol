@@ -482,12 +482,16 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 			if codexOnlyFallback {
 				pushUnique(&partialReasons, "disk_fallback")
 			}
-			fbHits, _, fbErr := indexer.FallbackSearchTranscripts(reqCtx, store.SearchOpts{
+			fbRes, fbErr := indexer.FallbackSearchTranscriptsWithReport(reqCtx, store.SearchOpts{
 				Query:             query,
 				Drivers:           fallbackProviders,
 				Limit:             limit * 4,
 				MaxHitsPerSession: maxPerSession,
 			})
+			fbHits := fbRes.Hits
+			if fbRes.Incomplete {
+				pushUnique(&partialReasons, "source_unreadable")
+			}
 			if fbErr != nil {
 				if reqCtx.Err() != nil && len(hits) == 0 {
 					return nil, wrapError(ErrTimeout, "search exceeded deadline", true, fbErr)
@@ -973,6 +977,9 @@ func (r *Reader) tryBoundedSync(ctx context.Context, st *store.Store, dbPath str
 		pushUnique(partialReasons, "sync_budget_exceeded")
 	} else if syncErr != nil || (syncRep != nil && len(syncRep.Warnings) > 0) {
 		pushUnique(partialReasons, "sync_failed")
+	}
+	if syncRep != nil && syncRep.OversizedDrainPaused > 0 {
+		pushUnique(partialReasons, "sync_budget_exceeded")
 	}
 	return syncRep, true
 }

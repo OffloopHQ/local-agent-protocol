@@ -13,7 +13,7 @@ func openRegularFileNonBlocking(rawFile string) (*os.File, os.FileInfo, error) {
 		if os.IsNotExist(err) {
 			return nil, nil, ErrRawSourceMissing
 		}
-		return nil, nil, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrRawSourceUnavailable, err)
 	}
 	if !preFI.Mode().IsRegular() {
 		return nil, nil, ErrRawSourceChanged
@@ -24,12 +24,12 @@ func openRegularFileNonBlocking(rawFile string) (*os.File, os.FileInfo, error) {
 		if os.IsNotExist(err) {
 			return nil, nil, ErrRawSourceMissing
 		}
-		return nil, nil, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrRawSourceUnavailable, err)
 	}
 	fi, statErr := f.Stat()
 	if statErr != nil {
 		_ = f.Close()
-		return nil, nil, fmt.Errorf("%w: %v", ErrRawSourceUnavailable, statErr)
+		return nil, nil, fmt.Errorf("%w: %w", ErrRawSourceUnavailable, statErr)
 	}
 	if !fi.Mode().IsRegular() {
 		_ = f.Close()

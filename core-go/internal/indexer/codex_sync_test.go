@@ -1127,9 +1127,9 @@ func TestCodexCanonicalAuthRejectsAtomicReplaceAfterOpen(t *testing.T) {
 	defer func() { testCodexAfterUpgradeOpen = prevHook }()
 
 	rep := &SyncReport{}
-	progressed, done, repaired := upgradeCodexSourceInPlace(ctx, st, fp, rep)
-	if !replaced || progressed || done || repaired || rep.CodexEventsUpgraded != 0 {
-		t.Fatalf("atomic replace after open must not upgrade or mark done: replaced=%v progressed=%v done=%v repaired=%v rep=%+v", replaced, progressed, done, repaired, rep)
+	progressed, outcome := upgradeCodexSourceInPlace(ctx, st, fp, rep)
+	if !replaced || progressed || outcome != codexUpgradeBlocked || rep.CodexEventsUpgraded != 0 {
+		t.Fatalf("atomic replace after open must block upgrade and not advance old fd: replaced=%v progressed=%v outcome=%v rep=%+v", replaced, progressed, outcome, rep)
 	}
 	if _, mErr := st.GetTranscriptSource(ctx, store.CodexUpgradeSourceID(fp)); !errors.Is(mErr, sql.ErrNoRows) {
 		t.Fatalf("v2 watermark must not advance on atomic replace, got err=%v", mErr)

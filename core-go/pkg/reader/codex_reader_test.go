@@ -678,3 +678,73 @@ func TestReaderLegacyCodexUnresolvedVsMismatchErrorRetryability(t *testing.T) {
 		t.Fatalf("expected non-retryable ErrSourceChanged, got err=%v (%+v)", err, rErr)
 	}
 }
+
+func TestReaderSearchReportsPartialOnOversizedDrainBudgetPauseAndRecovers(t *testing.T) {
+	restore := indexer.SetCodexOversizedLimitsForTest(2*1024*1024, 3*1024*1024)
+	defer restore()
+
+	ctx := context.Background()
+	env := newCodexReaderEnv(t)
+	env.withStore(func(*store.Store) {})
+
+	id, uri := "019d2b24-rd01-7000-8000-000000000001", "lap://codex/019d2b24-rd01-7000-8000-000000000001"
+	l0 := fmt.Sprintf(`{"timestamp":"2026-12-23T14:00:00Z","type":"session_meta","payload":{"id":%q,"cwd":"/repo/rd"}}`, id)
+	c12 := fmt.Sprintf(`{"timestamp":"2026-12-23T14:00:01Z","type":"compacted","payload":{"encrypted_content":%q}}`, strings.Repeat("C", 1200*1024))
+	lEnd := `{"timestamp":"2026-12-23T14:00:05Z","type":"response_item","payload":{"type":"message","id":"m_end","role":"assistant","content":[{"type":"output_text","text":"READER_RECOVERED_AFTER_DRAIN_PAUSE"}]}}`
+	env.writeRollout("rollout-2026-12-23T14-00-00-"+id+".jsonl", strings.Join([]string{l0, c12, c12, c12, lEnd}, "\n")+"\n")
+
+	rdr := env.reader()
+	if resp1, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "READER_RECOVERED_AFTER_DRAIN_PAUSE", Providers: []string{"codex"}, Limit: 5}); err != nil || !resp1.Partial || !slices.Contains(resp1.PartialReasons, "sync_budget_exceeded") {
+		t.Fatalf("Round 1 Search must report Partial=true + sync_budget_exceeded, got resp=%+v err=%v", resp1, err)
+	}
+	if resp2, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "READER_RECOVERED_AFTER_DRAIN_PAUSE", Providers: []string{"codex"}, Limit: 5}); err != nil || len(resp2.Hits) != 1 || resp2.Hits[0].SessionURI != uri || resp2.Partial {
+		t.Fatalf("Round 2 Search expected 1 complete hit, got resp=%+v err=%v", resp2, err)
+	}
+}
+
+func TestReaderHeaderlessCodexFileOver16LinesSyncSearchAndRead(t *testing.T) {
+	ctx := context.Background()
+	env := newCodexReaderEnv(t)
+
+	id, uri := "019d2b24-nh16-7000-8000-000000000016", "lap://codex/019d2b24-nh16-7000-8000-000000000016"
+	buildLines := func(prefix string, from, to int) string {
+		var sb strings.Builder
+		for i := from; i <= to; i++ {
+			fmt.Fprintf(&sb, `{"timestamp":"2026-12-23T19:00:%02dZ","type":"response_item","payload":{"type":"message","id":"m_%s_%02d","role":"user","content":[{"type":"input_text","text":"%s_%02d_needle"}]}}`+"\n", i%60, prefix, i, prefix, i)
+		}
+		return sb.String()
+	}
+
+	// Phase 1: 10 lines without session_meta; Phase 2: grow to 24 lines (>16 maxHeaderSkipLines).
+	part1 := buildLines("headerless_line", 1, 10)
+	fp := env.writeRollout("rollout-2026-12-23T19-00-00-"+id+".jsonl", part1)
+	rdr := env.reader()
+	if s1, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "headerless_line_01_needle", Providers: []string{"codex"}, Limit: 5}); err != nil || len(s1.Hits) != 1 || s1.Hits[0].SessionURI != uri {
+		t.Fatalf("Phase 1 Search failed: %+v err=%v", s1, err)
+	}
+	if r1, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: uri, FromSeq: 1, Limit: 10}); err != nil || len(r1.Events) != 10 {
+		t.Fatalf("Phase 1 Read failed: %+v err=%v", r1, err)
+	}
+
+	env.writeFile(fp, part1+buildLines("headerless_line", 11, 24))
+	if sOld, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "headerless_line_01_needle", Providers: []string{"codex"}, Limit: 5}); err != nil || len(sOld.Hits) != 1 || sOld.Hits[0].SessionURI != uri {
+		t.Fatalf("Phase 2 Search old line 1 failed: %+v err=%v", sOld, err)
+	}
+	if sNew, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "headerless_line_24_needle", Providers: []string{"codex"}, Limit: 5}); err != nil || len(sNew.Hits) != 1 || sNew.Hits[0].SessionURI != uri || sNew.Hits[0].Seq != 24 {
+		t.Fatalf("Phase 2 Search new line 24 failed: %+v err=%v", sNew, err)
+	}
+	if rAll, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: uri, FromSeq: 1, Limit: 30}); err != nil || len(rAll.Events) != 24 {
+		t.Fatalf("Phase 2 Read failed: %+v err=%v", rAll, err)
+	}
+
+	// Phase 3: >16-line headerless file with leading >1 MiB compacted line.
+	idC, uriC := "019d2b24-nhc6-7000-8000-000000000017", "lap://codex/019d2b24-nhc6-7000-8000-000000000017"
+	bigComp := fmt.Sprintf(`{"timestamp":"2026-12-23T19:05:00Z","type":"compacted","payload":{"encrypted_content":%q}}`, strings.Repeat("K", 1100*1024))
+	env.writeRollout("rollout-2026-12-23T19-05-00-"+idC+".jsonl", bigComp+"\n"+buildLines("headerless_compacted_line", 1, 20))
+	if sC, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "headerless_compacted_line_20_needle", Providers: []string{"codex"}, Limit: 5}); err != nil || len(sC.Hits) != 1 || sC.Hits[0].SessionURI != uriC || sC.Hits[0].Seq != 20 {
+		t.Fatalf("Phase 3 Search failed: %+v err=%v", sC, err)
+	}
+	if rC, err := rdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: uriC, FromSeq: 1, Limit: 25}); err != nil || len(rC.Events) != 20 {
+		t.Fatalf("Phase 3 Read failed: %+v err=%v", rC, err)
+	}
+}
