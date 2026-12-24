@@ -1574,3 +1574,69 @@ func TestFallbackSearchMidFlushTailVsOversizedIncompleteParity(t *testing.T) {
 		t.Fatalf("Claude mid-flush mismatch: hits=%d inc=%v", len(hits), inc)
 	}
 }
+
+// A legacy mis-attributed fork whose rollout cannot be re-parsed cleanly must stay
+// bound to its old session without holding codex:jsonl:dirwatermark back for every
+// other session, and must still heal once the file becomes readable.
+func TestCodexReattributeDeterministicFailureDoesNotWedgeWatermark(t *testing.T) {
+	const (
+		parentID = "019d2b24-1111-7000-8000-0000000000a1"
+		childID  = "019d2b24-2222-7000-8000-0000000000a2"
+	)
+	head := strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":"2026-12-23T09:01:00Z","type":"session_meta","payload":{"id":%q,"forked_from_id":%q,"cwd":"/c"}}`, childID, parentID),
+		codexMetaLine("2026-12-23T08:50:00Z", parentID, "/p"),
+		codexToolCallLine("2026-12-23T09:01:01Z", "ctc_1", "call_1", "exec", "echo CHILD"),
+	}, "\n") + "\n"
+	bigMsg := codexMsgLine("2026-12-23T09:01:02Z", "big", "user", strings.Repeat("x", maxRawHydrateBytes+1024))
+
+	for _, tc := range []struct {
+		name string
+		tail string
+	}{
+		{"corrupt_json_line", "{not json}\n"},
+		{"rejected_oversized_line", bigMsg + "\n"},
+		{"unfinished_tail", `{"timestamp":"2026-12-23T09:0`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			env := newCodexTestEnv(t)
+			st := env.openStore()
+			parentURI := "lap://codex/" + parentID
+			childPath := env.writeRollout("rollout-2026-12-23T09-01-00-"+childID+".jsonl", head+tc.tail)
+			env.seedLegacy(st, parentURI, childPath, int64(len(head)), 1000)
+			const oldWatermark = int64(1_000_000)
+			env.seedDirWatermark(st, oldWatermark)
+
+			for i := 0; i < 2; i++ {
+				rep, err := SyncAll(ctx, st, SyncOptions{Drivers: []string{"codex"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !rep.CodexUpgradePending {
+					t.Fatalf("un-healed fork must stay reported as pending, got %+v", rep)
+				}
+			}
+			wm, err := st.GetTranscriptSource(ctx, "codex:jsonl:dirwatermark")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if wm.MtimeMs <= oldWatermark {
+				t.Fatalf("un-healable fork wedged dirwatermark at %d", wm.MtimeMs)
+			}
+			src, err := st.GetTranscriptSource(ctx, "codex:jsonl:"+childPath)
+			if err != nil || src.SessionURI != parentURI || src.CursorToken != fmt.Sprint(len(head)) {
+				t.Fatalf("failed re-attribution must not touch the existing binding: src=%+v err=%v", src, err)
+			}
+
+			env.writeFile(childPath, head)
+			if _, err := SyncAll(ctx, st, SyncOptions{Drivers: []string{"codex"}}); err != nil {
+				t.Fatal(err)
+			}
+			evs, err := st.ListTranscriptEvents(ctx, "lap://codex/"+childID)
+			if err != nil || len(evs) != 1 || evs[0].TextSnippet != "exec echo CHILD" {
+				t.Fatalf("fork must heal once readable: evs=%+v err=%v", evs, err)
+			}
+		})
+	}
+}

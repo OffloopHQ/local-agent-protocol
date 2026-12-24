@@ -1576,24 +1576,47 @@ const (
 // forked-subagent file descriptor from offset 0 BEFORE mutating SQLite, then
 // atomically purges the polluted parent binding and commits the child session
 // events, source cursor, and v2 upgrade watermark in a single transaction.
-func reattributeLegacyForkedCodexSource(ctx context.Context, st *store.Store, h *codexVerifiedFile, filePath string, srcState *store.CodexStaleSource, rep *SyncReport) bool {
+//
+// A rollout that cannot be parsed cleanly as it stands on disk returns
+// codexUpgradeBlockedPermanent so it never holds back codex:jsonl:dirwatermark: any
+// later write bumps its mtime, and upgradeStaleCodexSources retries it regardless.
+// Only cancellation, I/O, and SQLite failures return codexUpgradeBlocked.
+func reattributeLegacyForkedCodexSource(ctx context.Context, st *store.Store, h *codexVerifiedFile, filePath string, srcState *store.CodexStaleSource, rep *SyncReport) codexUpgradeOutcome {
 	if ctx.Err() != nil || h == nil || h.file == nil || h.info == nil || srcState == nil {
-		return false
+		return codexUpgradeBlocked
 	}
 	mtimeMs := h.info.ModTime().UnixMilli()
 	snapshotSize := h.info.Size()
 	sr := io.NewSectionReader(h.file, 0, snapshotSize)
 	readRes, err := readJSONLLinesFromReaderWithOptions(ctx, sr, 0, true)
-	if err != nil || readRes.IncompleteTail || readRes.HitDrainBudget || readRes.NextOffset != snapshotSize {
-		return false
+	if err != nil && (ctx.Err() != nil || !isPermanentSourceReadErr(err)) {
+		return codexUpgradeBlocked
+	}
+	refuse := func(reason string) codexUpgradeOutcome {
+		if rep != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex reattribute refused for %s: %s", filePath, reason))
+		}
+		return codexUpgradeBlockedPermanent
+	}
+	if err != nil || readRes.HitDrainBudget {
+		return refuse("unreadable oversized record")
+	}
+	if readRes.IncompleteTail || readRes.NextOffset != snapshotSize {
+		return refuse("unfinished trailing record")
 	}
 	parsed, ok := parseCodexJSONLLines(ctx, filePath, false, "", readRes.Lines, mtimeMs, rep)
-	if !ok || parsed.InvalidJSONLines > 0 || parsed.SessionID != h.headerID {
-		return false
+	if !ok && !parsed.IdentityConflict {
+		return codexUpgradeBlocked
+	}
+	if !ok || parsed.SessionID != h.headerID {
+		return refuse("session_meta identity conflict")
+	}
+	if parsed.InvalidJSONLines > 0 {
+		return refuse(fmt.Sprintf("%d malformed JSON line(s)", parsed.InvalidJSONLines))
 	}
 	childURI := "lap://codex/" + parsed.SessionID
 	if childURI == srcState.Source.SessionURI {
-		return false
+		return codexUpgradeBlockedPermanent
 	}
 	for _, ev := range parsed.Batch {
 		ev.SessionURI = childURI
@@ -1615,7 +1638,7 @@ func reattributeLegacyForkedCodexSource(ctx context.Context, st *store.Store, h 
 			if rep != nil {
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex upsert child session %s: %v", childURI, uErr))
 			}
-			return false
+			return codexUpgradeBlocked
 		} else if upserted && existingSess == nil && rep != nil {
 			rep.SessionsUpserted++
 		}
@@ -1625,7 +1648,7 @@ func reattributeLegacyForkedCodexSource(ctx context.Context, st *store.Store, h 
 		testCodexBeforeReattributeCommit(filePath)
 	}
 	if ctx.Err() != nil {
-		return false
+		return codexUpgradeBlocked
 	}
 
 	inserted, err := st.ReattributeCodexSourceAtomic(ctx, srcState.Source.SessionURI, srcState.Source.CursorToken, &store.TranscriptSource{
@@ -1641,13 +1664,13 @@ func reattributeLegacyForkedCodexSource(ctx context.Context, st *store.Store, h 
 		if rep != nil && !errors.Is(err, store.ErrCodexUpgradeConflict) {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("codex reattribute source %s: %v", childURI, err))
 		}
-		return false
+		return codexUpgradeBlocked
 	}
 	if rep != nil {
 		rep.EventsIndexed += inserted
 		rep.OversizedCompactedSkipped += readRes.OversizedSkipped
 	}
-	return true
+	return codexUpgradeRepaired
 }
 
 // upgradeCodexSourceInPlace repairs legacy v1 Codex tool_call and tool_result
@@ -1726,10 +1749,8 @@ func upgradeCodexSourceInPlaceWithCache(ctx context.Context, st *store.Store, fi
 	}
 	if authSt != codexCanonicalMatch && authSt != codexCanonicalConfirmedDuplicate {
 		if isLegacyMisattributedForkedCodexFile(ctx, h, filePath, expectedID, cache) {
-			if reattributeLegacyForkedCodexSource(ctx, st, h, filePath, srcState, rep) {
-				return true, codexUpgradeRepaired
-			}
-			return false, codexUpgradeBlocked
+			outcome := reattributeLegacyForkedCodexSource(ctx, st, h, filePath, srcState, rep)
+			return outcome == codexUpgradeRepaired, outcome
 		}
 		// Deterministic identity mismatch (cross-session spoof or file outside CODEX_HOME):
 		// refuse upgrade and append without wedging codex:jsonl:dirwatermark for other files.
