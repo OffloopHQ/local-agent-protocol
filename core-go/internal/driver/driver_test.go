@@ -82,17 +82,19 @@ func TestDriversProbeWithoutBinaries(t *testing.T) {
 	t.Setenv("LAP_ANTIGRAVITY_HOME", filepath.Join(tmp, "no-agy"))
 	t.Setenv("LAP_GROKBOT_APP_SUPPORT", filepath.Join(tmp, "no-grokbot-app"))
 	t.Setenv("LAP_GROKBOT_HOME", filepath.Join(tmp, "no-grokbot"))
+	t.Setenv("LAP_DSH_HOME", filepath.Join(tmp, "no-dsh"))
 	t.Setenv("LAP_CODEX_SKIP_APP_BUNDLE", "1")
 	t.Setenv("LAP_CLAUDE_SKIP_APP_BUNDLE", "1")
 	t.Setenv("LAP_GROKBOT_SKIP_APP_BUNDLE", "1")
+	t.Setenv("LAP_DSH_SKIP_APP_BUNDLE", "1")
 
 	ctx := context.Background()
 	probes := DefaultProbes(ctx)
-	if len(probes) != 6 {
-		t.Fatalf("expected 6 default probes, got %d", len(probes))
+	if len(probes) != 7 {
+		t.Fatalf("expected 7 default probes, got %d", len(probes))
 	}
 
-	wantIDs := []string{"codex", "claude-code", "opencode", "antigravity", "gemini-cli", "grok-bot"}
+	wantIDs := []string{"codex", "claude-code", "opencode", "antigravity", "gemini-cli", "grok-bot", "deepseek-harness"}
 	for i, want := range wantIDs {
 		if probes[i].ID != want {
 			t.Errorf("probe[%d].ID = %q, want %q", i, probes[i].ID, want)
@@ -110,6 +112,7 @@ func TestDriversProbeWithoutBinaries(t *testing.T) {
 		(ClaudeDriver{}).ID() != "claude-code" ||
 		(OpenCodeDriver{}).ID() != "opencode" ||
 		(AntigravityDriver{}).ID() != "antigravity" ||
+		(DeepSeekHarnessDriver{}).ID() != "deepseek-harness" ||
 		(ACPDriver{id: "custom"}).ID() != "custom" {
 		t.Fatalf("unexpected driver ID()")
 	}
@@ -131,6 +134,7 @@ func TestDriversProbeWithFakeBinariesAndDirs(t *testing.T) {
 	writeFakeBinary(t, binDir, "opencode", "opencode 0.9.1")
 	writeFakeBinary(t, binDir, "agy", "agy 2.1.0")
 	writeFakeBinary(t, binDir, "gemini", "gemini 0.3.0")
+	writeFakeBinary(t, binDir, "dsh", "0.3.0-rc.5")
 
 	// Create expected discovery directories.
 	for _, rel := range [][]string{
@@ -140,6 +144,8 @@ func TestDriversProbeWithFakeBinariesAndDirs(t *testing.T) {
 		{".claude", "projects"},
 		{"Library", "Application Support", "Claude", "claude-code-sessions"},
 		{"Library", "Application Support", "Claude", "local-agent-mode-sessions"},
+		{".dsh", "sessions"},
+		{".dsh", "storages", "session_projcache", "sessions"},
 	} {
 		if err := os.MkdirAll(filepath.Join(append([]string{tmp}, rel...)...), 0o755); err != nil {
 			t.Fatal(err)
@@ -184,6 +190,11 @@ func TestDriversProbeWithFakeBinariesAndDirs(t *testing.T) {
 	acpRes := (ACPDriver{id: "gemini-cli", displayName: "Gemini CLI", binary: "gemini"}).Probe(ctx)
 	if !acpRes.Installed || acpRes.Version != "gemini 0.3.0" {
 		t.Fatalf("ACPDriver probe unexpected: %+v", acpRes)
+	}
+
+	dshRes := (DeepSeekHarnessDriver{}).Probe(ctx)
+	if !dshRes.Installed || dshRes.Version != "0.3.0-rc.5" || len(dshRes.Transcripts) != 2 {
+		t.Fatalf("DeepSeekHarnessDriver probe unexpected: %+v", dshRes)
 	}
 }
 

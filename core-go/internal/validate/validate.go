@@ -21,6 +21,7 @@ var (
 		"antigravity",
 		"gemini-cli",
 		"grok-bot",
+		"deepseek-harness",
 		"acp-generic",
 		"mock",
 	}

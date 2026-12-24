@@ -8,7 +8,7 @@ import "fmt"
 func StubMarkdown() string {
 	return `---
 name: agents
-description: Coordinate local coding agents across Claude Code, Codex (CLI & Desktop), Claude Desktop/Cowork, OpenCode, Google Antigravity (` + "`agy`" + `), and Gemini/ACP via the Local Agent Protocol (LAP) MCP server (` + "`lap`" + `) and CLI (` + "`agents`" + `). Use to discover and search all local sessions, progressively inspect transcripts and screenshots/artifacts, hand off context across harnesses, spawn worktree-isolated subagents, steer running turns over .sock UDS, or manage the shared task board. ALWAYS load this skill before coordinating local sessions.
+description: Coordinate local coding agents across Claude Code, Codex (CLI & Desktop), Claude Desktop/Cowork, OpenCode, Google Antigravity (` + "`agy`" + `), DeepSeek Harness (` + "`dsh`" + `), and Gemini/ACP via the Local Agent Protocol (LAP) MCP server (` + "`lap`" + `) and CLI (` + "`agents`" + `). Use to discover and search all local sessions, progressively inspect transcripts and screenshots/artifacts, hand off context across harnesses, spawn worktree-isolated subagents, steer running turns over .sock UDS, or manage the shared task board. ALWAYS load this skill before coordinating local sessions.
 metadata:
   lap-stub: "4"
 ---
@@ -60,7 +60,7 @@ agents wait <uri> --bg --notify <my-uri> --json
 func FullGuide(version string) string {
 	return fmt.Sprintf(`# Local Agent Protocol (LAP v0.1, %s) — MCP & CLI Guide
 
-LAP coordinates local coding agents across **Codex (CLI + Desktop)**, **Claude Code (CLI + Desktop Code Tab & Cowork)**, **OpenCode**, **Google Antigravity (App, IDE & `+"`agy`"+` CLI)**, and **ACP harnesses (Gemini CLI)** with **zero global resident daemon**:
+LAP coordinates local coding agents across **Codex (CLI + Desktop)**, **Claude Code (CLI + Desktop Code Tab & Cowork)**, **OpenCode**, **Google Antigravity (App, IDE & `+"`agy`"+` CLI)**, **DeepSeek Harness (`+"`dsh`"+` CLI + Desktop)**, and **ACP harnesses (Gemini CLI)** with **zero global resident daemon**:
 - **Tier 1 (Live Peer Control)**: Each managed session owns an ephemeral Unix Domain Socket (`+"`.sock`"+`) in `+"`$XDG_RUNTIME_DIR/lap/`"+` (Linux), `+"`$TMPDIR/lap-<uid>/`"+` (macOS, `+"`0600`"+`), or `+"`%%TEMP%%\\lap-<user>\\`"+` (Windows `+"`AF_UNIX`"+`).
 - **Tier 2 (Durable Control Plane)**: SQLite WAL + FTS5 at `+"`~/.agents/lap/state.db`"+` (override with `+"`LAP_HOME`"+`).
 
@@ -107,7 +107,7 @@ On `+"`delivery: \"auto\"`"+`, LAP negotiates the strongest host-sanctioned live
 | Claude Code (stopped / hook-only fallback) | macOS, Linux, Windows | `+"`polled_degraded`"+` | `+"`claude_hook_next_turn`"+` | `+"`false`"+` | `+"`agents setup --claude`"+` wires `+"`SessionStart`"+`/`+"`UserPromptSubmit`"+`/`+"`PreToolUse`"+`/`+"`Stop`"+` hooks in `+"`~/.claude/settings.json`"+`; continues before idle on `+"`Stop`"+` with anti-loop guard. |
 | Antigravity App (opt-in Sidecar enabled) | macOS, Linux, Windows | `+"`polled_degraded`"+` | `+"`antigravity_sidecar_push`"+` | `+"`true`"+` | Wakes idle App conversations via the user-enabled `+"`LAP Peer Wakeup Bridge`"+` Sidecar (`+"`agentapi send-message`"+`, App only); LAP never auto-writes `+"`config.json`"+`; `+"`recipientRead`"+` stays `+"`false`"+` until acknowledged. |
 | Antigravity App / IDE / `+"`agy`"+` CLI (`+"`hooks.json`"+`) | macOS, Linux, Windows | `+"`polled_degraded`"+` | `+"`antigravity_hook_next_turn`"+` | `+"`false`"+` | Injects unread mail on `+"`SessionStart`"+`/`+"`PreInvocation`"+` and continues before idle on `+"`Stop`"+` via `+"`agents hook-check`"+`; cannot wake an already-idle conversation externally. |
-| Antigravity IDE / App (no Sidecar) / OpenCode / Gemini CLI | macOS, Linux, Windows | `+"`polled_degraded`"+` | `+"`none`"+` | `+"`false`"+` | Durable SQLite mailbox; inspect via `+"`session_read(view=\"inbox\")`"+` or replay `+"`agent_wait(action=\"events\")`"+`. |
+| Antigravity IDE / App (no Sidecar) / OpenCode / DeepSeek Harness / Gemini CLI | macOS, Linux, Windows | `+"`polled_degraded`"+` | `+"`none`"+` | `+"`false`"+` | Durable SQLite mailbox; inspect via `+"`session_read(view=\"inbox\")`"+` or replay `+"`agent_wait(action=\"events\")`"+`. |
 
 ## 3. CLI Fallback Reference: Discovery, Search & Progressive Inspection
 

@@ -250,7 +250,7 @@ func newSkillCmd() *cobra.Command {
 }
 
 func newSetupCmd() *cobra.Command {
-	var dryRun, doSkill, doClaude, doCodex, doAntigravity, doAll, ifPresent, noSkill, asJSON bool
+	var dryRun, doSkill, doClaude, doCodex, doAntigravity, doDeepSeek, doAll, ifPresent, noSkill, asJSON bool
 	cmd := &cobra.Command{
 		Use:   "setup",
 		Short: "One-command onboarding to wire LAP CLI, Skill, Hooks, and MCP server into local coding agents",
@@ -282,8 +282,8 @@ func newSetupCmd() *cobra.Command {
 
 			// Explicit human-input boundary (corp/intel pattern): run Charm Huh interactive
 			// wizard ONLY when invoked on a TTY with no flags and non-JSON output.
-			if !dryRun && !jsonMode && !doSkill && !doClaude && !doCodex && !doAntigravity && !doAll && isInteractiveTTY() {
-				selected := []string{"skill", "claude", "codex", "antigravity"}
+			if !dryRun && !jsonMode && !doSkill && !doClaude && !doCodex && !doAntigravity && !doDeepSeek && !doAll && isInteractiveTTY() {
+				selected := []string{"skill", "claude", "codex", "antigravity", "deepseek-harness"}
 				form := huh.NewForm(
 					huh.NewGroup(
 						huh.NewMultiSelect[string]().
@@ -293,6 +293,7 @@ func newSetupCmd() *cobra.Command {
 								huh.NewOption("Configure Claude Code Skill + `lap` MCP server", "claude"),
 								huh.NewOption("Register `lap` MCP server in OpenAI Codex (CLI & Desktop)", "codex"),
 								huh.NewOption("Configure Google Antigravity Skill + `lap` MCP server", "antigravity"),
+								huh.NewOption("Register `lap` MCP server in DeepSeek Harness (dsh)", "deepseek-harness"),
 							).
 							Value(&selected),
 					),
@@ -310,14 +311,17 @@ func newSetupCmd() *cobra.Command {
 						doCodex = true
 					case "antigravity":
 						doAntigravity = true
+					case "deepseek-harness":
+						doDeepSeek = true
 					}
 				}
-			} else if doAll || (!doSkill && !doClaude && !doCodex && !doAntigravity) {
+			} else if doAll || (!doSkill && !doClaude && !doCodex && !doAntigravity && !doDeepSeek) {
 				doSkill = true
 				if doAll {
 					doClaude = true
 					doCodex = true
 					doAntigravity = true
+					doDeepSeek = true
 				}
 			}
 
@@ -359,7 +363,7 @@ func newSetupCmd() *cobra.Command {
 			}
 			actions = append(actions, map[string]any{"target": "state-db", "path": dbPath, "applied": !dryRun})
 
-			if doSkill || doAntigravity {
+			if doSkill || doAntigravity || doDeepSeek {
 				if !dryRun {
 					if err := paths.EnsureDir(filepath.Dir(stubPath)); err != nil {
 						return err
@@ -589,6 +593,36 @@ func newSetupCmd() *cobra.Command {
 				})
 			}
 
+			if doDeepSeek {
+				targets := deepSeekHarnessProfilePatchTargets()
+				if len(targets) == 0 {
+					if dshDir := deepSeekHarnessConfigDir(); dshDir != "" {
+						targets = []dshPatchTarget{{
+							profile:    "desktop",
+							targetName: "deepseek-harness-desktop-mcp",
+							path:       filepath.Join(dshDir, "profiles", "desktop", "cordis.patch.yml"),
+						}}
+					}
+				}
+				for _, t := range targets {
+					applied := false
+					var errMsg string
+					if !dryRun {
+						if err := mergeDeepSeekHarnessMCPConfigYAML(t.path, exe); err != nil {
+							errMsg = err.Error()
+						} else {
+							applied = true
+						}
+					}
+					actions = append(actions, map[string]any{
+						"target":  t.targetName,
+						"path":    t.path,
+						"applied": applied,
+						"note":    errMsg,
+					})
+				}
+			}
+
 			plan["actions"] = actions
 			if jsonMode {
 				return printJSON(plan)
@@ -624,7 +658,8 @@ func newSetupCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&doClaude, "claude", false, "Install Claude Code Skill stub and register `agents mcp`")
 	cmd.Flags().BoolVar(&doCodex, "codex", false, "Register `agents mcp` in Codex CLI/Desktop")
 	cmd.Flags().BoolVar(&doAntigravity, "antigravity", false, "Install Skill stub, hooks.json, staged sidecar.json, and register `agents mcp` in Google Antigravity")
-	cmd.Flags().BoolVar(&doAll, "all", false, "Configure Skill + Claude Code + Codex + Antigravity MCP/hooks together")
+	cmd.Flags().BoolVar(&doDeepSeek, "deepseek-harness", false, "Install Skill stub and register `agents mcp` in DeepSeek Harness (`dsh`) profile cordis.patch.yml")
+	cmd.Flags().BoolVar(&doAll, "all", false, "Configure Skill + Claude Code + Codex + Antigravity + DeepSeek Harness MCP/hooks together")
 	cmd.Flags().BoolVar(&ifPresent, "if-present", false, "Upgrade-safe refresh of already-installed non-privileged LAP configs (never enables privileged host permissions)")
 	cmd.Flags().BoolVar(&noSkill, "no-skill", false, "Skip Skill stub refresh during --if-present (used when `agents skill install --if-present` runs separately)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")

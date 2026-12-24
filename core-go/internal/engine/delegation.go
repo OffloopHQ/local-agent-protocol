@@ -155,6 +155,11 @@ func InferCallerSessionURIFromEnvLookup(ctx context.Context, st *store.Store, ex
 			return r
 		}
 	}
+	if v := strings.TrimSpace(getenv("DSH_SESSION_ID")); v != "" {
+		if r := resolve("lap://deepseek-harness/" + v); r != "" {
+			return r
+		}
+	}
 	return ""
 }
 

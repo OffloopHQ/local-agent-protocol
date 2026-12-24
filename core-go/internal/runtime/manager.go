@@ -44,6 +44,9 @@ func NewManager(st *store.Store) *Manager {
 	m.RegisterBackend("opencode", OpenCodeBackend{})
 	m.RegisterBackend("antigravity", AntigravityBackend{})
 	m.RegisterBackend("agy", AntigravityBackend{})
+	m.RegisterBackend("deepseek-harness", DeepSeekHarnessBackend{})
+	m.RegisterBackend("dsh", DeepSeekHarnessBackend{})
+	m.RegisterBackend("deepseek", DeepSeekHarnessBackend{})
 	m.RegisterBackend("acp-generic", ACPBackend{})
 	return m
 }
@@ -134,6 +137,11 @@ func (m *Manager) StartHostedSession(ctx context.Context, req SpawnRequest) (*Sp
 			}
 			backend = b
 		case AntigravityBackend:
+			if strings.TrimSpace(req.Model) != "" {
+				b.Model = req.Model
+			}
+			backend = b
+		case DeepSeekHarnessBackend:
 			if strings.TrimSpace(req.Model) != "" {
 				b.Model = req.Model
 			}
@@ -722,6 +730,8 @@ func buildDeliveryRecoveryHint(driverName string, sess *store.Session, targetURI
 		return fmt.Sprintf("Message queued in LAP mailbox for %s. Observed sessions cannot be woken from idle; use `agent_send(mode='turn')` or spawn a managed PeerHost session (`agents spawn --driver %s --bg`) for live `.sock` push.", targetURI, drv)
 	case "grok-bot":
 		return "Grok Bot sessions are observed-only (remote box + desktop client replica) and cannot be woken externally; Grok Bot can invoke `agents` CLI via its local-exec-daemon to read inbox or coordinate peers."
+	case "deepseek-harness", "dsh", "deepseek":
+		return fmt.Sprintf("Message queued in LAP mailbox for %s. Observed DeepSeek Harness sessions cannot be woken from idle; use `agent_send(mode='turn')` (headless `--session-id` resume) or spawn a managed PeerHost session (`agents spawn --driver deepseek-harness --bg`) for live `.sock` push.", targetURI)
 	default:
 		return "Message queued in durable LAP mailbox; recipient can read via `session_read(view='inbox')` and acknowledge via `agent_send(mode='ack')`."
 	}
@@ -798,6 +808,8 @@ func (m *Manager) Adopt(ctx context.Context, req AdoptRequest) (*AdoptResult, er
 	case "antigravity", "agy":
 		nativeConvID := antigravityNativeConversationID(sess)
 		return antigravityAdoptWithConvID(ctx, req, nativeConvID)
+	case "deepseek-harness", "dsh", "deepseek":
+		return DeepSeekHarnessAdopt(ctx, req)
 	default:
 		return nil, &rpc.Error{
 			Code:    rpc.ErrCapabilityUnsupported,
@@ -901,6 +913,10 @@ func canResumeDeadManagedViaDirectTurn(sess *store.Session, hadDeadSocket bool) 
 		}
 	case "opencode":
 		if openCodeNativeSessionID(&s) != "" {
+			return true, nil
+		}
+	case "deepseek-harness", "dsh", "deepseek":
+		if deepSeekHarnessNativeSessionID(&s) != "" {
 			return true, nil
 		}
 	case "mock":

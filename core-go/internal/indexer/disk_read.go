@@ -141,6 +141,11 @@ func deriveCanonicalDiskSessionID(ctx context.Context, driver, filePath string) 
 
 	case "claude-code", "claude-cowork":
 		return deriveClaudeDiskSessionID(ctx, filePath)
+
+	case "deepseek-harness":
+		if sid := filepath.Base(filepath.Dir(filePath)); sid != "" && sid != "." && sid != "sessions" {
+			return sid
+		}
 	}
 	return ""
 }
@@ -233,6 +238,8 @@ func LoadTranscriptEventsFromDisk(ctx context.Context, st *store.Store, sess *st
 		return loadCodexEventsFromDisk(ctx, sess.SessionURI, filePath)
 	case "antigravity", "agy":
 		return loadAntigravityEventsFromDisk(ctx, sess.SessionURI, filePath)
+	case "deepseek-harness", "dsh":
+		return loadDeepSeekHarnessEventsFromDisk(ctx, sess.SessionURI, filePath)
 	default:
 		if evs, err := loadClaudeEventsFromDisk(ctx, sess.SessionURI, filePath); err == nil && len(evs) > 0 {
 			return evs, nil
@@ -275,6 +282,9 @@ func ResolveSessionDiskPath(provider, canonicalURI string) string {
 	case "antigravity":
 		p, _ := ResolveAntigravityTranscriptPath(canonicalURI)
 		return p
+	case "deepseek-harness":
+		p, _ := ResolveDeepSeekHarnessTranscriptPath(canonicalURI)
+		return p
 	default:
 		return ""
 	}
@@ -300,6 +310,9 @@ func ResolveExactSessionDiskPath(ctx context.Context, provider, sessionID string
 		return resolveExactClaudePath(ctx, "claude-cowork", filepath.Join(ClaudeAppSupport(), "local-agent-mode-sessions"), sid)
 	case "antigravity":
 		p, _ := ResolveAntigravityTranscriptPath("lap://antigravity/" + sid)
+		return p, nil
+	case "deepseek-harness":
+		p, _ := ResolveDeepSeekHarnessTranscriptPath(sid)
 		return p, nil
 	default:
 		return "", nil
@@ -570,6 +583,8 @@ func extractLineTimestampMs(provider string, rawLine []byte, fallback int64) int
 		return parseAntigravityTime(obj["created_at"], fallback)
 	case "claude-code", "claude-cowork":
 		return parseTimestampMs(obj["timestamp"], parseTimestampMs(obj["created_at"], fallback))
+	case "deepseek-harness":
+		return parseTimestampMs(obj["time"], parseTimestampMs(obj["createdAt"], fallback))
 	default:
 		return parseTimestampMs(obj["timestamp"], fallback)
 	}

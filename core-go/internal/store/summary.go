@@ -106,7 +106,7 @@ func SummarizeSession(s Session) SessionSummary {
 	} else {
 		out.MessageDelivery = "mailbox_queue"
 		switch drv {
-		case "codex", "claude-code", "claude", "opencode", "mock":
+		case "codex", "claude-code", "claude", "opencode", "deepseek-harness", "dsh", "mock":
 			out.CanSendTurn = true
 		case "antigravity", "agy":
 			out.CanSendTurn = surf == "cli" || nativeConvID != ""

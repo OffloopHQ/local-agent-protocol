@@ -32,6 +32,7 @@ func setupIsolatedEnv(t *testing.T) (codexHome, claudeHome, claudeAppSupport, ge
 	t.Setenv("LAP_OPENCODE_DATA_DIR", filepath.Join(root, "opencode"))
 	t.Setenv("LAP_GROKBOT_APP_SUPPORT", filepath.Join(root, "grokbot-app"))
 	t.Setenv("LAP_GROKBOT_HOME", filepath.Join(root, "grokbot"))
+	t.Setenv("LAP_DSH_HOME", filepath.Join(root, "dsh"))
 	t.Setenv("LAP_DISABLE_LIVE_CLI_PROBE", "1")
 
 	dbPath := filepath.Join(root, "lap", "state.db")

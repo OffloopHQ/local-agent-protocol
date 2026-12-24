@@ -342,6 +342,9 @@ func TestBackgroundSyncManagerSnapshotLockContentionAndCompletion(t *testing.T) 
 	t.Setenv("LAP_GEMINI_HOME", filepath.Join(tmp, "gemini"))
 	t.Setenv("LAP_ANTIGRAVITY_HOME", filepath.Join(tmp, "agy"))
 	t.Setenv("LAP_OPENCODE_DATA_DIR", filepath.Join(tmp, "opencode"))
+	t.Setenv("LAP_GROKBOT_APP_SUPPORT", filepath.Join(tmp, "grokbot-app"))
+	t.Setenv("LAP_GROKBOT_HOME", filepath.Join(tmp, "grokbot"))
+	t.Setenv("LAP_DSH_HOME", filepath.Join(tmp, "dsh"))
 	t.Setenv("LAP_DISABLE_LIVE_CLI_PROBE", "1")
 
 	ctx := context.Background()
@@ -389,8 +392,9 @@ func TestBackgroundSyncManagerSnapshotLockContentionAndCompletion(t *testing.T) 
 	if freshSnap.ExternalSyncLock || freshSnap.LastSyncedAtMs == 0 || freshSnap.CacheAgeSec == nil {
 		t.Fatalf("expected lastSyncedAtMs>0, cacheAgeSec!=nil, externalSyncLock=false, got %+v", freshSnap)
 	}
-	if len(freshSnap.DriversSynced) != 5 || len(freshSnap.DriversPending) != 0 {
-		t.Fatalf("expected 5 synced drivers and 0 pending, got synced=%v pending=%v", freshSnap.DriversSynced, freshSnap.DriversPending)
+	wantDrivers := len(indexer.CanonicalSyncDrivers())
+	if len(freshSnap.DriversSynced) != wantDrivers || len(freshSnap.DriversPending) != 0 {
+		t.Fatalf("expected %d synced drivers and 0 pending, got synced=%v pending=%v", wantDrivers, freshSnap.DriversSynced, freshSnap.DriversPending)
 	}
 }
 

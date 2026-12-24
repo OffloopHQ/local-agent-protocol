@@ -58,7 +58,7 @@ func runSyncWithStderrProgress(ctx context.Context, st *store.Store, opts indexe
 		if lastDriver != "" {
 			fmt.Fprintf(os.Stderr, "⟳ Syncing local sessions (%s)...\n", lastDriver)
 		} else {
-			fmt.Fprintf(os.Stderr, "⟳ Syncing local sessions (codex, claude, antigravity, grok-bot)...\n")
+			fmt.Fprintf(os.Stderr, "⟳ Syncing local sessions (codex, claude, antigravity, grok-bot, deepseek-harness)...\n")
 		}
 	})
 	defer timer.Stop()

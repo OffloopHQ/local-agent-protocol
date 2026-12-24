@@ -60,9 +60,11 @@ func RefreshSession(ctx context.Context, st *store.Store, uriOrID string) (*stor
 		syncGemini(ctx, st, opts, rep)
 	case "grok-bot":
 		syncGrokBot(ctx, st, opts, rep)
+	case "deepseek-harness", "dsh":
+		refreshDeepSeekHarnessSession(ctx, st, sess, rep)
 	}
 
-	if drv != "antigravity" && drv != "agy" {
+	if drv != "antigravity" && drv != "agy" && drv != "deepseek-harness" && drv != "dsh" {
 		_ = EnsureSessionIndexed(ctx, st, sess.SessionURI)
 	}
 	updated, err := st.GetSession(ctx, sess.SessionURI)

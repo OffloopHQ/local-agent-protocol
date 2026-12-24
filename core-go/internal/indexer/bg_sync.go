@@ -24,7 +24,7 @@ type SyncSnapshot struct {
 	Warnings         []string `json:"warnings,omitempty"`
 }
 
-var canonicalSyncDrivers = []string{"codex", "claude", "gemini", "opencode", "antigravity"}
+var canonicalSyncDrivers = []string{"codex", "claude", "gemini", "opencode", "antigravity", "grok-bot", "deepseek-harness"}
 
 // CanonicalSyncDrivers returns a copy of the canonical driver sync order used by SyncAll.
 func CanonicalSyncDrivers() []string {

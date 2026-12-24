@@ -1,0 +1,17 @@
+id: deepseek-harness
+displayName: DeepSeek Harness
+runtime:
+  base: acp-generic
+  command: ["dsh", "--profile", "acp"]
+  capabilities:
+    lifecycle: ["spawn", "resume", "stop", "adopt"]
+    steering: queue_next
+    inboundPush: mailbox_poll
+    outputSchema: prompt_enforced
+    osc7501: false
+presence:
+  detectBinary: dsh
+  mcpConfigPath: ~/.dsh/profiles/desktop/cordis.patch.yml
+transcript:
+  glob: ~/.dsh/sessions/*/*/session*.jsonl*
+  sourceKind: jsonl

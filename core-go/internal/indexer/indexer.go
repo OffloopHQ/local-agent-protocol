@@ -57,6 +57,8 @@ func NormalizeDriverName(raw string) string {
 		return "antigravity"
 	case "grok-bot", "grokbot", "grok_bot":
 		return "grok-bot"
+	case "deepseek-harness", "deepseek_harness", "dsh", "deepseek":
+		return "deepseek-harness"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
@@ -133,6 +135,7 @@ func SyncAll(ctx context.Context, st *store.Store, opts SyncOptions) (*SyncRepor
 		{name: "opencode", message: "Syncing opencode sessions", run: syncOpenCode},
 		{name: "antigravity", message: "Syncing antigravity sessions", run: syncAntigravity},
 		{name: "grok-bot", message: "Syncing grok-bot sessions", run: syncGrokBot},
+		{name: "deepseek-harness", message: "Syncing deepseek-harness sessions", run: syncDeepSeekHarness},
 	}
 
 	tasks := allTasks
@@ -154,6 +157,8 @@ func SyncAll(ctx context.Context, st *store.Store, opts SyncOptions) (*SyncRepor
 				allowed["antigravity"] = true
 			case "grok-bot":
 				allowed["grok-bot"] = true
+			case "deepseek-harness":
+				allowed["deepseek-harness"] = true
 			}
 		}
 		tasks = make([]driverTask, 0, len(allowed))
@@ -316,6 +321,8 @@ func (b *SessionReadBatch) ensureSessionIndexed(ctx context.Context, st *store.S
 		} else {
 			syncGrokBot(ctx, st, SyncOptions{MaxFilesPerDriver: 5}, rep)
 		}
+	case "deepseek-harness", "dsh":
+		refreshDeepSeekHarnessSession(ctx, st, sess, rep)
 	case "antigravity", "agy":
 		if ReconcileManagedAntigravityBinding(ctx, st, sess) {
 			caps = parseCapsMap(sess.CapabilitiesJSON)

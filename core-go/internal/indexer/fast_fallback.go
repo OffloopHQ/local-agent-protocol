@@ -78,6 +78,13 @@ func FastDiscoverRecentSessions(ctx context.Context, f store.SessionFilter) ([]s
 			add(fastDiscoverClaude(ctx, perDriverCap))
 		}()
 	}
+	if matchDriver("deepseek-harness") {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			add(fastDiscoverDeepSeekHarness(ctx, perDriverCap))
+		}()
+	}
 	wg.Wait()
 
 	// Deduplicate by session_uri keeping newest updated_at.
@@ -709,6 +716,11 @@ func fallbackSearchRoots(driverFilter string, drivers []string) []fallbackRoot {
 	if match("antigravity") {
 		for _, r := range AntigravityRoots() {
 			addIfExists("antigravity", filepath.Join(r.Dir, "brain"))
+		}
+	}
+	if match("deepseek-harness") {
+		if h := DeepSeekHarnessHome(); h != "" {
+			addIfExists("deepseek-harness", filepath.Join(h, "sessions"))
 		}
 	}
 	return roots

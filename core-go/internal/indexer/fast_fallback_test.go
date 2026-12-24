@@ -28,6 +28,7 @@ func TestZeroWaitColdStartFallbacks(t *testing.T) {
 	t.Setenv("LAP_CLAUDE_APPSUPPORT", filepath.Join(tmp, "claude-app"))
 	t.Setenv("LAP_ANTIGRAVITY_HOME", agyHome)
 	t.Setenv("LAP_OPENCODE_DATA_DIR", opencodeDir)
+	t.Setenv("LAP_DSH_HOME", filepath.Join(tmp, "dsh"))
 	t.Setenv("LAP_DISABLE_LIVE_CLI_PROBE", "1")
 
 	// 1. Seed a Codex SQLite DB + rollout JSONL.

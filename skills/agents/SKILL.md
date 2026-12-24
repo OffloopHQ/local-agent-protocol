@@ -1,6 +1,6 @@
 ---
 name: agents
-description: Coordinate local coding agents across Claude Code, Codex (CLI & Desktop), Claude Desktop/Cowork, OpenCode, Google Antigravity (`agy`), and Gemini/ACP via the Local Agent Protocol (LAP) MCP server (`lap`) and CLI (`agents`). Use to discover and search all local sessions, progressively inspect transcripts and screenshots/artifacts, hand off context across harnesses, spawn worktree-isolated subagents, steer running turns over .sock UDS, or manage the shared task board. ALWAYS load this skill before coordinating local sessions.
+description: Coordinate local coding agents across Claude Code, Codex (CLI & Desktop), Claude Desktop/Cowork, OpenCode, Google Antigravity (`agy`), DeepSeek Harness (`dsh`), and Gemini/ACP via the Local Agent Protocol (LAP) MCP server (`lap`) and CLI (`agents`). Use to discover and search all local sessions, progressively inspect transcripts and screenshots/artifacts, hand off context across harnesses, spawn worktree-isolated subagents, steer running turns over .sock UDS, or manage the shared task board. ALWAYS load this skill before coordinating local sessions.
 metadata:
   lap-stub: "4"
 ---

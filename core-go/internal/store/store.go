@@ -1782,6 +1782,10 @@ func readRawSlice(path string, offset, length int64, maxBytes int) string {
 	if path == "" || length <= 0 || maxBytes <= 0 {
 		return ""
 	}
+	lowerPath := strings.ToLower(path)
+	if strings.HasSuffix(lowerPath, ".zstd") || strings.HasSuffix(lowerPath, ".zst") {
+		return ""
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return ""

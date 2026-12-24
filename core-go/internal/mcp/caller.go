@@ -213,6 +213,8 @@ func inferDriverHint(ctx context.Context, req *mcp.CallToolRequest) string {
 				return "antigravity"
 			case strings.Contains(name, "opencode"):
 				return "opencode"
+			case strings.Contains(name, "deepseek"), name == "dsh", strings.HasPrefix(name, "dsh-"):
+				return "deepseek-harness"
 			}
 		}
 	}
@@ -233,6 +235,8 @@ func inferDriverHint(ctx context.Context, req *mcp.CallToolRequest) string {
 			return "antigravity"
 		case strings.Contains(comm, "opencode"):
 			return "opencode"
+		case strings.Contains(comm, "deepseek"), comm == "dsh", strings.HasSuffix(comm, "/dsh"):
+			return "deepseek-harness"
 		}
 	}
 	return ""

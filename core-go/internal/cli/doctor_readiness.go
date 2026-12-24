@@ -16,6 +16,7 @@ import (
 	lapruntime "github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/skill"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
+	"gopkg.in/yaml.v3"
 )
 
 type PlatformReadiness struct {
@@ -565,6 +566,24 @@ func refreshInstalledIntegrationsWithOptions(exe string, dryRun, includeSkill bo
 		}
 	}
 
+	// 5. Refresh DeepSeek Harness cordis.patch.yml mcp-server-lap only if already present (respecting LAP_HOME isolation).
+	if !isolatedLAPHome || strings.TrimSpace(os.Getenv("LAP_DSH_HOME")) != "" || strings.TrimSpace(os.Getenv("DSH_HOME")) != "" {
+		for _, target := range deepSeekHarnessProfilePatchTargets() {
+			if isDeepSeekHarnessMCPRegistered(target.path) {
+				applied := false
+				var note string
+				if !dryRun {
+					if err := mergeDeepSeekHarnessMCPConfigYAML(target.path, exe); err != nil {
+						note = err.Error()
+					} else {
+						applied = true
+					}
+				}
+				actions = append(actions, map[string]any{"target": target.targetName, "path": target.path, "applied": applied, "note": note})
+			}
+		}
+	}
+
 	return actions
 }
 
@@ -897,6 +916,11 @@ func collectDeliveryReadiness(ctx context.Context) DeliveryReadinessReport {
 		surfaces = append(surfaces, grokSurf)
 	}
 
+	// 9. DeepSeek Harness (`dsh` CLI / Desktop / Web / ACP).
+	if dshSurf, ok := collectDeepSeekHarnessReadiness(); ok {
+		surfaces = append(surfaces, dshSurf)
+	}
+
 	return DeliveryReadinessReport{
 		Platform: PlatformReadiness{
 			OS:                  goruntime.GOOS,
@@ -989,6 +1013,296 @@ func collectGrokBotReadiness() (SurfaceReadiness, bool) {
 		WakeupCapability:    "none",
 		CanWakeFromIdle:     false,
 		CanSendTurn:         false,
+		BusyTurnAutoDeliver: false,
+		ConfigPath:          configPath,
+		Detail:              detail,
+		NextAction:          nextAction,
+	}, true
+}
+
+type dshPatchTarget struct {
+	profile    string
+	targetName string
+	path       string
+}
+
+func deepSeekHarnessConfigDir() string {
+	if v := strings.TrimSpace(os.Getenv("LAP_DSH_HOME")); v != "" {
+		return filepath.Clean(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("DSH_HOME")); v != "" {
+		return filepath.Clean(v)
+	}
+	if strings.TrimSpace(os.Getenv("LAP_HOME")) != "" {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".dsh")
+}
+
+func deepSeekHarnessProfilePatchTargets() []dshPatchTarget {
+	dir := deepSeekHarnessConfigDir()
+	if dir == "" {
+		return nil
+	}
+	profilesDir := filepath.Join(dir, "profiles")
+	var out []dshPatchTarget
+	for _, prof := range []string{"desktop", "web"} {
+		profPath := filepath.Join(profilesDir, prof)
+		if fi, err := os.Stat(profPath); err == nil && fi.IsDir() {
+			out = append(out, dshPatchTarget{
+				profile:    prof,
+				targetName: "deepseek-harness-" + prof + "-mcp",
+				path:       filepath.Join(profPath, "cordis.patch.yml"),
+			})
+		}
+	}
+	return out
+}
+
+func isDeepSeekHarnessMCPRegistered(patchPath string) bool {
+	if strings.TrimSpace(patchPath) == "" {
+		return false
+	}
+	data, err := os.ReadFile(patchPath)
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	var doc yaml.Node
+	if yaml.Unmarshal(data, &doc) != nil || len(doc.Content) == 0 {
+		return false
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.SequenceNode {
+		return false
+	}
+	return findDeepSeekLapServerNode(root) != nil
+}
+
+func yamlMapGet(m *yaml.Node, key string) *yaml.Node {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}
+
+func yamlMapSet(m *yaml.Node, key string, val *yaml.Node) {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			m.Content[i+1] = val
+			return
+		}
+	}
+	m.Content = append(m.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, val)
+}
+
+func findDeepSeekLapServerNode(seq *yaml.Node) *yaml.Node {
+	if seq == nil || seq.Kind != yaml.SequenceNode {
+		return nil
+	}
+	isLapRow := func(item *yaml.Node) bool {
+		if item == nil || item.Kind != yaml.MappingNode {
+			return false
+		}
+		if idNode := yamlMapGet(item, "id"); idNode != nil && idNode.Value == "mcp-server-lap" {
+			return true
+		}
+		if nameNode := yamlMapGet(item, "name"); nameNode != nil && nameNode.Value == "@deepseek-ai/dsh-mcp-manager/server" {
+			if cfg := yamlMapGet(item, "config"); cfg != nil {
+				if sn := yamlMapGet(cfg, "serverName"); sn != nil && sn.Value == "lap" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, entry := range seq.Content {
+		if isLapRow(entry) {
+			return entry
+		}
+		if ins := yamlMapGet(entry, "insert"); ins != nil && ins.Kind == yaml.SequenceNode {
+			for _, sub := range ins.Content {
+				if isLapRow(sub) {
+					return sub
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func buildDeepSeekLapServerRowNode(exe string) *yaml.Node {
+	argsSeq := &yaml.Node{
+		Kind: yaml.SequenceNode,
+		Tag:  "!!seq",
+		Content: []*yaml.Node{
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "mcp"},
+		},
+	}
+	cfgMap := &yaml.Node{
+		Kind: yaml.MappingNode,
+		Tag:  "!!map",
+		Content: []*yaml.Node{
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "serverName"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "lap"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "transport"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "stdio"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "command"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: exe},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "args"},
+			argsSeq,
+		},
+	}
+	return &yaml.Node{
+		Kind: yaml.MappingNode,
+		Tag:  "!!map",
+		Content: []*yaml.Node{
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "id"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "mcp-server-lap"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "name"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "@deepseek-ai/dsh-mcp-manager/server"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "config"},
+			cfgMap,
+		},
+	}
+}
+
+// mergeDeepSeekHarnessMCPConfigYAML idempotently registers `@deepseek-ai/dsh-mcp-manager/server`
+// (`serverName: lap`) inside a DeepSeek Harness profile `cordis.patch.yml`, preserving existing
+// YAML entries, comments, and custom tags (`!!js`).
+func mergeDeepSeekHarnessMCPConfigYAML(patchPath, exe string) error {
+	if strings.TrimSpace(patchPath) == "" {
+		return fmt.Errorf("cannot resolve DeepSeek Harness cordis.patch.yml path")
+	}
+	if err := os.MkdirAll(filepath.Dir(patchPath), 0o755); err != nil {
+		return err
+	}
+
+	var doc yaml.Node
+	if data, err := os.ReadFile(patchPath); err == nil && len(strings.TrimSpace(string(data))) > 0 {
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			return fmt.Errorf("parse existing %s: %w", patchPath, err)
+		}
+	}
+
+	var seq *yaml.Node
+	if len(doc.Content) == 0 {
+		seq = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+		doc = yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{seq}}
+	} else if doc.Content[0].Kind == yaml.SequenceNode {
+		seq = doc.Content[0]
+		seq.Style = 0
+	} else {
+		return fmt.Errorf("expected top-level YAML array in %s", patchPath)
+	}
+
+	rowNode := buildDeepSeekLapServerRowNode(exe)
+	if existing := findDeepSeekLapServerNode(seq); existing != nil {
+		existing.Content = rowNode.Content
+	} else {
+		insertEntry := &yaml.Node{
+			Kind: yaml.MappingNode,
+			Tag:  "!!map",
+			Content: []*yaml.Node{
+				{Kind: yaml.ScalarNode, Tag: "!!str", Value: "insert"},
+				{Kind: yaml.SequenceNode, Tag: "!!seq", Content: []*yaml.Node{rowNode}},
+			},
+		}
+		seq.Content = append(seq.Content, insertEntry)
+	}
+
+	var buf strings.Builder
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		_ = enc.Close()
+		return err
+	}
+	if err := enc.Close(); err != nil {
+		return err
+	}
+	return os.WriteFile(patchPath, []byte(buf.String()), 0o644)
+}
+
+func collectDeepSeekHarnessReadiness() (SurfaceReadiness, bool) {
+	dshBin, dshSource := lapruntime.ResolveDeepSeekHarnessBinaryDetail()
+	dshHome := deepSeekHarnessConfigDir()
+
+	hasSessions := dshHome != "" && func() bool {
+		fi, err := os.Stat(filepath.Join(dshHome, "sessions"))
+		return err == nil && fi.IsDir()
+	}()
+	targets := deepSeekHarnessProfilePatchTargets()
+	hasDesktopApp := false
+	if goruntime.GOOS == "darwin" && os.Getenv("LAP_DSH_SKIP_APP_BUNDLE") != "1" && strings.TrimSpace(os.Getenv("LAP_HOME")) == "" {
+		if _, err := os.Stat("/Applications/DeepSeek Harness.app"); err == nil {
+			hasDesktopApp = true
+		}
+	}
+
+	if dshBin == "" && !hasSessions && len(targets) == 0 && !hasDesktopApp {
+		return SurfaceReadiness{}, false
+	}
+
+	registeredProfiles := []string{}
+	for _, t := range targets {
+		if isDeepSeekHarnessMCPRegistered(t.path) {
+			registeredProfiles = append(registeredProfiles, t.profile)
+		}
+	}
+
+	configPath := dshBin
+	if configPath == "" && dshHome != "" {
+		configPath = dshHome
+	}
+
+	var notes []string
+	if dshSource != "" && dshSource != "path" {
+		notes = append(notes, fmt.Sprintf("discovered %s binary at %s", dshSource, dshBin))
+	}
+	if len(registeredProfiles) > 0 {
+		notes = append(notes, fmt.Sprintf("`lap` MCP registered in %s profile(s)", strings.Join(registeredProfiles, "+")))
+	} else if len(targets) > 0 {
+		notes = append(notes, "`lap` MCP not yet registered in `cordis.patch.yml`")
+	}
+
+	status := "ready"
+	canSendTurn := dshBin != ""
+	nextAction := ""
+	if dshBin == "" {
+		status = "missing_cli"
+		nextAction = "Install DeepSeek Harness CLI (`dsh`) to enable headless `--session-id` turns and managed PeerHost sessions."
+	} else if len(targets) > 0 && len(registeredProfiles) == 0 {
+		nextAction = "Run `agents setup --deepseek-harness` to register the `lap` MCP server in DeepSeek Harness profile `cordis.patch.yml`."
+	}
+
+	detail := "Supports headless `dsh --profile headless --json --session-id <id>` (`agent_send(mode='turn')`), live `.sock` push when managed via `agents spawn --driver deepseek-harness --bg`, and read-only `.jsonl.zstd` + `session.lock` indexing"
+	if len(notes) > 0 {
+		detail += " (" + strings.Join(notes, "; ") + ")"
+	}
+	detail += "."
+
+	surface := "cli"
+	if hasDesktopApp || len(targets) > 0 {
+		surface = "cli+desktop"
+	}
+
+	return SurfaceReadiness{
+		ID:                  "deepseek-harness",
+		Driver:              "deepseek-harness",
+		Surface:             surface,
+		Status:              status,
+		WakeupCapability:    "none",
+		CanWakeFromIdle:     false,
+		CanSendTurn:         canSendTurn,
 		BusyTurnAutoDeliver: false,
 		ConfigPath:          configPath,
 		Detail:              detail,

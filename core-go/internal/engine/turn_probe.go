@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/indexer"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/rpc"
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/runtime"
@@ -257,6 +259,8 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 						nativeURI = "lap://opencode/" + nativeConvID
 					case "gemini-cli", "gemini":
 						nativeURI = "lap://gemini-cli/" + nativeConvID
+					case "deepseek-harness", "dsh":
+						nativeURI = "lap://deepseek-harness/" + nativeConvID
 					}
 				}
 				snap.NativeSessionURI = nativeURI
@@ -296,6 +300,13 @@ func probeManagedSession(ctx context.Context, st *store.Store, mgr *runtime.Mana
 						}
 						if transcriptPath == "" && nativeURI != "" {
 							transcriptPath = indexer.ResolveClaudeTranscriptPath("claude-code", nativeURI)
+						}
+					case "deepseek-harness", "dsh":
+						if nativeConvID != "" {
+							transcriptPath, _ = indexer.ResolveDeepSeekHarnessTranscriptPath(nativeConvID)
+						}
+						if transcriptPath == "" && nativeURI != "" {
+							transcriptPath, _ = indexer.ResolveDeepSeekHarnessTranscriptPath(nativeURI)
 						}
 					}
 				}
@@ -1171,6 +1182,8 @@ func driverSourceKind(driver string) string {
 		return "opencode_sqlite"
 	case "grok-bot":
 		return "grokbot_client_replica"
+	case "deepseek-harness", "dsh":
+		return "deepseek_harness_jsonl"
 	default:
 		return "raw_jsonl"
 	}
@@ -1416,9 +1429,133 @@ func parseDriverRawFile(driver string, r io.Reader) ([]TurnRecord, int64, error)
 		return parseAntigravityTranscript(r)
 	case "gemini-cli", "gemini":
 		return parseGeminiChatJSON(r)
+	case "deepseek-harness", "dsh":
+		return parseDeepSeekHarnessTranscript(r)
 	default:
 		return parseGenericJSONL(r)
 	}
+}
+
+// parseDeepSeekHarnessTranscript parses DeepSeek Harness session.v*.jsonl(.zstd) turn boundaries,
+// transparently decompressing Zstandard frames when the stream starts with Zstd magic bytes.
+func parseDeepSeekHarnessTranscript(r io.Reader) ([]TurnRecord, int64, error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var lineReader io.Reader = br
+	var dec *zstd.Decoder
+	if magic, err := br.Peek(4); err == nil && len(magic) == 4 &&
+		magic[0] == 0x28 && magic[1] == 0xB5 && magic[2] == 0x2F && magic[3] == 0xFD {
+		d, dErr := zstd.NewReader(br)
+		if dErr != nil {
+			return nil, 0, dErr
+		}
+		dec = d
+		defer dec.Close()
+		lineReader = dec
+	}
+
+	var turns []TurnRecord
+	offset, err := readJSONLLines(lineReader, func(lineNum int, line []byte) {
+		var env struct {
+			Type string          `json:"type"`
+			Time int64           `json:"time"`
+			Data json.RawMessage `json:"data"`
+		}
+		if json.Unmarshal(line, &env) != nil {
+			return
+		}
+		switch env.Type {
+		case "turn/start":
+			var p struct {
+				Turn int64 `json:"turn"`
+			}
+			_ = json.Unmarshal(env.Data, &p)
+			seq := int64(len(turns) + 1)
+			tid := fmt.Sprintf("turn-%d", seq)
+			if p.Turn > 0 {
+				tid = fmt.Sprintf("turn-%d", p.Turn)
+			}
+			turns = append(turns, TurnRecord{
+				TurnSeq:          seq,
+				TurnID:           tid,
+				Status:           "running",
+				MilestoneSummary: "turn started",
+				MilestoneFP:      fmt.Sprintf("t%d-started", seq),
+				StartedAt:        env.Time,
+			})
+		case "step/start":
+			if len(turns) == 0 {
+				turns = append(turns, TurnRecord{TurnSeq: 1, TurnID: "turn-1", Status: "running", StartedAt: env.Time})
+			}
+			last := &turns[len(turns)-1]
+			last.StepCount++
+		case "tool/call":
+			if len(turns) == 0 {
+				turns = append(turns, TurnRecord{TurnSeq: 1, TurnID: "turn-1", Status: "running", StartedAt: env.Time})
+			}
+			var p struct {
+				Name string `json:"name"`
+			}
+			_ = json.Unmarshal(env.Data, &p)
+			last := &turns[len(turns)-1]
+			last.StepCount++
+			if p.Name != "" {
+				last.MilestoneSummary = "tool: " + p.Name
+				last.MilestoneFP = fmt.Sprintf("t%d-s%d-%s", last.TurnSeq, last.StepCount, p.Name)
+			}
+		case "assistant/message":
+			if len(turns) == 0 {
+				turns = append(turns, TurnRecord{TurnSeq: 1, TurnID: "turn-1", Status: "running", StartedAt: env.Time})
+			}
+			var p struct {
+				Message struct {
+					Content []struct {
+						Type string `json:"type"`
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"message"`
+			}
+			if json.Unmarshal(env.Data, &p) == nil {
+				var texts []string
+				for _, blk := range p.Message.Content {
+					if blk.Type == "text" && strings.TrimSpace(blk.Text) != "" {
+						texts = append(texts, strings.TrimSpace(blk.Text))
+					}
+				}
+				if len(texts) > 0 {
+					last := &turns[len(turns)-1]
+					last.Output = truncateOutput(strings.Join(texts, "\n"), 2000)
+				}
+			}
+		case "turn/end":
+			if len(turns) == 0 {
+				turns = append(turns, TurnRecord{TurnSeq: 1, TurnID: "turn-1", StartedAt: env.Time})
+			}
+			var p struct {
+				Reason struct {
+					Kind string `json:"kind"`
+				} `json:"reason"`
+			}
+			_ = json.Unmarshal(env.Data, &p)
+			last := &turns[len(turns)-1]
+			last.EndedAt = env.Time
+			switch strings.ToLower(strings.TrimSpace(p.Reason.Kind)) {
+			case "error", "failed":
+				last.Status = "failed"
+				last.EndReason = "dsh_turn_error"
+			case "aborted", "cancelled", "interrupted":
+				last.Status = "interrupted"
+				last.EndReason = "dsh_turn_aborted"
+			default:
+				last.Status = "completed"
+				last.EndReason = "dsh_turn_end"
+			}
+		}
+	})
+	if err != nil && len(turns) > 0 && dec != nil {
+		// Tolerate torn-tail zstd frames while a writer is mid-flush.
+		return turns, offset, nil
+	}
+	return turns, offset, err
 }
 
 func readJSONLLines(r io.Reader, fn func(lineNum int, line []byte)) (int64, error) {
