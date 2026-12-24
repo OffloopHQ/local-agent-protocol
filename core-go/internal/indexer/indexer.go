@@ -1,7 +1,6 @@
 package indexer
 
 import (
-	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -108,10 +107,14 @@ func eagerRetentionCutoffMs(opts SyncOptions) int64 {
 
 // SyncReport summarizes the outcome of a SyncAll pass.
 type SyncReport struct {
-	SessionsUpserted int      `json:"sessionsUpserted"`
-	EventsIndexed    int      `json:"eventsIndexed"`
-	SourcesScanned   int      `json:"sourcesScanned"`
-	Warnings         []string `json:"warnings,omitempty"`
+	SessionsUpserted          int      `json:"sessionsUpserted"`
+	EventsIndexed             int      `json:"eventsIndexed"`
+	SourcesScanned            int      `json:"sourcesScanned"`
+	CodexEventsUpgraded       int      `json:"codexEventsUpgraded,omitempty"`
+	CodexUpgradePending       bool     `json:"codexUpgradePending,omitempty"`
+	OversizedCompactedSkipped int      `json:"oversizedCompactedSkipped,omitempty"`
+	OversizedDrainPaused      int      `json:"oversizedDrainPaused,omitempty"`
+	Warnings                  []string `json:"warnings,omitempty"`
 }
 
 // SyncAll scans supported local agent harnesses (or only opts.Drivers when non-empty)
@@ -440,12 +443,25 @@ type rawLine struct {
 	RawLen    int64
 }
 
+type jsonlReadResult struct {
+	Lines            []rawLine
+	NextOffset       int64
+	OversizedSkipped int
+	IncompleteTail   bool
+	HitDrainBudget   bool
+}
+
 // readJSONLLinesIncremental reads complete lines starting at startOffset.
 // If the file shrank below startOffset, it resets to 0.
 func readJSONLLinesIncremental(ctx context.Context, path string, startOffset int64) ([]rawLine, int64, int64, error) {
+	res, mtimeMs, err := readJSONLLinesIncrementalWithOptions(ctx, path, startOffset, false)
+	return res.Lines, res.NextOffset, mtimeMs, err
+}
+
+func readJSONLLinesIncrementalWithOptions(ctx context.Context, path string, startOffset int64, allowCodexCompacted bool) (jsonlReadResult, int64, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, startOffset, 0, err
+		return jsonlReadResult{NextOffset: startOffset}, 0, err
 	}
 	size := info.Size()
 	mtimeMs := info.ModTime().UnixMilli()
@@ -454,61 +470,49 @@ func readJSONLLinesIncremental(ctx context.Context, path string, startOffset int
 		startOffset = 0
 	}
 	if startOffset == size {
-		return nil, startOffset, mtimeMs, nil
+		return jsonlReadResult{NextOffset: startOffset}, mtimeMs, nil
 	}
 
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, startOffset, mtimeMs, err
+		return jsonlReadResult{NextOffset: startOffset}, mtimeMs, err
 	}
 	defer f.Close()
 
 	if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
-		return nil, startOffset, mtimeMs, err
+		return jsonlReadResult{NextOffset: startOffset}, mtimeMs, err
 	}
 
-	r := bufio.NewReaderSize(f, 64*1024)
-	curOffset := startOffset
-	var lines []rawLine
+	res, err := readJSONLLinesFromReaderWithOptions(ctx, f, startOffset, allowCodexCompacted)
+	return res, mtimeMs, err
+}
 
+func readJSONLLinesFromReaderWithOptions(ctx context.Context, src io.Reader, startOffset int64, allowCodexCompacted bool) (jsonlReadResult, error) {
+	sc := newJSONLStreamScanner(ctx, src, startOffset, allowCodexCompacted, nil)
+	res := jsonlReadResult{NextOffset: startOffset}
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, startOffset, mtimeMs, err
+		ln, ok := sc.Next()
+		if !ok {
+			break
 		}
-		lineOffset := curOffset
-		trimmed, rawByteLen, hasNewline, tooLong, readErr := readBoundedLine(ctx, r, maxRawHydrateBytes, true)
-		if err := ctx.Err(); err != nil {
-			return nil, startOffset, mtimeMs, err
-		}
-		if tooLong {
-			return nil, startOffset, mtimeMs, ErrRawSourceUnavailable
-		}
-		if rawByteLen > 0 {
-			if !hasNewline && errors.Is(readErr, io.EOF) {
-				// Accept final line without trailing newline only if it is valid JSON;
-				// otherwise leave cursor before it in case a writer is mid-flush.
-				if len(trimmed) > 0 && !json.Valid(trimmed) {
-					break
-				}
-			}
-			curOffset += rawByteLen
-			if len(trimmed) > 0 {
-				lines = append(lines, rawLine{
-					Data:      trimmed,
-					RawOffset: lineOffset,
-					RawLen:    int64(len(trimmed)),
-				})
-			}
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return lines, curOffset, mtimeMs, readErr
-		}
+		res.Lines = append(res.Lines, ln)
 	}
-
-	return lines, curOffset, mtimeMs, nil
+	res.NextOffset = sc.curOffset
+	res.OversizedSkipped = sc.oversizedSkipped
+	switch sc.stop {
+	case scanStopEOF:
+		return res, nil
+	case scanStopTruncatedTail, scanStopOversizedIncomplete:
+		res.IncompleteTail = true
+		return res, nil
+	case scanStopDrainBudget:
+		res.HitDrainBudget = true
+		return res, nil
+	case scanStopReadErr:
+		return res, sc.stopErr
+	default:
+		return res, ErrRawSourceUnavailable
+	}
 }
 
 func bytesTrimRightCRLF(b []byte) []byte {
@@ -778,37 +782,44 @@ func extractFilesFromMap(m map[string]any) []string {
 	return out
 }
 
-func parseTimestampMs(v any, fallback int64) int64 {
-	if fallback == 0 {
-		fallback = time.Now().UnixMilli()
-	}
+func parseStrictTimestampMs(v any) (int64, bool) {
 	switch t := v.(type) {
 	case string:
 		t = strings.TrimSpace(t)
 		if t == "" {
-			return fallback
+			return 0, false
 		}
 		if parsed, err := time.Parse(time.RFC3339Nano, t); err == nil {
-			return parsed.UnixMilli()
+			return parsed.UnixMilli(), true
 		}
 		if parsed, err := time.Parse(time.RFC3339, t); err == nil {
-			return parsed.UnixMilli()
+			return parsed.UnixMilli(), true
 		}
-		if n, err := strconv.ParseInt(t, 10, 64); err == nil {
-			return normalizeEpochMs(n)
+		if n, err := strconv.ParseInt(t, 10, 64); err == nil && n > 0 {
+			return normalizeEpochMs(n), true
 		}
 	case float64:
 		if t > 0 {
-			return normalizeEpochMs(int64(t))
+			return normalizeEpochMs(int64(t)), true
 		}
 	case int64:
 		if t > 0 {
-			return normalizeEpochMs(t)
+			return normalizeEpochMs(t), true
 		}
 	case json.Number:
 		if n, err := t.Int64(); err == nil && n > 0 {
-			return normalizeEpochMs(n)
+			return normalizeEpochMs(n), true
 		}
+	}
+	return 0, false
+}
+
+func parseTimestampMs(v any, fallback int64) int64 {
+	if ts, ok := parseStrictTimestampMs(v); ok {
+		return ts
+	}
+	if fallback == 0 {
+		return time.Now().UnixMilli()
 	}
 	return fallback
 }

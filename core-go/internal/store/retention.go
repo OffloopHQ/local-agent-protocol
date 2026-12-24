@@ -86,12 +86,13 @@ func (s *Store) CheckpointTruncate(ctx context.Context) error {
 	return err
 }
 
-// ListTranscriptSourcesForSession returns all recorded transcript_sources for a session.
+// ListTranscriptSourcesForSession returns all recorded non-watermark transcript_sources for a session.
 func (s *Store) ListTranscriptSourcesForSession(ctx context.Context, sessionURI string) ([]TranscriptSource, error) {
 	var out []TranscriptSource
 	err := s.db.NewSelect().
 		Model(&out).
 		Where("session_uri = ?", sessionURI).
+		Where("source_kind != ?", "watermark").
 		Order("mtime_ms DESC").
 		Scan(ctx)
 	if err != nil {

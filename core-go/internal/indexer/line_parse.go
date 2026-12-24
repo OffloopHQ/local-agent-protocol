@@ -185,22 +185,7 @@ func parseCodexLineEvents(obj map[string]any, maxBytes int) []ParsedDiskEvent {
 		switch itemType {
 		case "function_call", "custom_tool_call":
 			toolName := stringFromMap(item, "name")
-			argsRaw := item["arguments"]
-			var files []string
-			var argText string
-			switch a := argsRaw.(type) {
-			case string:
-				argText = a
-				var argMap map[string]any
-				if json.Unmarshal([]byte(a), &argMap) == nil {
-					files = append(files, extractFilesFromMap(argMap)...)
-				}
-			case map[string]any:
-				files = append(files, extractFilesFromMap(a)...)
-				if b, err := json.Marshal(a); err == nil {
-					argText = string(b)
-				}
-			}
+			argText, files := extractCodexToolInput(itemType, toolName, item)
 			snippet := strings.TrimSpace(toolName + " " + argText)
 			events = append(events, ParsedDiskEvent{
 				TurnID:       turnID,
@@ -212,7 +197,10 @@ func parseCodexLineEvents(obj map[string]any, maxBytes int) []ParsedDiskEvent {
 			})
 
 		case "function_call_output", "custom_tool_call_output":
-			outText := stringFromMap(item, "output", "text")
+			outText := extractCodexToolOutputText(item["output"])
+			if outText == "" {
+				outText = stringFromMap(item, "text")
+			}
 			events = append(events, ParsedDiskEvent{
 				TurnID: turnID,
 				Role:   "tool",
@@ -321,4 +309,290 @@ func parseCodexLineEvents(obj map[string]any, maxBytes int) []ParsedDiskEvent {
 		}
 	}
 	return events
+}
+
+const (
+	maxCodexPatchScanBytes = 256 * 1024
+	maxCodexPatchFiles     = 64
+	maxCodexPatchPathBytes = 512
+)
+
+func extractCodexToolInput(itemType, toolName string, item map[string]any) (string, []string) {
+	var raw any
+	if itemType == "custom_tool_call" {
+		raw = item["input"]
+		if isEmptyCodexRawInput(raw) {
+			raw = item["arguments"]
+		}
+	} else {
+		raw = item["arguments"]
+	}
+
+	var files []string
+	var argText string
+	switch a := raw.(type) {
+	case string:
+		argText = strings.TrimSpace(a)
+		if argText != "" {
+			var argMap map[string]any
+			if json.Unmarshal([]byte(argText), &argMap) == nil {
+				files = append(files, extractFilesFromMap(argMap)...)
+			} else if itemType == "custom_tool_call" && strings.EqualFold(toolName, "apply_patch") {
+				files = append(files, extractCodexPatchFiles(a)...)
+			}
+		}
+	case map[string]any:
+		files = append(files, extractFilesFromMap(a)...)
+		if b, err := json.Marshal(a); err == nil {
+			argText = string(b)
+		}
+	case []any:
+		argText = extractCodexToolOutputText(a)
+	}
+	return argText, files
+}
+
+func isEmptyCodexRawInput(v any) bool {
+	if v == nil {
+		return true
+	}
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s) == ""
+	}
+	return false
+}
+
+// extractCodexPatchFiles parses file paths from complete Codex apply_patch blocks
+// (`*** Begin Patch` ... `*** End Patch`), covering Add, Update, Delete, and Move to.
+func extractCodexPatchFiles(patch string) []string {
+	if len(patch) == 0 {
+		return nil
+	}
+	if len(patch) > maxCodexPatchScanBytes {
+		patch = patch[:maxCodexPatchScanBytes]
+	}
+	lines := strings.Split(patch, "\n")
+	var out []string
+	seen := make(map[string]struct{})
+	inPatch := false
+	var blockPaths []string
+
+	flush := func() {
+		for _, p := range blockPaths {
+			if _, dup := seen[p]; dup {
+				continue
+			}
+			if len(out) >= maxCodexPatchFiles {
+				break
+			}
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+		blockPaths = blockPaths[:0]
+	}
+
+	for _, rawLine := range lines {
+		line := strings.TrimSuffix(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if !inPatch {
+			if trimmed == "*** Begin Patch" {
+				inPatch = true
+				blockPaths = blockPaths[:0]
+			}
+			continue
+		}
+		if trimmed == "*** End Patch" {
+			flush()
+			inPatch = false
+			if len(out) >= maxCodexPatchFiles {
+				break
+			}
+			continue
+		}
+		for _, prefix := range []string{
+			"*** Add File: ",
+			"*** Update File: ",
+			"*** Delete File: ",
+			"*** Move to: ",
+		} {
+			if strings.HasPrefix(line, prefix) {
+				cand := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+				if isSafeCodexPatchPath(cand) {
+					blockPaths = append(blockPaths, cand)
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
+func isSafeCodexPatchPath(p string) bool {
+	if p == "" || len(p) > maxCodexPatchPathBytes {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// extractCodexToolOutputText aligns with openai/codex FunctionCallOutputBody::to_text(),
+// extracting plain text from strings, structured content-item arrays, or bounded allowlisted maps
+// while explicitly skipping image/audio/encrypted/unknown payloads.
+func extractCodexToolOutputText(v any) string {
+	return extractCodexToolOutputValue(v, 0)
+}
+
+func extractCodexToolOutputValue(v any, depth int) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case []any:
+		parts := make([]string, 0, len(x))
+		for _, elem := range x {
+			switch blk := elem.(type) {
+			case string:
+				if s := strings.TrimSpace(blk); s != "" {
+					parts = append(parts, s)
+				}
+			case map[string]any:
+				if s := extractCodexToolOutputBlockText(blk); s != "" {
+					parts = append(parts, s)
+				}
+			}
+		}
+		return strings.Join(parts, "\n")
+	case map[string]any:
+		return extractCodexToolOutputMap(x, depth)
+	default:
+		return ""
+	}
+}
+
+func isAllowlistedCodexTextBlock(blk map[string]any) bool {
+	if len(blk) == 0 {
+		return false
+	}
+	if rawType, hasType := blk["type"]; hasType {
+		t, ok := rawType.(string)
+		if !ok {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "input_text", "output_text", "text":
+			return true
+		case "":
+		default:
+			return false
+		}
+	}
+	for _, forbidden := range []string{"encrypted_content", "image_url", "audio_url", "file_id", "data"} {
+		if _, exists := blk[forbidden]; exists {
+			return false
+		}
+	}
+	return true
+}
+
+func extractCodexToolOutputBlockText(blk map[string]any) string {
+	if !isAllowlistedCodexTextBlock(blk) {
+		return ""
+	}
+	return stringFromMap(blk, "text", "output_text", "input_text")
+}
+
+func extractCodexToolOutputMap(m map[string]any, depth int) string {
+	if !isAllowlistedCodexTextBlock(m) {
+		return ""
+	}
+	if s := stringFromMap(m, "text", "output_text", "input_text"); s != "" {
+		return s
+	}
+	if depth > 0 {
+		return ""
+	}
+	if nested, ok := m["output"]; ok {
+		if s := extractCodexToolOutputValue(nested, depth+1); s != "" {
+			return s
+		}
+	}
+	if nested, ok := m["content"]; ok {
+		if s := extractCodexToolOutputValue(nested, depth+1); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// codexLegacyV1ToolProjection reproduces the exact legacy v1 Codex tool projection for
+// response_item tool calls and tool outputs and reports whether the v1 projection
+// differs from the current v2 parser output.
+func codexLegacyV1ToolProjection(obj map[string]any, maxBytes int) (ParsedDiskEvent, bool) {
+	if stringFromMap(obj, "type") != "response_item" {
+		return ParsedDiskEvent{}, false
+	}
+	item, _ := obj["payload"].(map[string]any)
+	if item == nil {
+		item = obj
+	}
+	itemType := stringFromMap(item, "type")
+	turnID := stringFromMap(item, "id", "call_id", "turn_id")
+
+	var v1 ParsedDiskEvent
+	switch itemType {
+	case "function_call", "custom_tool_call":
+		toolName := stringFromMap(item, "name")
+		argsRaw := item["arguments"]
+		var files []string
+		var argText string
+		switch a := argsRaw.(type) {
+		case string:
+			argText = a
+			var argMap map[string]any
+			if json.Unmarshal([]byte(a), &argMap) == nil {
+				files = append(files, extractFilesFromMap(argMap)...)
+			}
+		case map[string]any:
+			files = append(files, extractFilesFromMap(a)...)
+			if b, err := json.Marshal(a); err == nil {
+				argText = string(b)
+			}
+		}
+		snippet := strings.TrimSpace(toolName + " " + argText)
+		v1 = ParsedDiskEvent{
+			TurnID:       turnID,
+			Role:         "assistant",
+			Kind:         "tool_call",
+			ToolName:     toolName,
+			FilesTouched: normalizeFilesTouched(files),
+			Text:         truncateSnippet(snippet, maxBytes),
+		}
+
+	case "function_call_output", "custom_tool_call_output":
+		outText := stringFromMap(item, "output", "text")
+		v1 = ParsedDiskEvent{
+			TurnID:       turnID,
+			Role:         "tool",
+			Kind:         "tool_result",
+			FilesTouched: nil,
+			Text:         truncateSnippet(outText, maxBytes),
+		}
+
+	default:
+		return ParsedDiskEvent{}, false
+	}
+
+	v2Events := parseCodexLineEvents(obj, maxBytes)
+	if len(v2Events) != 1 {
+		return ParsedDiskEvent{}, false
+	}
+	v2 := v2Events[0]
+	v2.FilesTouched = normalizeFilesTouched(v2.FilesTouched)
+	if v1.Text == v2.Text && marshalFilesTouched(v1.FilesTouched) == marshalFilesTouched(v2.FilesTouched) {
+		return ParsedDiskEvent{}, false
+	}
+	return v1, true
 }
