@@ -308,7 +308,7 @@ func ServeBroker(ctx context.Context, version string, opts BrokerOptions) error 
 	if err != nil {
 		return err
 	}
-	st, err := store.Open(ctx, dbPath)
+	st, err := store.Open(store.WithBrokerStartupSocket(ctx, sockPath), dbPath)
 	if err != nil {
 		return err
 	}

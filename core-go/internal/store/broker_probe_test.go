@@ -268,3 +268,263 @@ func TestOpen_BrokerProbeRespectsSchemaVersionScopeAndBlocksDowngrade(t *testing
 	}
 	_ = fmt.Sprintf("verified broker isolation for %s", otherDB)
 }
+
+func TestOpen_DefersDuringLegacyBrokerStartupWindowBeforeListenAndAllowsNewBrokerSelfStart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("UDS broker startup-lock test requires Unix domain sockets")
+	}
+	ctx := context.Background()
+
+	t.Run("legacy_broker_opened_v8_paused_before_listen", func(t *testing.T) {
+		lapHome, err := os.MkdirTemp("/tmp", "lap-bp-start-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(lapHome)
+		dbPath := filepath.Join(lapHome, "state.db")
+		sockPath := filepath.Join(lapHome, "mcp.sock")
+		t.Setenv("LAP_HOME", lapHome)
+		t.Setenv("LAP_MCP_BROKER_SOCK", sockPath)
+
+		// 1. Seed legacy v8 DB and simulate legacy broker having completed store.Open
+		//    (migrate.lock released) while its parent shim still holds <sockPath>.lock
+		//    and net.Listen has NOT been called yet.
+		legacyDB, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer legacyDB.Close()
+		if err := applyMigrationsUpToNoLock(ctx, legacyDB, dbPath, LegacyWritableReaderSchemaVersion); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := legacyDB.Exec(`
+			INSERT INTO transcript_events (session_uri, turn_id, seq, role, kind, tool_name, files_touched, text_snippet, raw_file, raw_offset, raw_len, created_at)
+			VALUES ('lap://codex/startup-win', '', 1, 'user', 'message', '', '', 'startup_window_seed', '/tmp/sw.jsonl', 0, 20, 1000)
+		`); err != nil {
+			t.Fatal(err)
+		}
+
+		lockFile, err := os.OpenFile(sockPath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		acq, lockErr := tryLockFile(lockFile)
+		if lockErr != nil || !acq {
+			_ = lockFile.Close()
+			t.Fatalf("failed to hold mock parent startup lock: acq=%v err=%v", acq, lockErr)
+		}
+		defer func() {
+			_ = unlockFile(lockFile)
+			_ = lockFile.Close()
+		}()
+
+		// 2. Concurrent new CLI calls Open() during this startup window -> MUST defer v9!
+		cliSt, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("Open during broker startup window failed: %v", err)
+		}
+		if cliSt.NormalizedTranscriptSchema() {
+			_ = cliSt.Close()
+			t.Fatalf("Open MUST defer v9 while <sockPath>.lock is held (broker starting before net.Listen)")
+		}
+		def, reason := cliSt.DeferredCompressionUpgrade()
+		if !def || !strings.Contains(reason, "starting") {
+			_ = cliSt.Close()
+			t.Fatalf("expected deferred reason mentioning starting broker, got def=%v reason=%q", def, reason)
+		}
+
+		// Legacy broker's cached v8 SQL querying session_uri MUST still succeed!
+		var uri string
+		if err := legacyDB.QueryRow(`SELECT session_uri FROM transcript_events WHERE seq = 1`).Scan(&uri); err != nil || uri != "lap://codex/startup-win" {
+			_ = cliSt.Close()
+			t.Fatalf("legacy broker v8 query failed during startup window: uri=%q err=%v", uri, err)
+		}
+		_ = cliSt.Close()
+	})
+
+	t.Run("new_broker_self_start_does_not_deadlock_or_self_defer", func(t *testing.T) {
+		lapHome, err := os.MkdirTemp("/tmp", "lap-bp-self-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(lapHome)
+		dbPath := filepath.Join(lapHome, "state.db")
+		sockPath := filepath.Join(lapHome, "mcp.sock")
+		t.Setenv("LAP_HOME", lapHome)
+		t.Setenv("LAP_MCP_BROKER_SOCK", sockPath)
+
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := applyMigrationsUpToNoLock(ctx, rawDB, dbPath, LegacyWritableReaderSchemaVersion); err != nil {
+			_ = rawDB.Close()
+			t.Fatal(err)
+		}
+		_ = rawDB.Close()
+
+		// Simulate new parent shim holding <sockPath>.lock while spawning new ServeBroker.
+		lockFile, err := os.OpenFile(sockPath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		acq, lockErr := tryLockFile(lockFile)
+		if lockErr != nil || !acq {
+			_ = lockFile.Close()
+			t.Fatalf("failed to hold parent startup lock: acq=%v err=%v", acq, lockErr)
+		}
+		defer func() {
+			_ = unlockFile(lockFile)
+			_ = lockFile.Close()
+		}()
+
+		// New ServeBroker passes WithBrokerStartupSocket(ctx, sockPath) -> upgrades cleanly to v9!
+		st, err := Open(WithBrokerStartupSocket(ctx, sockPath), dbPath)
+		if err != nil {
+			t.Fatalf("new broker self-start Open failed: %v", err)
+		}
+		defer st.Close()
+		if !st.NormalizedTranscriptSchema() {
+			t.Fatalf("new broker self-start MUST NOT defer to v8 due to its own parent shim's startup lock")
+		}
+		if def, _ := st.DeferredCompressionUpgrade(); def {
+			t.Fatalf("new broker self-start should not report deferred upgrade")
+		}
+
+		// Meanwhile, an unrelated downgrade call (without WithBrokerStartupSocket) MUST refuse while startup lock is held!
+		if _, err := st.DowngradeLegacyTranscriptSchema(ctx); err == nil || !strings.Contains(err.Error(), "starting") {
+			t.Fatalf("expected downgrade to refuse while broker startup lock is held, got %v", err)
+		}
+	})
+}
+
+func TestOpen_SharedLegacyLeaseProtectsOpenV8StoreAfterLegacyBrokerExits(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("UDS broker probe test requires Unix domain sockets")
+	}
+	ctx := context.Background()
+	lapHome, err := os.MkdirTemp("/tmp", "lap-bp-lease-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(lapHome)
+	dbPath := filepath.Join(lapHome, "state.db")
+	sockPath := filepath.Join(lapHome, "mcp.sock")
+	t.Setenv("LAP_HOME", lapHome)
+	t.Setenv("LAP_MCP_BROKER_SOCK", sockPath)
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMigrationsUpToNoLock(ctx, rawDB, dbPath, LegacyWritableReaderSchemaVersion); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`
+		INSERT INTO transcript_events (session_uri, turn_id, seq, role, kind, tool_name, files_touched, text_snippet, raw_file, raw_offset, raw_len, created_at)
+		VALUES ('lap://codex/lease-s1', '', 1, 'user', 'message', '', '', 'lease_seed_token', '/tmp/lease.jsonl', 0, 20, 1000)
+	`); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	// 1. Start mock legacy v0.1.21 broker and open st1 (e.g. long-lived HTTP MCP) -> defers to v8 and holds shared lease.
+	stopLegacy := startMockBrokerUDS(t, sockPath, map[string]any{
+		"ok":      true,
+		"version": "0.1.21",
+		"pid":     999994,
+	})
+	st1, err := Open(ctx, dbPath)
+	if err != nil {
+		stopLegacy()
+		t.Fatalf("st1 Open failed: %v", err)
+	}
+	if st1.NormalizedTranscriptSchema() {
+		stopLegacy()
+		_ = st1.Close()
+		t.Fatalf("expected st1 to defer v9 while legacy broker active")
+	}
+
+	// 2. Legacy broker exits while st1 REMAINS OPEN!
+	stopLegacy()
+
+	// 3. Second Open (e.g. BackgroundSyncManager or another CLI) MUST observe st1's shared
+	//    legacy lease, stay on v8, and allow BOTH st1 and st2 to read & write without error!
+	st2, err := Open(ctx, dbPath)
+	if err != nil {
+		_ = st1.Close()
+		t.Fatalf("st2 Open while st1 holds legacy lease failed: %v", err)
+	}
+	if st2.NormalizedTranscriptSchema() {
+		_ = st1.Close()
+		_ = st2.Close()
+		t.Fatalf("st2 MUST NOT upgrade to v9 while st1 still holds an open deferred v8 Store")
+	}
+	if def2, _ := st2.DeferredCompressionUpgrade(); !def2 {
+		_ = st1.Close()
+		_ = st2.Close()
+		t.Fatalf("expected st2 to report DeferredCompressionUpgrade=true")
+	}
+
+	if err := st1.InsertTranscriptEvent(ctx, &TranscriptEvent{
+		SessionURI: "lap://codex/lease-s1", Seq: 2, Role: "user", Kind: "message",
+		TextSnippet: "lease_st1_write_token", RawFile: "/tmp/lease.jsonl", RawOffset: 20, RawLen: 24, CreatedAt: 2000,
+	}); err != nil {
+		_ = st1.Close()
+		_ = st2.Close()
+		t.Fatalf("st1 v8 write after st2 Open failed: %v", err)
+	}
+	if err := st2.InsertTranscriptEvent(ctx, &TranscriptEvent{
+		SessionURI: "lap://codex/lease-s1", Seq: 3, Role: "assistant", Kind: "message",
+		TextSnippet: "lease_st2_write_token", RawFile: "/tmp/lease.jsonl", RawOffset: 44, RawLen: 24, CreatedAt: 3000,
+	}); err != nil {
+		_ = st1.Close()
+		_ = st2.Close()
+		t.Fatalf("st2 v8 write failed: %v", err)
+	}
+	for _, tok := range []string{"lease_seed_token", "lease_st1_write_token", "lease_st2_write_token"} {
+		if h, err := st1.SearchTranscripts(ctx, tok, 5); err != nil || len(h) != 1 {
+			_ = st1.Close()
+			_ = st2.Close()
+			t.Fatalf("st1 search %s failed: hits=%+v err=%v", tok, h, err)
+		}
+		if h, err := st2.SearchTranscripts(ctx, tok, 5); err != nil || len(h) != 1 {
+			_ = st1.Close()
+			_ = st2.Close()
+			t.Fatalf("st2 search %s failed: hits=%+v err=%v", tok, h, err)
+		}
+	}
+
+	// 4. Close st1 while st2 stays open -> st3 STILL defers to v8!
+	_ = st1.Close()
+	st3, err := Open(ctx, dbPath)
+	if err != nil {
+		_ = st2.Close()
+		t.Fatalf("st3 Open failed: %v", err)
+	}
+	if st3.NormalizedTranscriptSchema() {
+		_ = st2.Close()
+		_ = st3.Close()
+		t.Fatalf("st3 MUST still defer v9 while st2 holds shared legacy lease")
+	}
+
+	// 5. Close ALL remaining v8 Stores -> st4 automatically upgrades to v9 with all 3 events intact!
+	_ = st2.Close()
+	_ = st3.Close()
+
+	st4, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("st4 Open after all legacy leases closed failed: %v", err)
+	}
+	defer st4.Close()
+	if !st4.NormalizedTranscriptSchema() {
+		t.Fatalf("expected st4 to automatically upgrade to v9 once all deferred v8 stores closed")
+	}
+	for _, tok := range []string{"lease_seed_token", "lease_st1_write_token", "lease_st2_write_token"} {
+		if h, err := st4.SearchTranscripts(ctx, tok, 5); err != nil || len(h) != 1 {
+			t.Fatalf("expected %s searchable after final v9 upgrade, got %+v err=%v", tok, h, err)
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,6 +28,8 @@ type Store struct {
 	normalizedTranscripts      bool
 	deferredCompressionUpgrade bool
 	deferredUpgradeReason      string
+	legacyLeaseMu              sync.Mutex
+	legacyLeaseRelease         func()
 }
 
 type Session struct {
@@ -182,6 +185,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 
 	var deferredUpgrade bool
 	var deferredReason string
+	var sharedLeaseRelease func()
 	migErr := withMigrationLock(ctx, dbPath, func() error {
 		if err := configureFreshAutoVacuum(ctx, sqldb); err != nil {
 			return err
@@ -190,24 +194,48 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		if verErr != nil {
 			return verErr
 		}
-		// If an existing pre-compression DB is actively served by a legacy MCP broker,
-		// defer the breaking schema v9 upgrade and operate in legacy v8 compatibility mode.
+		// If an existing pre-compression DB is actively served (or being started) by a legacy
+		// MCP broker, or another open Store holds a shared legacy v8 lease, defer schema v9
+		// and hold a shared legacy lease until Close() so no concurrent Open upgrades out from
+		// under this v8 connection.
 		if curVer > 0 && curVer < transcriptCompressionMigrationVersion {
 			if legacyBroker := probeActiveLegacyMCPBroker(ctx, dbPath); legacyBroker != nil {
 				deferredUpgrade = true
 				deferredReason = fmt.Sprintf("active legacy MCP broker detected (%s); deferred schema v9 upgrade to avoid disrupting running broker", legacyBroker.describe())
-				return applyMigrationsUpToNoLock(ctx, sqldb, dbPath, LegacyWritableReaderSchemaVersion)
+			} else {
+				exclRelease, acquired := tryAcquireLegacyLeaseExclusive(dbPath)
+				if acquired {
+					defer exclRelease()
+					return applyMigrationsNoLock(ctx, sqldb, dbPath)
+				}
+				deferredUpgrade = true
+				deferredReason = fmt.Sprintf("active legacy v8 store connection holds shared lease on %s; deferred schema v9 upgrade until legacy connections close", dbPath)
 			}
+			if err := applyMigrationsUpToNoLock(ctx, sqldb, dbPath, LegacyWritableReaderSchemaVersion); err != nil {
+				return err
+			}
+			rel, ok := acquireLegacyLeaseShared(dbPath)
+			if !ok {
+				return fmt.Errorf("acquire shared legacy lease on %s", dbPath)
+			}
+			sharedLeaseRelease = rel
+			return nil
 		}
 		return applyMigrationsNoLock(ctx, sqldb, dbPath)
 	})
 	if migErr != nil {
+		if sharedLeaseRelease != nil {
+			sharedLeaseRelease()
+		}
 		_ = sqldb.Close()
 		return nil, migErr
 	}
 
 	norm, err := detectNormalizedTranscriptSchema(ctx, sqldb)
 	if err != nil {
+		if sharedLeaseRelease != nil {
+			sharedLeaseRelease()
+		}
 		_ = sqldb.Close()
 		return nil, fmt.Errorf("detect transcript schema: %w", err)
 	}
@@ -220,6 +248,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		normalizedTranscripts:      norm,
 		deferredCompressionUpgrade: deferredUpgrade,
 		deferredUpgradeReason:      deferredReason,
+		legacyLeaseRelease:         sharedLeaseRelease,
 	}, nil
 }
 
@@ -300,11 +329,26 @@ func (s *Store) HasTranscriptEvents(ctx context.Context) bool {
 	return s.sqldb.QueryRowContext(ctx, "SELECT 1 FROM transcript_events LIMIT 1").Scan(&one) == nil
 }
 
-func (s *Store) Close() error {
-	if s.db != nil {
-		return s.db.Close()
+func (s *Store) releaseLegacyLease() {
+	if s == nil {
+		return
 	}
-	return nil
+	s.legacyLeaseMu.Lock()
+	rel := s.legacyLeaseRelease
+	s.legacyLeaseRelease = nil
+	s.legacyLeaseMu.Unlock()
+	if rel != nil {
+		rel()
+	}
+}
+
+func (s *Store) Close() error {
+	var err error
+	if s.db != nil {
+		err = s.db.Close()
+	}
+	s.releaseLegacyLease()
+	return err
 }
 
 func (s *Store) UpsertSession(ctx context.Context, sess *Session) error {

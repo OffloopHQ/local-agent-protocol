@@ -148,6 +148,9 @@ func OpenForReader(ctx context.Context, dbPath string, opts OpenForReaderOpts) (
 			if err != nil {
 				return err
 			}
+			if rel, ok := acquireLegacyLeaseShared(dbPath); ok {
+				rwStore.legacyLeaseRelease = rel
+			}
 			opened = rwStore
 			mode = ReaderDBModeRWIndexed
 			return nil
