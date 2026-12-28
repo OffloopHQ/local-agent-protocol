@@ -1243,9 +1243,15 @@ func (s *Store) compactTranscriptSnippetsInternal(ctx context.Context, opts Comp
 		} else if len(toWrite) > 0 {
 			runCompactBatchTestHook()
 			if !setRemainingBusyTimeout() {
-				lastID = prevLastID
-				stoppedByBudgetOrCap = true
-				break
+				if rep.Batches > 0 {
+					lastID = prevLastID
+					stoppedByBudgetOrCap = true
+					break
+				}
+				// Commit the already-encoded first batch with a tiny lock cap so
+				// slow CPUs or instrumented CI runs still make forward progress
+				// instead of discarding the same batch on every invocation.
+				busyGuard.set(ctx, 5*time.Millisecond)
 			}
 			var batchCompressed, batchCASSkipped int
 			tx, txErr := conn.BeginTx(ctx, nil)

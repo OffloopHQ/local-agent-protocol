@@ -109,29 +109,37 @@ func preflightTranscriptCompressionDiskSpace(ctx context.Context, sqldb *sql.DB,
 	return checkDiskSpaceAvailable(dbPath, requiredTranscriptCompressionFreeBytes(dbBytes), "v9 migration")
 }
 
-func loadRefLookupTx(ctx context.Context, tx *sql.Tx, query string) (byID map[int64]string, byVal map[string]int64, err error) {
+func scanRefTableTx(ctx context.Context, tx *sql.Tx, query string, visit func(id int64, val string)) error {
 	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	byID = make(map[int64]string)
-	byVal = make(map[string]int64)
 	for rows.Next() {
 		var id int64
 		var val string
 		if scanErr := rows.Scan(&id, &val); scanErr != nil {
 			_ = rows.Close()
-			return nil, nil, scanErr
+			return scanErr
 		}
-		byID[id] = val
-		byVal[val] = id
+		visit(id, val)
 	}
 	if rErr := rows.Err(); rErr != nil {
 		_ = rows.Close()
-		return nil, nil, rErr
+		return rErr
 	}
-	_ = rows.Close()
-	return byID, byVal, nil
+	return rows.Close()
+}
+
+func loadRefValToIDTx(ctx context.Context, tx *sql.Tx, query string) (map[string]int64, error) {
+	m := make(map[string]int64)
+	err := scanRefTableTx(ctx, tx, query, func(id int64, val string) { m[val] = id })
+	return m, err
+}
+
+func loadRefIDToValTx(ctx context.Context, tx *sql.Tx, query string) (map[int64]string, error) {
+	m := make(map[int64]string)
+	err := scanRefTableTx(ctx, tx, query, func(id int64, val string) { m[id] = val })
+	return m, err
 }
 
 func readTranscriptHighWaterTx(ctx context.Context, tx *sql.Tx) (int64, error) {
@@ -219,11 +227,11 @@ func migrateTranscriptCompressionUpTx(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("v9 backfill ref tables: %w", err)
 	}
 
-	_, sessRefMap, err := loadRefLookupTx(ctx, tx, `SELECT id, session_uri FROM transcript_session_refs`)
+	sessRefMap, err := loadRefValToIDTx(ctx, tx, `SELECT id, session_uri FROM transcript_session_refs`)
 	if err != nil {
 		return fmt.Errorf("v9 load session refs: %w", err)
 	}
-	_, pathRefMap, err := loadRefLookupTx(ctx, tx, `SELECT id, raw_file FROM transcript_path_refs`)
+	pathRefMap, err := loadRefValToIDTx(ctx, tx, `SELECT id, raw_file FROM transcript_path_refs`)
 	if err != nil {
 		return fmt.Errorf("v9 load path refs: %w", err)
 	}
@@ -476,11 +484,11 @@ func migrateTranscriptCompressionDownTx(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("down read high-water id: %w", err)
 	}
 
-	sessRefByID, _, err := loadRefLookupTx(ctx, tx, `SELECT id, session_uri FROM transcript_session_refs`)
+	sessRefByID, err := loadRefIDToValTx(ctx, tx, `SELECT id, session_uri FROM transcript_session_refs`)
 	if err != nil {
 		return fmt.Errorf("down read transcript_session_refs: %w", err)
 	}
-	pathRefByID, _, err := loadRefLookupTx(ctx, tx, `SELECT id, raw_file FROM transcript_path_refs`)
+	pathRefByID, err := loadRefIDToValTx(ctx, tx, `SELECT id, raw_file FROM transcript_path_refs`)
 	if err != nil {
 		return fmt.Errorf("down read transcript_path_refs: %w", err)
 	}
