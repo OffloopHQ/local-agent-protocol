@@ -224,7 +224,7 @@ func newCompactCmd() *cobra.Command {
 					return err
 				}
 				defer st.Close()
-				rep, err := st.DowngradeLegacyTranscriptSchema(cmd.Context(), batchSize)
+				rep, err := st.DowngradeLegacyTranscriptSchema(cmd.Context())
 				if err != nil {
 					return err
 				}
@@ -316,8 +316,8 @@ func newCompactCmd() *cobra.Command {
 	cmd.Flags().IntVar(&incVacuumPages, "incremental-vacuum-pages", 0, "Page cap for PRAGMA incremental_vacuum (0 = all when unbounded, 256 when budgeted)")
 	cmd.Flags().BoolVar(&enableIncrementalVacuum, "enable-incremental-vacuum", false, "Switch legacy upgraded DB to auto_vacuum=INCREMENTAL via one-time VACUUM (unbounded only)")
 	cmd.Flags().BoolVar(&fullVacuum, "full-vacuum", false, "Run full WAL checkpoint + VACUUM after compaction (unbounded only)")
-	cmd.Flags().BoolVar(&decompressAll, "decompress-all", false, "Decode all compressed snippets back to plaintext (required before legacy schema downgrade)")
-	cmd.Flags().BoolVar(&downgradeLegacy, "downgrade-legacy-schema", false, "Decode all compressed snippets and downgrade transcript schema back to legacy v8 for older LAP binaries")
+	cmd.Flags().BoolVar(&decompressAll, "decompress-all", false, "Decode all compressed snippets back to plaintext in place (standalone maintenance utility; not required before --downgrade-legacy-schema)")
+	cmd.Flags().BoolVar(&downgradeLegacy, "downgrade-legacy-schema", false, "Atomically decode compressed snippets and downgrade transcript schema to legacy v8 in one transaction for older LAP binaries")
 	cmd.Flags().BoolVar(&verifyFTS, "verify-fts", false, "Verify contentless_delete FTS5 consistency against transcript_events (opens read-only)")
 	cmd.Flags().IntVar(&verifySample, "verify-sample", defaultCLIVerifySample, "Maximum rows to content-verify (default 1000; 0 = full streaming verification; structural and missing/orphan checks always cover all rows)")
 	cmd.Flags().BoolVar(&rebuildFTS, "rebuild-fts", false, "Rebuild transcript_fts from decoded transcript_events")

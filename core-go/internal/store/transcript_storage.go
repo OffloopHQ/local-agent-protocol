@@ -602,7 +602,7 @@ func runCompactBatchTestHook() {
 
 // AutoCompactOpts controls automatic, time-bounded background cold-snippet compaction.
 type AutoCompactOpts struct {
-	// Budget caps wall-clock time per invocation (defaults to 5ms when <= 0).
+	// Budget caps wall-clock time per invocation (defaults to 25ms when <= 0).
 	Budget time.Duration
 	// Cooldown skips scanning for this duration after a full cold sweep completes
 	// (0 disables cooldown, e.g. for explicit maintenance passes).
@@ -620,7 +620,7 @@ type AutoCompactOpts struct {
 }
 
 // DefaultAutoCompactOpts returns ultra-light foreground defaults for automatic cold compaction
-// on interactive search paths (at most 100 PK rows / 5ms budget / 64 vacuum pages per call).
+// on interactive search paths (at most 50 PK rows / 25ms budget / 64 vacuum pages per call).
 func DefaultAutoCompactOpts() AutoCompactOpts {
 	return AutoCompactOpts{
 		Budget:                 defaultAutoCompactBudget,
@@ -845,11 +845,12 @@ func writeCompactCursor(ctx context.Context, q sqlExecQueryer, afterID int64) er
 }
 
 // DecompressAllTranscriptSnippets restores all compressed transcript snippets back to
-// plaintext (snippet_codec=0, snippet_blob=NULL) in bounded transactions without touching
-// transcript_fts. Each row update uses CAS on (snippet_codec, snippet_blob) so concurrent
-// updates (e.g. Codex v2 in-place upgrades) are never overwritten; conflicted rows are
-// retried on a follow-up pass, and an error is returned if any compressed row remains.
-// Call this before executing a schema v9 -> v8 downgrade.
+// plaintext (snippet_codec=0, snippet_blob=NULL) in place in bounded transactions without
+// touching transcript_fts. Each row update uses CAS on (snippet_codec, snippet_blob) so
+// concurrent updates (e.g. Codex v2 in-place upgrades) are never overwritten; conflicted
+// rows are retried on a follow-up pass, and an error is returned if any compressed row
+// remains. This is a standalone maintenance utility; schema downgrade decodes compressed
+// rows directly inside a single atomic transaction without calling this first.
 func (s *Store) DecompressAllTranscriptSnippets(ctx context.Context, batchSize int) (int, error) {
 	if !s.normalizedTranscripts {
 		return 0, nil

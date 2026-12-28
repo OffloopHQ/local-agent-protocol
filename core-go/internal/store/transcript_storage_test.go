@@ -152,27 +152,14 @@ func TestTranscriptCompressionMigration_UpgradeMultiPathAndGuardedDown(t *testin
 		t.Fatalf("expected 2 compressed rows, got rep=%+v err=%v", compRep, err)
 	}
 
-	// Attempt Goose Down to v8 while compressed rows exist: MUST fail and leave v9 intact!
+	// Single-transaction Goose Down to v8 decodes compressed rows directly in one atomic tx
+	// and preserves full text, multi-path mapping, and legacy FTS without calling --decompress-all first!
 	provider, err := newGooseProvider(st.sqldb)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := provider.DownTo(ctx, 8); err == nil {
-		t.Fatalf("expected Goose DownTo(8) to fail when compressed rows exist")
-	}
-	// Verify v9 DB is still completely intact and searchable after refused Down.
-	hits, err := st.SearchTranscripts(ctx, "multipath_alpha_token", 5)
-	if err != nil || len(hits) != 1 || hits[0].TextSnippet != body1 {
-		t.Fatalf("v9 DB damaged after refused Down: hits=%+v err=%v", hits, err)
-	}
-
-	// Decompress all rows, then Goose Down to v8 MUST succeed and preserve full text & FTS.
-	decompressed, err := st.DecompressAllTranscriptSnippets(ctx, 10)
-	if err != nil || decompressed != 2 {
-		t.Fatalf("DecompressAllTranscriptSnippets: n=%d err=%v", decompressed, err)
-	}
 	if _, err := provider.DownTo(ctx, 8); err != nil {
-		t.Fatalf("expected Goose DownTo(8) to succeed after decompression: %v", err)
+		t.Fatalf("expected atomic single-tx Goose DownTo(8) to decode compressed rows and succeed: %v", err)
 	}
 	_ = st.Close()
 
@@ -1807,20 +1794,41 @@ func TestDowngradeLegacyTranscriptSchema_RoundtripAndPreflight(t *testing.T) {
 		t.Fatalf("expected 10 compressed rows before downgrade, got %+v err=%v", cRep, err)
 	}
 
-	// Disk space preflight rejection must leave v9 schema and compressed rows untouched.
+	// Disk space preflight rejection must account for expanded plaintext/refs/WAL
+	// (strictly greater than compressed db+wal estimate) and leave v9 schema, compressed
+	// rows, and compaction cursor completely untouched.
+	if err := writeCompactCursor(ctx, st.sqldb, 777); err != nil {
+		t.Fatal(err)
+	}
+	dbBytes := fileSizeOrZero(dbPath) + fileSizeOrZero(dbPath+"-wal")
+	compressedOnlyReq := requiredTranscriptCompressionFreeBytes(dbBytes)
+	expandedReq, err := requiredTranscriptDowngradeFreeBytes(ctx, st.sqldb, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expandedReq <= compressedOnlyReq {
+		t.Fatalf("expected expanded downgrade preflight (%d) > compressed-only estimate (%d)", expandedReq, compressedOnlyReq)
+	}
 	origAvail := availableDiskBytesFn
-	availableDiskBytesFn = func(string) (uint64, error) { return 1024, nil }
-	_, lowErr := st.DowngradeLegacyTranscriptSchema(ctx, 5)
+	availableDiskBytesFn = func(string) (uint64, error) { return uint64(expandedReq - 1), nil }
+	_, lowErr := st.DowngradeLegacyTranscriptSchema(ctx)
 	availableDiskBytesFn = origAvail
 	if !errors.Is(lowErr, ErrInsufficientDiskSpace) {
-		t.Fatalf("expected ErrInsufficientDiskSpace on downgrade preflight, got %v", lowErr)
+		t.Fatalf("expected ErrInsufficientDiskSpace on expanded downgrade preflight, got %v", lowErr)
 	}
 	if !st.NormalizedTranscriptSchema() {
 		t.Fatalf("expected schema to remain normalized after disk-space preflight rejection")
 	}
+	var stillCompressed int
+	if err := st.sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events WHERE snippet_codec = 1`).Scan(&stillCompressed); err != nil || stillCompressed != 10 {
+		t.Fatalf("expected all 10 compressed rows untouched after preflight rejection, got %d err=%v", stillCompressed, err)
+	}
+	if cur, curErr := readCompactCursor(ctx, st.sqldb); curErr != nil || cur != 777 {
+		t.Fatalf("expected compact cursor 777 untouched after preflight rejection, got %d err=%v", cur, curErr)
+	}
 
-	// Real downgrade: decompresses all 10 rows and downgrades to v8 with full text & FTS intact.
-	dRep, err := st.DowngradeLegacyTranscriptSchema(ctx, 5)
+	// Real single-tx downgrade: decodes all 10 compressed rows on the fly and downgrades to v8 with full text & FTS intact.
+	dRep, err := st.DowngradeLegacyTranscriptSchema(ctx)
 	if err != nil {
 		t.Fatalf("DowngradeLegacyTranscriptSchema failed: %v", err)
 	}
@@ -1831,7 +1839,7 @@ func TestDowngradeLegacyTranscriptSchema_RoundtripAndPreflight(t *testing.T) {
 		t.Fatalf("expected store.NormalizedTranscriptSchema() == false after downgrade")
 	}
 	// Repeating downgrade on legacy schema must fail cleanly.
-	if _, err := st.DowngradeLegacyTranscriptSchema(ctx, 5); err == nil {
+	if _, err := st.DowngradeLegacyTranscriptSchema(ctx); err == nil {
 		t.Fatalf("expected second downgrade on legacy schema to return error")
 	}
 
@@ -1909,7 +1917,7 @@ func TestDowngradeLegacyTranscriptSchema_RejectsDanglingRefsAndSerializesOnMigra
 				t.Fatal(err)
 			}
 
-			_, downErr := st.DowngradeLegacyTranscriptSchema(ctx, 10)
+			_, downErr := st.DowngradeLegacyTranscriptSchema(ctx)
 			if downErr == nil || !strings.Contains(downErr.Error(), tc.wantErr) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, downErr)
 			}
@@ -1957,7 +1965,7 @@ func TestDowngradeLegacyTranscriptSchema_RejectsDanglingRefsAndSerializesOnMigra
 
 		shortCtx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
 		defer cancel()
-		if _, err := st.DowngradeLegacyTranscriptSchema(shortCtx, 10); !errors.Is(err, context.DeadlineExceeded) {
+		if _, err := st.DowngradeLegacyTranscriptSchema(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
 			close(release)
 			t.Fatalf("expected downgrade to wait on migration lock until deadline, got %v", err)
 		}
@@ -1965,8 +1973,144 @@ func TestDowngradeLegacyTranscriptSchema_RejectsDanglingRefsAndSerializesOnMigra
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
-		if rep, err := st.DowngradeLegacyTranscriptSchema(ctx, 10); err != nil || rep.SchemaVersion != LegacyWritableReaderSchemaVersion {
+		if rep, err := st.DowngradeLegacyTranscriptSchema(ctx); err != nil || rep.SchemaVersion != LegacyWritableReaderSchemaVersion {
 			t.Fatalf("expected downgrade to succeed once migration lock released, got rep=%+v err=%v", rep, err)
+		}
+	})
+}
+
+func TestDowngradeLegacyTranscriptSchema_AtomicRollbackOnDecodeErrorAndMidBatchFailure(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("corrupt_zstd_blob_preserves_compressed_rows_and_cursor", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "down-corrupt-zstd.db")
+		st, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		for i := 1; i <= 15; i++ {
+			if err := st.InsertTranscriptEvent(ctx, &TranscriptEvent{
+				SessionURI:  "lap://codex/corrupt-down",
+				Seq:         i,
+				Role:        "tool",
+				Kind:        "tool_result",
+				TextSnippet: makeCompressibleSnippet(fmt.Sprintf("corrupt_down_tok_%02d", i), 16),
+				RawFile:     "/tmp/corrupt-down.jsonl",
+				RawOffset:   int64(i * 800),
+				RawLen:      800,
+				CreatedAt:   int64(1000 + i),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cRep, err := st.CompactTranscriptSnippets(ctx, CompactOpts{HotWindowEvents: 5, Level: CompressionLevelFast})
+		if err != nil || cRep.RowsCompressed != 10 {
+			t.Fatalf("expected 10 compressed rows, got %+v err=%v", cRep, err)
+		}
+		if err := writeCompactCursor(ctx, st.sqldb, 8000); err != nil {
+			t.Fatal(err)
+		}
+		// Corrupt the 5th compressed row's Zstd blob.
+		if _, err := st.sqldb.ExecContext(ctx, `UPDATE transcript_events SET snippet_blob = X'deadbeef010203' WHERE id = 5`); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := st.DowngradeLegacyTranscriptSchema(ctx); err == nil || !strings.Contains(err.Error(), "decode") {
+			t.Fatalf("expected decode error on corrupt Zstd blob, got %v", err)
+		}
+		// Full atomic rollback: schema stays v9, all 10 compressed rows remain snippet_codec=1, cursor stays 8000!
+		if !st.NormalizedTranscriptSchema() {
+			t.Fatalf("expected schema to remain normalized after corrupt-blob downgrade failure")
+		}
+		var total, comp int
+		_ = st.sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events`).Scan(&total)
+		_ = st.sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events WHERE snippet_codec = 1`).Scan(&comp)
+		if total != 15 || comp != 10 {
+			t.Fatalf("expected 15 total and 10 compressed rows preserved after rollback, got total=%d comp=%d", total, comp)
+		}
+		if cur, err := readCompactCursor(ctx, st.sqldb); err != nil || cur != 8000 {
+			t.Fatalf("expected compact cursor 8000 preserved after rollback, got %d err=%v", cur, err)
+		}
+	})
+
+	t.Run("mid_batch_failure_after_2000_rows_rolls_back_atomically", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "down-midbatch.db")
+		st, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		const totalRows = 2400
+		events := make([]*TranscriptEvent, 0, totalRows)
+		payload := makeCompressibleSnippet("midbatch_down_tok", 14)
+		for i := 1; i <= totalRows; i++ {
+			events = append(events, &TranscriptEvent{
+				SessionURI:  "lap://codex/midbatch-down",
+				Seq:         i,
+				Role:        "tool",
+				Kind:        "tool_result",
+				TextSnippet: fmt.Sprintf("%s_%04d", payload, i),
+				RawFile:     "/tmp/midbatch-down.jsonl",
+				RawOffset:   int64(i * 750),
+				RawLen:      750,
+				CreatedAt:   int64(2000 + i),
+			})
+		}
+		if err := st.InsertTranscriptEventsBatch(ctx, events); err != nil {
+			t.Fatal(err)
+		}
+		cRep, err := st.CompactTranscriptSnippets(ctx, CompactOpts{HotWindowEvents: 400, Level: CompressionLevelFast})
+		if err != nil || cRep.RowsCompressed != 2000 {
+			t.Fatalf("expected 2000 compressed rows, got %+v err=%v", cRep, err)
+		}
+		if err := writeCompactCursor(ctx, st.sqldb, 1234); err != nil {
+			t.Fatal(err)
+		}
+
+		// Inject failure right after the first 2,000-row batch has been deleted from v9 & inserted into legacy tmp!
+		origHook := transcriptCompressionDownAfterBatchHook
+		transcriptCompressionDownAfterBatchHook = func(moved int) error {
+			if moved >= transcriptCompressionMoveBatchSize {
+				return errors.New("injected mid-downgrade batch failure")
+			}
+			return nil
+		}
+		_, failErr := st.DowngradeLegacyTranscriptSchema(ctx)
+		transcriptCompressionDownAfterBatchHook = origHook
+		if failErr == nil || !strings.Contains(failErr.Error(), "injected mid-downgrade batch failure") {
+			t.Fatalf("expected injected mid-batch failure, got %v", failErr)
+		}
+
+		// Verify 100% atomic rollback: all 2,400 rows, all 2,000 compressed rows, cursor=1234, v9 FTS intact!
+		var total, comp int
+		_ = st.sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events`).Scan(&total)
+		_ = st.sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events WHERE snippet_codec = 1`).Scan(&comp)
+		if total != totalRows || comp != 2000 {
+			t.Fatalf("mid-batch rollback lost rows/compression: total=%d comp=%d", total, comp)
+		}
+		if cur, err := readCompactCursor(ctx, st.sqldb); err != nil || cur != 1234 {
+			t.Fatalf("mid-batch rollback modified cursor: got %d err=%v", cur, err)
+		}
+		vRep, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{SampleLimit: 200})
+		if err != nil || !vRep.OK {
+			t.Fatalf("v9 FTS damaged after mid-batch downgrade rollback: %+v err=%v", vRep, err)
+		}
+
+		// Now run real single-tx downgrade across >2,000 rows without injected error -> succeeds cleanly!
+		dRep, err := st.DowngradeLegacyTranscriptSchema(ctx)
+		if err != nil || dRep.DecompressedRows != 2000 || dRep.SchemaVersion != LegacyWritableReaderSchemaVersion {
+			t.Fatalf("clean multi-batch single-tx downgrade failed: rep=%+v err=%v", dRep, err)
+		}
+		var v8Total int
+		if err := st.sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events`).Scan(&v8Total); err != nil || v8Total != totalRows {
+			t.Fatalf("expected %d rows after v8 downgrade, got %d err=%v", totalRows, v8Total, err)
+		}
+		hits, err := st.SearchTranscripts(ctx, "midbatch_down_tok", 5)
+		if err != nil || len(hits) == 0 {
+			t.Fatalf("expected legacy v8 FTS hits after multi-batch downgrade, got %+v err=%v", hits, err)
 		}
 	})
 }

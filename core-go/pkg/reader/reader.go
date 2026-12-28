@@ -573,7 +573,8 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 
 	// Run best-effort, bounded cold-snippet auto-compaction AFTER releasing sync.lock
 	// and completing query execution so interactive queries and concurrent cross-provider
-	// syncs always take priority. Uses an independent non-blocking compact.lock and short 60ms budget.
+	// syncs always take priority. Uses an independent non-blocking compact.lock and
+	// ultra-light 50-row / 25ms foreground budget.
 	if st != nil && dbMode == store.ReaderDBModeRWIndexed && st.NormalizedTranscriptSchema() && len(partialReasons) == 0 && reqCtx.Err() == nil {
 		canAutoCompact := true
 		if dl, ok := reqCtx.Deadline(); ok && time.Until(dl) < minAutoCompactRemainingBudget {
