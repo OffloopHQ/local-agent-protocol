@@ -320,6 +320,7 @@ func ServeBroker(ctx context.Context, version string, opts BrokerOptions) error 
 
 	hub := newNotificationHub(st, version)
 	sc := newSyncCoordinator()
+	defer sc.drainMaintenance(400 * time.Millisecond)
 	srvCompact := newServerWithSharedHub(st, mgr, hub, sc, version, false)
 	srvAll := newServerWithSharedHub(st, mgr, hub, sc, version, true)
 

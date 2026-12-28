@@ -86,11 +86,11 @@ To support portable, language-neutral implementations alongside Go migration `00
    - Physical compaction (`snippet_codec` `0 <-> 1` with identical decoded text) MUST NOT modify `transcript_fts` and MUST use compare-and-swap guards so concurrent logical updates are never overwritten.
 4. **Automatic bounded compaction**:
    - New databases SHOULD set `PRAGMA auto_vacuum = INCREMENTAL` before table creation.
-   - Implementations MAY run time-bounded, resumable cold-snippet compaction (keeping the newest 5,000 events plaintext) on sync/search/maintenance paths, honoring `LAP_DISABLE_AUTO_COMPACT=1` to disable automatic runs.
+   - Implementations MAY run time-bounded, resumable cold-snippet compaction (keeping the newest 5,000 events plaintext) on sync, search, listing, and maintenance paths using an independent non-blocking compaction lock (never holding `sync.lock`), honoring `LAP_DISABLE_AUTO_COMPACT=1` to disable automatic runs.
 5. **Shared-database upgrade & rollback**:
    - Schema v9 removes the inline `session_uri` column from `transcript_events`; older LAP binaries (`<= v0.1.21`) MUST NOT write to a v9 database.
    - Before upgrading a shared `~/.agents/lap/state.db`, operators SHOULD stop running legacy `agents mcp` processes connected to that database, take a consistent backup snapshot, run the upgraded CLI to complete migration, and then restart `agents mcp`.
-   - Lossless downgrade from v9 back to legacy schema v8 MUST decompress all rows (`snippet_codec = 0`) before running migration `0009` Down (`agents compact --downgrade-legacy-schema`), and migration `0009` Down MUST abort if any row still has `snippet_codec != 0`.
+   - Lossless downgrade from v9 back to legacy schema v8 MUST decompress all rows (`snippet_codec = 0`) and verify zero dangling reference rows / zero row loss before dropping normalized tables (`agents compact --downgrade-legacy-schema`, serialized under `migrate.lock`), and migration `0009` Down MUST abort if any row still has `snippet_codec != 0` or missing lookup references. Before running `--downgrade-legacy-schema`, operators MUST stop any running upgraded (`v9`) LAP/MCP processes sharing that `state.db` so they do not immediately re-migrate the database back to v9 on open.
 
 ## 6. OSC 7501 Program Status Integration
 

@@ -1653,9 +1653,9 @@ func TestMaybeAutoCompactTranscripts_DrainCooldownDisableAndLockSafety(t *testin
 		_ = wTx.Rollback()
 		t.Fatalf("small DB auto-compact under lock failed: %v", err)
 	}
-	if !ranSmall || repSmall == nil || repSmall.RowsCompressed != 0 || repSmall.LockBusyStopped || time.Since(t0) > 500*time.Millisecond {
+	if ranSmall || repSmall != nil || time.Since(t0) > 500*time.Millisecond {
 		_ = wTx.Rollback()
-		t.Fatalf("expected fast zero-write pass on small DB, got ran=%v rep=%+v elapsed=%v", ranSmall, repSmall, time.Since(t0))
+		t.Fatalf("expected fast zero-write skip on small DB, got ran=%v rep=%+v elapsed=%v", ranSmall, repSmall, time.Since(t0))
 	}
 	if err := wTx.Rollback(); err != nil {
 		t.Fatal(err)
@@ -1852,5 +1852,263 @@ func TestDowngradeLegacyTranscriptSchema_RoundtripAndPreflight(t *testing.T) {
 	hits, err := st.SearchTranscripts(ctx, "downgrade_tok_01", 5)
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("expected legacy FTS search to find downgrade_tok_01, got %+v err=%v", hits, err)
+	}
+}
+
+func TestDowngradeLegacyTranscriptSchema_RejectsDanglingRefsAndSerializesOnMigrateLock(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name      string
+		deleteSQL string
+		wantErr   string
+	}{
+		{
+			name:      "dangling_session_ref",
+			deleteSQL: `DELETE FROM transcript_session_refs WHERE session_uri = 'lap://codex/dangle-s2'`,
+			wantErr:   "missing transcript_session_refs",
+		},
+		{
+			name:      "dangling_path_ref",
+			deleteSQL: `DELETE FROM transcript_path_refs WHERE raw_file = '/tmp/dangle-2.jsonl'`,
+			wantErr:   "missing transcript_path_refs",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), tc.name+".db")
+			st, err := Open(ctx, dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			for i, uri := range []string{"lap://codex/dangle-s1", "lap://codex/dangle-s2"} {
+				if err := st.InsertTranscriptEvent(ctx, &TranscriptEvent{
+					SessionURI:  uri,
+					Seq:         1,
+					Role:        "user",
+					Kind:        "message",
+					TextSnippet: fmt.Sprintf("dangling_ref_token_%d", i+1),
+					RawFile:     fmt.Sprintf("/tmp/dangle-%d.jsonl", i+1),
+					RawOffset:   0,
+					RawLen:      50,
+					CreatedAt:   int64(1000 + i),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Temporarily disable FK to inject a dangling lookup ref, then re-enable FK.
+			if _, err := st.sqldb.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.sqldb.ExecContext(ctx, tc.deleteSQL); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.sqldb.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
+				t.Fatal(err)
+			}
+
+			_, downErr := st.DowngradeLegacyTranscriptSchema(ctx, 10)
+			if downErr == nil || !strings.Contains(downErr.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, downErr)
+			}
+			// Atomic rollback MUST preserve v9 schema and both original transcript_events rows!
+			if !st.NormalizedTranscriptSchema() {
+				t.Fatalf("expected schema to remain normalized after failed downgrade")
+			}
+			var count int
+			if err := st.sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events`).Scan(&count); err != nil || count != 2 {
+				t.Fatalf("expected both original rows preserved after rollback, got %d err=%v", count, err)
+			}
+			var ver int64
+			if err := st.sqldb.QueryRowContext(ctx, `SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`).Scan(&ver); err != nil || ver != CurrentReaderSchemaVersion {
+				t.Fatalf("expected schema version %d preserved, got %d err=%v", CurrentReaderSchemaVersion, ver, err)
+			}
+		})
+	}
+
+	// Verify DowngradeLegacyTranscriptSchema acquires withMigrationLock (blocks while held).
+	t.Run("migration_lock_serialization", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "downgrade-lock.db")
+		st, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if err := st.InsertTranscriptEvent(ctx, &TranscriptEvent{
+			SessionURI: "lap://codex/lock-s1", Seq: 1, Role: "user", Kind: "message",
+			TextSnippet: "lock serialization test", RawFile: "/tmp/l.jsonl", RawOffset: 0, RawLen: 20, CreatedAt: 1000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		locked := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- withMigrationLock(ctx, dbPath, func() error {
+				close(locked)
+				<-release
+				return nil
+			})
+		}()
+		<-locked
+
+		shortCtx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
+		defer cancel()
+		if _, err := st.DowngradeLegacyTranscriptSchema(shortCtx, 10); !errors.Is(err, context.DeadlineExceeded) {
+			close(release)
+			t.Fatalf("expected downgrade to wait on migration lock until deadline, got %v", err)
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if rep, err := st.DowngradeLegacyTranscriptSchema(ctx, 10); err != nil || rep.SchemaVersion != LegacyWritableReaderSchemaVersion {
+			t.Fatalf("expected downgrade to succeed once migration lock released, got rep=%+v err=%v", rep, err)
+		}
+	})
+}
+
+func TestMaybeAutoCompactTranscripts_ExactHotWindowWithFreelistZeroWrites(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "exact-5k-freelist.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Insert 5,040 rows and delete 40 rows -> EXACTLY 5,000 rows WITH freelist pages > 0!
+	events := make([]*TranscriptEvent, 0, 5040)
+	payload := makeCompressibleSnippet("exact5k", 14)
+	for i := 1; i <= 5040; i++ {
+		events = append(events, &TranscriptEvent{
+			SessionURI:  "lap://codex/exact5k",
+			Seq:         i,
+			Role:        "tool",
+			Kind:        "tool_result",
+			TextSnippet: payload,
+			RawFile:     "/tmp/exact5k.jsonl",
+			RawOffset:   int64(i * 700),
+			RawLen:      700,
+			CreatedAt:   int64(1000 + i),
+		})
+	}
+	if err := st.InsertTranscriptEventsBatch(ctx, events); err != nil {
+		t.Fatal(err)
+	}
+	// Delete 40 rows directly (leaving exactly 5,000 rows and non-zero freelist pages).
+	if _, err := st.sqldb.ExecContext(ctx, `DELETE FROM transcript_events WHERE id <= 40`); err != nil {
+		t.Fatal(err)
+	}
+	var rowCount int
+	var freeBefore int64
+	_ = st.sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events`).Scan(&rowCount)
+	_ = st.sqldb.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freeBefore)
+	if rowCount != 5000 || freeBefore == 0 {
+		t.Fatalf("precondition failed: expected 5000 rows with freelist > 0, got rows=%d free=%d", rowCount, freeBefore)
+	}
+
+	// Hold an external SQLite write lock to prove ZERO writes occur on exact 5,000 rows!
+	writerDB, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writerDB.Close()
+	wTx, err := writerDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wTx.ExecContext(ctx, `INSERT OR IGNORE INTO transcript_storage_meta(key, value) VALUES ('exact5k_lock', '1')`); err != nil {
+		_ = wTx.Rollback()
+		t.Fatal(err)
+	}
+
+	t0 := time.Now()
+	repAuto, ranAuto, err := st.MaybeAutoCompactTranscripts(ctx, AutoCompactOpts{
+		Budget:          150 * time.Millisecond,
+		Cooldown:        15 * time.Minute,
+		HotWindowEvents: 5000,
+	})
+	if err != nil || ranAuto || repAuto != nil || time.Since(t0) > 400*time.Millisecond {
+		_ = wTx.Rollback()
+		t.Fatalf("exact 5000 rows auto-compact must skip with zero writes, got ran=%v rep=%+v err=%v elapsed=%v", ranAuto, repAuto, err, time.Since(t0))
+	}
+
+	t1 := time.Now()
+	repComp, err := st.CompactTranscriptSnippets(ctx, CompactOpts{
+		HotWindowEvents:   5000,
+		Budget:            150 * time.Millisecond,
+		Resume:            true,
+		IncrementalVacuum: true,
+	})
+	_ = wTx.Rollback()
+	if err != nil || repComp.HotCutoffID != 0 || repComp.IncrementalVacuumed || repComp.LockBusyStopped || time.Since(t1) > 400*time.Millisecond {
+		t.Fatalf("exact 5000 rows budgeted compact must do zero writes/vacuum, got %+v err=%v elapsed=%v", repComp, err, time.Since(t1))
+	}
+	lastMs, err := readAutoCompactLastCompletedMs(ctx, st.sqldb)
+	if err != nil || lastMs != 0 {
+		t.Fatalf("expected no cooldown timestamp written at exact 5000 rows, got %d err=%v", lastMs, err)
+	}
+}
+
+func TestVerifyTranscriptFTSConsistency_UniformSamplingCoversHeadAndTail(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "uniform-sample-tail.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Insert 199 rows with SampleLimit=100 (same 2*K-1 boundary as 1999 rows with default
+	// SampleLimit=1000, where integer stride N/K == 1 used to check only the first K rows
+	// and never inspected rows K+1..N).
+	const totalRows = 199
+	const sampleLimit = 100
+	events := make([]*TranscriptEvent, 0, totalRows)
+	for i := 1; i <= totalRows; i++ {
+		events = append(events, &TranscriptEvent{
+			SessionURI:  "lap://codex/sample-tail",
+			Seq:         i,
+			Role:        "user",
+			Kind:        "message",
+			TextSnippet: fmt.Sprintf("uniform sample row token_%04d ok", i),
+			RawFile:     "/tmp/sample-tail.jsonl",
+			RawOffset:   int64(i * 64),
+			RawLen:      64,
+			CreatedAt:   int64(1000 + i),
+		})
+	}
+	if err := st.InsertTranscriptEventsBatch(ctx, events); err != nil {
+		t.Fatal(err)
+	}
+
+	// Healthy DB with SampleLimit=100 checks exactly 100 rows cleanly.
+	healthyRep, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{SampleLimit: sampleLimit})
+	if err != nil || !healthyRep.OK || healthyRep.CheckedRows != sampleLimit {
+		t.Fatalf("expected healthy 199-row DB sampled(100) to pass with checked=100, got %+v err=%v", healthyRep, err)
+	}
+
+	// Corrupt the VERY LAST row (row #199) in transcript_fts -> MUST be caught by SampleLimit=100!
+	var tailID int64
+	if err := st.sqldb.QueryRowContext(ctx, `SELECT MAX(id) FROM transcript_events`).Scan(&tailID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.sqldb.ExecContext(ctx, `DELETE FROM transcript_fts WHERE rowid = ?`, tailID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.sqldb.ExecContext(ctx, `INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched) VALUES (?, 'uniform sample row corrupted_tail ok', '', '')`, tailID); err != nil {
+		t.Fatal(err)
+	}
+
+	tailRep, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{SampleLimit: sampleLimit})
+	if err != nil {
+		t.Fatalf("verify tail corruption errored: %v", err)
+	}
+	if tailRep.OK || tailRep.CheckedRows != sampleLimit || tailRep.MismatchedRows != 1 {
+		t.Fatalf("expected uniform sampling(100) on 199 rows to catch tail row corruption, got %+v", tailRep)
 	}
 }

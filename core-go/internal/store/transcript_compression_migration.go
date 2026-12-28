@@ -533,10 +533,10 @@ func migrateTranscriptCompressionUpTx(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// migrateTranscriptCompressionDownTx refuses downgrade while compressed rows exist so
-// rollback never loses text; once all rows are plaintext (via DecompressAllTranscriptSnippets),
-// it restores the legacy denormalized schema including sqlite_sequence high-water mark,
-// external-content FTS5, and triggers.
+// migrateTranscriptCompressionDownTx refuses downgrade while compressed rows or dangling
+// lookup references exist so rollback never silently drops or loses text; once all rows are
+// plaintext (via DecompressAllTranscriptSnippets), it restores the legacy denormalized schema
+// including sqlite_sequence high-water mark, external-content FTS5, and triggers.
 func migrateTranscriptCompressionDownTx(ctx context.Context, tx *sql.Tx) error {
 	var compressedCount int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events WHERE snippet_codec != 0`).Scan(&compressedCount); err != nil {
@@ -544,6 +544,33 @@ func migrateTranscriptCompressionDownTx(ctx context.Context, tx *sql.Tx) error {
 	}
 	if compressedCount > 0 {
 		return fmt.Errorf("cannot downgrade transcript compression schema while %d compressed transcript rows exist; run DecompressAllTranscriptSnippets (--decompress-all) first", compressedCount)
+	}
+
+	var totalRows int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events`).Scan(&totalRows); err != nil {
+		return fmt.Errorf("down count transcript events: %w", err)
+	}
+	var danglingSessionRefs int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM transcript_events te
+		LEFT JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
+		WHERE sr.id IS NULL
+	`).Scan(&danglingSessionRefs); err != nil {
+		return fmt.Errorf("down check dangling session refs: %w", err)
+	}
+	if danglingSessionRefs > 0 {
+		return fmt.Errorf("cannot downgrade transcript compression schema: %d transcript_events rows have missing transcript_session_refs entries", danglingSessionRefs)
+	}
+	var danglingPathRefs int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM transcript_events te
+		LEFT JOIN transcript_path_refs pr ON pr.id = te.raw_file_ref_id
+		WHERE pr.id IS NULL
+	`).Scan(&danglingPathRefs); err != nil {
+		return fmt.Errorf("down check dangling path refs: %w", err)
+	}
+	if danglingPathRefs > 0 {
+		return fmt.Errorf("cannot downgrade transcript compression schema: %d transcript_events rows have missing transcript_path_refs entries", danglingPathRefs)
 	}
 
 	highWaterID, err := readTranscriptHighWaterTx(ctx, tx)
@@ -580,7 +607,19 @@ func migrateTranscriptCompressionDownTx(ctx context.Context, tx *sql.Tx) error {
 		JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
 		JOIN transcript_path_refs pr ON pr.id = te.raw_file_ref_id
 		ORDER BY te.id ASC;
+	`); err != nil {
+		return fmt.Errorf("down copy transcript_events to legacy table: %w", err)
+	}
 
+	var copiedRows int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events_legacy_tmp`).Scan(&copiedRows); err != nil {
+		return fmt.Errorf("down count copied legacy rows: %w", err)
+	}
+	if copiedRows != totalRows {
+		return fmt.Errorf("down row count mismatch before dropping normalized table: copied=%d expected=%d", copiedRows, totalRows)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
 		DROP TABLE transcript_events;
 		DROP TABLE IF EXISTS transcript_storage_meta;
 		DROP TABLE IF EXISTS transcript_path_refs;
@@ -619,12 +658,14 @@ func migrateTranscriptCompressionDownTx(ctx context.Context, tx *sql.Tx) error {
 		INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched)
 		SELECT id, COALESCE(text_snippet, ''), COALESCE(tool_name, ''), COALESCE(files_touched, '')
 		FROM transcript_events;
+
+		INSERT INTO transcript_fts(transcript_fts) VALUES('integrity-check');
 	`); err != nil {
-		return fmt.Errorf("v9 down restore v8 schema: %w", err)
+		return fmt.Errorf("down finalize legacy schema: %w", err)
 	}
 
 	if err := restoreTranscriptHighWaterTx(ctx, tx, highWaterID); err != nil {
-		return fmt.Errorf("v9 down restore sqlite_sequence: %w", err)
+		return fmt.Errorf("down restore sqlite_sequence: %w", err)
 	}
 	return nil
 }
@@ -662,39 +703,64 @@ func preflightTranscriptDowngradeDiskSpace(dbPath string) error {
 	return nil
 }
 
-// DowngradeLegacyTranscriptSchema decodes all compressed transcript snippets back to
-// plaintext (using old-blob CAS) and runs Goose DownTo(LegacyWritableReaderSchemaVersion)
+// DowngradeLegacyTranscriptSchema holds the migration lock while re-verifying schema
+// version, checking disk space, decoding all compressed transcript snippets back to
+// plaintext (using old-blob CAS), and running Goose DownTo(LegacyWritableReaderSchemaVersion)
 // so legacy LAP clients and MCP servers can open state.db again without data loss.
+// Operators should stop any upgraded processes sharing state.db first so they do not
+// immediately re-migrate the database back to the normalized schema.
 func (s *Store) DowngradeLegacyTranscriptSchema(ctx context.Context, batchSize int) (*LegacyDowngradeReport, error) {
 	if !s.normalizedTranscripts {
 		return nil, errors.New("database is already on a pre-compression transcript schema")
 	}
-	if err := preflightTranscriptDowngradeDiskSpace(s.dbPath); err != nil {
+
+	var report *LegacyDowngradeReport
+	err := withMigrationLock(ctx, s.dbPath, func() error {
+		norm, err := detectNormalizedTranscriptSchema(ctx, s.sqldb)
+		if err != nil {
+			return fmt.Errorf("re-check transcript schema under migration lock: %w", err)
+		}
+		var curVer int64
+		if err := s.sqldb.QueryRowContext(ctx, `SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`).Scan(&curVer); err != nil {
+			return fmt.Errorf("re-check schema version under migration lock: %w", err)
+		}
+		if !norm || curVer < transcriptCompressionMigrationVersion {
+			s.normalizedTranscripts = false
+			return errors.New("database is already on a pre-compression transcript schema")
+		}
+
+		if err := preflightTranscriptDowngradeDiskSpace(s.dbPath); err != nil {
+			return err
+		}
+		start := time.Now()
+		dbBefore := fileSizeOrZero(s.dbPath)
+
+		decompressed, err := s.DecompressAllTranscriptSnippets(ctx, batchSize)
+		if err != nil {
+			return fmt.Errorf("decompress snippets before legacy downgrade: %w", err)
+		}
+
+		provider, err := newGooseProvider(s.sqldb)
+		if err != nil {
+			return err
+		}
+		if _, err := provider.DownTo(ctx, LegacyWritableReaderSchemaVersion); err != nil {
+			return fmt.Errorf("downgrade transcript schema to v%d: %w", LegacyWritableReaderSchemaVersion, err)
+		}
+		s.normalizedTranscripts = false
+		_, _ = s.sqldb.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
+
+		report = &LegacyDowngradeReport{
+			DecompressedRows: decompressed,
+			SchemaVersion:    LegacyWritableReaderSchemaVersion,
+			DBBytesBefore:    dbBefore,
+			DBBytesAfter:     fileSizeOrZero(s.dbPath),
+			DurationMs:       time.Since(start).Milliseconds(),
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	start := time.Now()
-	dbBefore := fileSizeOrZero(s.dbPath)
-
-	decompressed, err := s.DecompressAllTranscriptSnippets(ctx, batchSize)
-	if err != nil {
-		return nil, fmt.Errorf("decompress snippets before legacy downgrade: %w", err)
-	}
-
-	provider, err := newGooseProvider(s.sqldb)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := provider.DownTo(ctx, LegacyWritableReaderSchemaVersion); err != nil {
-		return nil, fmt.Errorf("downgrade transcript schema to v%d: %w", LegacyWritableReaderSchemaVersion, err)
-	}
-	s.normalizedTranscripts = false
-	_, _ = s.sqldb.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
-
-	return &LegacyDowngradeReport{
-		DecompressedRows: decompressed,
-		SchemaVersion:    LegacyWritableReaderSchemaVersion,
-		DBBytesBefore:    dbBefore,
-		DBBytesAfter:     fileSizeOrZero(s.dbPath),
-		DurationMs:       time.Since(start).Milliseconds(),
-	}, nil
+	return report, nil
 }

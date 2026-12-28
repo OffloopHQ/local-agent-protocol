@@ -279,3 +279,127 @@ func TestCompactCLI_VerifySampleDefaultAndDowngradeLegacySchemaRoundtrip(t *test
 		t.Fatalf("expected schema v%d after CLI downgrade, got v%d", store.LegacyWritableReaderSchemaVersion, ver)
 	}
 }
+
+func TestWarmSearchCLI_AutoCompactsAcrossHotWindowAndRespectsNoSync(t *testing.T) {
+	tmp := t.TempDir()
+	lapHome := filepath.Join(tmp, "lap")
+	codexHome := filepath.Join(tmp, "codex")
+	t.Setenv("LAP_HOME", lapHome)
+	t.Setenv("CODEX_HOME", codexHome)
+	t.Setenv("LAP_CLAUDE_HOME", filepath.Join(tmp, "claude"))
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("LAP_CLAUDE_APPSUPPORT", filepath.Join(tmp, "claude-app"))
+	t.Setenv("LAP_GEMINI_HOME", filepath.Join(tmp, "gemini"))
+	t.Setenv("LAP_ANTIGRAVITY_HOME", filepath.Join(tmp, "gemini"))
+	t.Setenv("LAP_OPENCODE_DATA_DIR", filepath.Join(tmp, "opencode"))
+	t.Setenv("LAP_GROKBOT_HOME", filepath.Join(tmp, "grok"))
+	t.Setenv("LAP_GROKBOT_APP_SUPPORT", filepath.Join(tmp, "grok-as"))
+	t.Setenv("LAP_DISABLE_LIVE_CLI_PROBE", "1")
+	t.Setenv("LAP_TRANSCRIPT_RETENTION_DAYS", "")
+
+	dbPath := filepath.Join(lapHome, "state.db")
+	ctx := context.Background()
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := strings.Repeat("warm cli search compressible payload segment ", 18)
+	// Seed 4,990 events (still inside 5,000-row hot window -> 0 cold rows).
+	seed := make([]*store.TranscriptEvent, 0, 4990)
+	for i := 1; i <= 4990; i++ {
+		seed = append(seed, &store.TranscriptEvent{
+			SessionURI:  "lap://codex/warm-cli-seed",
+			Seq:         i,
+			Role:        "tool",
+			Kind:        "tool_result",
+			TextSnippet: payload,
+			RawFile:     filepath.Join(tmp, "seed.jsonl"),
+			RawOffset:   int64(i * 900),
+			RawLen:      900,
+			CreatedAt:   int64(1000 + i),
+		})
+	}
+	if err := st.InsertTranscriptEventsBatch(ctx, seed); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	countCompressed := func() int {
+		t.Helper()
+		db, err := sql.Open("sqlite", "file:"+store.EscapeSQLiteURIPath(dbPath)+"?mode=ro")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM transcript_events WHERE snippet_codec = 1`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// Write a Codex rollout file with 30 compressible events to cross 5,000 -> 5,020 events.
+	codexDir := filepath.Join(codexHome, "sessions", "2026", "12", "28")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeCodexRollout := func(id, tok string, n int) {
+		t.Helper()
+		var lines []string
+		lines = append(lines, `{"timestamp":"2026-12-28T10:00:00Z","type":"session_meta","payload":{"id":"`+id+`","cwd":"`+tmp+`"}}`)
+		for i := 0; i < n; i++ {
+			txt := tok + " " + payload
+			lines = append(lines, `{"timestamp":"2026-12-28T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"`+txt+`"}]}}`)
+		}
+		f := filepath.Join(codexDir, "rollout-2026-12-28T10-00-00-"+id+".jsonl")
+		if err := os.WriteFile(f, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCodexRollout("warm-cross-1", "warm_cross_tok_1", 30)
+
+	runSearch := func(args ...string) error {
+		root := NewRootCommand()
+		var out bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&out)
+		root.SetArgs(args)
+		return root.Execute()
+	}
+
+	// 1. --no-sync must NOT trigger auto-compaction.
+	if err := runSearch("search", "warm_cross_tok_1", "--no-sync", "--json"); err != nil {
+		t.Fatalf("search --no-sync failed: %v", err)
+	}
+	if n := countCompressed(); n != 0 {
+		t.Fatalf("--no-sync must not compress rows, got %d", n)
+	}
+
+	// 2. LAP_DISABLE_AUTO_COMPACT=1 syncs the 30 events (total 5,020) without compressing.
+	t.Setenv("LAP_DISABLE_AUTO_COMPACT", "1")
+	if err := runSearch("search", "warm_cross_tok_1", "--json"); err != nil {
+		t.Fatalf("warm search with disable switch failed: %v", err)
+	}
+	if n := countCompressed(); n != 0 {
+		t.Fatalf("LAP_DISABLE_AUTO_COMPACT=1 must keep 0 compressed rows, got %d", n)
+	}
+
+	// 3. Re-enable auto-compact: warm CLI `agents search` automatically compacts all 20 cold rows!
+	t.Setenv("LAP_DISABLE_AUTO_COMPACT", "")
+	if err := runSearch("search", "warm_cross_tok_1", "--json"); err != nil {
+		t.Fatalf("warm search #1 failed: %v", err)
+	}
+	if n := countCompressed(); n != 20 {
+		t.Fatalf("expected warm search crossing 5000 rows to compact 20 cold rows, got %d", n)
+	}
+
+	// 4. Add a burst of 220 more events (5,240 total): continuous warm CLI `agents search` keeps compacting!
+	writeCodexRollout("warm-cross-2", "warm_cross_tok_2", 220)
+	if err := runSearch("search", "warm_cross_tok_2", "--json"); err != nil {
+		t.Fatalf("warm search #2 failed: %v", err)
+	}
+	if n := countCompressed(); n <= 20 {
+		t.Fatalf("expected continuous warm search after growth to compress additional cold rows (>20), got %d", n)
+	}
+}

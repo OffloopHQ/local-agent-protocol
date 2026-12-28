@@ -96,6 +96,18 @@ func (sc *syncCoordinator) snapshot(ctx context.Context, st *store.Store, noSync
 	return sc.bg.Snapshot(ctx, st, noSync, usedDirectFallback)
 }
 
+func (sc *syncCoordinator) drainMaintenance(timeout time.Duration) {
+	if sc == nil || sc.bg == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = 400 * time.Millisecond
+	}
+	drainCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_ = sc.bg.WaitForMaintenance(drainCtx)
+}
+
 func formatSyncStatusBanner(s indexer.SyncSnapshot) string {
 	if s.Freshness == "fresh" && s.Coverage == "complete" {
 		return ""
@@ -445,7 +457,8 @@ func ServeStdioDirect(ctx context.Context, version string, includeAllTools bool)
 	mgr := runtime.NewManager(st)
 	defer mgr.CloseAll(context.Background())
 
-	srv, hub := newServerWithHub(st, mgr, version, includeAllTools)
+	srv, hub, sc := newServerWithHubAndSync(st, mgr, version, includeAllTools)
+	defer sc.drainMaintenance(400 * time.Millisecond)
 	// The hot-reload client only proxies tools. Its parent owns the
 	// transport, resource subscriptions, webhooks and channel notifications.
 	if os.Getenv(envMCPChildBackend) != "1" {
@@ -474,10 +487,15 @@ func NewServerWithOptions(st *store.Store, mgr *runtime.Manager, version string,
 }
 
 func newServerWithHub(st *store.Store, mgr *runtime.Manager, version string, includeAllTools bool) (*mcp.Server, *NotificationHub) {
+	srv, hub, _ := newServerWithHubAndSync(st, mgr, version, includeAllTools)
+	return srv, hub
+}
+
+func newServerWithHubAndSync(st *store.Store, mgr *runtime.Manager, version string, includeAllTools bool) (*mcp.Server, *NotificationHub, *syncCoordinator) {
 	hub := newNotificationHub(st, version)
 	sc := newSyncCoordinator()
 	srv := newServerWithSharedHub(st, mgr, hub, sc, version, includeAllTools)
-	return srv, hub
+	return srv, hub, sc
 }
 
 func newServerWithSharedHub(st *store.Store, mgr *runtime.Manager, hub *NotificationHub, sc *syncCoordinator, version string, includeAllTools bool) *mcp.Server {

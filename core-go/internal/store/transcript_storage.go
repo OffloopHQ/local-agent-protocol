@@ -563,10 +563,10 @@ const (
 	autoCompactLastCompletedMetaKey = "auto_compact_last_completed_ms"
 	autoCompactDisableEnvKey        = "LAP_DISABLE_AUTO_COMPACT"
 
-	defaultAutoCompactBudget      = 150 * time.Millisecond
+	defaultAutoCompactBudget      = 60 * time.Millisecond
 	defaultAutoCompactCooldown    = 15 * time.Minute
-	defaultAutoCompactBatchSize   = 200
-	defaultAutoCompactVacuumPages = 1024
+	defaultAutoCompactBatchSize   = 100
+	defaultAutoCompactVacuumPages = 512
 	autoCompactFreelistKeepGoing  = 512
 )
 
@@ -664,12 +664,19 @@ func writeAutoCompactLastCompletedMsBounded(ctx context.Context, sqldb *sql.DB, 
 //
 // Invariants:
 //   - Returns (nil, false, nil) immediately when disabled via LAP_DISABLE_AUTO_COMPACT=1,
-//     when on a legacy pre-compression schema, or when caught up inside Cooldown (O(1) read, zero writes).
+//     when on a legacy pre-compression schema, when opened read-only (query_only=1),
+//     when another compaction pass already holds the independent non-blocking compact.lock,
+//     or when caught up inside Cooldown (O(1) read, zero writes).
 //   - Never waits for Cooldown while a multi-pass drain (compact_after_id > 0) or incremental
 //     freelist reclamation backlog is still making progress.
-//   - Performs zero writes on small databases (<= HotWindowEvents) so external write locks never stall it.
+//   - Performs strictly zero writes on small databases (<= HotWindowEvents, including exact
+//     HotWindowEvents rows with freelist pages) so external write locks never stall it.
 func (s *Store) MaybeAutoCompactTranscripts(ctx context.Context, opts AutoCompactOpts) (*CompactReport, bool, error) {
 	if !s.normalizedTranscripts || ctx.Err() != nil || isAutoCompactDisabled() {
+		return nil, false, nil
+	}
+	var queryOnly int
+	if err := s.sqldb.QueryRowContext(ctx, `PRAGMA query_only`).Scan(&queryOnly); err == nil && queryOnly != 0 {
 		return nil, false, nil
 	}
 	if opts.Budget <= 0 {
@@ -692,6 +699,9 @@ func (s *Store) MaybeAutoCompactTranscripts(ctx context.Context, opts AutoCompac
 		nowFn = time.Now
 	}
 
+	// Fast read-only pre-checks before creating/acquiring compact.lock so caught-up DBs
+	// and small DBs (<= HotWindowEvents, including exact 5,000 rows) perform strictly
+	// zero writes and never create lock files.
 	cursor, err := readCompactCursor(ctx, s.sqldb)
 	if err != nil {
 		return nil, false, fmt.Errorf("read auto-compact cursor: %w", err)
@@ -706,6 +716,34 @@ func (s *Store) MaybeAutoCompactTranscripts(ctx context.Context, opts AutoCompac
 			return nil, false, nil
 		}
 	}
+	if cursor == 0 && opts.HotWindowEvents > 0 {
+		cutRows, err := s.sqldb.QueryContext(
+			ctx,
+			`SELECT id FROM transcript_events ORDER BY id DESC LIMIT 2 OFFSET ?`,
+			opts.HotWindowEvents-1,
+		)
+		if err != nil {
+			return nil, false, fmt.Errorf("probe auto-compact hot window: %w", err)
+		}
+		cutCount := 0
+		for cutRows.Next() {
+			cutCount++
+		}
+		rErr := cutRows.Err()
+		_ = cutRows.Close()
+		if rErr != nil {
+			return nil, false, fmt.Errorf("iterate auto-compact hot window: %w", rErr)
+		}
+		if cutCount < 2 {
+			return nil, false, nil
+		}
+	}
+
+	releaseLock, acquired := tryAcquireCompactLock(s.dbPath)
+	if !acquired {
+		return nil, false, nil
+	}
+	defer releaseLock()
 
 	start := time.Now()
 	rep, err := s.CompactTranscriptSnippets(ctx, CompactOpts{
@@ -721,7 +759,7 @@ func (s *Store) MaybeAutoCompactTranscripts(ctx context.Context, opts AutoCompac
 		return rep, true, err
 	}
 
-	if rep.HotCutoffID > 0 && !rep.HasMore && !rep.LockBusyStopped {
+	if rep.HotCutoffID != 0 && !rep.HasMore && !rep.LockBusyStopped {
 		moreVacuumNeeded := rep.AutoVacuumMode == "incremental" &&
 			rep.FreelistPagesAfter >= autoCompactFreelistKeepGoing &&
 			(!rep.IncrementalVacuumed || rep.FreelistPagesAfter < rep.FreelistPagesBefore)
@@ -992,20 +1030,42 @@ func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts)
 
 	// Determine the exclusive upper bound ID for cold rows.
 	// When HotWindowEvents < 0, all rows are eligible (hotCutoffID = MaxInt64).
+	// When HotWindowEvents > 0, query LIMIT 2 OFFSET (HotWindowEvents - 1):
+	//   - 0 or 1 rows returned means totalEvents <= HotWindowEvents (including exact 5,000),
+	//     so ZERO cold rows exist (hasColdRegion = false, hotCutoffID = 0).
+	//   - 2 rows returned means ids[0] is the oldest hot row (exclusive upper bound) and
+	//     ids[1] proves at least one cold row exists with id < ids[0].
 	var hotCutoffID int64
+	hasColdRegion := false
 	if opts.HotWindowEvents < 0 {
 		hotCutoffID = 1<<62 - 1
+		hasColdRegion = true
 	} else {
-		err := conn.QueryRowContext(
+		cutRows, err := conn.QueryContext(
 			ctx,
-			`SELECT id FROM transcript_events ORDER BY id DESC LIMIT 1 OFFSET ?`,
+			`SELECT id FROM transcript_events ORDER BY id DESC LIMIT 2 OFFSET ?`,
 			opts.HotWindowEvents-1,
-		).Scan(&hotCutoffID)
-		if errors.Is(err, sql.ErrNoRows) {
-			// Fewer than HotWindowEvents rows exist; nothing is cold yet.
-			hotCutoffID = 0
-		} else if err != nil {
+		)
+		if err != nil {
 			return nil, fmt.Errorf("compute hot window cutoff: %w", err)
+		}
+		var cutIDs []int64
+		for cutRows.Next() {
+			var cid int64
+			if scanErr := cutRows.Scan(&cid); scanErr != nil {
+				_ = cutRows.Close()
+				return nil, fmt.Errorf("scan hot window cutoff: %w", scanErr)
+			}
+			cutIDs = append(cutIDs, cid)
+		}
+		if rErr := cutRows.Err(); rErr != nil {
+			_ = cutRows.Close()
+			return nil, fmt.Errorf("iterate hot window cutoff: %w", rErr)
+		}
+		_ = cutRows.Close()
+		if len(cutIDs) >= 2 {
+			hotCutoffID = cutIDs[0]
+			hasColdRegion = true
 		}
 	}
 	rep.HotCutoffID = hotCutoffID
@@ -1056,7 +1116,7 @@ func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts)
 	rep.StartAfterID = lastID
 
 	stoppedByBudgetOrCap := false
-	for hotCutoffID > 0 {
+	for hasColdRegion {
 		if err := ctx.Err(); err != nil {
 			return rep, err
 		}
@@ -1238,7 +1298,7 @@ func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts)
 		}
 	}
 
-	if stoppedByBudgetOrCap && hotCutoffID > 0 {
+	if stoppedByBudgetOrCap && hasColdRegion {
 		if rep.LockBusyStopped {
 			// A candidate batch was fetched and could not commit due to write lock contention.
 			rep.HasMore = true
@@ -1296,12 +1356,14 @@ func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts)
 			}
 		} else if opts.IncrementalVacuum && avMode == 2 {
 			// Under a finite Budget, NEVER run unbounded incremental_vacuum or a blocking
-			// TRUNCATE checkpoint: skip vacuum when there are no freelist pages to reclaim,
-			// or once budget is exhausted / lock-busy stopped; otherwise bound busy_timeout
-			// & page count and use non-blocking PASSIVE checkpoint.
+			// TRUNCATE checkpoint, and skip vacuum on small databases (<= HotWindowEvents)
+			// so they perform strictly zero writes even if freelist pages exist.
+			allowIncVac := hasColdRegion || opts.Budget <= 0
 			var freeNow int64
-			_ = conn.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freeNow)
-			if freeNow > 0 && !rep.LockBusyStopped && ctx.Err() == nil && setRemainingBusyTimeout() {
+			if allowIncVac {
+				_ = conn.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freeNow)
+			}
+			if allowIncVac && freeNow > 0 && !rep.LockBusyStopped && ctx.Err() == nil && setRemainingBusyTimeout() {
 				pages := opts.IncrementalVacuumPages
 				if opts.Budget > 0 && pages <= 0 {
 					pages = 256
@@ -1604,20 +1666,41 @@ func (s *Store) VerifyTranscriptFTSConsistency(ctx context.Context, opts FTSVeri
 	const pageSize = 500
 	var lastID int64
 	hasLastID := false
-	stride := 1
-	if opts.SampleLimit > 0 && rep.TotalEvents > opts.SampleLimit {
-		stride = rep.TotalEvents / opts.SampleLimit
-		if stride < 1 {
-			stride = 1
-		}
+	joinRows := rep.TotalEvents - rep.MissingRows
+	if joinRows < 0 {
+		joinRows = 0
+	}
+	sampleTarget := 0
+	if opts.SampleLimit > 0 && joinRows > opts.SampleLimit {
+		sampleTarget = opts.SampleLimit
 	}
 	seenIdx := 0
+
+	shouldVerifySampleIndex := func(idx int) bool {
+		if sampleTarget <= 0 {
+			return true
+		}
+		if idx == 0 {
+			return true
+		}
+		if sampleTarget == 1 {
+			return false
+		}
+		if idx == joinRows-1 {
+			return true
+		}
+		// Uniform integer Bresenham distribution across [0, joinRows-1] guaranteeing
+		// exact SampleLimit rows spanning both head and tail even when joinRows < 2*SampleLimit.
+		curBucket := (int64(idx) * int64(sampleTarget-1)) / int64(joinRows-1)
+		prevBucket := (int64(idx-1) * int64(sampleTarget-1)) / int64(joinRows-1)
+		return curBucket > prevBucket
+	}
 
 	for {
 		if err := ctx.Err(); err != nil {
 			return rep, err
 		}
-		if opts.SampleLimit > 0 && rep.CheckedRows >= opts.SampleLimit {
+		if sampleTarget > 0 && rep.CheckedRows >= sampleTarget {
 			break
 		}
 		var rows *sql.Rows
@@ -1668,11 +1751,11 @@ func (s *Store) VerifyTranscriptFTSConsistency(ctx context.Context, opts FTSVeri
 			if err := ctx.Err(); err != nil {
 				return rep, err
 			}
-			if opts.SampleLimit > 0 {
-				if rep.CheckedRows >= opts.SampleLimit {
+			if sampleTarget > 0 {
+				if rep.CheckedRows >= sampleTarget {
 					break
 				}
-				if seenIdx%stride != 0 {
+				if !shouldVerifySampleIndex(seenIdx) {
 					seenIdx++
 					continue
 				}

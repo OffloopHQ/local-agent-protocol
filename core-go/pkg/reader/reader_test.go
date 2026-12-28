@@ -1159,3 +1159,152 @@ func TestReader_AutoCompactsColdRowsAcrossSearches(t *testing.T) {
 		t.Fatalf("expected 21 cold rows auto-compressed by Reader.Search, got %d", n)
 	}
 }
+
+func TestReader_AutoCompactDecoupledFromSyncLockAndOnOffComparison(t *testing.T) {
+	ctx := context.Background()
+	tmp, dbPath, codexHome, claudeHome, _ := isolateReaderEnv(t)
+
+	// 1. Seed a normalized DB with 1 real Codex session + 7,500 filler rows (~2,500 cold rows backlog).
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	codexDir := filepath.Join(codexHome, "sessions", "2026", "12", "28")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := strings.Repeat("concurrent decouple reader compressible segment ", 18)
+	codexFile := filepath.Join(codexDir, "rollout-2026-12-28T11-00-00-decouple-codex-1.jsonl")
+	if err := os.WriteFile(codexFile, []byte(strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":"decouple-codex-1","cwd":%q}}`, nowISO, tmp),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`, nowISO, "decouple_codex_tok "+payload),
+	}, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rdr := reader.New(reader.Config{DBPath: dbPath})
+	if _, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "decouple_codex_tok", Providers: []string{"codex"}, Limit: 5}); err != nil {
+		t.Fatalf("seed search: %v", err)
+	}
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make([]*store.TranscriptEvent, 0, 7500)
+	for i := 1; i <= 7500; i++ {
+		events = append(events, &store.TranscriptEvent{
+			SessionURI:  "lap://codex/decouple-filler",
+			Seq:         i,
+			Role:        "tool",
+			Kind:        "tool_result",
+			TextSnippet: payload,
+			RawFile:     filepath.Join(tmp, "filler-decouple.jsonl"),
+			RawOffset:   int64(i * 1024),
+			RawLen:      1024,
+			CreatedAt:   int64(10000 + i),
+		})
+	}
+	if err := st.InsertTranscriptEventsBatch(ctx, events); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	// Clone identical backlog DB for auto-compact OFF vs ON apples-to-apples comparison.
+	dbOff := filepath.Join(tmp, "lap-off", "state.db")
+	if err := os.MkdirAll(filepath.Dir(dbOff), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rawBytes, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbOff, rawBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Write a brand-new Claude session file while compaction runs concurrently on dbPath!
+	claudeProj := filepath.Join(claudeHome, "projects", "-tmp-decouple")
+	if err := os.MkdirAll(claudeProj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeFile := filepath.Join(claudeProj, "new-claude-live-1.jsonl")
+	claudeLine := fmt.Sprintf(`{"type":"user","sessionId":"new-claude-live-1","cwd":%q,"timestamp":%q,"message":{"role":"user","content":"brand_new_claude_concurrent_tok hello"}}`+"\n", tmp, nowISO)
+	if err := os.WriteFile(claudeFile, []byte(claudeLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start active compaction via a separate Store handle AND a concurrent Codex Reader.Search
+	// while a concurrent Claude Reader.Search discovers the brand-new Claude session.
+	compSt, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compSt.Close()
+
+	var wg sync.WaitGroup
+	compStarted := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		close(compStarted)
+		_, _, _ = compSt.MaybeAutoCompactTranscripts(ctx, store.AutoCompactOpts{
+			Budget:   200 * time.Millisecond,
+			Cooldown: 0,
+		})
+	}()
+	<-compStarted
+
+	claudeResp, claudeErr := rdr.Search(ctx, reader.SearchRequest{
+		V:         1,
+		Query:     "brand_new_claude_concurrent_tok",
+		Providers: []string{"claude"},
+		Limit:     5,
+	})
+	wg.Wait()
+	if claudeErr != nil {
+		t.Fatalf("concurrent Claude Search during compaction failed: %v", claudeErr)
+	}
+	if claudeResp.Partial || len(claudeResp.PartialReasons) != 0 {
+		t.Fatalf("concurrent Claude Search must NOT suffer sync_lock_busy/partial during compaction, got partial=%v reasons=%v",
+			claudeResp.Partial, claudeResp.PartialReasons)
+	}
+	if len(claudeResp.Hits) != 1 || !strings.Contains(claudeResp.Hits[0].Snippet, "brand_new_claude_concurrent_tok") {
+		t.Fatalf("expected brand-new Claude session hit during active compaction, got %+v", claudeResp.Hits)
+	}
+
+	// 3. Same-DB auto-compact OFF vs ON comparison across backlog searches.
+	countCompressedAt := func(p string) int {
+		t.Helper()
+		db, err := sql.Open("sqlite", "file:"+store.EscapeSQLiteURIPath(p)+"?mode=ro")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM transcript_events WHERE snippet_codec = 1`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	t.Setenv("LAP_DISABLE_AUTO_COMPACT", "1")
+	rdrOff := reader.New(reader.Config{DBPath: dbOff})
+	for i := 0; i < 4; i++ {
+		resp, err := rdrOff.Search(ctx, reader.SearchRequest{V: 1, Query: "decouple_codex_tok", Providers: []string{"codex"}, Limit: 5})
+		if err != nil || resp.Partial || len(resp.Hits) != 1 {
+			t.Fatalf("OFF search #%d unexpected: resp=%+v err=%v", i, resp, err)
+		}
+	}
+	if n := countCompressedAt(dbOff); n != 0 {
+		t.Fatalf("expected 0 compressed rows with LAP_DISABLE_AUTO_COMPACT=1, got %d", n)
+	}
+
+	t.Setenv("LAP_DISABLE_AUTO_COMPACT", "")
+	for i := 0; i < 6; i++ {
+		resp, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "decouple_codex_tok", Providers: []string{"codex"}, Limit: 5})
+		if err != nil || resp.Partial || len(resp.Hits) != 1 {
+			t.Fatalf("ON search #%d unexpected: resp=%+v err=%v", i, resp, err)
+		}
+	}
+	if n := countCompressedAt(dbPath); n < 2500 {
+		t.Fatalf("expected ON searches to drain cold backlog (>=2500 compressed), got %d", n)
+	}
+}
