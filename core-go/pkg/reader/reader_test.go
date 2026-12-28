@@ -985,7 +985,17 @@ func TestReader_AllowWritableLegacyV8_OptInBoundariesAndIncrementalSync(t *testi
 	}
 	_ = roSt.Close()
 
-	// 3. Opt-in Relay Reader (AllowWritableLegacyV8: true): opens v8 writable in native v8 format,
+	// 2b. Omitted DBPath (ambient LAP_HOME default store) MUST ignore AllowWritableLegacyV8 and stay ro_compat!
+	ambientRdr := reader.New(reader.Config{AllowWritableLegacyV8: true})
+	ambientResp, err := ambientRdr.Search(ctx, reader.SearchRequest{V: 1, Query: "legacy_v8_limit_token", Providers: []string{"codex"}, Limit: 1})
+	if err != nil {
+		t.Fatalf("ambient v8 Search: %v", err)
+	}
+	if ambientResp.DBMode != string(store.ReaderDBModeROCompat) {
+		t.Fatalf("omitted DBPath must ignore AllowWritableLegacyV8 and stay ro_compat, got %q", ambientResp.DBMode)
+	}
+
+	// 3. Opt-in Relay Reader (AllowWritableLegacyV8: true + explicit DBPath): opens v8 writable in native v8 format,
 	//    indexes the new Codex session, surfaces it even under limit=1, keeps historical session searchable,
 	//    and leaves schema strictly at v8 (no migration!).
 	optRdr := reader.New(reader.Config{DBPath: dbPath, AllowWritableLegacyV8: true})

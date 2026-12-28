@@ -74,8 +74,10 @@ func EscapeSQLiteURIPath(p string) string {
 //   - If dbPath does not exist: creates parent dir (0700), atomically initializes up to CurrentReaderSchemaVersion,
 //     returns rw_indexed.
 //   - If dbPath exists at CurrentReaderSchemaVersion: opens read-write without running migrations, returns rw_indexed.
-//   - If dbPath exists at [MinReadOnlyCompatSchemaVersion..CurrentReaderSchemaVersion): opens strictly read-only
-//     (mode=ro + query_only=ON) without running migrations, returns ro_compat.
+//   - If dbPath exists at LegacyWritableReaderSchemaVersion (v8) and opts.AllowWritableLegacyV8 is true
+//     (and opts.ReadOnly is false): opens read-write in native v8 format without migrating, returns rw_indexed.
+//   - If dbPath exists at [MinReadOnlyCompatSchemaVersion..CurrentReaderSchemaVersion) otherwise: opens strictly
+//     read-only (mode=ro + query_only=ON) without running migrations, returns ro_compat.
 //   - Otherwise (older/newer/corrupt): returns ErrDBIncompatible so callers can fall back to disk scan.
 func OpenForReader(ctx context.Context, dbPath string, opts OpenForReaderOpts) (*Store, ReaderDBMode, error) {
 	if err := ctx.Err(); err != nil {

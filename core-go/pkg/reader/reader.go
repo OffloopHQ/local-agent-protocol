@@ -77,11 +77,12 @@ func (r *Reader) requestContext(ctx context.Context, deadlineMs int) (context.Co
 }
 
 func (r *Reader) openStore(ctx context.Context, dbPath string, readOnly bool, partialReasons *[]string) (*store.Store, store.ReaderDBMode, error) {
+	explicitDBPath := strings.TrimSpace(r.cfg.DBPath) != ""
 	st, dbMode, err := store.OpenForReader(ctx, dbPath, store.OpenForReaderOpts{
 		MigrationLockTimeout:  r.cfg.MigrationLockTimeout,
 		BusyTimeoutMs:         r.cfg.BusyTimeoutMs,
 		ReadOnly:              readOnly,
-		AllowWritableLegacyV8: !readOnly && r.cfg.AllowWritableLegacyV8,
+		AllowWritableLegacyV8: !readOnly && explicitDBPath && r.cfg.AllowWritableLegacyV8,
 	})
 	if err != nil {
 		if readOnly && os.IsNotExist(err) {
