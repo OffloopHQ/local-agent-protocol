@@ -296,8 +296,12 @@ func (s *Store) InspectTranscriptWithOpts(ctx context.Context, opts InspectTrans
 	// location, turn IDs, or full event metadata.
 	var events []TranscriptEvent
 	if view == "summary" {
-		err = s.db.NewSelect().Model(&events).Column("role", "kind", "text_snippet", "files_touched").
-			Where("session_uri = ?", sess.SessionURI).Order("seq ASC", "id ASC").Scan(ctx)
+		if !s.normalizedTranscripts {
+			err = s.db.NewSelect().Model(&events).Column("role", "kind", "text_snippet", "files_touched").
+				Where("session_uri = ?", sess.SessionURI).Order("seq ASC", "id ASC").Scan(ctx)
+		} else {
+			events, err = s.listSummaryTranscriptEventsNormalized(ctx, sess.SessionURI)
+		}
 	} else {
 		events, err = s.ListTranscriptEvents(ctx, sess.SessionURI)
 	}
@@ -305,6 +309,100 @@ func (s *Store) InspectTranscriptWithOpts(ctx context.Context, opts InspectTrans
 		return nil, err
 	}
 	return s.InspectTranscriptEvents(ctx, sess, events, opts)
+}
+
+// listSummaryTranscriptEventsNormalized loads only metadata columns (without snippet_blob)
+// for all events of a session and lazily decodes ONLY the first non-empty user message and
+// last non-empty assistant message actually displayed in the summary view.
+func (s *Store) listSummaryTranscriptEventsNormalized(ctx context.Context, sessionURI string) ([]TranscriptEvent, error) {
+	refID, ok, err := lookupSessionRefID(ctx, s.sqldb, sessionURI)
+	if err != nil || !ok {
+		return []TranscriptEvent{}, err
+	}
+	rows, err := s.sqldb.QueryContext(ctx, `
+		SELECT id, role, kind, COALESCE(files_touched, ''), snippet_codec,
+		       CASE WHEN snippet_codec = 0 THEN COALESCE(text_snippet, '') ELSE '' END
+		FROM transcript_events
+		WHERE session_ref_id = ?
+		ORDER BY seq ASC, id ASC
+	`, refID)
+	if err != nil {
+		return nil, err
+	}
+	type metaRow struct {
+		ev    TranscriptEvent
+		codec int
+	}
+	var items []metaRow
+	for rows.Next() {
+		var m metaRow
+		if scanErr := rows.Scan(&m.ev.ID, &m.ev.Role, &m.ev.Kind, &m.ev.FilesTouched, &m.codec, &m.ev.TextSnippet); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		items = append(items, m)
+	}
+	if rErr := rows.Err(); rErr != nil {
+		_ = rows.Close()
+		return nil, rErr
+	}
+	_ = rows.Close()
+
+	decodeByID := func(id int64) (string, error) {
+		var codec int
+		var plain string
+		var blob []byte
+		if err := s.sqldb.QueryRowContext(
+			ctx,
+			`SELECT snippet_codec, COALESCE(text_snippet, ''), snippet_blob FROM transcript_events WHERE id = ?`,
+			id,
+		).Scan(&codec, &plain, &blob); err != nil {
+			return "", err
+		}
+		return decodeSnippet(codec, plain, blob)
+	}
+
+	// Lazily decode only the first non-empty user event if compressed.
+	for i := range items {
+		if items[i].ev.Role != "user" {
+			continue
+		}
+		if items[i].codec != SnippetCodecPlain {
+			decoded, decErr := decodeByID(items[i].ev.ID)
+			if decErr != nil {
+				return nil, fmt.Errorf("decode summary firstUser event %d: %w", items[i].ev.ID, decErr)
+			}
+			items[i].ev.TextSnippet = decoded
+			items[i].codec = SnippetCodecPlain
+		}
+		if strings.TrimSpace(items[i].ev.TextSnippet) != "" {
+			break
+		}
+	}
+
+	// Lazily decode only the last non-empty assistant event if compressed.
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].ev.Role != "assistant" {
+			continue
+		}
+		if items[i].codec != SnippetCodecPlain {
+			decoded, decErr := decodeByID(items[i].ev.ID)
+			if decErr != nil {
+				return nil, fmt.Errorf("decode summary lastAssistant event %d: %w", items[i].ev.ID, decErr)
+			}
+			items[i].ev.TextSnippet = decoded
+			items[i].codec = SnippetCodecPlain
+		}
+		if strings.TrimSpace(items[i].ev.TextSnippet) != "" {
+			break
+		}
+	}
+
+	events := make([]TranscriptEvent, len(items))
+	for i := range items {
+		events[i] = items[i].ev
+	}
+	return events, nil
 }
 
 // InspectTranscriptEvents renders an inspection view (summary|outline|slice|files|media)

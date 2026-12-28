@@ -17,7 +17,7 @@ import (
 
 const (
 	// CurrentReaderSchemaVersion is the latest Goose migration version supported for read-write indexing.
-	CurrentReaderSchemaVersion int64 = 8
+	CurrentReaderSchemaVersion int64 = 9
 	// MinReadOnlyCompatSchemaVersion is the oldest Goose migration version allowed for read-only FTS queries
 	// without running migrations.
 	MinReadOnlyCompatSchemaVersion int64 = 4
@@ -212,6 +212,11 @@ func openFreshNoLock(ctx context.Context, dbPath string, busyMs int) (*Store, er
 		cleanupTmp()
 		return nil, err
 	}
+	if err := configureFreshAutoVacuum(ctx, tmpSQLDB); err != nil {
+		_ = tmpSQLDB.Close()
+		cleanupTmp()
+		return nil, err
+	}
 	if err := applyMigrationsUpToNoLock(ctx, tmpSQLDB, CurrentReaderSchemaVersion); err != nil {
 		_ = tmpSQLDB.Close()
 		cleanupTmp()
@@ -246,7 +251,12 @@ func openExistingRWNoMigrate(ctx context.Context, dbPath string, busyMs int) (*S
 		_ = sqldb.Close()
 		return nil, err
 	}
-	return &Store{dbPath: dbPath, sqldb: sqldb, db: bun.NewDB(sqldb, sqlitedialect.New())}, nil
+	norm, err := detectNormalizedTranscriptSchema(ctx, sqldb)
+	if err != nil {
+		_ = sqldb.Close()
+		return nil, err
+	}
+	return &Store{dbPath: dbPath, sqldb: sqldb, db: bun.NewDB(sqldb, sqlitedialect.New()), normalizedTranscripts: norm}, nil
 }
 
 func openReadOnlyAndInspect(ctx context.Context, dbPath string, busyMs int) (*Store, int64, error) {
@@ -295,13 +305,37 @@ func openReadOnlyAndInspect(ctx context.Context, dbPath string, busyMs int) (*St
 		return nil, 0, fmt.Errorf("%w: missing required transcript tables (%d/4)", ErrDBIncompatible, tableCount)
 	}
 
+	norm, err := detectNormalizedTranscriptSchema(ctx, sqldb)
+	if err != nil {
+		_ = sqldb.Close()
+		return nil, 0, classifyProbeErr("detect transcript schema", err)
+	}
+	if version >= 9 {
+		if !norm {
+			_ = sqldb.Close()
+			return nil, 0, fmt.Errorf("%w: schema v%d missing normalized transcript columns", ErrDBIncompatible, version)
+		}
+		var refTables int
+		if err := sqldb.QueryRowContext(
+			ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('transcript_session_refs', 'transcript_path_refs')`,
+		).Scan(&refTables); err != nil {
+			_ = sqldb.Close()
+			return nil, 0, classifyProbeErr("check transcript ref tables", err)
+		}
+		if refTables < 2 {
+			_ = sqldb.Close()
+			return nil, 0, fmt.Errorf("%w: missing required transcript ref tables (%d/2)", ErrDBIncompatible, refTables)
+		}
+	}
+
 	var probe int
 	if err := sqldb.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM transcript_events`).Scan(&probe); err != nil {
 		_ = sqldb.Close()
 		return nil, 0, classifyProbeErr("probe transcript_events", err)
 	}
 
-	return &Store{dbPath: dbPath, sqldb: sqldb, db: bun.NewDB(sqldb, sqlitedialect.New())}, version, nil
+	return &Store{dbPath: dbPath, sqldb: sqldb, db: bun.NewDB(sqldb, sqlitedialect.New()), normalizedTranscripts: norm}, version, nil
 }
 
 // IsSQLiteBusyError reports whether err indicates SQLite lock contention.

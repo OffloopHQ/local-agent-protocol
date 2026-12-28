@@ -1,0 +1,1159 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/pressly/goose/v3"
+
+	"github.com/OffloopHQ/local-agent-protocol/spec"
+)
+
+func makeCompressibleSnippet(tag string, repeat int) string {
+	var b strings.Builder
+	b.WriteString("diagnostic payload for ")
+	b.WriteString(tag)
+	b.WriteString(" at https://example.test/logs/")
+	b.WriteString(tag)
+	b.WriteByte('\n')
+	for i := 0; i < repeat; i++ {
+		b.WriteString("repeated telemetry line alpha beta gamma delta epsilon zeta ")
+		b.WriteString(tag)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func TestFreshDB_AutoVacuumIncremental_AndUpgradedV8PreservesUntilEnabled(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Fresh DB via store.Open starts with auto_vacuum = INCREMENTAL (2).
+	freshOpenPath := filepath.Join(t.TempDir(), "fresh-open", "state.db")
+	st1, err := Open(ctx, freshOpenPath)
+	if err != nil {
+		t.Fatalf("Open fresh: %v", err)
+	}
+	name, mode, err := readAutoVacuumMode(ctx, st1.sqldb)
+	if err != nil || mode != 2 {
+		t.Fatalf("expected fresh Open auto_vacuum=incremental(2), got %s(%d) err=%v", name, mode, err)
+	}
+	_ = st1.Close()
+
+	// 2. Fresh DB via OpenForReader also starts with auto_vacuum = INCREMENTAL (2).
+	freshReaderPath := filepath.Join(t.TempDir(), "fresh-reader", "state.db")
+	st2, rMode, err := OpenForReader(ctx, freshReaderPath, OpenForReaderOpts{})
+	if err != nil || rMode != ReaderDBModeRWIndexed {
+		t.Fatalf("OpenForReader fresh: mode=%s err=%v", rMode, err)
+	}
+	name, mode, err = readAutoVacuumMode(ctx, st2.sqldb)
+	if err != nil || mode != 2 {
+		t.Fatalf("expected fresh OpenForReader auto_vacuum=incremental(2), got %s(%d) err=%v", name, mode, err)
+	}
+	_ = st2.Close()
+
+	// 3. Legacy v8 DB created without auto_vacuum stays auto_vacuum=none(0) across migration,
+	// and switches to incremental(2) when EnableIncrementalVacuum=true runs.
+	legacyDir := filepath.Join(t.TempDir(), "legacy-v8")
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyPath := filepath.Join(legacyDir, "state.db")
+	rawDB, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`PRAGMA auto_vacuum=NONE`); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMigrationsUpToNoLock(ctx, rawDB, 8); err != nil {
+		t.Fatalf("migrate to v8: %v", err)
+	}
+	_ = rawDB.Close()
+
+	upgraded, err := Open(ctx, legacyPath)
+	if err != nil {
+		t.Fatalf("upgrade v8->v9: %v", err)
+	}
+	defer upgraded.Close()
+	name, mode, err = readAutoVacuumMode(ctx, upgraded.sqldb)
+	if err != nil || mode != 0 {
+		t.Fatalf("expected legacy upgraded DB auto_vacuum=none(0) before vacuum, got %s(%d) err=%v", name, mode, err)
+	}
+	rep, err := upgraded.CompactTranscriptSnippets(ctx, CompactOpts{
+		HotWindowEvents:         -1,
+		EnableIncrementalVacuum: true,
+	})
+	if err != nil {
+		t.Fatalf("EnableIncrementalVacuum: %v", err)
+	}
+	if !rep.Vacuumed || rep.AutoVacuumMode != "incremental" {
+		t.Fatalf("expected vacuumed=true auto_vacuum=incremental, got %+v", rep)
+	}
+}
+
+func TestMigration0009_UpgradeMultiPathAndGuardedDown(t *testing.T) {
+	ctx := context.Background()
+	v8Dir := filepath.Join(t.TempDir(), "v8-to-v9")
+	if err := os.MkdirAll(v8Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(v8Dir, "state.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMigrationsUpToNoLock(ctx, rawDB, 8); err != nil {
+		t.Fatalf("apply v8: %v", err)
+	}
+	now := time.Now().UnixMilli()
+	if _, err := rawDB.Exec(`
+		INSERT INTO sessions (session_uri, driver, ownership, status, capabilities_json, updated_at)
+		VALUES ('lap://antigravity/multi-path', 'antigravity', 'observed', 'idle', '{}', ?)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
+	body1 := makeCompressibleSnippet("multipath_alpha_token", 20)
+	body2 := makeCompressibleSnippet("multipath_beta_token", 20)
+	if _, err := rawDB.Exec(`
+		INSERT INTO transcript_events (session_uri, turn_id, seq, role, kind, tool_name, files_touched, text_snippet, raw_file, raw_offset, raw_len, created_at)
+		VALUES
+			('lap://antigravity/multi-path', 't1', 1, 'user', 'message', '', '["a.go"]', ?, '/tmp/file1.jsonl', 0, 100, ?),
+			('lap://antigravity/multi-path', 't2', 2, 'assistant', 'message', '', '["b.go"]', ?, '/tmp/file2.jsonl', 100, 120, ?)
+	`, body1, now-1000, body2, now); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	// Upgrade v8 -> v9 via store.Open.
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open v8->v9: %v", err)
+	}
+
+	evs, err := st.ListTranscriptEvents(ctx, "lap://antigravity/multi-path")
+	if err != nil || len(evs) != 2 {
+		t.Fatalf("expected 2 events after upgrade, got len=%d err=%v", len(evs), err)
+	}
+	if evs[0].RawFile != "/tmp/file1.jsonl" || evs[1].RawFile != "/tmp/file2.jsonl" {
+		t.Fatalf("multi-path session mapping broken: %q, %q", evs[0].RawFile, evs[1].RawFile)
+	}
+	if evs[0].TextSnippet != body1 || evs[1].TextSnippet != body2 {
+		t.Fatalf("snippet mismatch after v9 upgrade")
+	}
+
+	// Compress all rows.
+	compRep, err := st.CompactTranscriptSnippets(ctx, CompactOpts{HotWindowEvents: -1})
+	if err != nil || compRep.RowsCompressed != 2 {
+		t.Fatalf("expected 2 compressed rows, got rep=%+v err=%v", compRep, err)
+	}
+
+	// Attempt Goose Down to v8 while compressed rows exist: MUST fail and leave v9 intact!
+	migFS, err := fs.Sub(spec.MigrationsFS, "v0.1/migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := goose.NewProvider(goose.DialectSQLite3, st.sqldb, migFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.DownTo(ctx, 8); err == nil {
+		t.Fatalf("expected Goose DownTo(8) to fail when compressed rows exist")
+	}
+	// Verify v9 DB is still completely intact and searchable after refused Down.
+	hits, err := st.SearchTranscripts(ctx, "multipath_alpha_token", 5)
+	if err != nil || len(hits) != 1 || hits[0].TextSnippet != body1 {
+		t.Fatalf("v9 DB damaged after refused Down: hits=%+v err=%v", hits, err)
+	}
+
+	// Decompress all rows, then Goose Down to v8 MUST succeed and preserve full text & FTS.
+	decompressed, err := st.DecompressAllTranscriptSnippets(ctx, 10)
+	if err != nil || decompressed != 2 {
+		t.Fatalf("DecompressAllTranscriptSnippets: n=%d err=%v", decompressed, err)
+	}
+	if _, err := provider.DownTo(ctx, 8); err != nil {
+		t.Fatalf("expected Goose DownTo(8) to succeed after decompression: %v", err)
+	}
+	_ = st.Close()
+
+	// Re-open downgraded v8 DB read-only via OpenForReader and verify full text + FTS search!
+	roSt, mode, err := OpenForReader(ctx, dbPath, OpenForReaderOpts{ReadOnly: true})
+	if err != nil || mode != ReaderDBModeROCompat {
+		t.Fatalf("open downgraded v8 RO: mode=%s err=%v", mode, err)
+	}
+	defer roSt.Close()
+	if roSt.NormalizedTranscriptSchema() {
+		t.Fatalf("downgraded v8 DB must not report normalized schema")
+	}
+	hits2, err := roSt.SearchTranscripts(ctx, "multipath_beta_token", 5)
+	if err != nil || len(hits2) != 1 || hits2[0].TextSnippet != body2 {
+		t.Fatalf("expected downgraded v8 FTS hit with intact body, got hits=%+v err=%v", hits2, err)
+	}
+}
+
+func TestCompactTranscriptSnippets_ResumableAcrossSkippedCJKAndBudget(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "resumable.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Now().UnixMilli()
+	_ = st.UpsertSession(ctx, &Session{
+		SessionURI: "lap://codex/resume-s1",
+		Driver:     "codex",
+		Ownership:  "observed",
+		Status:     "idle",
+		UpdatedAt:  now,
+	})
+
+	// Rows 1 & 2: 180 CJK characters each (540 UTF-8 bytes >= 512 MinBytes, but < 200 MinChars -> skipped!).
+	cjk180 := strings.Repeat("测", 180)
+	if len(cjk180) != 540 {
+		t.Fatalf("expected 540 bytes, got %d", len(cjk180))
+	}
+	var evs []*TranscriptEvent
+	evs = append(evs,
+		&TranscriptEvent{SessionURI: "lap://codex/resume-s1", Seq: 1, Role: "user", Kind: "message", TextSnippet: cjk180, RawFile: "/tmp/r.jsonl", RawOffset: 0, RawLen: 540, CreatedAt: now - 100},
+		&TranscriptEvent{SessionURI: "lap://codex/resume-s1", Seq: 2, Role: "assistant", Kind: "message", TextSnippet: cjk180, RawFile: "/tmp/r.jsonl", RawOffset: 540, RawLen: 540, CreatedAt: now - 90},
+	)
+	// Rows 3..6: 4 compressible cold rows.
+	for i := 3; i <= 6; i++ {
+		evs = append(evs, &TranscriptEvent{
+			SessionURI:  "lap://codex/resume-s1",
+			Seq:         i,
+			Role:        "tool",
+			Kind:        "tool_result",
+			TextSnippet: makeCompressibleSnippet(fmt.Sprintf("cold_row_%d", i), 20),
+			RawFile:     "/tmp/r.jsonl",
+			RawOffset:   int64(i * 1000),
+			RawLen:      900,
+			CreatedAt:   now - int64(80-i),
+		})
+	}
+	// Rows 7..8: hot window rows (HotWindowEvents=2).
+	for i := 7; i <= 8; i++ {
+		evs = append(evs, &TranscriptEvent{
+			SessionURI:  "lap://codex/resume-s1",
+			Seq:         i,
+			Role:        "assistant",
+			Kind:        "message",
+			TextSnippet: makeCompressibleSnippet(fmt.Sprintf("hot_row_%d", i), 20),
+			RawFile:     "/tmp/r.jsonl",
+			RawOffset:   int64(i * 1000),
+			RawLen:      900,
+			CreatedAt:   now + int64(i),
+		})
+	}
+	if err := st.InsertTranscriptEventsBatch(ctx, evs); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass 1 (MaxRows=2, Resume=true): scans the 2 skipped CJK rows and MUST advance cursor past them!
+	r1, err := st.CompactTranscriptSnippets(ctx, CompactOpts{
+		HotWindowEvents:   2,
+		MaxRows:           2,
+		BatchSize:         2,
+		Resume:            true,
+		IncrementalVacuum: false,
+	})
+	if err != nil {
+		t.Fatalf("pass 1: %v", err)
+	}
+	if r1.RowsScanned != 2 || r1.RowsSkipped != 2 || r1.RowsCompressed != 0 || !r1.HasMore || r1.NextAfterID != evs[1].ID {
+		t.Fatalf("unexpected pass 1 report: %+v", r1)
+	}
+
+	// Pass 2 (MaxRows=2, Resume=true): resumes after evs[1].ID and compresses rows 3 & 4!
+	r2, err := st.CompactTranscriptSnippets(ctx, CompactOpts{
+		HotWindowEvents:   2,
+		MaxRows:           2,
+		BatchSize:         2,
+		Resume:            true,
+		IncrementalVacuum: false,
+	})
+	if err != nil {
+		t.Fatalf("pass 2: %v", err)
+	}
+	if r2.StartAfterID != evs[1].ID || r2.RowsCompressed != 2 || !r2.HasMore || r2.NextAfterID != evs[3].ID {
+		t.Fatalf("unexpected pass 2 report: %+v", r2)
+	}
+
+	// Pass 3 (MaxRows=2, Resume=true): compresses rows 5 & 6, completes sweep, and resets cursor to 0!
+	r3, err := st.CompactTranscriptSnippets(ctx, CompactOpts{
+		HotWindowEvents:   2,
+		MaxRows:           2,
+		BatchSize:         2,
+		Resume:            true,
+		IncrementalVacuum: true,
+	})
+	if err != nil {
+		t.Fatalf("pass 3: %v", err)
+	}
+	if r3.StartAfterID != evs[3].ID || r3.RowsCompressed != 2 || r3.HasMore || r3.NextAfterID != 0 {
+		t.Fatalf("unexpected pass 3 report: %+v", r3)
+	}
+	savedCursor, err := readCompactCursor(ctx, st.sqldb)
+	if err != nil || savedCursor != 0 {
+		t.Fatalf("expected persisted compact cursor reset to 0, got %d err=%v", savedCursor, err)
+	}
+
+	// Verify hot window rows 7 & 8 stayed plaintext!
+	var hotCompressed int
+	if err := st.sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events WHERE id >= ? AND snippet_codec != 0`, evs[6].ID).Scan(&hotCompressed); err != nil {
+		t.Fatal(err)
+	}
+	if hotCompressed != 0 {
+		t.Fatalf("hot window rows must remain plaintext, got %d compressed", hotCompressed)
+	}
+}
+
+func TestCompactTranscriptSnippets_BudgetGuardAndTimeoutResume(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "budget.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// FullVacuum or EnableIncrementalVacuum with finite Budget must be rejected.
+	if _, err := st.CompactTranscriptSnippets(ctx, CompactOpts{Budget: 50 * time.Millisecond, FullVacuum: true}); err == nil {
+		t.Fatalf("expected error combining Budget>0 with FullVacuum")
+	}
+	if _, err := st.CompactTranscriptSnippets(ctx, CompactOpts{Budget: 50 * time.Millisecond, EnableIncrementalVacuum: true}); err == nil {
+		t.Fatalf("expected error combining Budget>0 with EnableIncrementalVacuum")
+	}
+
+	now := time.Now().UnixMilli()
+	var evs []*TranscriptEvent
+	for i := 1; i <= 20; i++ {
+		evs = append(evs, &TranscriptEvent{
+			SessionURI:  "lap://codex/budget-s1",
+			Seq:         i,
+			Role:        "tool",
+			Kind:        "tool_result",
+			TextSnippet: makeCompressibleSnippet(fmt.Sprintf("budget_item_%d", i), 25),
+			RawFile:     "/tmp/b.jsonl",
+			RawOffset:   int64(i * 2000),
+			RawLen:      1500,
+			CreatedAt:   now + int64(i),
+		})
+	}
+	if err := st.InsertTranscriptEventsBatch(ctx, evs); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold a concurrent read-only snapshot to ensure budgeted compaction never blocks on TRUNCATE checkpoint.
+	roDB, err := sql.Open("sqlite", "file:"+EscapeSQLiteURIPath(dbPath)+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roDB.Close()
+	roTx, err := roDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roTx.Rollback()
+	var cnt int
+	if err := roTx.QueryRow(`SELECT COUNT(*) FROM transcript_events`).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tiny budget (1ns) exits immediately without running incremental_vacuum or blocking checkpoint.
+	t0 := time.Now()
+	r1, err := st.CompactTranscriptSnippets(ctx, CompactOpts{
+		HotWindowEvents:   -1,
+		Budget:            time.Nanosecond,
+		Resume:            true,
+		IncrementalVacuum: true,
+	})
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("budgeted run 1: %v", err)
+	}
+	if !r1.HasMore || r1.IncrementalVacuumed || r1.Vacuumed {
+		t.Fatalf("expected immediate budget stop without vacuum, got %+v", r1)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("budgeted run blocked unexpectedly: %v", elapsed)
+	}
+
+	// Follow-up run with generous budget finishes all 20 rows without blocking on roTx!
+	r2, err := st.CompactTranscriptSnippets(ctx, CompactOpts{
+		HotWindowEvents:   -1,
+		Budget:            5 * time.Second,
+		BatchSize:         5,
+		Resume:            true,
+		IncrementalVacuum: true,
+	})
+	if err != nil {
+		t.Fatalf("budgeted run 2: %v", err)
+	}
+	if r2.RowsCompressed != 20 || r2.HasMore {
+		t.Fatalf("expected all 20 rows compressed, got %+v", r2)
+	}
+}
+
+func TestLiteralFallback_ExactV8ParityAcrossPlainMixedColdAndROCompat(t *testing.T) {
+	ctx := context.Background()
+
+	seedSession := func(t *testing.T, insertFn func(ev *TranscriptEvent)) {
+		t.Helper()
+		now := time.Now().UnixMilli()
+		// 1. Unicode case-folding edge case: "xÄbc" must NOT match "äb" (matching SQLite ASCII LOWER),
+		// while "xäbc" MUST match "äb" and "XAB_marker" MUST match "ab_marker".
+		pad := strings.Repeat("filler token line for zstd compression eligibility\n", 18)
+		insertFn(&TranscriptEvent{
+			SessionURI: "lap://codex/unicode-s", Seq: 1, Role: "assistant", Kind: "message",
+			TextSnippet: "xÄbc " + pad, RawFile: "/tmp/u.jsonl", RawOffset: 0, RawLen: 100, CreatedAt: now - 5000,
+		})
+		insertFn(&TranscriptEvent{
+			SessionURI: "lap://codex/unicode-s", Seq: 2, Role: "assistant", Kind: "message",
+			TextSnippet: "xäbc " + pad, RawFile: "/tmp/u.jsonl", RawOffset: 100, RawLen: 100, CreatedAt: now - 4000,
+		})
+
+		// 2. Pre-dedup fetchLimit=max(limit*4, 40) boundary:
+		// Session B has 1 older match (41st in created_at DESC order),
+		// Session A has 40 newer matches (1st..40th in created_at DESC order).
+		// With limit=2 and maxPerSession=1, v8 stops at the 40th literal match and returns ONLY Session A.
+		insertFn(&TranscriptEvent{
+			SessionURI: "lap://codex/sess-B", Seq: 1, Role: "assistant", Kind: "message",
+			TextSnippet: "cap_probe_needle_xyz " + pad, RawFile: "/tmp/b.jsonl", RawOffset: 0, RawLen: 100, CreatedAt: now - 3000,
+		})
+		for i := 1; i <= 40; i++ {
+			insertFn(&TranscriptEvent{
+				SessionURI: "lap://codex/sess-A", Seq: i, Role: "assistant", Kind: "message",
+				TextSnippet: fmt.Sprintf("cap_probe_needle_xyz #%d %s", i, pad), RawFile: "/tmp/a.jsonl", RawOffset: int64(i * 100), RawLen: 100, CreatedAt: now - 2000 + int64(i),
+			})
+		}
+	}
+
+	// Build a real v8 DB opened read-only via OpenForReader (ro_compat).
+	v8Path := filepath.Join(t.TempDir(), "v8-parity.db")
+	rawV8, err := sql.Open("sqlite", v8Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMigrationsUpToNoLock(ctx, rawV8, 8); err != nil {
+		t.Fatal(err)
+	}
+	seedSession(t, func(ev *TranscriptEvent) {
+		if _, err := rawV8.Exec(`
+			INSERT INTO transcript_events (session_uri, turn_id, seq, role, kind, tool_name, files_touched, text_snippet, raw_file, raw_offset, raw_len, created_at)
+			VALUES (?, '', ?, ?, ?, '', '', ?, ?, ?, ?, ?)
+		`, ev.SessionURI, ev.Seq, ev.Role, ev.Kind, ev.TextSnippet, ev.RawFile, ev.RawOffset, ev.RawLen, ev.CreatedAt); err != nil {
+			t.Fatal(err)
+		}
+	})
+	_ = rawV8.Close()
+
+	v8Store, mode, err := OpenForReader(ctx, v8Path, OpenForReaderOpts{ReadOnly: true})
+	if err != nil || mode != ReaderDBModeROCompat {
+		t.Fatalf("open v8 ro_compat: mode=%s err=%v", mode, err)
+	}
+	defer v8Store.Close()
+
+	// Build a v9 DB and test 3 states: plaintext, mixed (hot=20), all-compressed (hot=-1).
+	v9Path := filepath.Join(t.TempDir(), "v9-parity.db")
+	v9Store, err := Open(ctx, v9Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v9Store.Close()
+	seedSession(t, func(ev *TranscriptEvent) {
+		if err := v9Store.InsertTranscriptEvent(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	checkParity := func(label string, cand *Store) {
+		t.Helper()
+		// 1. Unicode case-folding: "äb" must match ONLY seq=2 ("xäbc"), NEVER seq=1 ("xÄbc").
+		v8U, err := v8Store.SearchTranscriptsLiteral(ctx, SearchOpts{Query: "äb", Limit: 10})
+		if err != nil {
+			t.Fatalf("v8 äb: %v", err)
+		}
+		candU, err := cand.SearchTranscriptsLiteral(ctx, SearchOpts{Query: "äb", Limit: 10})
+		if err != nil {
+			t.Fatalf("%s äb: %v", label, err)
+		}
+		if len(v8U) != 1 || len(candU) != 1 || v8U[0].Seq != 2 || candU[0].Seq != 2 {
+			t.Fatalf("%s unicode parity mismatch: v8=%d(seq=%v) cand=%d(seq=%v)", label, len(v8U), v8U, len(candU), candU)
+		}
+
+		// 2. fetchLimit=40 pre-dedup cutoff: limit=2, MaxHitsPerSession=1 -> MUST return ONLY sess-A (1 hit), matching v8!
+		v8Cap, err := v8Store.SearchTranscriptsLiteral(ctx, SearchOpts{Query: "cap_probe_needle_xyz", Limit: 2, MaxHitsPerSession: 1})
+		if err != nil {
+			t.Fatalf("v8 cap: %v", err)
+		}
+		candCap, err := cand.SearchTranscriptsLiteral(ctx, SearchOpts{Query: "cap_probe_needle_xyz", Limit: 2, MaxHitsPerSession: 1})
+		if err != nil {
+			t.Fatalf("%s cap: %v", label, err)
+		}
+		if len(v8Cap) != 1 || v8Cap[0].SessionURI != "lap://codex/sess-A" {
+			t.Fatalf("unexpected v8 cap baseline: %+v", v8Cap)
+		}
+		if len(candCap) != len(v8Cap) || candCap[0].SessionURI != v8Cap[0].SessionURI || candCap[0].Seq != v8Cap[0].Seq {
+			t.Fatalf("%s fetchLimit parity mismatch: v8=%+v cand=%+v", label, v8Cap, candCap)
+		}
+	}
+
+	checkParity("v9-plaintext", v9Store)
+
+	if _, err := v9Store.CompactTranscriptSnippets(ctx, CompactOpts{HotWindowEvents: 20, IncrementalVacuum: false}); err != nil {
+		t.Fatal(err)
+	}
+	checkParity("v9-mixed-hot20", v9Store)
+
+	if _, err := v9Store.CompactTranscriptSnippets(ctx, CompactOpts{HotWindowEvents: -1, IncrementalVacuum: false}); err != nil {
+		t.Fatal(err)
+	}
+	checkParity("v9-all-compressed", v9Store)
+}
+
+func TestCodexUpgradeCAS_Reattribute_AndDecompressCAS_OnCompressedRows(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "codex-cas.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Now().UnixMilli()
+	oldURI := "lap://codex/parent-1"
+	childURI := "lap://codex/child-1"
+	rollout := "/tmp/rollout-cas.jsonl"
+	_ = st.UpsertSession(ctx, &Session{SessionURI: oldURI, Driver: "codex", Ownership: "observed", Status: "idle", UpdatedAt: now})
+	_ = st.UpsertSession(ctx, &Session{SessionURI: childURI, Driver: "codex", Ownership: "observed", Status: "idle", UpdatedAt: now})
+
+	oldText := makeCompressibleSnippet("legacy_codex_placeholder_token", 18)
+	newText := makeCompressibleSnippet("upgraded_codex_real_output_token", 18)
+	ev := &TranscriptEvent{
+		SessionURI: oldURI, TurnID: "t1", Seq: 1, Role: "tool", Kind: "tool_result",
+		ToolName: "exec", FilesTouched: "", TextSnippet: oldText,
+		RawFile: rollout, RawOffset: 0, RawLen: 500, CreatedAt: now,
+	}
+	src := &TranscriptSource{
+		SourceID: "codex:jsonl:" + rollout, Driver: "codex", SessionURI: oldURI,
+		SourceKind: "jsonl", Locator: rollout, CursorToken: "500", MtimeMs: now,
+	}
+	if _, err := st.CommitTranscriptDelta(ctx, nil, src, []*TranscriptEvent{ev}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Compress the cold row before Codex in-place upgrade runs.
+	rep, err := st.CompactTranscriptSnippets(ctx, CompactOpts{HotWindowEvents: -1})
+	if err != nil || rep.RowsCompressed != 1 {
+		t.Fatalf("expected 1 compressed row, got %+v err=%v", rep, err)
+	}
+
+	// 1. Wrong OldTextSnippet must fail with ErrCodexUpgradeConflict.
+	_, err = st.CommitCodexInPlaceUpgradeBatch(ctx, CodexUpgradeCommitReq{
+		SourceID: src.SourceID, ExpectedSessionURI: oldURI, ExpectedLocator: rollout,
+		SnapshotCursor: 500, NextUpgradeOffset: 500,
+		Updates: []CodexEventUpgrade{{
+			ID: ev.ID, SessionURI: oldURI, RawFile: rollout, RawOffset: 0, RawLen: 500,
+			OldTextSnippet: "wrong old text", NewTextSnippet: newText,
+		}},
+	})
+	if err != ErrCodexUpgradeConflict {
+		t.Fatalf("expected ErrCodexUpgradeConflict, got %v", err)
+	}
+
+	// 2. Matching decoded OldTextSnippet succeeds on compressed row and updates FTS atomically!
+	updated, err := st.CommitCodexInPlaceUpgradeBatch(ctx, CodexUpgradeCommitReq{
+		SourceID: src.SourceID, ExpectedSessionURI: oldURI, ExpectedLocator: rollout,
+		SnapshotCursor: 500, NextUpgradeOffset: 500,
+		Updates: []CodexEventUpgrade{{
+			ID: ev.ID, SessionURI: oldURI, RawFile: rollout, RawOffset: 0, RawLen: 500,
+			OldTextSnippet: oldText, NewTextSnippet: newText,
+		}},
+	})
+	if err != nil || updated != 1 {
+		t.Fatalf("CommitCodexInPlaceUpgradeBatch on compressed row failed: updated=%d err=%v", updated, err)
+	}
+	if hits, err := st.SearchTranscripts(ctx, "legacy_codex_placeholder_token", 5); err != nil || len(hits) != 0 {
+		t.Fatalf("old token must be gone from FTS, got %+v err=%v", hits, err)
+	}
+	if hits, err := st.SearchTranscripts(ctx, "upgraded_codex_real_output_token", 5); err != nil || len(hits) != 1 || hits[0].TextSnippet != newText {
+		t.Fatalf("new token must match in FTS with decoded body, got %+v err=%v", hits, err)
+	}
+
+	// 3. ReattributeCodexSourceAtomic deletes compressed row + FTS without decompressing and inserts child events.
+	childText := makeCompressibleSnippet("reattributed_child_token", 16)
+	nextSrc := &TranscriptSource{
+		SourceID: src.SourceID, Driver: "codex", SessionURI: childURI,
+		SourceKind: "jsonl", Locator: rollout, CursorToken: "500", MtimeMs: now + 1,
+	}
+	if _, err := st.ReattributeCodexSourceAtomic(ctx, oldURI, "500", nextSrc, []*TranscriptEvent{{
+		SessionURI: childURI, TurnID: "tc1", Seq: 1, Role: "assistant", Kind: "message",
+		TextSnippet: childText, RawFile: rollout, RawOffset: 0, RawLen: 500, CreatedAt: now + 1,
+	}}); err != nil {
+		t.Fatalf("ReattributeCodexSourceAtomic: %v", err)
+	}
+	if hits, err := st.SearchTranscripts(ctx, "upgraded_codex_real_output_token", 5); err != nil || len(hits) != 0 {
+		t.Fatalf("old session token must be purged from FTS on reattribution, got %+v err=%v", hits, err)
+	}
+	if hits, err := st.SearchTranscripts(ctx, "reattributed_child_token", 5); err != nil || len(hits) != 1 || hits[0].SessionURI != childURI {
+		t.Fatalf("child token must be indexed after reattribution, got %+v err=%v", hits, err)
+	}
+	vRep, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{})
+	if err != nil || !vRep.OK {
+		t.Fatalf("post-reattribute FTS verify failed: %+v err=%v", vRep, err)
+	}
+
+	// 4. DecompressAllTranscriptSnippets uses old-blob CAS: if another writer updates snippet_blob
+	// concurrently, stale decoded plaintext is NEVER written back.
+	if _, err := st.CompactTranscriptSnippets(ctx, CompactOpts{HotWindowEvents: -1}); err != nil {
+		t.Fatal(err)
+	}
+	var targetID int64
+	var curBlob []byte
+	if err := st.sqldb.QueryRowContext(ctx, `SELECT id, snippet_blob FROM transcript_events WHERE snippet_codec = 1 LIMIT 1`).Scan(&targetID, &curBlob); err != nil {
+		t.Fatal(err)
+	}
+	newerText := makeCompressibleSnippet("concurrent_codex_newer_blob", 16)
+	_, _, newerBlob, err := encodeSnippetZstd(newerText, CompressionLevelFast, 200, 512, 32)
+	if err != nil || len(newerBlob) == 0 {
+		t.Fatalf("encode newerBlob: %v", err)
+	}
+	// Simulate concurrent writer mutating blob right before Decompress executes its UPDATE:
+	// First verify raw CAS SQL with stale curBlob affects 0 rows when blob changed!
+	if _, err := st.sqldb.ExecContext(ctx, `UPDATE transcript_events SET snippet_blob = ? WHERE id = ?`, newerBlob, targetID); err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.sqldb.ExecContext(ctx, `UPDATE transcript_events SET snippet_codec = 0, text_snippet = 'STALE', snippet_blob = NULL WHERE id = ? AND snippet_codec = 1 AND snippet_blob = ?`, targetID, curBlob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aff, _ := res.RowsAffected(); aff != 0 {
+		t.Fatalf("stale blob CAS must affect 0 rows, got %d", aff)
+	}
+	// Now DecompressAllTranscriptSnippets decodes the newerBlob cleanly.
+	n, err := st.DecompressAllTranscriptSnippets(ctx, 10)
+	if err != nil || n != 1 {
+		t.Fatalf("DecompressAllTranscriptSnippets: n=%d err=%v", n, err)
+	}
+	evsAfter, err := st.ListTranscriptEvents(ctx, childURI)
+	if err != nil || len(evsAfter) != 1 || evsAfter[0].TextSnippet != newerText {
+		t.Fatalf("expected newerText preserved after decompress, got %+v err=%v", evsAfter, err)
+	}
+}
+
+func TestInspectSummary_LazyDecodeMatchesPlaintext(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "summary-lazy.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Now().UnixMilli()
+	uri := "lap://antigravity/lazy-sum"
+	_ = st.UpsertSession(ctx, &Session{SessionURI: uri, Driver: "antigravity", Ownership: "observed", Status: "idle", UpdatedAt: now})
+
+	firstUser := "FIRST_USER_SUMMARY_PROMPT " + makeCompressibleSnippet("u1", 16)
+	midTool := makeCompressibleSnippet("mid_tool_payload", 20)
+	lastAsst := "LAST_ASSISTANT_SUMMARY_REPLY " + makeCompressibleSnippet("a_last", 16)
+
+	evs := []*TranscriptEvent{
+		{SessionURI: uri, Seq: 1, Role: "user", Kind: "message", TextSnippet: firstUser, FilesTouched: `["main.go"]`, RawFile: "/tmp/s.jsonl", RawOffset: 0, RawLen: 100, CreatedAt: now - 300},
+		{SessionURI: uri, Seq: 2, Role: "assistant", Kind: "tool_call", ToolName: "run_command", TextSnippet: midTool, FilesTouched: `["store.go"]`, RawFile: "/tmp/s.jsonl", RawOffset: 100, RawLen: 100, CreatedAt: now - 200},
+		{SessionURI: uri, Seq: 3, Role: "tool", Kind: "error", TextSnippet: midTool, RawFile: "/tmp/s.jsonl", RawOffset: 200, RawLen: 100, CreatedAt: now - 100},
+		{SessionURI: uri, Seq: 4, Role: "assistant", Kind: "message", TextSnippet: lastAsst, RawFile: "/tmp/s.jsonl", RawOffset: 300, RawLen: 100, CreatedAt: now},
+	}
+	if err := st.InsertTranscriptEventsBatch(ctx, evs); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := st.InspectTranscriptWithOpts(ctx, InspectTranscriptOpts{SessionURI: uri, View: "summary"})
+	if err != nil {
+		t.Fatalf("summary before compact: %v", err)
+	}
+
+	compRep, err := st.CompactTranscriptSnippets(ctx, CompactOpts{HotWindowEvents: -1})
+	if err != nil || compRep.RowsCompressed != 4 {
+		t.Fatalf("expected all 4 rows compressed, got %+v err=%v", compRep, err)
+	}
+
+	after, err := st.InspectTranscriptWithOpts(ctx, InspectTranscriptOpts{SessionURI: uri, View: "summary"})
+	if err != nil {
+		t.Fatalf("summary after compact: %v", err)
+	}
+	for _, key := range []string{"firstUser", "lastAssistant", "eventCount", "toolCalls", "errors", "totalFiles"} {
+		if fmt.Sprint(before[key]) != fmt.Sprint(after[key]) {
+			t.Fatalf("summary field %q mismatch: before=%v after=%v", key, before[key], after[key])
+		}
+	}
+	if !strings.HasPrefix(fmt.Sprint(after["firstUser"]), "FIRST_USER_SUMMARY_PROMPT") {
+		t.Fatalf("expected decoded firstUser, got %v", after["firstUser"])
+	}
+	if !strings.HasPrefix(fmt.Sprint(after["lastAssistant"]), "LAST_ASSISTANT_SUMMARY_REPLY") {
+		t.Fatalf("expected decoded lastAssistant, got %v", after["lastAssistant"])
+	}
+}
+
+func TestVerifyTranscriptFTSConsistency_DetectsAllFaultsAndRebuilds(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "fts-verify.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Now().UnixMilli()
+	uri := "lap://codex/verify-s1"
+	_ = st.UpsertSession(ctx, &Session{SessionURI: uri, Driver: "codex", Ownership: "observed", Status: "idle", UpdatedAt: now})
+
+	// Row 1: 20 distinct tokens (testing tail mismatch beyond 8th token!).
+	row1Text := "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20"
+	// Row 2: phrase order test.
+	row2Text := "alpha beta gamma delta"
+	// Row 3: token frequency test (same distinct tokens & same docsize!).
+	row3Text := "echo echo foxtrot"
+	// Row 4: compressed cold row + dense 4096-byte snippet.
+	row4Text := makeCompressibleSnippet("dense_cjk_测试_token", 45)
+	if len(row4Text) > 4096 {
+		row4Text = row4Text[:4096]
+	}
+
+	evs := []*TranscriptEvent{
+		{SessionURI: uri, Seq: 1, Role: "user", Kind: "message", TextSnippet: row1Text, RawFile: "/tmp/v.jsonl", RawOffset: 0, RawLen: 100, CreatedAt: now - 40},
+		{SessionURI: uri, Seq: 2, Role: "assistant", Kind: "message", TextSnippet: row2Text, RawFile: "/tmp/v.jsonl", RawOffset: 100, RawLen: 100, CreatedAt: now - 30},
+		{SessionURI: uri, Seq: 3, Role: "assistant", Kind: "message", TextSnippet: row3Text, RawFile: "/tmp/v.jsonl", RawOffset: 200, RawLen: 100, CreatedAt: now - 20},
+		{SessionURI: uri, Seq: 4, Role: "tool", Kind: "tool_result", TextSnippet: row4Text, RawFile: "/tmp/v.jsonl", RawOffset: 300, RawLen: 4096, CreatedAt: now - 10},
+	}
+	if err := st.InsertTranscriptEventsBatch(ctx, evs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CompactTranscriptSnippets(ctx, CompactOpts{HotWindowEvents: -1}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clean DB passes full verification.
+	cleanRep, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{})
+	if err != nil || !cleanRep.OK || cleanRep.CheckedRows != 4 {
+		t.Fatalf("expected clean full verify OK, got %+v err=%v", cleanRep, err)
+	}
+
+	// Fault 1: Wrong tail term (15th token replaced, same token count!).
+	swappedTail := "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 WRONG15 w16 w17 w18 w19 w20"
+	_, _ = st.sqldb.ExecContext(ctx, `DELETE FROM transcript_fts WHERE rowid = ?`, evs[0].ID)
+	_, _ = st.sqldb.ExecContext(ctx, `INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched) VALUES (?, ?, '', '')`, evs[0].ID, swappedTail)
+	f1, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{})
+	if err != nil || f1.OK || f1.MismatchedRows != 1 {
+		t.Fatalf("expected tail-term mismatch caught, got %+v err=%v", f1, err)
+	}
+
+	// Fault 2: Inverted phrase order (same token set & same docsize!).
+	_, _ = st.sqldb.ExecContext(ctx, `DELETE FROM transcript_fts WHERE rowid = ?`, evs[1].ID)
+	_, _ = st.sqldb.ExecContext(ctx, `INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched) VALUES (?, 'beta alpha gamma delta', '', '')`, evs[1].ID)
+	f2, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{})
+	if err != nil || f2.OK || f2.MismatchedRows != 2 {
+		t.Fatalf("expected inverted-phrase mismatch caught (total 2), got %+v err=%v", f2, err)
+	}
+
+	// Fault 3: Token frequency shift ("echo echo foxtrot" -> "echo foxtrot foxtrot").
+	_, _ = st.sqldb.ExecContext(ctx, `DELETE FROM transcript_fts WHERE rowid = ?`, evs[2].ID)
+	_, _ = st.sqldb.ExecContext(ctx, `INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched) VALUES (?, 'echo foxtrot foxtrot', '', '')`, evs[2].ID)
+	f3, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{})
+	if err != nil || f3.OK || f3.MismatchedRows != 3 {
+		t.Fatalf("expected frequency-shift mismatch caught (total 3), got %+v err=%v", f3, err)
+	}
+
+	// Fault 4: Missing row (deleted from FTS while present in transcript_events).
+	_, _ = st.sqldb.ExecContext(ctx, `DELETE FROM transcript_fts WHERE rowid = ?`, evs[3].ID)
+	// Fault 5: Orphan/residual row (present in FTS while absent from transcript_events).
+	_, _ = st.sqldb.ExecContext(ctx, `INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched) VALUES (999999, 'ghost residual token', '', '')`)
+
+	fAll, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{})
+	if err != nil || fAll.OK || fAll.MissingRows != 1 || fAll.OrphanRows != 1 || fAll.MismatchedRows != 3 {
+		t.Fatalf("expected missing=1 orphan=1 mismatched=3, got %+v err=%v", fAll, err)
+	}
+
+	// Go-driven rebuild fixes ALL 5 faults cleanly from compressed + plaintext rows!
+	rbRep, err := st.RebuildTranscriptFTS(ctx)
+	if err != nil || rbRep.RowsIndexed != 4 {
+		t.Fatalf("RebuildTranscriptFTS: %+v err=%v", rbRep, err)
+	}
+	afterRep, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{})
+	if err != nil || !afterRep.OK || afterRep.MissingRows != 0 || afterRep.OrphanRows != 0 || afterRep.MismatchedRows != 0 {
+		t.Fatalf("expected clean verify after rebuild, got %+v err=%v", afterRep, err)
+	}
+	if hits, err := st.SearchTranscripts(ctx, "dense_cjk_测试_token", 5); err != nil || len(hits) != 1 {
+		t.Fatalf("expected compressed row searchable after rebuild, got %+v err=%v", hits, err)
+	}
+}
+
+func TestCompactTranscriptSnippets_BudgetedRespectsExternalWriteLockAndResumes(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "write-lock-budget.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Now().UnixMilli()
+	var evs []*TranscriptEvent
+	for i := 1; i <= 10; i++ {
+		evs = append(evs, &TranscriptEvent{
+			SessionURI:  "lap://codex/lock-s1",
+			Seq:         i,
+			Role:        "tool",
+			Kind:        "tool_result",
+			TextSnippet: makeCompressibleSnippet(fmt.Sprintf("lock_budget_%d", i), 20),
+			RawFile:     "/tmp/lb.jsonl",
+			RawOffset:   int64(i * 1500),
+			RawLen:      1000,
+			CreatedAt:   now + int64(i),
+		})
+	}
+	if err := st.InsertTranscriptEventsBatch(ctx, evs); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold an external BEGIN IMMEDIATE write lock on another SQLite connection.
+	// Store.Open defaults to busy_timeout=10000ms; budgeted compaction MUST NOT wait 10s!
+	writerConn, err := sql.Open("sqlite", "file:"+EscapeSQLiteURIPath(dbPath)+"?_pragma=busy_timeout(500)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writerConn.Close()
+	wTx, err := writerConn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wTx.ExecContext(ctx, `INSERT OR IGNORE INTO transcript_storage_meta(key, value) VALUES ('external_lock_probe', '1')`); err != nil {
+		_ = wTx.Rollback()
+		t.Fatal(err)
+	}
+
+	t0 := time.Now()
+	r1, err := st.CompactTranscriptSnippets(ctx, CompactOpts{
+		HotWindowEvents:   -1,
+		Budget:            150 * time.Millisecond,
+		BatchSize:         5,
+		Resume:            true,
+		IncrementalVacuum: true,
+	})
+	elapsed := time.Since(t0)
+	if err != nil {
+		_ = wTx.Rollback()
+		t.Fatalf("expected budgeted compaction to yield cleanly on external write lock, got err=%v", err)
+	}
+	if !r1.LockBusyStopped || !r1.HasMore || r1.RowsCompressed != 0 || r1.IncrementalVacuumed {
+		_ = wTx.Rollback()
+		t.Fatalf("expected LockBusyStopped=true HasMore=true RowsCompressed=0 IncrementalVacuumed=false, got %+v", r1)
+	}
+	if elapsed > 1500*time.Millisecond {
+		_ = wTx.Rollback()
+		t.Fatalf("budgeted compaction waited too long under external write lock (leaked 10s busy_timeout?): %v", elapsed)
+	}
+	if err := wTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify busy_timeout was restored and follow-up compaction resumes cleanly from cursor 0 to finish all 10 rows!
+	var restoredBusy int
+	if err := st.sqldb.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&restoredBusy); err != nil || restoredBusy < 5000 {
+		t.Fatalf("expected busy_timeout restored (>=5000ms), got %d err=%v", restoredBusy, err)
+	}
+
+	// Small-DB / no-candidate edge case: default hot window (5000) with only 10 rows -> hotCutoffID=0, saved=0.
+	// Even while an external writer holds the write lock, there must be ZERO 0->0 cursor writes and immediate return!
+	wTx2, err := writerConn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wTx2.ExecContext(ctx, `INSERT OR IGNORE INTO transcript_storage_meta(key, value) VALUES ('external_lock_probe_2', '1')`); err != nil {
+		_ = wTx2.Rollback()
+		t.Fatal(err)
+	}
+	tSmall := time.Now()
+	rSmall, err := st.CompactTranscriptSnippets(ctx, CompactOpts{
+		HotWindowEvents:   5000,
+		Budget:            150 * time.Millisecond,
+		Resume:            true,
+		IncrementalVacuum: false,
+	})
+	if err != nil {
+		_ = wTx2.Rollback()
+		t.Fatalf("small DB no-candidate compact under external lock failed: %v", err)
+	}
+	if rSmall.LockBusyStopped || rSmall.HasMore || time.Since(tSmall) > 500*time.Millisecond {
+		_ = wTx2.Rollback()
+		t.Fatalf("expected zero-write instant return on small DB with cursor=0, got %+v in %v", rSmall, time.Since(tSmall))
+	}
+	if err := wTx2.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-zero stale cursor reset under external write lock with finite budget MUST yield within budget!
+	if err := writeCompactCursor(ctx, st.sqldb, 99999); err != nil {
+		t.Fatal(err)
+	}
+	wTx3, err := writerConn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wTx3.ExecContext(ctx, `INSERT OR IGNORE INTO transcript_storage_meta(key, value) VALUES ('external_lock_probe_3', '1')`); err != nil {
+		_ = wTx3.Rollback()
+		t.Fatal(err)
+	}
+	tStale := time.Now()
+	rStale, err := st.CompactTranscriptSnippets(ctx, CompactOpts{
+		HotWindowEvents:   5000,
+		Budget:            150 * time.Millisecond,
+		Resume:            true,
+		IncrementalVacuum: false,
+	})
+	if err != nil {
+		_ = wTx3.Rollback()
+		t.Fatalf("stale cursor reset under external lock failed: %v", err)
+	}
+	if !rStale.LockBusyStopped || time.Since(tStale) > 1500*time.Millisecond {
+		_ = wTx3.Rollback()
+		t.Fatalf("expected budgeted yield on non-zero cursor reset under lock, got %+v in %v", rStale, time.Since(tStale))
+	}
+	if err := wTx3.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	// Clear stale cursor cleanly once lock is released.
+	if _, err := st.CompactTranscriptSnippets(ctx, CompactOpts{HotWindowEvents: 5000, Resume: true, IncrementalVacuum: false}); err != nil {
+		t.Fatal(err)
+	}
+
+	r2, err := st.CompactTranscriptSnippets(ctx, CompactOpts{
+		HotWindowEvents:   -1,
+		Budget:            5 * time.Second,
+		BatchSize:         5,
+		Resume:            true,
+		IncrementalVacuum: true,
+	})
+	if err != nil {
+		t.Fatalf("resume after lock release failed: %v", err)
+	}
+	if r2.RowsCompressed != 10 || r2.HasMore || r2.LockBusyStopped {
+		t.Fatalf("expected all 10 rows compressed on resume, got %+v", r2)
+	}
+	vRep, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{})
+	if err != nil || !vRep.OK {
+		t.Fatalf("FTS verify failed after lock-resume compaction: %+v err=%v", vRep, err)
+	}
+}
+
+func TestConcurrentStore_Compact_CodexUpgrade_Reattribute_And_Decompress(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "concurrent-store.db")
+	st1, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st1.Close()
+
+	st2, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+
+	now := time.Now().UnixMilli()
+	upURI := "lap://codex/conc-upgrade"
+	upFile := "/tmp/conc-upgrade.jsonl"
+	parentURI := "lap://codex/conc-parent"
+	childURI := "lap://codex/conc-child"
+	reFile := "/tmp/conc-reattrib.jsonl"
+	for _, uri := range []string{upURI, parentURI, childURI} {
+		_ = st1.UpsertSession(ctx, &Session{SessionURI: uri, Driver: "codex", Ownership: "observed", Status: "idle", UpdatedAt: now})
+	}
+
+	const upCount = 24
+	upOldTexts := make([]string, upCount)
+	upNewTexts := make([]string, upCount)
+	upEvs := make([]*TranscriptEvent, upCount)
+	for i := 0; i < upCount; i++ {
+		upOldTexts[i] = makeCompressibleSnippet(fmt.Sprintf("conc_old_up_%02d", i), 18)
+		upNewTexts[i] = makeCompressibleSnippet(fmt.Sprintf("conc_new_up_%02d", i), 18)
+		upEvs[i] = &TranscriptEvent{
+			SessionURI: upURI, TurnID: fmt.Sprintf("u%d", i), Seq: i + 1,
+			Role: "tool", Kind: "tool_result", ToolName: "exec",
+			TextSnippet: upOldTexts[i], RawFile: upFile,
+			RawOffset: int64(i * 1000), RawLen: 800, CreatedAt: now - 1000 + int64(i),
+		}
+	}
+	upSrc := &TranscriptSource{
+		SourceID: "codex:jsonl:" + upFile, Driver: "codex", SessionURI: upURI,
+		SourceKind: "jsonl", Locator: upFile, CursorToken: fmt.Sprintf("%d", upCount*1000), MtimeMs: now,
+	}
+	if _, err := st1.CommitTranscriptDelta(ctx, nil, upSrc, upEvs); err != nil {
+		t.Fatal(err)
+	}
+
+	const reCount = 12
+	reOldEvs := make([]*TranscriptEvent, reCount)
+	reChildEvs := make([]*TranscriptEvent, reCount)
+	for i := 0; i < reCount; i++ {
+		reOldEvs[i] = &TranscriptEvent{
+			SessionURI: parentURI, TurnID: fmt.Sprintf("p%d", i), Seq: i + 1,
+			Role: "tool", Kind: "tool_result", ToolName: "exec",
+			TextSnippet: makeCompressibleSnippet(fmt.Sprintf("conc_polluted_parent_%02d", i), 18),
+			RawFile:     reFile, RawOffset: int64(i * 1000), RawLen: 800, CreatedAt: now - 500 + int64(i),
+		}
+		reChildEvs[i] = &TranscriptEvent{
+			SessionURI: childURI, TurnID: fmt.Sprintf("c%d", i), Seq: i + 1,
+			Role: "tool", Kind: "tool_result", ToolName: "exec",
+			TextSnippet: makeCompressibleSnippet(fmt.Sprintf("conc_clean_child_%02d", i), 18),
+			RawFile:     reFile, RawOffset: int64(i * 1000), RawLen: 800, CreatedAt: now + int64(i),
+		}
+	}
+	reSrc := &TranscriptSource{
+		SourceID: "codex:jsonl:" + reFile, Driver: "codex", SessionURI: parentURI,
+		SourceKind: "jsonl", Locator: reFile, CursorToken: fmt.Sprintf("%d", reCount*1000), MtimeMs: now,
+	}
+	if _, err := st1.CommitTranscriptDelta(ctx, nil, reSrc, reOldEvs); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run real concurrent Store API operations from two separate Store handles:
+	//   G1: repeated CompactTranscriptSnippets + DecompressAllTranscriptSnippets
+	//   G2: sequential Codex in-place upgrades in batches of 4 + ReattributeCodexSourceAtomic
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for round := 0; round < 4; round++ {
+			if _, err := st1.CompactTranscriptSnippets(ctx, CompactOpts{
+				HotWindowEvents:   -1,
+				BatchSize:         4,
+				Budget:            2 * time.Second,
+				Resume:            true,
+				IncrementalVacuum: false,
+			}); err != nil && !IsSQLiteBusyError(err) {
+				errCh <- fmt.Errorf("compact round %d: %w", round, err)
+				return
+			}
+			if _, err := st1.DecompressAllTranscriptSnippets(ctx, 4); err != nil && !IsSQLiteBusyError(err) && !strings.Contains(err.Error(), "decompress incomplete") {
+				errCh <- fmt.Errorf("decompress round %d: %w", round, err)
+				return
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var prevMarker *TranscriptSource
+		for startIdx := 0; startIdx < upCount; startIdx += 4 {
+			endIdx := min(startIdx+4, upCount)
+			updates := make([]CodexEventUpgrade, 0, endIdx-startIdx)
+			for i := startIdx; i < endIdx; i++ {
+				updates = append(updates, CodexEventUpgrade{
+					ID: upEvs[i].ID, SessionURI: upURI, RawFile: upFile,
+					RawOffset: upEvs[i].RawOffset, RawLen: upEvs[i].RawLen,
+					OldTextSnippet: upOldTexts[i], NewTextSnippet: upNewTexts[i],
+				})
+			}
+			nextOff := int64(endIdx * 1000)
+			var commitErr error
+			for attempt := 0; attempt < 20; attempt++ {
+				_, commitErr = st2.CommitCodexInPlaceUpgradeBatch(ctx, CodexUpgradeCommitReq{
+					SourceID: upSrc.SourceID, ExpectedSessionURI: upURI, ExpectedLocator: upFile,
+					SnapshotCursor: int64(upCount * 1000), PrevMarker: prevMarker,
+					NextUpgradeOffset: nextOff, Updates: updates,
+				})
+				if commitErr == nil || !IsSQLiteBusyError(commitErr) {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if commitErr != nil {
+				errCh <- fmt.Errorf("codex upgrade batch %d..%d: %w", startIdx, endIdx, commitErr)
+				return
+			}
+			stState, sErr := st2.GetCodexUpgradeSourceState(ctx, upFile)
+			if sErr != nil {
+				errCh <- fmt.Errorf("reload codex marker: %w", sErr)
+				return
+			}
+			prevMarker = stState.Marker
+		}
+
+		nextChildSrc := &TranscriptSource{
+			SourceID: reSrc.SourceID, Driver: "codex", SessionURI: childURI,
+			SourceKind: "jsonl", Locator: reFile, CursorToken: fmt.Sprintf("%d", reCount*1000), MtimeMs: now + 10,
+		}
+		var reErr error
+		for attempt := 0; attempt < 20; attempt++ {
+			_, reErr = st2.ReattributeCodexSourceAtomic(ctx, parentURI, reSrc.CursorToken, nextChildSrc, reChildEvs)
+			if reErr == nil || !IsSQLiteBusyError(reErr) {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if reErr != nil {
+			errCh <- fmt.Errorf("reattribute: %w", reErr)
+			return
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Final compaction pass so verification covers compressed state too.
+	if _, err := st1.CompactTranscriptSnippets(ctx, CompactOpts{HotWindowEvents: -1, BatchSize: 8}); err != nil {
+		t.Fatalf("final compact: %v", err)
+	}
+
+	// Verify EVERY upgraded event retains its exact new text (never overwritten by stale compact/decompress!).
+	gotUp, err := st1.ListTranscriptEvents(ctx, upURI)
+	if err != nil || len(gotUp) != upCount {
+		t.Fatalf("expected %d upgraded events, got %d err=%v", upCount, len(gotUp), err)
+	}
+	for i := 0; i < upCount; i++ {
+		if gotUp[i].TextSnippet != upNewTexts[i] {
+			t.Fatalf("upgraded event %d lost new text after concurrent compact/decompress", i)
+		}
+	}
+	// Verify old polluted parent has 0 events and child has all reattributed events.
+	if gotParent, err := st1.ListTranscriptEvents(ctx, parentURI); err != nil || len(gotParent) != 0 {
+		t.Fatalf("expected 0 parent events after reattribution, got %d err=%v", len(gotParent), err)
+	}
+	if gotChild, err := st1.ListTranscriptEvents(ctx, childURI); err != nil || len(gotChild) != reCount {
+		t.Fatalf("expected %d child events after reattribution, got %d err=%v", reCount, len(gotChild), err)
+	}
+	if hits, err := st1.SearchTranscripts(ctx, "conc_polluted_parent_00", 5); err != nil || len(hits) != 0 {
+		t.Fatalf("polluted parent token still in FTS: %+v err=%v", hits, err)
+	}
+	if hits, err := st1.SearchTranscripts(ctx, "conc_new_up_23", 5); err != nil || len(hits) != 1 {
+		t.Fatalf("expected final upgraded token searchable: %+v err=%v", hits, err)
+	}
+	if hits, err := st1.SearchTranscripts(ctx, "conc_clean_child_11", 5); err != nil || len(hits) != 1 {
+		t.Fatalf("expected reattributed child token searchable: %+v err=%v", hits, err)
+	}
+
+	// Full streaming FTS verification MUST pass with 0 missing, 0 orphan, 0 mismatched!
+	vRep, err := st1.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{})
+	if err != nil || !vRep.OK {
+		t.Fatalf("post-concurrency full FTS verification failed: %+v err=%v", vRep, err)
+	}
+}

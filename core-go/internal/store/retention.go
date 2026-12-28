@@ -133,14 +133,28 @@ func (s *Store) PruneTranscriptRetention(ctx context.Context, opts RetentionOpts
 	}
 
 	// Fetch all non-active sessions that currently have transcript_events, oldest first.
-	rows, err := s.sqldb.QueryContext(ctx, `
-		SELECT te.session_uri, COALESCE(s.updated_at, MAX(te.created_at), 0) AS updated_at, COUNT(*) AS cnt
-		FROM transcript_events te
-		LEFT JOIN sessions s ON s.session_uri = te.session_uri
-		WHERE COALESCE(s.status, 'stopped') NOT IN ('running', 'idle', 'blocked')
-		GROUP BY te.session_uri
-		ORDER BY updated_at ASC
-	`)
+	var bucketQuery string
+	if !s.normalizedTranscripts {
+		bucketQuery = `
+			SELECT te.session_uri, COALESCE(s.updated_at, MAX(te.created_at), 0) AS updated_at, COUNT(*) AS cnt
+			FROM transcript_events te
+			LEFT JOIN sessions s ON s.session_uri = te.session_uri
+			WHERE COALESCE(s.status, 'stopped') NOT IN ('running', 'idle', 'blocked')
+			GROUP BY te.session_uri
+			ORDER BY updated_at ASC
+		`
+	} else {
+		bucketQuery = `
+			SELECT sr.session_uri, COALESCE(s.updated_at, MAX(te.created_at), 0) AS updated_at, COUNT(*) AS cnt
+			FROM transcript_events te
+			JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
+			LEFT JOIN sessions s ON s.session_uri = sr.session_uri
+			WHERE COALESCE(s.status, 'stopped') NOT IN ('running', 'idle', 'blocked')
+			GROUP BY sr.session_uri
+			ORDER BY updated_at ASC
+		`
+	}
+	rows, err := s.sqldb.QueryContext(ctx, bucketQuery)
 	if err != nil {
 		return nil, fmt.Errorf("query prunable transcript sessions: %w", err)
 	}
@@ -205,11 +219,7 @@ func (s *Store) PruneTranscriptRetention(ctx context.Context, opts RetentionOpts
 			}
 			batch := toPrune[i:min(i+batchSize, len(toPrune))]
 			err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-				_, err := tx.NewDelete().
-					TableExpr("transcript_events").
-					Where("session_uri IN (?)", bun.In(batch)).
-					Exec(ctx)
-				return err
+				return deleteTranscriptEventsBySessionURIsTx(ctx, s.normalizedTranscripts, tx, batch)
 			})
 			if err != nil {
 				return rep, fmt.Errorf("delete pruned transcript_events batch: %w", err)

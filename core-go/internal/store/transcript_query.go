@@ -35,14 +35,65 @@ func (s *Store) ListTranscriptEventsPage(ctx context.Context, sessionURI string,
 	}
 
 	var events []TranscriptEvent
-	err := s.db.NewSelect().
-		Model(&events).
-		Where("session_uri = ? AND seq >= ?", sessionURI, fromSeq).
-		Order("seq ASC", "id ASC").
-		Limit(int64(limit + 1)).
-		Scan(ctx)
-	if err != nil {
-		return nil, false, 0, err
+	var totalMax int
+	if !s.normalizedTranscripts {
+		err := s.db.NewSelect().
+			Model(&events).
+			Where("session_uri = ? AND seq >= ?", sessionURI, fromSeq).
+			Order("seq ASC", "id ASC").
+			Limit(int64(limit + 1)).
+			Scan(ctx)
+		if err != nil {
+			return nil, false, 0, err
+		}
+		var maxSeq sql.NullInt64
+		if err := s.db.NewRaw(`SELECT MAX(seq) FROM transcript_events WHERE session_uri = ?`, sessionURI).Scan(ctx, &maxSeq); err != nil {
+			return nil, false, 0, err
+		}
+		if maxSeq.Valid {
+			totalMax = int(maxSeq.Int64)
+		}
+	} else {
+		refID, ok, err := lookupSessionRefID(ctx, s.sqldb, sessionURI)
+		if err != nil {
+			return nil, false, 0, err
+		}
+		if !ok {
+			return []TranscriptEvent{}, false, 0, nil
+		}
+		rows, err := s.sqldb.QueryContext(ctx, `
+			SELECT `+normalizedTranscriptEventSelectCols+`
+			FROM transcript_events te
+			JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
+			JOIN transcript_path_refs pr ON pr.id = te.raw_file_ref_id
+			WHERE te.session_ref_id = ? AND te.seq >= ?
+			ORDER BY te.seq ASC, te.id ASC
+			LIMIT ?
+		`, refID, fromSeq, limit+1)
+		if err != nil {
+			return nil, false, 0, err
+		}
+		for rows.Next() {
+			ev, scanErr := scanNormalizedTranscriptEvent(rows)
+			if scanErr != nil {
+				_ = rows.Close()
+				return nil, false, 0, scanErr
+			}
+			events = append(events, ev)
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return nil, false, 0, rErr
+		}
+		_ = rows.Close()
+
+		var maxSeq sql.NullInt64
+		if err := s.sqldb.QueryRowContext(ctx, `SELECT MAX(seq) FROM transcript_events WHERE session_ref_id = ?`, refID).Scan(&maxSeq); err != nil {
+			return nil, false, 0, err
+		}
+		if maxSeq.Valid {
+			totalMax = int(maxSeq.Int64)
+		}
 	}
 
 	hasMore := false
@@ -52,15 +103,6 @@ func (s *Store) ListTranscriptEventsPage(ctx context.Context, sessionURI string,
 	}
 	if events == nil {
 		events = []TranscriptEvent{}
-	}
-
-	var maxSeq sql.NullInt64
-	if err := s.db.NewRaw(`SELECT MAX(seq) FROM transcript_events WHERE session_uri = ?`, sessionURI).Scan(ctx, &maxSeq); err != nil {
-		return nil, false, 0, err
-	}
-	totalMax := 0
-	if maxSeq.Valid {
-		totalMax = int(maxSeq.Int64)
 	}
 	return events, hasMore, totalMax, nil
 }
@@ -87,51 +129,5 @@ type TranscriptLineSibling struct {
 // ListTranscriptLineSiblings returns all indexed events sharing the given raw byte offsets
 // for sessionURI, ordered by (seq ASC, id ASC).
 func (s *Store) ListTranscriptLineSiblings(ctx context.Context, sessionURI string, offsets []int64) (map[RawLineSiblingKey][]TranscriptLineSibling, error) {
-	out := make(map[RawLineSiblingKey][]TranscriptLineSibling)
-	if len(offsets) == 0 {
-		return out, nil
-	}
-
-	seen := make(map[int64]struct{}, len(offsets))
-	args := make([]any, 0, len(offsets)+1)
-	args = append(args, strings.TrimSpace(sessionURI))
-	placeholders := make([]string, 0, len(offsets))
-	for _, off := range offsets {
-		if off < 0 {
-			continue
-		}
-		if _, dup := seen[off]; dup {
-			continue
-		}
-		seen[off] = struct{}{}
-		placeholders = append(placeholders, "?")
-		args = append(args, off)
-	}
-	if len(placeholders) == 0 {
-		return out, nil
-	}
-
-	q := `SELECT id, seq, role, kind, COALESCE(tool_name, ''), raw_file, raw_offset, raw_len
-		FROM transcript_events
-		WHERE session_uri = ? AND raw_offset IN (` + strings.Join(placeholders, ",") + `)
-		ORDER BY seq ASC, id ASC`
-
-	rows, err := s.sqldb.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var sib TranscriptLineSibling
-		if err := rows.Scan(&sib.ID, &sib.Seq, &sib.Role, &sib.Kind, &sib.ToolName, &sib.RawFile, &sib.RawOffset, &sib.RawLen); err != nil {
-			return nil, err
-		}
-		key := RawLineSiblingKey{RawFile: strings.TrimSpace(sib.RawFile), RawOffset: sib.RawOffset}
-		out[key] = append(out[key], sib)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return queryLineSiblingsOn(ctx, s.normalizedTranscripts, s.sqldb, sessionURI, offsets)
 }
