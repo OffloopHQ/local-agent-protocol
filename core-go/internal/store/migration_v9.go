@@ -1,0 +1,628 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"path/filepath"
+
+	"github.com/pressly/goose/v3"
+
+	"github.com/OffloopHQ/local-agent-protocol/spec"
+)
+
+const (
+	migrationV9Version       int64 = 9
+	migrationV9MoveBatchSize       = 2000
+	migrationV9FTSBatchSize        = 2000
+)
+
+var (
+	// ErrInsufficientDiskSpace is returned before schema v9 migration when the target
+	// filesystem does not have enough free space for WAL and page reuse overhead.
+	ErrInsufficientDiskSpace = errors.New("insufficient free disk space for schema v9 migration")
+
+	errDiskSpaceUnsupported = errors.New("disk space check unsupported on this platform")
+
+	// Test hooks (nil / default in production).
+	availableDiskBytesFn    = availableDiskBytes
+	migrateV9AfterBatchHook func(movedRows int) error
+)
+
+// newGooseProvider constructs the canonical Goose v3 provider combining the
+// embedded SQL migrations (0001..0008) with the transactional Go migration 0009.
+func newGooseProvider(sqldb *sql.DB) (*goose.Provider, error) {
+	migFS, err := fs.Sub(spec.MigrationsFS, "v0.1/migrations")
+	if err != nil {
+		return nil, fmt.Errorf("load embedded migrations: %w", err)
+	}
+	migV9 := goose.NewGoMigration(
+		migrationV9Version,
+		&goose.GoFunc{RunTx: migrateV9UpTx},
+		&goose.GoFunc{RunTx: migrateV9DownTx},
+	)
+	provider, err := goose.NewProvider(
+		goose.DialectSQLite3,
+		sqldb,
+		migFS,
+		goose.WithGoMigrations(migV9),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("init goose provider: %w", err)
+	}
+	return provider, nil
+}
+
+// requiredV9MigrationFreeBytes estimates the minimum free filesystem bytes needed
+// before running the single-transaction batched v9 migration on an existing database.
+// Includes full WAL footprint plus a bounded safety margin (16 MiB..128 MiB).
+func requiredV9MigrationFreeBytes(dbBytes int64) int64 {
+	if dbBytes <= 0 {
+		return 0
+	}
+	margin := dbBytes / 4
+	if margin < 16<<20 {
+		margin = 16 << 20
+	}
+	if margin > 128<<20 {
+		margin = 128 << 20
+	}
+	return dbBytes + margin
+}
+
+func preflightV9DiskSpace(ctx context.Context, sqldb *sql.DB, dbPath string, targetVersion int64) error {
+	if dbPath == "" || isInMemoryDBPath(dbPath) {
+		return nil
+	}
+	if targetVersion > 0 && targetVersion < migrationV9Version {
+		return nil
+	}
+
+	// Only enforce when upgrading an existing pre-v9 database that already has schema tables.
+	var hasGoose int
+	if err := sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'goose_db_version'`).Scan(&hasGoose); err != nil {
+		return err
+	}
+	if hasGoose == 0 {
+		return nil
+	}
+	var curVer int64
+	if err := sqldb.QueryRowContext(ctx, `SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`).Scan(&curVer); err != nil {
+		return err
+	}
+	if curVer == 0 || curVer >= migrationV9Version {
+		return nil
+	}
+
+	dbBytes := fileSizeOrZero(dbPath) + fileSizeOrZero(dbPath+"-wal")
+	required := requiredV9MigrationFreeBytes(dbBytes)
+	if required <= 0 {
+		return nil
+	}
+	avail, err := availableDiskBytesFn(filepath.Dir(dbPath))
+	if errors.Is(err, errDiskSpaceUnsupported) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check available disk space before v9 migration: %w", err)
+	}
+	if avail < uint64(required) {
+		return fmt.Errorf("%w: need at least %d bytes free for %s (db+wal=%d bytes), only %d bytes available",
+			ErrInsufficientDiskSpace, required, dbPath, dbBytes, avail)
+	}
+	return nil
+}
+
+func readTranscriptHighWaterTx(ctx context.Context, tx *sql.Tx) (int64, error) {
+	var maxID int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM transcript_events`).Scan(&maxID); err != nil {
+		return 0, err
+	}
+	var hasSeqTable int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'`).Scan(&hasSeqTable); err != nil {
+		return 0, err
+	}
+	var seqVal int64
+	if hasSeqTable > 0 {
+		err := tx.QueryRowContext(ctx, `SELECT seq FROM sqlite_sequence WHERE name = 'transcript_events'`).Scan(&seqVal)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+	}
+	if seqVal > maxID {
+		return seqVal, nil
+	}
+	return maxID, nil
+}
+
+func restoreTranscriptHighWaterTx(ctx context.Context, tx *sql.Tx, highWater int64) error {
+	if highWater <= 0 {
+		return nil
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'transcript_events'`, highWater)
+	if err != nil {
+		return err
+	}
+	aff, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if aff == 0 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO sqlite_sequence (name, seq) VALUES ('transcript_events', ?)`, highWater); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migrateV9UpTx upgrades transcript_events + transcript_fts in ONE atomic transaction:
+//  1. Record autoincrement high-water mark (preserving deleted-tail / empty-table seq).
+//  2. Create ref/meta tables and backfill distinct session URIs and raw paths.
+//  3. Compute the recent-5,000 plaintext hot-window cutoff.
+//  4. Drop legacy triggers, legacy FTS5, and legacy session index to free pages early.
+//  5. Move rows in 2,000-row batches: read batch -> close cursor -> delete batch from
+//     legacy table (returning pages to SQLite's in-tx freelist) -> Zstd-compress cold
+//     rows directly -> insert into transcript_events_v9 (reusing freed pages).
+//  6. Drop empty legacy table, rename v9 table, restore sqlite_sequence high-water mark,
+//     and create the normalized (session_ref_id, seq) index.
+//  7. Build contentless_delete=1 FTS5 last by streaming and decoding rows, then verify.
+func migrateV9UpTx(ctx context.Context, tx *sql.Tx) error {
+	highWaterID, err := readTranscriptHighWaterTx(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("v9 read high-water id: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS transcript_session_refs (
+			id          INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_uri TEXT NOT NULL UNIQUE
+		);
+		CREATE TABLE IF NOT EXISTS transcript_path_refs (
+			id       INTEGER PRIMARY KEY AUTOINCREMENT,
+			raw_file TEXT NOT NULL UNIQUE
+		);
+		CREATE TABLE IF NOT EXISTS transcript_storage_meta (
+			key   TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);
+	`); err != nil {
+		return fmt.Errorf("v9 create ref tables: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO transcript_session_refs (session_uri)
+		SELECT DISTINCT session_uri FROM transcript_events ORDER BY session_uri;
+		INSERT OR IGNORE INTO transcript_path_refs (raw_file)
+		SELECT DISTINCT raw_file FROM transcript_events ORDER BY raw_file;
+	`); err != nil {
+		return fmt.Errorf("v9 backfill ref tables: %w", err)
+	}
+
+	sessRefMap := map[string]int64{}
+	sRows, err := tx.QueryContext(ctx, `SELECT id, session_uri FROM transcript_session_refs`)
+	if err != nil {
+		return fmt.Errorf("v9 load session refs: %w", err)
+	}
+	for sRows.Next() {
+		var id int64
+		var uri string
+		if scanErr := sRows.Scan(&id, &uri); scanErr != nil {
+			_ = sRows.Close()
+			return scanErr
+		}
+		sessRefMap[uri] = id
+	}
+	if rErr := sRows.Err(); rErr != nil {
+		_ = sRows.Close()
+		return rErr
+	}
+	_ = sRows.Close()
+
+	pathRefMap := map[string]int64{}
+	pRows, err := tx.QueryContext(ctx, `SELECT id, raw_file FROM transcript_path_refs`)
+	if err != nil {
+		return fmt.Errorf("v9 load path refs: %w", err)
+	}
+	for pRows.Next() {
+		var id int64
+		var rf string
+		if scanErr := pRows.Scan(&id, &rf); scanErr != nil {
+			_ = pRows.Close()
+			return scanErr
+		}
+		pathRefMap[rf] = id
+	}
+	if rErr := pRows.Err(); rErr != nil {
+		_ = pRows.Close()
+		return rErr
+	}
+	_ = pRows.Close()
+
+	// Determine the hot-window cutoff before deleting any legacy rows.
+	var hotCutoffID int64
+	hasHotCutoff := true
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT id FROM transcript_events ORDER BY id DESC LIMIT 1 OFFSET ?`,
+		defaultCompactHotWindowEvents-1,
+	).Scan(&hotCutoffID)
+	if errors.Is(err, sql.ErrNoRows) {
+		hasHotCutoff = false
+	} else if err != nil {
+		return fmt.Errorf("v9 compute hot cutoff: %w", err)
+	}
+
+	// Free legacy FTS5, triggers, and session index pages before moving rows so
+	// SQLite can reuse those pages immediately inside this transaction.
+	if _, err := tx.ExecContext(ctx, `
+		DROP TRIGGER IF EXISTS transcript_events_au;
+		DROP TRIGGER IF EXISTS transcript_events_ad;
+		DROP TRIGGER IF EXISTS transcript_events_ai;
+		DROP TABLE IF EXISTS transcript_fts;
+		DROP INDEX IF EXISTS idx_transcript_events_session;
+	`); err != nil {
+		return fmt.Errorf("v9 drop legacy fts and triggers: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE transcript_events_v9 (
+			id              INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_ref_id  INTEGER NOT NULL REFERENCES transcript_session_refs(id),
+			turn_id         TEXT,
+			seq             INTEGER NOT NULL,
+			role            TEXT NOT NULL,
+			kind            TEXT NOT NULL,
+			tool_name       TEXT,
+			files_touched   TEXT,
+			snippet_codec   INTEGER NOT NULL DEFAULT 0,
+			text_snippet    TEXT,
+			snippet_blob    BLOB,
+			raw_file_ref_id INTEGER NOT NULL REFERENCES transcript_path_refs(id),
+			raw_offset      INTEGER NOT NULL,
+			raw_len         INTEGER NOT NULL,
+			created_at      INTEGER NOT NULL
+		);
+	`); err != nil {
+		return fmt.Errorf("v9 create transcript_events_v9: %w", err)
+	}
+
+	insStmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO transcript_events_v9 (
+			id, session_ref_id, turn_id, seq, role, kind, tool_name, files_touched,
+			snippet_codec, text_snippet, snippet_blob,
+			raw_file_ref_id, raw_offset, raw_len, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`)
+	if err != nil {
+		return fmt.Errorf("v9 prepare insert: %w", err)
+	}
+	defer insStmt.Close()
+
+	type legacyRow struct {
+		id           int64
+		sessionURI   string
+		turnID       sql.NullString
+		seq          int
+		role         string
+		kind         string
+		toolName     sql.NullString
+		filesTouched sql.NullString
+		textSnippet  sql.NullString
+		rawFile      string
+		rawOffset    int64
+		rawLen       int64
+		createdAt    int64
+	}
+
+	movedTotal := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, session_uri, turn_id, seq, role, kind, tool_name, files_touched,
+			       text_snippet, raw_file, raw_offset, raw_len, created_at
+			FROM transcript_events
+			ORDER BY id ASC
+			LIMIT ?
+		`, migrationV9MoveBatchSize)
+		if err != nil {
+			return fmt.Errorf("v9 read legacy batch: %w", err)
+		}
+		batch := make([]legacyRow, 0, migrationV9MoveBatchSize)
+		for rows.Next() {
+			var r legacyRow
+			if scanErr := rows.Scan(
+				&r.id, &r.sessionURI, &r.turnID, &r.seq, &r.role, &r.kind,
+				&r.toolName, &r.filesTouched, &r.textSnippet,
+				&r.rawFile, &r.rawOffset, &r.rawLen, &r.createdAt,
+			); scanErr != nil {
+				_ = rows.Close()
+				return scanErr
+			}
+			batch = append(batch, r)
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return rErr
+		}
+		_ = rows.Close()
+
+		if len(batch) == 0 {
+			break
+		}
+
+		// Delete this batch from the legacy table BEFORE inserting into v9 so SQLite
+		// immediately recycles the freed pages inside the same transaction.
+		maxBatchID := batch[len(batch)-1].id
+		if _, err := tx.ExecContext(ctx, `DELETE FROM transcript_events WHERE id <= ?`, maxBatchID); err != nil {
+			return fmt.Errorf("v9 delete legacy batch <= %d: %w", maxBatchID, err)
+		}
+
+		for _, r := range batch {
+			sid, ok := sessRefMap[r.sessionURI]
+			if !ok {
+				return fmt.Errorf("v9 missing session_ref_id for %q", r.sessionURI)
+			}
+			pid, ok := pathRefMap[r.rawFile]
+			if !ok {
+				return fmt.Errorf("v9 missing raw_file_ref_id for %q", r.rawFile)
+			}
+
+			codec := SnippetCodecPlain
+			var textCol any = r.textSnippet
+			var blobCol []byte
+			if hasHotCutoff && r.id < hotCutoffID && r.textSnippet.Valid {
+				var plainOut string
+				var encErr error
+				codec, plainOut, blobCol, encErr = encodeSnippetZstd(
+					r.textSnippet.String, CompressionLevelFast,
+					defaultCompactMinChars, defaultCompactMinBytes, defaultCompactMinSavingsBytes,
+				)
+				if encErr != nil {
+					return fmt.Errorf("v9 compress event %d: %w", r.id, encErr)
+				}
+				if codec != SnippetCodecPlain {
+					textCol = ""
+				} else {
+					textCol = plainOut
+				}
+			}
+
+			if _, err := insStmt.ExecContext(ctx,
+				r.id, sid, r.turnID, r.seq, r.role, r.kind, r.toolName, r.filesTouched,
+				codec, textCol, blobCol,
+				pid, r.rawOffset, r.rawLen, r.createdAt,
+			); err != nil {
+				return fmt.Errorf("v9 insert event %d: %w", r.id, err)
+			}
+			movedTotal++
+		}
+
+		if migrateV9AfterBatchHook != nil {
+			if err := migrateV9AfterBatchHook(movedTotal); err != nil {
+				return err
+			}
+		}
+
+		if len(batch) < migrationV9MoveBatchSize {
+			break
+		}
+	}
+	_ = insStmt.Close()
+
+	if _, err := tx.ExecContext(ctx, `
+		DROP TABLE transcript_events;
+		ALTER TABLE transcript_events_v9 RENAME TO transcript_events;
+		CREATE INDEX IF NOT EXISTS idx_transcript_events_session
+			ON transcript_events(session_ref_id, seq);
+	`); err != nil {
+		return fmt.Errorf("v9 swap transcript_events table: %w", err)
+	}
+
+	if err := restoreTranscriptHighWaterTx(ctx, tx, highWaterID); err != nil {
+		return fmt.Errorf("v9 restore sqlite_sequence: %w", err)
+	}
+
+	// Build contentless_delete=1 FTS5 last by streaming & decoding v9 rows in bounded pages.
+	if _, err := tx.ExecContext(ctx, `
+		CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5(
+			text_snippet,
+			tool_name,
+			files_touched,
+			content='',
+			contentless_delete=1
+		);
+	`); err != nil {
+		return fmt.Errorf("v9 create transcript_fts: %w", err)
+	}
+
+	ftsStmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched)
+		VALUES (?, ?, ?, ?)
+	`)
+	if err != nil {
+		return fmt.Errorf("v9 prepare fts insert: %w", err)
+	}
+	defer ftsStmt.Close()
+
+	type ftsItem struct {
+		id    int64
+		text  string
+		tool  string
+		files string
+	}
+	var lastID int64
+	hasLastID := false
+	ftsIndexedCount := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var rows *sql.Rows
+		if !hasLastID {
+			rows, err = tx.QueryContext(ctx, `
+				SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob,
+				       COALESCE(tool_name, ''), COALESCE(files_touched, '')
+				FROM transcript_events
+				ORDER BY id ASC
+				LIMIT ?
+			`, migrationV9FTSBatchSize)
+		} else {
+			rows, err = tx.QueryContext(ctx, `
+				SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob,
+				       COALESCE(tool_name, ''), COALESCE(files_touched, '')
+				FROM transcript_events
+				WHERE id > ?
+				ORDER BY id ASC
+				LIMIT ?
+			`, lastID, migrationV9FTSBatchSize)
+		}
+		if err != nil {
+			return fmt.Errorf("v9 read fts batch: %w", err)
+		}
+		page := make([]ftsItem, 0, migrationV9FTSBatchSize)
+		for rows.Next() {
+			var id int64
+			var codec int
+			var plain, tool, files string
+			var blob []byte
+			if scanErr := rows.Scan(&id, &codec, &plain, &blob, &tool, &files); scanErr != nil {
+				_ = rows.Close()
+				return scanErr
+			}
+			decoded, decErr := decodeSnippet(codec, plain, blob)
+			if decErr != nil {
+				_ = rows.Close()
+				return fmt.Errorf("v9 decode event %d for fts: %w", id, decErr)
+			}
+			page = append(page, ftsItem{id: id, text: decoded, tool: tool, files: files})
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return rErr
+		}
+		_ = rows.Close()
+		if len(page) == 0 {
+			break
+		}
+		lastID = page[len(page)-1].id
+		hasLastID = true
+		for _, it := range page {
+			if _, err := ftsStmt.ExecContext(ctx, it.id, it.text, it.tool, it.files); err != nil {
+				return fmt.Errorf("v9 insert fts rowid %d: %w", it.id, err)
+			}
+			ftsIndexedCount++
+		}
+		if len(page) < migrationV9FTSBatchSize {
+			break
+		}
+	}
+	_ = ftsStmt.Close()
+
+	if ftsIndexedCount != movedTotal {
+		return fmt.Errorf("v9 fts row count mismatch: indexed=%d moved=%d", ftsIndexedCount, movedTotal)
+	}
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO transcript_fts(transcript_fts) VALUES('integrity-check')`); err != nil {
+		return fmt.Errorf("v9 post-migration fts integrity-check: %w", err)
+	}
+	return nil
+}
+
+// migrateV9DownTx refuses downgrade while compressed rows exist so rollback never loses
+// text; once all rows are plaintext (via DecompressAllTranscriptSnippets), it restores
+// schema v8 including sqlite_sequence high-water mark, external-content FTS5, and triggers.
+func migrateV9DownTx(ctx context.Context, tx *sql.Tx) error {
+	var compressedCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events WHERE snippet_codec != 0`).Scan(&compressedCount); err != nil {
+		return fmt.Errorf("v9 down check compressed rows: %w", err)
+	}
+	if compressedCount > 0 {
+		return fmt.Errorf("cannot downgrade schema v9 -> v8 while %d compressed transcript rows exist; run DecompressAllTranscriptSnippets (--decompress-all) first", compressedCount)
+	}
+
+	highWaterID, err := readTranscriptHighWaterTx(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("v9 down read high-water id: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		DROP TABLE IF EXISTS transcript_fts;
+		DROP INDEX IF EXISTS idx_transcript_events_session;
+		CREATE TABLE transcript_events_v8 (
+			id            INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_uri   TEXT NOT NULL,
+			turn_id       TEXT,
+			seq           INTEGER NOT NULL,
+			role          TEXT NOT NULL,
+			kind          TEXT NOT NULL,
+			tool_name     TEXT,
+			files_touched TEXT,
+			text_snippet  TEXT,
+			raw_file      TEXT NOT NULL,
+			raw_offset    INTEGER NOT NULL,
+			raw_len       INTEGER NOT NULL,
+			created_at    INTEGER NOT NULL
+		);
+		INSERT INTO transcript_events_v8 (
+			id, session_uri, turn_id, seq, role, kind, tool_name, files_touched,
+			text_snippet, raw_file, raw_offset, raw_len, created_at
+		)
+		SELECT
+			te.id, sr.session_uri, te.turn_id, te.seq, te.role, te.kind, te.tool_name, te.files_touched,
+			te.text_snippet, pr.raw_file, te.raw_offset, te.raw_len, te.created_at
+		FROM transcript_events te
+		JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
+		JOIN transcript_path_refs pr ON pr.id = te.raw_file_ref_id
+		ORDER BY te.id ASC;
+
+		DROP TABLE transcript_events;
+		DROP TABLE IF EXISTS transcript_storage_meta;
+		DROP TABLE IF EXISTS transcript_path_refs;
+		DROP TABLE IF EXISTS transcript_session_refs;
+
+		ALTER TABLE transcript_events_v8 RENAME TO transcript_events;
+
+		CREATE INDEX IF NOT EXISTS idx_transcript_events_session
+			ON transcript_events(session_uri, seq);
+
+		CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5(
+			text_snippet,
+			tool_name,
+			files_touched,
+			content='transcript_events',
+			content_rowid='id'
+		);
+
+		CREATE TRIGGER IF NOT EXISTS transcript_events_ai AFTER INSERT ON transcript_events BEGIN
+			INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched)
+			VALUES (new.id, new.text_snippet, new.tool_name, new.files_touched);
+		END;
+
+		CREATE TRIGGER IF NOT EXISTS transcript_events_ad AFTER DELETE ON transcript_events BEGIN
+			INSERT INTO transcript_fts(transcript_fts, rowid, text_snippet, tool_name, files_touched)
+			VALUES ('delete', old.id, old.text_snippet, old.tool_name, old.files_touched);
+		END;
+
+		CREATE TRIGGER IF NOT EXISTS transcript_events_au AFTER UPDATE ON transcript_events BEGIN
+			INSERT INTO transcript_fts(transcript_fts, rowid, text_snippet, tool_name, files_touched)
+			VALUES ('delete', old.id, old.text_snippet, old.tool_name, old.files_touched);
+			INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched)
+			VALUES (new.id, new.text_snippet, new.tool_name, new.files_touched);
+		END;
+
+		INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched)
+		SELECT id, COALESCE(text_snippet, ''), COALESCE(tool_name, ''), COALESCE(files_touched, '')
+		FROM transcript_events;
+	`); err != nil {
+		return fmt.Errorf("v9 down restore v8 schema: %w", err)
+	}
+
+	if err := restoreTranscriptHighWaterTx(ctx, tx, highWaterID); err != nil {
+		return fmt.Errorf("v9 down restore sqlite_sequence: %w", err)
+	}
+	return nil
+}

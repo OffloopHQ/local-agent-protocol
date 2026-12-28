@@ -217,7 +217,7 @@ func openFreshNoLock(ctx context.Context, dbPath string, busyMs int) (*Store, er
 		cleanupTmp()
 		return nil, err
 	}
-	if err := applyMigrationsUpToNoLock(ctx, tmpSQLDB, CurrentReaderSchemaVersion); err != nil {
+	if err := applyMigrationsUpToNoLock(ctx, tmpSQLDB, tmpPath, CurrentReaderSchemaVersion); err != nil {
 		_ = tmpSQLDB.Close()
 		cleanupTmp()
 		return nil, err

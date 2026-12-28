@@ -5,15 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/pressly/goose/v3"
-
-	"github.com/OffloopHQ/local-agent-protocol/spec"
 )
 
 func createRealSchemaVersionDB(t *testing.T, dbPath string, targetVersion int64) {
@@ -27,11 +22,7 @@ func createRealSchemaVersionDB(t *testing.T, dbPath string, targetVersion int64)
 	}
 	defer sqldb.Close()
 
-	migFS, err := fs.Sub(spec.MigrationsFS, "v0.1/migrations")
-	if err != nil {
-		t.Fatal(err)
-	}
-	provider, err := goose.NewProvider(goose.DialectSQLite3, sqldb, migFS)
+	provider, err := newGooseProvider(sqldb)
 	if err != nil {
 		t.Fatal(err)
 	}

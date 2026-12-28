@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,12 +14,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pressly/goose/v3"
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/dialect/sqlitedialect"
 	_ "modernc.org/sqlite"
-
-	"github.com/OffloopHQ/local-agent-protocol/spec"
 )
 
 // Store wraps a Bun ORM DB backed by pure-Go SQLite (WAL + FTS5) and Goose v3 migrations.
@@ -129,18 +125,17 @@ func openSQLiteRW(dbPath string, busyMs int) (*sql.DB, error) {
 	return sqldb, nil
 }
 
-func applyMigrationsNoLock(ctx context.Context, sqldb *sql.DB) error {
-	return applyMigrationsUpToNoLock(ctx, sqldb, 0)
+func applyMigrationsNoLock(ctx context.Context, sqldb *sql.DB, dbPath string) error {
+	return applyMigrationsUpToNoLock(ctx, sqldb, dbPath, 0)
 }
 
-func applyMigrationsUpToNoLock(ctx context.Context, sqldb *sql.DB, targetVersion int64) error {
-	migFS, err := fs.Sub(spec.MigrationsFS, "v0.1/migrations")
-	if err != nil {
-		return fmt.Errorf("load embedded migrations: %w", err)
+func applyMigrationsUpToNoLock(ctx context.Context, sqldb *sql.DB, dbPath string, targetVersion int64) error {
+	if err := preflightV9DiskSpace(ctx, sqldb, dbPath, targetVersion); err != nil {
+		return err
 	}
-	provider, err := goose.NewProvider(goose.DialectSQLite3, sqldb, migFS)
+	provider, err := newGooseProvider(sqldb)
 	if err != nil {
-		return fmt.Errorf("init goose provider: %w", err)
+		return err
 	}
 	if targetVersion > 0 {
 		if _, err := provider.UpTo(ctx, targetVersion); err != nil {
@@ -168,7 +163,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		if err := configureFreshAutoVacuum(ctx, sqldb); err != nil {
 			return err
 		}
-		return applyMigrationsNoLock(ctx, sqldb)
+		return applyMigrationsNoLock(ctx, sqldb, dbPath)
 	})
 	if migErr != nil {
 		_ = sqldb.Close()

@@ -3,18 +3,14 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/pressly/goose/v3"
-
-	"github.com/OffloopHQ/local-agent-protocol/spec"
 )
 
 func makeCompressibleSnippet(tag string, repeat int) string {
@@ -73,7 +69,7 @@ func TestFreshDB_AutoVacuumIncremental_AndUpgradedV8PreservesUntilEnabled(t *tes
 	if _, err := rawDB.Exec(`PRAGMA auto_vacuum=NONE`); err != nil {
 		t.Fatal(err)
 	}
-	if err := applyMigrationsUpToNoLock(ctx, rawDB, 8); err != nil {
+	if err := applyMigrationsUpToNoLock(ctx, rawDB, legacyPath, 8); err != nil {
 		t.Fatalf("migrate to v8: %v", err)
 	}
 	_ = rawDB.Close()
@@ -111,7 +107,7 @@ func TestMigration0009_UpgradeMultiPathAndGuardedDown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := applyMigrationsUpToNoLock(ctx, rawDB, 8); err != nil {
+	if err := applyMigrationsUpToNoLock(ctx, rawDB, dbPath, 8); err != nil {
 		t.Fatalf("apply v8: %v", err)
 	}
 	now := time.Now().UnixMilli()
@@ -157,11 +153,7 @@ func TestMigration0009_UpgradeMultiPathAndGuardedDown(t *testing.T) {
 	}
 
 	// Attempt Goose Down to v8 while compressed rows exist: MUST fail and leave v9 intact!
-	migFS, err := fs.Sub(spec.MigrationsFS, "v0.1/migrations")
-	if err != nil {
-		t.Fatal(err)
-	}
-	provider, err := goose.NewProvider(goose.DialectSQLite3, st.sqldb, migFS)
+	provider, err := newGooseProvider(st.sqldb)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,7 +437,7 @@ func TestLiteralFallback_ExactV8ParityAcrossPlainMixedColdAndROCompat(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := applyMigrationsUpToNoLock(ctx, rawV8, 8); err != nil {
+	if err := applyMigrationsUpToNoLock(ctx, rawV8, v8Path, 8); err != nil {
 		t.Fatal(err)
 	}
 	seedSession(t, func(ev *TranscriptEvent) {
@@ -1156,4 +1148,459 @@ func TestConcurrentStore_Compact_CodexUpgrade_Reattribute_And_Decompress(t *test
 	if err != nil || !vRep.OK {
 		t.Fatalf("post-concurrency full FTS verification failed: %+v err=%v", vRep, err)
 	}
+}
+
+func TestMigration0009_MidMigrationFailureRollsBackCleanly(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "mid-fail-v8.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMigrationsUpToNoLock(ctx, rawDB, dbPath, 8); err != nil {
+		t.Fatalf("apply v8: %v", err)
+	}
+
+	now := time.Now().UnixMilli()
+	const totalRows = 4500 // spans 3 batches of 2,000 rows
+	tx, err := rawDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.Prepare(`
+		INSERT INTO transcript_events (session_uri, turn_id, seq, role, kind, tool_name, files_touched, text_snippet, raw_file, raw_offset, raw_len, created_at)
+		VALUES (?, '', ?, 'tool', 'tool_result', 'exec', '', ?, '/tmp/midfail.jsonl', ?, 900, ?)
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= totalRows; i++ {
+		if _, err := stmt.Exec("lap://codex/midfail", i, fmt.Sprintf("midfail_tok_%04d batch move payload", i), int64(i*1000), now+int64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	// Inject a hard error right after batch 1 (2,000 rows already deleted from legacy table and inserted into v9).
+	injectedErr := errors.New("injected mid-migration crash after batch 1")
+	origHook := migrateV9AfterBatchHook
+	migrateV9AfterBatchHook = func(movedRows int) error {
+		if movedRows >= migrationV9MoveBatchSize {
+			return injectedErr
+		}
+		return nil
+	}
+	defer func() { migrateV9AfterBatchHook = origHook }()
+
+	if st, err := Open(ctx, dbPath); err == nil {
+		_ = st.Close()
+		t.Fatalf("expected Open to fail with injected mid-migration error")
+	} else if !errors.Is(err, injectedErr) {
+		t.Fatalf("expected injectedErr, got %v", err)
+	}
+
+	// Verify the failed single-tx migration rolled back COMPLETELY:
+	// schema is still v8, all 4,500 legacy rows & legacy FTS are untouched, no v9 temp tables remain!
+	checkDB, err := sql.Open("sqlite", "file:"+EscapeSQLiteURIPath(dbPath)+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ver int64
+	if err := checkDB.QueryRow(`SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`).Scan(&ver); err != nil || ver != 8 {
+		_ = checkDB.Close()
+		t.Fatalf("expected schema version still 8 after rollback, got %d err=%v", ver, err)
+	}
+	var cnt int
+	if err := checkDB.QueryRow(`SELECT COUNT(*) FROM transcript_events`).Scan(&cnt); err != nil || cnt != totalRows {
+		_ = checkDB.Close()
+		t.Fatalf("expected all %d legacy rows intact after rollback, got %d err=%v", totalRows, cnt, err)
+	}
+	var leftover int
+	if err := checkDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name IN ('transcript_events_v9', 'transcript_session_refs')`).Scan(&leftover); err != nil || leftover != 0 {
+		_ = checkDB.Close()
+		t.Fatalf("expected no leftover v9 tables after rollback, got %d err=%v", leftover, err)
+	}
+	_ = checkDB.Close()
+
+	// Verify RO compat reader can still search batch-1 & batch-3 rows on rolled-back v8 DB.
+	roSt, mode, err := OpenForReader(ctx, dbPath, OpenForReaderOpts{ReadOnly: true})
+	if err != nil || mode != ReaderDBModeROCompat {
+		t.Fatalf("open rolled-back v8 RO: mode=%s err=%v", mode, err)
+	}
+	for _, tok := range []string{"midfail_tok_0001", "midfail_tok_2000", "midfail_tok_4500"} {
+		hits, err := roSt.SearchTranscripts(ctx, tok, 5)
+		if err != nil || len(hits) != 1 {
+			_ = roSt.Close()
+			t.Fatalf("expected rolled-back v8 search hit for %s, got %+v err=%v", tok, hits, err)
+		}
+	}
+	_ = roSt.Close()
+
+	// Clear fault hook and retry Open -> upgrades cleanly to v9 with full FTS consistency!
+	migrateV9AfterBatchHook = nil
+	upgraded, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("retry Open after rollback: %v", err)
+	}
+	defer upgraded.Close()
+	if !upgraded.NormalizedTranscriptSchema() {
+		t.Fatalf("expected v9 normalized schema after retry")
+	}
+	vRep, err := upgraded.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{SampleLimit: 200})
+	if err != nil || !vRep.OK || vRep.TotalEvents != totalRows || vRep.TotalFTSDocs != totalRows {
+		t.Fatalf("post-retry FTS verification failed: %+v err=%v", vRep, err)
+	}
+	for _, tok := range []string{"midfail_tok_0001", "midfail_tok_2000", "midfail_tok_2001", "midfail_tok_4500"} {
+		hits, err := upgraded.SearchTranscripts(ctx, tok, 5)
+		if err != nil || len(hits) != 1 {
+			t.Fatalf("post-retry v9 search hit missing for %s: %+v err=%v", tok, hits, err)
+		}
+	}
+}
+
+func TestMigration0009_LowDiskSpacePreflightProtectsV8(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "low-disk-v8.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMigrationsUpToNoLock(ctx, rawDB, dbPath, 8); err != nil {
+		t.Fatalf("apply v8: %v", err)
+	}
+	now := time.Now().UnixMilli()
+	if _, err := rawDB.Exec(`
+		INSERT INTO transcript_events (session_uri, turn_id, seq, role, kind, tool_name, files_touched, text_snippet, raw_file, raw_offset, raw_len, created_at)
+		VALUES ('lap://codex/lowdisk', 't1', 1, 'user', 'message', '', '', 'lowdisk_guard_token', '/tmp/ld.jsonl', 0, 19, ?)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	origAvail := availableDiskBytesFn
+	availableDiskBytesFn = func(string) (uint64, error) { return 1024, nil }
+	defer func() { availableDiskBytesFn = origAvail }()
+
+	if st, err := Open(ctx, dbPath); err == nil {
+		_ = st.Close()
+		t.Fatalf("expected ErrInsufficientDiskSpace on low disk")
+	} else if !errors.Is(err, ErrInsufficientDiskSpace) {
+		t.Fatalf("expected ErrInsufficientDiskSpace, got %v", err)
+	}
+
+	// Verify DB remained untouched at v8 and fully readable in RO compat mode.
+	roSt, mode, err := OpenForReader(ctx, dbPath, OpenForReaderOpts{ReadOnly: true})
+	if err != nil || mode != ReaderDBModeROCompat {
+		t.Fatalf("expected v8 ro_compat after preflight rejection, got mode=%s err=%v", mode, err)
+	}
+	hits, err := roSt.SearchTranscripts(ctx, "lowdisk_guard_token", 5)
+	_ = roSt.Close()
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("expected v8 search intact after preflight rejection, got %+v err=%v", hits, err)
+	}
+
+	// Restore disk space -> Open succeeds cleanly.
+	availableDiskBytesFn = origAvail
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open after restoring disk space: %v", err)
+	}
+	defer st.Close()
+	if !st.NormalizedTranscriptSchema() {
+		t.Fatalf("expected v9 after restoring disk space")
+	}
+}
+
+func TestMigration0009_HighWaterSequence_EmptyDeletedTailNonPositiveIDsAndDirectCompress(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("empty_table", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "empty-v8.db")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := applyMigrationsUpToNoLock(ctx, rawDB, dbPath, 8); err != nil {
+			t.Fatal(err)
+		}
+		_ = rawDB.Close()
+
+		st, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("Open empty v8->v9: %v", err)
+		}
+		defer st.Close()
+		ev := &TranscriptEvent{
+			SessionURI: "lap://codex/empty", Seq: 1, Role: "user", Kind: "message",
+			TextSnippet: "first_after_empty", RawFile: "/tmp/e.jsonl", RawOffset: 0, RawLen: 17, CreatedAt: time.Now().UnixMilli(),
+		}
+		if err := st.InsertTranscriptEvent(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.ID != 1 {
+			t.Fatalf("expected first inserted ID=1 on empty table, got %d", ev.ID)
+		}
+	})
+
+	t.Run("deleted_tail_preserves_highwater_up_and_down", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "deleted-tail-v8.db")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := applyMigrationsUpToNoLock(ctx, rawDB, dbPath, 8); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UnixMilli()
+		for i := 1; i <= 10; i++ {
+			if _, err := rawDB.Exec(`
+				INSERT INTO transcript_events (session_uri, seq, role, kind, text_snippet, raw_file, raw_offset, raw_len, created_at)
+				VALUES ('lap://codex/tail', ?, 'user', 'message', ?, '/tmp/t.jsonl', ?, 10, ?)
+			`, i, fmt.Sprintf("tail_msg_%d", i), i*10, now+int64(i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := rawDB.Exec(`DELETE FROM transcript_events WHERE id > 5`); err != nil {
+			t.Fatal(err)
+		}
+		_ = rawDB.Close()
+
+		st, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("Open deleted-tail v8->v9: %v", err)
+		}
+		ev := &TranscriptEvent{
+			SessionURI: "lap://codex/tail", Seq: 11, Role: "user", Kind: "message",
+			TextSnippet: "after_deleted_tail", RawFile: "/tmp/t.jsonl", RawOffset: 110, RawLen: 18, CreatedAt: now + 11,
+		}
+		if err := st.InsertTranscriptEvent(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.ID != 11 {
+			t.Fatalf("expected next ID=11 preserving deleted-tail high-water mark 10, got %d", ev.ID)
+		}
+
+		// Delete row 11 too (leaving max(id)=5, seq=11), then test DownTo(8) also preserves seq=11!
+		if _, err := st.sqldb.ExecContext(ctx, `DELETE FROM transcript_events WHERE id = 11`); err != nil {
+			t.Fatal(err)
+		}
+		provider, err := newGooseProvider(st.sqldb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := provider.DownTo(ctx, 8); err != nil {
+			t.Fatalf("DownTo(8): %v", err)
+		}
+		var downSeq int64
+		if err := st.sqldb.QueryRowContext(ctx, `SELECT seq FROM sqlite_sequence WHERE name = 'transcript_events'`).Scan(&downSeq); err != nil || downSeq != 11 {
+			t.Fatalf("expected DownTo(8) sqlite_sequence.seq=11, got %d err=%v", downSeq, err)
+		}
+		_ = st.Close()
+	})
+
+	t.Run("deleted_all_rows_preserves_highwater", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "deleted-all-v8.db")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := applyMigrationsUpToNoLock(ctx, rawDB, dbPath, 8); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UnixMilli()
+		for i := 1; i <= 10; i++ {
+			if _, err := rawDB.Exec(`
+				INSERT INTO transcript_events (session_uri, seq, role, kind, text_snippet, raw_file, raw_offset, raw_len, created_at)
+				VALUES ('lap://codex/delall', ?, 'user', 'message', 'ephemeral', '/tmp/d.jsonl', ?, 9, ?)
+			`, i, i*10, now+int64(i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := rawDB.Exec(`DELETE FROM transcript_events`); err != nil {
+			t.Fatal(err)
+		}
+		_ = rawDB.Close()
+
+		st, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("Open deleted-all v8->v9: %v", err)
+		}
+		defer st.Close()
+		ev := &TranscriptEvent{
+			SessionURI: "lap://codex/delall", Seq: 11, Role: "user", Kind: "message",
+			TextSnippet: "after_delete_all", RawFile: "/tmp/d.jsonl", RawOffset: 110, RawLen: 16, CreatedAt: now + 11,
+		}
+		if err := st.InsertTranscriptEvent(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.ID != 11 {
+			t.Fatalf("expected next ID=11 after migrating deleted-all table with seq=10, got %d", ev.ID)
+		}
+	})
+
+	t.Run("non_positive_ids_and_direct_cold_compression_and_nulls", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "direct-compress-v8.db")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := applyMigrationsUpToNoLock(ctx, rawDB, dbPath, 8); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UnixMilli()
+		tx, err := rawDB.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Insert explicit negative (-5) and zero (0) IDs plus 5,040 positive rows (so 42 cold rows
+		// including -5 and 0 are compressed directly during v9 migration, while newest 5,000 stay plaintext!).
+		negText := makeCompressibleSnippet("negative_id_token_xyz", 18)
+		zeroText := makeCompressibleSnippet("zero_id_token_xyz", 18)
+		if _, err := tx.Exec(`
+			INSERT INTO transcript_events (id, session_uri, turn_id, seq, role, kind, tool_name, files_touched, text_snippet, raw_file, raw_offset, raw_len, created_at)
+			VALUES
+				(-5, 'lap://codex/nonpos', NULL, 1, 'tool', 'tool_result', NULL, NULL, ?, '/tmp/np.jsonl', 0, 900, ?),
+				(0,  'lap://codex/nonpos', '',   2, 'tool', 'tool_result', '',   '',   ?, '/tmp/np.jsonl', 900, 900, ?)
+		`, negText, now-6000, zeroText, now-5999); err != nil {
+			t.Fatal(err)
+		}
+		stmt, err := tx.Prepare(`
+			INSERT INTO transcript_events (id, session_uri, turn_id, seq, role, kind, tool_name, files_touched, text_snippet, raw_file, raw_offset, raw_len, created_at)
+			VALUES (?, 'lap://codex/bulk', NULL, ?, 'tool', 'tool_result', 'exec', '', ?, '/tmp/bulk.jsonl', ?, 900, ?)
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i <= 5040; i++ {
+			var txt any
+			if i == 10 {
+				txt = nil // SQL NULL preserved
+			} else if i == 11 {
+				txt = "" // empty string preserved
+			} else if i <= 40 || i == 5040 {
+				txt = makeCompressibleSnippet(fmt.Sprintf("bulk_row_%04d", i), 18)
+			} else {
+				txt = fmt.Sprintf("short hot row %d", i)
+			}
+			if _, err := stmt.Exec(i, i, txt, int64(i*1000), now-5040+int64(i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = stmt.Close()
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		_ = rawDB.Close()
+
+		st, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("Open direct-compress v8->v9: %v", err)
+		}
+		defer st.Close()
+
+		// Cold rows: -5, 0, 1..40 excluding NULL (10) and "" (11) = 40 compressed rows directly on migration!
+		var compressedCount int
+		if err := st.sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events WHERE snippet_codec = ?`, SnippetCodecZstd).Scan(&compressedCount); err != nil {
+			t.Fatal(err)
+		}
+		if compressedCount != 40 {
+			t.Fatalf("expected 40 cold rows compressed directly during v9 migration, got %d", compressedCount)
+		}
+		// Newest 5,000 rows (41..5040) must remain plaintext!
+		var hotCompressed int
+		if err := st.sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events WHERE id >= 41 AND snippet_codec != 0`).Scan(&hotCompressed); err != nil {
+			t.Fatal(err)
+		}
+		if hotCompressed != 0 {
+			t.Fatalf("expected 0 hot rows compressed during migration, got %d", hotCompressed)
+		}
+		// Verify NULL vs "" preserved cleanly on rows 10 and 11.
+		var r10, r11 sql.NullString
+		if err := st.sqldb.QueryRowContext(ctx, `SELECT text_snippet FROM transcript_events WHERE id = 10`).Scan(&r10); err != nil || r10.Valid {
+			t.Fatalf("expected row 10 text_snippet SQL NULL, got valid=%v val=%q err=%v", r10.Valid, r10.String, err)
+		}
+		if err := st.sqldb.QueryRowContext(ctx, `SELECT text_snippet FROM transcript_events WHERE id = 11`).Scan(&r11); err != nil || !r11.Valid || r11.String != "" {
+			t.Fatalf("expected row 11 text_snippet empty string, got valid=%v val=%q err=%v", r11.Valid, r11.String, err)
+		}
+
+		// Verify explicit non-positive IDs (-5 and 0) were indexed in FTS, searchable, verified, rebuilt, and decompressed!
+		for _, tok := range []string{"negative_id_token_xyz", "zero_id_token_xyz", "bulk_row_0001", "bulk_row_5040"} {
+			hits, err := st.SearchTranscripts(ctx, tok, 5)
+			if err != nil || len(hits) != 1 {
+				t.Fatalf("expected FTS hit for %s, got %+v err=%v", tok, hits, err)
+			}
+		}
+		vRep, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{SampleLimit: 200})
+		if err != nil || !vRep.OK || vRep.TotalEvents != 5042 || vRep.TotalFTSDocs != 5042 {
+			t.Fatalf("FTS verify with non-positive IDs failed: %+v err=%v", vRep, err)
+		}
+		rbRep, err := st.RebuildTranscriptFTS(ctx)
+		if err != nil || rbRep.RowsIndexed != 5042 {
+			t.Fatalf("FTS rebuild with non-positive IDs failed: %+v err=%v", rbRep, err)
+		}
+		vRep2, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{SampleLimit: 200})
+		if err != nil || !vRep2.OK || vRep2.TotalFTSDocs != 5042 {
+			t.Fatalf("post-rebuild FTS verify failed: %+v err=%v", vRep2, err)
+		}
+		decCount, err := st.DecompressAllTranscriptSnippets(ctx, 15)
+		if err != nil || decCount != 40 {
+			t.Fatalf("DecompressAllTranscriptSnippets with non-positive IDs: count=%d err=%v", decCount, err)
+		}
+	})
+
+	t.Run("non_positive_ids_full_unsampled_verify_and_roundtrip", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "nonpos-full-v8.db")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := applyMigrationsUpToNoLock(ctx, rawDB, dbPath, 8); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UnixMilli()
+		negText := makeCompressibleSnippet("unsampled_neg_id_tok", 14)
+		zeroText := makeCompressibleSnippet("unsampled_zero_id_tok", 14)
+		posText := makeCompressibleSnippet("unsampled_pos_id_tok", 14)
+		if _, err := rawDB.Exec(`
+			INSERT INTO transcript_events (id, session_uri, seq, role, kind, text_snippet, raw_file, raw_offset, raw_len, created_at)
+			VALUES
+				(-5, 'lap://codex/npfull', 1, 'tool', 'tool_result', ?, '/tmp/npf.jsonl', 0, 700, ?),
+				(0,  'lap://codex/npfull', 2, 'tool', 'tool_result', ?, '/tmp/npf.jsonl', 700, 700, ?),
+				(1,  'lap://codex/npfull', 3, 'tool', 'tool_result', ?, '/tmp/npf.jsonl', 1400, 700, ?)
+		`, negText, now-30, zeroText, now-20, posText, now-10); err != nil {
+			t.Fatal(err)
+		}
+		_ = rawDB.Close()
+
+		st, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		vRep, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{})
+		if err != nil || !vRep.OK || vRep.TotalEvents != 3 || vRep.CheckedRows != 3 {
+			t.Fatalf("unsampled FTS verify failed on non-positive IDs: %+v err=%v", vRep, err)
+		}
+		rbRep, err := st.RebuildTranscriptFTS(ctx)
+		if err != nil || rbRep.RowsIndexed != 3 {
+			t.Fatalf("FTS rebuild failed on non-positive IDs: %+v err=%v", rbRep, err)
+		}
+		vRep2, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{})
+		if err != nil || !vRep2.OK || vRep2.CheckedRows != 3 {
+			t.Fatalf("post-rebuild unsampled FTS verify failed: %+v err=%v", vRep2, err)
+		}
+		for _, tok := range []string{"unsampled_neg_id_tok", "unsampled_zero_id_tok", "unsampled_pos_id_tok"} {
+			hits, err := st.SearchTranscripts(ctx, tok, 5)
+			if err != nil || len(hits) != 1 {
+				t.Fatalf("expected FTS hit for %s: %+v err=%v", tok, hits, err)
+			}
+		}
+	})
 }

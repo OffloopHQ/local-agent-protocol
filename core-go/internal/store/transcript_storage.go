@@ -603,18 +603,31 @@ func (s *Store) DecompressAllTranscriptSnippets(ctx context.Context, batchSize i
 	total := 0
 	for pass := 0; pass < maxPasses; pass++ {
 		var lastID int64
+		hasLastID := false
 		casConflicts := 0
 		for {
 			if err := ctx.Err(); err != nil {
 				return total, err
 			}
-			rows, err := s.sqldb.QueryContext(ctx, `
-				SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob
-				FROM transcript_events
-				WHERE id > ? AND snippet_codec != 0
-				ORDER BY id ASC
-				LIMIT ?
-			`, lastID, batchSize)
+			var rows *sql.Rows
+			var err error
+			if !hasLastID {
+				rows, err = s.sqldb.QueryContext(ctx, `
+					SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob
+					FROM transcript_events
+					WHERE snippet_codec != 0
+					ORDER BY id ASC
+					LIMIT ?
+				`, batchSize)
+			} else {
+				rows, err = s.sqldb.QueryContext(ctx, `
+					SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob
+					FROM transcript_events
+					WHERE id > ? AND snippet_codec != 0
+					ORDER BY id ASC
+					LIMIT ?
+				`, lastID, batchSize)
+			}
 			if err != nil {
 				return total, err
 			}
@@ -651,6 +664,7 @@ func (s *Store) DecompressAllTranscriptSnippets(ctx context.Context, batchSize i
 				break
 			}
 			lastID = batch[len(batch)-1].id
+			hasLastID = true
 
 			err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 				stmt, err := tx.PrepareContext(ctx, `
@@ -1172,6 +1186,7 @@ func (s *Store) RebuildTranscriptFTS(ctx context.Context) (*FTSRebuildReport, er
 		// in bounded pages to avoid holding an open cursor across INSERTs.
 		const pageSize = 1000
 		var lastID int64
+		hasLastID := false
 		insStmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched)
 			VALUES (?, ?, ?, ?)
@@ -1191,14 +1206,25 @@ func (s *Store) RebuildTranscriptFTS(ctx context.Context) (*FTSRebuildReport, er
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			rows, err := tx.QueryContext(ctx, `
-				SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob,
-				       COALESCE(tool_name, ''), COALESCE(files_touched, '')
-				FROM transcript_events
-				WHERE id > ?
-				ORDER BY id ASC
-				LIMIT ?
-			`, lastID, pageSize)
+			var rows *sql.Rows
+			if !hasLastID {
+				rows, err = tx.QueryContext(ctx, `
+					SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob,
+					       COALESCE(tool_name, ''), COALESCE(files_touched, '')
+					FROM transcript_events
+					ORDER BY id ASC
+					LIMIT ?
+				`, pageSize)
+			} else {
+				rows, err = tx.QueryContext(ctx, `
+					SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob,
+					       COALESCE(tool_name, ''), COALESCE(files_touched, '')
+					FROM transcript_events
+					WHERE id > ?
+					ORDER BY id ASC
+					LIMIT ?
+				`, lastID, pageSize)
+			}
 			if err != nil {
 				return err
 			}
@@ -1228,6 +1254,7 @@ func (s *Store) RebuildTranscriptFTS(ctx context.Context) (*FTSRebuildReport, er
 				break
 			}
 			lastID = page[len(page)-1].id
+			hasLastID = true
 			for _, item := range page {
 				if _, err := insStmt.ExecContext(ctx, item.id, item.text, item.tool, item.files); err != nil {
 					return err
@@ -1395,6 +1422,7 @@ func (s *Store) VerifyTranscriptFTSConsistency(ctx context.Context, opts FTSVeri
 
 	const pageSize = 500
 	var lastID int64
+	hasLastID := false
 	stride := 1
 	if opts.SampleLimit > 0 && rep.TotalEvents > opts.SampleLimit {
 		stride = rep.TotalEvents / opts.SampleLimit
@@ -1411,15 +1439,27 @@ func (s *Store) VerifyTranscriptFTSConsistency(ctx context.Context, opts FTSVeri
 		if opts.SampleLimit > 0 && rep.CheckedRows >= opts.SampleLimit {
 			break
 		}
-		rows, err := tx.QueryContext(ctx, `
-			SELECT te.id, te.snippet_codec, COALESCE(te.text_snippet, ''), te.snippet_blob,
-			       COALESCE(te.tool_name, ''), COALESCE(te.files_touched, ''), d.sz
-			FROM transcript_events te
-			JOIN transcript_fts_docsize d ON d.id = te.id
-			WHERE te.id > ?
-			ORDER BY te.id ASC
-			LIMIT ?
-		`, lastID, pageSize)
+		var rows *sql.Rows
+		if !hasLastID {
+			rows, err = tx.QueryContext(ctx, `
+				SELECT te.id, te.snippet_codec, COALESCE(te.text_snippet, ''), te.snippet_blob,
+				       COALESCE(te.tool_name, ''), COALESCE(te.files_touched, ''), d.sz
+				FROM transcript_events te
+				JOIN transcript_fts_docsize d ON d.id = te.id
+				ORDER BY te.id ASC
+				LIMIT ?
+			`, pageSize)
+		} else {
+			rows, err = tx.QueryContext(ctx, `
+				SELECT te.id, te.snippet_codec, COALESCE(te.text_snippet, ''), te.snippet_blob,
+				       COALESCE(te.tool_name, ''), COALESCE(te.files_touched, ''), d.sz
+				FROM transcript_events te
+				JOIN transcript_fts_docsize d ON d.id = te.id
+				WHERE te.id > ?
+				ORDER BY te.id ASC
+				LIMIT ?
+			`, lastID, pageSize)
+		}
 		if err != nil {
 			return rep, err
 		}
@@ -1441,6 +1481,7 @@ func (s *Store) VerifyTranscriptFTSConsistency(ctx context.Context, opts FTSVeri
 			break
 		}
 		lastID = page[len(page)-1].id
+		hasLastID = true
 
 		for _, r := range page {
 			if err := ctx.Err(); err != nil {

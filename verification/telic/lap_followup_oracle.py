@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import sqlite3
 import stat
@@ -33,11 +34,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-# Latest goose schema version shipped in spec/v0.1/migrations (NNNN_name.sql).
-LATEST_SCHEMA_VERSION = max(
-    int(p.name.split("_", 1)[0])
-    for p in (Path(__file__).resolve().parents[2] / "spec" / "v0.1" / "migrations").glob("[0-9]*_*.sql")
-)
+# Latest goose schema version across SQL migrations and Go migrations (CurrentReaderSchemaVersion).
+def _detect_latest_schema_version() -> int:
+    root = Path(__file__).resolve().parents[2]
+    versions = [
+        int(p.name.split("_", 1)[0])
+        for p in (root / "spec" / "v0.1" / "migrations").glob("[0-9]*_*.sql")
+    ]
+    open_compat = root / "core-go" / "internal" / "store" / "open_compat.go"
+    if open_compat.exists():
+        m = re.search(r"CurrentReaderSchemaVersion\s+int64\s*=\s*(\d+)", open_compat.read_text(encoding="utf-8"))
+        if m:
+            versions.append(int(m.group(1)))
+    return max(versions)
+
+
+LATEST_SCHEMA_VERSION = _detect_latest_schema_version()
 
 IMPLEMENTATION_ID = "telic.plugin.lap-followup-oracle"
 REVISION = "lap-followup-oracle-v1"
