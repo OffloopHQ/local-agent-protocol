@@ -57,6 +57,17 @@ func newGooseProvider(sqldb *sql.DB) (*goose.Provider, error) {
 	return provider, nil
 }
 
+func boundedDiskMargin(base int64) int64 {
+	margin := base / 4
+	if margin < 16<<20 {
+		return 16 << 20
+	}
+	if margin > 128<<20 {
+		return 128 << 20
+	}
+	return margin
+}
+
 // requiredTranscriptCompressionFreeBytes estimates the minimum free filesystem bytes needed
 // before running the single-transaction batched transcript compression migration on an
 // existing database. Includes full WAL footprint plus a bounded safety margin (16 MiB..128 MiB).
@@ -64,43 +75,11 @@ func requiredTranscriptCompressionFreeBytes(dbBytes int64) int64 {
 	if dbBytes <= 0 {
 		return 0
 	}
-	margin := dbBytes / 4
-	if margin < 16<<20 {
-		margin = 16 << 20
-	}
-	if margin > 128<<20 {
-		margin = 128 << 20
-	}
-	return dbBytes + margin
+	return dbBytes + boundedDiskMargin(dbBytes)
 }
 
-func preflightTranscriptCompressionDiskSpace(ctx context.Context, sqldb *sql.DB, dbPath string, targetVersion int64) error {
-	if dbPath == "" || isInMemoryDBPath(dbPath) {
-		return nil
-	}
-	if targetVersion > 0 && targetVersion < transcriptCompressionMigrationVersion {
-		return nil
-	}
-
-	// Only enforce when upgrading an existing pre-compression database that already has schema tables.
-	var hasGoose int
-	if err := sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'goose_db_version'`).Scan(&hasGoose); err != nil {
-		return err
-	}
-	if hasGoose == 0 {
-		return nil
-	}
-	var curVer int64
-	if err := sqldb.QueryRowContext(ctx, `SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`).Scan(&curVer); err != nil {
-		return err
-	}
-	if curVer == 0 || curVer >= transcriptCompressionMigrationVersion {
-		return nil
-	}
-
-	dbBytes := fileSizeOrZero(dbPath) + fileSizeOrZero(dbPath+"-wal")
-	required := requiredTranscriptCompressionFreeBytes(dbBytes)
-	if required <= 0 {
+func checkDiskSpaceAvailable(dbPath string, required int64, op string) error {
+	if dbPath == "" || isInMemoryDBPath(dbPath) || required <= 0 {
 		return nil
 	}
 	avail, err := availableDiskBytesFn(filepath.Dir(dbPath))
@@ -108,13 +87,51 @@ func preflightTranscriptCompressionDiskSpace(ctx context.Context, sqldb *sql.DB,
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("check available disk space before v9 migration: %w", err)
+		return fmt.Errorf("check available disk space before %s: %w", op, err)
 	}
 	if avail < uint64(required) {
-		return fmt.Errorf("%w: need at least %d bytes free for %s (db+wal=%d bytes), only %d bytes available",
-			ErrInsufficientDiskSpace, required, dbPath, dbBytes, avail)
+		dbBytes := fileSizeOrZero(dbPath) + fileSizeOrZero(dbPath+"-wal")
+		return fmt.Errorf("%w: need at least %d bytes free for %s on %s (db+wal=%d bytes), only %d bytes available",
+			ErrInsufficientDiskSpace, required, op, dbPath, dbBytes, avail)
 	}
 	return nil
+}
+
+func preflightTranscriptCompressionDiskSpace(ctx context.Context, sqldb *sql.DB, dbPath string, targetVersion int64) error {
+	if dbPath == "" || isInMemoryDBPath(dbPath) || (targetVersion > 0 && targetVersion < transcriptCompressionMigrationVersion) {
+		return nil
+	}
+	curVer, err := readExistingGooseVersion(ctx, sqldb)
+	if err != nil || curVer == 0 || curVer >= transcriptCompressionMigrationVersion {
+		return err
+	}
+	dbBytes := fileSizeOrZero(dbPath) + fileSizeOrZero(dbPath+"-wal")
+	return checkDiskSpaceAvailable(dbPath, requiredTranscriptCompressionFreeBytes(dbBytes), "v9 migration")
+}
+
+func loadRefLookupTx(ctx context.Context, tx *sql.Tx, query string) (byID map[int64]string, byVal map[string]int64, err error) {
+	rows, err := tx.QueryContext(ctx, query)
+	if err != nil {
+		return nil, nil, err
+	}
+	byID = make(map[int64]string)
+	byVal = make(map[string]int64)
+	for rows.Next() {
+		var id int64
+		var val string
+		if scanErr := rows.Scan(&id, &val); scanErr != nil {
+			_ = rows.Close()
+			return nil, nil, scanErr
+		}
+		byID[id] = val
+		byVal[val] = id
+	}
+	if rErr := rows.Err(); rErr != nil {
+		_ = rows.Close()
+		return nil, nil, rErr
+	}
+	_ = rows.Close()
+	return byID, byVal, nil
 }
 
 func readTranscriptHighWaterTx(ctx context.Context, tx *sql.Tx) (int64, error) {
@@ -202,57 +219,18 @@ func migrateTranscriptCompressionUpTx(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("v9 backfill ref tables: %w", err)
 	}
 
-	sessRefMap := map[string]int64{}
-	sRows, err := tx.QueryContext(ctx, `SELECT id, session_uri FROM transcript_session_refs`)
+	_, sessRefMap, err := loadRefLookupTx(ctx, tx, `SELECT id, session_uri FROM transcript_session_refs`)
 	if err != nil {
 		return fmt.Errorf("v9 load session refs: %w", err)
 	}
-	for sRows.Next() {
-		var id int64
-		var uri string
-		if scanErr := sRows.Scan(&id, &uri); scanErr != nil {
-			_ = sRows.Close()
-			return scanErr
-		}
-		sessRefMap[uri] = id
-	}
-	if rErr := sRows.Err(); rErr != nil {
-		_ = sRows.Close()
-		return rErr
-	}
-	_ = sRows.Close()
-
-	pathRefMap := map[string]int64{}
-	pRows, err := tx.QueryContext(ctx, `SELECT id, raw_file FROM transcript_path_refs`)
+	_, pathRefMap, err := loadRefLookupTx(ctx, tx, `SELECT id, raw_file FROM transcript_path_refs`)
 	if err != nil {
 		return fmt.Errorf("v9 load path refs: %w", err)
 	}
-	for pRows.Next() {
-		var id int64
-		var rf string
-		if scanErr := pRows.Scan(&id, &rf); scanErr != nil {
-			_ = pRows.Close()
-			return scanErr
-		}
-		pathRefMap[rf] = id
-	}
-	if rErr := pRows.Err(); rErr != nil {
-		_ = pRows.Close()
-		return rErr
-	}
-	_ = pRows.Close()
 
 	// Determine the hot-window cutoff before deleting any legacy rows.
-	var hotCutoffID int64
-	hasHotCutoff := true
-	err = tx.QueryRowContext(
-		ctx,
-		`SELECT id FROM transcript_events ORDER BY id DESC LIMIT 1 OFFSET ?`,
-		defaultCompactHotWindowEvents-1,
-	).Scan(&hotCutoffID)
-	if errors.Is(err, sql.ErrNoRows) {
-		hasHotCutoff = false
-	} else if err != nil {
+	hotCutoffID, hasHotCutoff, err := probeHotWindowCutoff(ctx, tx, defaultCompactHotWindowEvents)
+	if err != nil {
 		return fmt.Errorf("v9 compute hot cutoff: %w", err)
 	}
 
@@ -441,90 +419,11 @@ func migrateTranscriptCompressionUpTx(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("v9 create transcript_fts: %w", err)
 	}
 
-	ftsStmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched)
-		VALUES (?, ?, ?, ?)
-	`)
+	ftsIndexedCount, err := populateTranscriptFTSTx(ctx, tx, true, transcriptCompressionFTSBatchSize)
 	if err != nil {
-		return fmt.Errorf("v9 prepare fts insert: %w", err)
+		return fmt.Errorf("v9 populate fts: %w", err)
 	}
-	defer ftsStmt.Close()
-
-	type ftsItem struct {
-		id    int64
-		text  string
-		tool  string
-		files string
-	}
-	var lastID int64
-	hasLastID := false
-	ftsIndexedCount := 0
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var rows *sql.Rows
-		if !hasLastID {
-			rows, err = tx.QueryContext(ctx, `
-				SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob,
-				       COALESCE(tool_name, ''), COALESCE(files_touched, '')
-				FROM transcript_events
-				ORDER BY id ASC
-				LIMIT ?
-			`, transcriptCompressionFTSBatchSize)
-		} else {
-			rows, err = tx.QueryContext(ctx, `
-				SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob,
-				       COALESCE(tool_name, ''), COALESCE(files_touched, '')
-				FROM transcript_events
-				WHERE id > ?
-				ORDER BY id ASC
-				LIMIT ?
-			`, lastID, transcriptCompressionFTSBatchSize)
-		}
-		if err != nil {
-			return fmt.Errorf("read transcript fts batch: %w", err)
-		}
-		page := make([]ftsItem, 0, transcriptCompressionFTSBatchSize)
-		for rows.Next() {
-			var id int64
-			var codec int
-			var plain, tool, files string
-			var blob []byte
-			if scanErr := rows.Scan(&id, &codec, &plain, &blob, &tool, &files); scanErr != nil {
-				_ = rows.Close()
-				return scanErr
-			}
-			decoded, decErr := decodeSnippet(codec, plain, blob)
-			if decErr != nil {
-				_ = rows.Close()
-				return fmt.Errorf("v9 decode event %d for fts: %w", id, decErr)
-			}
-			page = append(page, ftsItem{id: id, text: decoded, tool: tool, files: files})
-		}
-		if rErr := rows.Err(); rErr != nil {
-			_ = rows.Close()
-			return rErr
-		}
-		_ = rows.Close()
-		if len(page) == 0 {
-			break
-		}
-		lastID = page[len(page)-1].id
-		hasLastID = true
-		for _, it := range page {
-			if _, err := ftsStmt.ExecContext(ctx, it.id, it.text, it.tool, it.files); err != nil {
-				return fmt.Errorf("v9 insert fts rowid %d: %w", it.id, err)
-			}
-			ftsIndexedCount++
-		}
-		if len(page) < transcriptCompressionFTSBatchSize {
-			break
-		}
-	}
-	_ = ftsStmt.Close()
-
-	if ftsIndexedCount != movedTotal {
+	if ftsIndexedCount != int64(movedTotal) {
 		return fmt.Errorf("v9 fts row count mismatch: indexed=%d moved=%d", ftsIndexedCount, movedTotal)
 	}
 
@@ -577,47 +476,14 @@ func migrateTranscriptCompressionDownTx(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("down read high-water id: %w", err)
 	}
 
-	// Preload compact lookup maps so each 2,000-row move batch avoids repeated JOINs
-	// and fails fast if any reference is missing.
-	sessRefByID := make(map[int64]string)
-	sRows, err := tx.QueryContext(ctx, `SELECT id, session_uri FROM transcript_session_refs`)
+	sessRefByID, _, err := loadRefLookupTx(ctx, tx, `SELECT id, session_uri FROM transcript_session_refs`)
 	if err != nil {
 		return fmt.Errorf("down read transcript_session_refs: %w", err)
 	}
-	for sRows.Next() {
-		var id int64
-		var uri string
-		if err := sRows.Scan(&id, &uri); err != nil {
-			_ = sRows.Close()
-			return err
-		}
-		sessRefByID[id] = uri
-	}
-	if err := sRows.Err(); err != nil {
-		_ = sRows.Close()
-		return err
-	}
-	_ = sRows.Close()
-
-	pathRefByID := make(map[int64]string)
-	pRows, err := tx.QueryContext(ctx, `SELECT id, raw_file FROM transcript_path_refs`)
+	pathRefByID, _, err := loadRefLookupTx(ctx, tx, `SELECT id, raw_file FROM transcript_path_refs`)
 	if err != nil {
 		return fmt.Errorf("down read transcript_path_refs: %w", err)
 	}
-	for pRows.Next() {
-		var id int64
-		var path string
-		if err := pRows.Scan(&id, &path); err != nil {
-			_ = pRows.Close()
-			return err
-		}
-		pathRefByID[id] = path
-	}
-	if err := pRows.Err(); err != nil {
-		_ = pRows.Close()
-		return err
-	}
-	_ = pRows.Close()
 
 	// Drop FTS5 and secondary index BEFORE moving rows so SQLite returns their pages
 	// to the in-tx freelist immediately for reuse by transcript_events_legacy_tmp.
@@ -825,79 +691,10 @@ func migrateTranscriptCompressionDownTx(ctx context.Context, tx *sql.Tx) error {
 
 	// Populate legacy external-content FTS5 in bounded pages (cursorless first page so
 	// explicit non-positive IDs <= 0 are indexed too) and verify exact count + integrity.
-	ftsStmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched)
-		VALUES (?, ?, ?, ?)
-	`)
+	ftsIndexedCount, err := populateTranscriptFTSTx(ctx, tx, false, transcriptCompressionFTSBatchSize)
 	if err != nil {
-		return fmt.Errorf("down prepare legacy fts insert: %w", err)
+		return fmt.Errorf("down populate legacy fts: %w", err)
 	}
-	defer ftsStmt.Close()
-
-	type ftsItem struct {
-		id    int64
-		text  string
-		tool  string
-		files string
-	}
-	var lastID int64
-	hasLastID := false
-	ftsIndexedCount := int64(0)
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var rows *sql.Rows
-		if !hasLastID {
-			rows, err = tx.QueryContext(ctx, `
-				SELECT id, COALESCE(text_snippet, ''), COALESCE(tool_name, ''), COALESCE(files_touched, '')
-				FROM transcript_events
-				ORDER BY id ASC
-				LIMIT ?
-			`, transcriptCompressionFTSBatchSize)
-		} else {
-			rows, err = tx.QueryContext(ctx, `
-				SELECT id, COALESCE(text_snippet, ''), COALESCE(tool_name, ''), COALESCE(files_touched, '')
-				FROM transcript_events
-				WHERE id > ?
-				ORDER BY id ASC
-				LIMIT ?
-			`, lastID, transcriptCompressionFTSBatchSize)
-		}
-		if err != nil {
-			return fmt.Errorf("down read legacy fts batch: %w", err)
-		}
-		page := make([]ftsItem, 0, transcriptCompressionFTSBatchSize)
-		for rows.Next() {
-			var it ftsItem
-			if scanErr := rows.Scan(&it.id, &it.text, &it.tool, &it.files); scanErr != nil {
-				_ = rows.Close()
-				return scanErr
-			}
-			page = append(page, it)
-		}
-		if rErr := rows.Err(); rErr != nil {
-			_ = rows.Close()
-			return rErr
-		}
-		_ = rows.Close()
-		if len(page) == 0 {
-			break
-		}
-		lastID = page[len(page)-1].id
-		hasLastID = true
-		for _, it := range page {
-			if _, err := ftsStmt.ExecContext(ctx, it.id, it.text, it.tool, it.files); err != nil {
-				return fmt.Errorf("down insert legacy fts rowid %d: %w", it.id, err)
-			}
-			ftsIndexedCount++
-		}
-		if len(page) < transcriptCompressionFTSBatchSize {
-			break
-		}
-	}
-	_ = ftsStmt.Close()
-
 	if ftsIndexedCount != movedTotal {
 		return fmt.Errorf("down legacy fts row count mismatch: indexed=%d moved=%d", ftsIndexedCount, movedTotal)
 	}
@@ -955,14 +752,7 @@ func requiredTranscriptDowngradeFreeBytes(ctx context.Context, sqldb *sql.DB, db
 	if base <= 0 {
 		return 0, nil
 	}
-	margin := base / 4
-	if margin < 16<<20 {
-		margin = 16 << 20
-	}
-	if margin > 128<<20 {
-		margin = 128 << 20
-	}
-	return base + margin, nil
+	return base + boundedDiskMargin(base), nil
 }
 
 func preflightTranscriptDowngradeDiskSpace(ctx context.Context, sqldb *sql.DB, dbPath string) error {
@@ -973,22 +763,7 @@ func preflightTranscriptDowngradeDiskSpace(ctx context.Context, sqldb *sql.DB, d
 	if err != nil {
 		return err
 	}
-	if required <= 0 {
-		return nil
-	}
-	avail, err := availableDiskBytesFn(filepath.Dir(dbPath))
-	if errors.Is(err, errDiskSpaceUnsupported) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("check available disk space before legacy schema downgrade: %w", err)
-	}
-	if avail < uint64(required) {
-		dbBytes := fileSizeOrZero(dbPath) + fileSizeOrZero(dbPath+"-wal")
-		return fmt.Errorf("%w: need at least %d bytes free to downgrade %s (compressed db+wal=%d bytes, includes expanded plaintext/refs/WAL estimate), only %d bytes available",
-			ErrInsufficientDiskSpace, required, dbPath, dbBytes, avail)
-	}
-	return nil
+	return checkDiskSpaceAvailable(dbPath, required, "legacy schema downgrade (expanded plaintext/refs/WAL)")
 }
 
 // DowngradeLegacyTranscriptSchema holds the migration lock while re-verifying schema

@@ -38,12 +38,7 @@ func withMigrationLock(ctx context.Context, dbPath string, fn func() error) erro
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("wait for migration lock: %w", err)
 	}
-	cleanKey := filepath.Clean(dbPath)
-	if !isInMemoryDBPath(dbPath) {
-		if abs, absErr := filepath.Abs(cleanKey); absErr == nil {
-			cleanKey = abs
-		}
-	}
+	cleanKey := canonicalLockKey(dbPath)
 	sem := getInProcessMigrateSem(cleanKey)
 	select {
 	case <-sem:

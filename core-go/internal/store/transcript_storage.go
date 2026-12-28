@@ -140,9 +140,9 @@ func configureFreshAutoVacuum(ctx context.Context, sqldb *sql.DB) error {
 	return nil
 }
 
-func readAutoVacuumMode(ctx context.Context, sqldb *sql.DB) (string, int, error) {
+func readAutoVacuumMode(ctx context.Context, q sqlRowQueryer) (string, int, error) {
 	var mode int
-	if err := sqldb.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+	if err := q.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
 		return "", 0, err
 	}
 	switch mode {
@@ -180,50 +180,43 @@ type sqlExecQueryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func ensureSessionRefID(ctx context.Context, q sqlExecQueryer, sessionURI string) (int64, error) {
-	if _, err := q.ExecContext(ctx, `INSERT OR IGNORE INTO transcript_session_refs (session_uri) VALUES (?)`, sessionURI); err != nil {
+func ensureRefID(ctx context.Context, q sqlExecQueryer, table, col, val string) (int64, error) {
+	if _, err := q.ExecContext(ctx, fmt.Sprintf(`INSERT OR IGNORE INTO %s (%s) VALUES (?)`, table, col), val); err != nil {
 		return 0, err
 	}
 	var id int64
-	if err := q.QueryRowContext(ctx, `SELECT id FROM transcript_session_refs WHERE session_uri = ?`, sessionURI).Scan(&id); err != nil {
+	if err := q.QueryRowContext(ctx, fmt.Sprintf(`SELECT id FROM %s WHERE %s = ?`, table, col), val).Scan(&id); err != nil {
 		return 0, err
 	}
 	return id, nil
+}
+
+func lookupRefID(ctx context.Context, q sqlRowQueryer, table, col, val string) (int64, bool, error) {
+	var id int64
+	err := q.QueryRowContext(ctx, fmt.Sprintf(`SELECT id FROM %s WHERE %s = ?`, table, col), val).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
+}
+
+func ensureSessionRefID(ctx context.Context, q sqlExecQueryer, sessionURI string) (int64, error) {
+	return ensureRefID(ctx, q, "transcript_session_refs", "session_uri", sessionURI)
 }
 
 func lookupSessionRefID(ctx context.Context, q sqlRowQueryer, sessionURI string) (int64, bool, error) {
-	var id int64
-	err := q.QueryRowContext(ctx, `SELECT id FROM transcript_session_refs WHERE session_uri = ?`, sessionURI).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, err
-	}
-	return id, true, nil
+	return lookupRefID(ctx, q, "transcript_session_refs", "session_uri", sessionURI)
 }
 
 func ensurePathRefID(ctx context.Context, q sqlExecQueryer, rawFile string) (int64, error) {
-	if _, err := q.ExecContext(ctx, `INSERT OR IGNORE INTO transcript_path_refs (raw_file) VALUES (?)`, rawFile); err != nil {
-		return 0, err
-	}
-	var id int64
-	if err := q.QueryRowContext(ctx, `SELECT id FROM transcript_path_refs WHERE raw_file = ?`, rawFile).Scan(&id); err != nil {
-		return 0, err
-	}
-	return id, nil
+	return ensureRefID(ctx, q, "transcript_path_refs", "raw_file", rawFile)
 }
 
 func lookupPathRefID(ctx context.Context, q sqlRowQueryer, rawFile string) (int64, bool, error) {
-	var id int64
-	err := q.QueryRowContext(ctx, `SELECT id FROM transcript_path_refs WHERE raw_file = ?`, rawFile).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, err
-	}
-	return id, true, nil
+	return lookupRefID(ctx, q, "transcript_path_refs", "raw_file", rawFile)
 }
 
 const normalizedTranscriptEventSelectCols = `
@@ -641,9 +634,43 @@ func isAutoCompactDisabled() bool {
 	}
 }
 
-func readAutoCompactLastCompletedMs(ctx context.Context, q sqlRowQueryer) (int64, error) {
+type busyTimeoutGuard struct {
+	conn        *sql.Conn
+	origBusyMs  int
+	hasOrigBusy bool
+}
+
+func newBusyTimeoutGuard(ctx context.Context, conn *sql.Conn) *busyTimeoutGuard {
+	g := &busyTimeoutGuard{conn: conn}
+	if err := conn.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&g.origBusyMs); err == nil {
+		g.hasOrigBusy = true
+	}
+	return g
+}
+
+func (g *busyTimeoutGuard) restore() {
+	if g != nil && g.hasOrigBusy {
+		_, _ = g.conn.ExecContext(context.Background(), fmt.Sprintf(`PRAGMA busy_timeout=%d`, g.origBusyMs))
+	}
+}
+
+func (g *busyTimeoutGuard) set(ctx context.Context, d time.Duration) {
+	if g == nil {
+		return
+	}
+	ms := int(d.Milliseconds())
+	if ms < 1 {
+		ms = 1
+	}
+	if g.hasOrigBusy && g.origBusyMs > 0 && ms > g.origBusyMs {
+		ms = g.origBusyMs
+	}
+	_, _ = g.conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, ms))
+}
+
+func readMetaInt64(ctx context.Context, q sqlRowQueryer, key string) (int64, error) {
 	var raw string
-	err := q.QueryRowContext(ctx, `SELECT value FROM transcript_storage_meta WHERE key = ?`, autoCompactLastCompletedMetaKey).Scan(&raw)
+	err := q.QueryRowContext(ctx, `SELECT value FROM transcript_storage_meta WHERE key = ?`, key).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -657,6 +684,61 @@ func readAutoCompactLastCompletedMs(ctx context.Context, q sqlRowQueryer) (int64
 	return v, nil
 }
 
+func writeMetaInt64(ctx context.Context, q sqlExecQueryer, key string, val int64) error {
+	if val < 0 {
+		val = 0
+	}
+	_, err := q.ExecContext(ctx, `
+		INSERT INTO transcript_storage_meta (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+	`, key, strconv.FormatInt(val, 10))
+	return err
+}
+
+func readCompactCursor(ctx context.Context, q sqlRowQueryer) (int64, error) {
+	return readMetaInt64(ctx, q, compactCursorMetaKey)
+}
+
+func writeCompactCursor(ctx context.Context, q sqlExecQueryer, afterID int64) error {
+	return writeMetaInt64(ctx, q, compactCursorMetaKey, afterID)
+}
+
+func readAutoCompactLastCompletedMs(ctx context.Context, q sqlRowQueryer) (int64, error) {
+	return readMetaInt64(ctx, q, autoCompactLastCompletedMetaKey)
+}
+
+// probeHotWindowCutoff computes the exclusive upper bound ID for cold rows outside
+// the newest hotWindow events. Returns (cutoffID, hasColdRegion, err).
+// Uses LIMIT 2 OFFSET (hotWindow - 1) so <= hotWindow rows (including exact 5,000)
+// report hasColdRegion=false and cutoffID=0.
+func probeHotWindowCutoff(ctx context.Context, q sqlExecQueryer, hotWindow int) (int64, bool, error) {
+	if hotWindow < 0 {
+		return 1<<62 - 1, true, nil
+	}
+	rows, err := q.QueryContext(ctx, `SELECT id FROM transcript_events ORDER BY id DESC LIMIT 2 OFFSET ?`, hotWindow-1)
+	if err != nil {
+		return 0, false, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var cid int64
+		if scanErr := rows.Scan(&cid); scanErr != nil {
+			_ = rows.Close()
+			return 0, false, scanErr
+		}
+		ids = append(ids, cid)
+	}
+	rErr := rows.Err()
+	_ = rows.Close()
+	if rErr != nil {
+		return 0, false, rErr
+	}
+	if len(ids) < 2 {
+		return 0, false, nil
+	}
+	return ids[0], true, nil
+}
+
 func writeAutoCompactLastCompletedMsBounded(ctx context.Context, sqldb *sql.DB, nowMs int64, busyBudget time.Duration) error {
 	conn, err := sqldb.Conn(ctx)
 	if err != nil {
@@ -664,27 +746,11 @@ func writeAutoCompactLastCompletedMsBounded(ctx context.Context, sqldb *sql.DB, 
 	}
 	defer conn.Close()
 
-	var origBusyMs int
-	var hasOrigBusy bool
-	if bErr := conn.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&origBusyMs); bErr == nil {
-		hasOrigBusy = true
-		defer func() {
-			_, _ = conn.ExecContext(context.Background(), fmt.Sprintf(`PRAGMA busy_timeout=%d`, origBusyMs))
-		}()
-	}
-	remMs := int(busyBudget.Milliseconds())
-	if remMs < 1 {
-		remMs = 1
-	}
-	if hasOrigBusy && origBusyMs > 0 && remMs > origBusyMs {
-		remMs = origBusyMs
-	}
-	_, _ = conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, remMs))
+	guard := newBusyTimeoutGuard(ctx, conn)
+	defer guard.restore()
+	guard.set(ctx, busyBudget)
 
-	_, err = conn.ExecContext(ctx, `
-		INSERT INTO transcript_storage_meta (key, value) VALUES (?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value
-	`, autoCompactLastCompletedMetaKey, strconv.FormatInt(nowMs, 10))
+	err = writeMetaInt64(ctx, conn, autoCompactLastCompletedMetaKey, nowMs)
 	if err != nil && ctx.Err() == nil && isSQLiteBusyErr(err) {
 		return nil
 	}
@@ -752,32 +818,14 @@ func (s *Store) MaybeAutoCompactTranscripts(ctx context.Context, opts AutoCompac
 	var precomputedCutoff int64
 	hasPrecomputedCutoff := false
 	if cursor == 0 && opts.HotWindowEvents > 0 {
-		cutRows, err := s.sqldb.QueryContext(
-			ctx,
-			`SELECT id FROM transcript_events ORDER BY id DESC LIMIT 2 OFFSET ?`,
-			opts.HotWindowEvents-1,
-		)
+		cutoff, hasCold, err := probeHotWindowCutoff(ctx, s.sqldb, opts.HotWindowEvents)
 		if err != nil {
 			return nil, false, fmt.Errorf("probe auto-compact hot window: %w", err)
 		}
-		var cutIDs []int64
-		for cutRows.Next() {
-			var cid int64
-			if scanErr := cutRows.Scan(&cid); scanErr != nil {
-				_ = cutRows.Close()
-				return nil, false, fmt.Errorf("scan auto-compact hot window: %w", scanErr)
-			}
-			cutIDs = append(cutIDs, cid)
-		}
-		rErr := cutRows.Err()
-		_ = cutRows.Close()
-		if rErr != nil {
-			return nil, false, fmt.Errorf("iterate auto-compact hot window: %w", rErr)
-		}
-		if len(cutIDs) < 2 {
+		if !hasCold {
 			return nil, false, nil
 		}
-		precomputedCutoff = cutIDs[0]
+		precomputedCutoff = cutoff
 		hasPrecomputedCutoff = true
 	}
 
@@ -815,33 +863,6 @@ func (s *Store) MaybeAutoCompactTranscripts(ctx context.Context, opts AutoCompac
 		}
 	}
 	return rep, true, nil
-}
-
-func readCompactCursor(ctx context.Context, q sqlRowQueryer) (int64, error) {
-	var raw string
-	err := q.QueryRowContext(ctx, `SELECT value FROM transcript_storage_meta WHERE key = ?`, compactCursorMetaKey).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	v, parseErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-	if parseErr != nil || v < 0 {
-		return 0, nil
-	}
-	return v, nil
-}
-
-func writeCompactCursor(ctx context.Context, q sqlExecQueryer, afterID int64) error {
-	if afterID < 0 {
-		afterID = 0
-	}
-	_, err := q.ExecContext(ctx, `
-		INSERT INTO transcript_storage_meta (key, value) VALUES (?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value
-	`, compactCursorMetaKey, strconv.FormatInt(afterID, 10))
-	return err
 }
 
 // DecompressAllTranscriptSnippets restores all compressed transcript snippets back to
@@ -1026,16 +1047,9 @@ func (s *Store) compactTranscriptSnippetsInternal(ctx context.Context, opts Comp
 	}
 	defer conn.Close()
 
-	var avMode int
-	if err := conn.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&avMode); err != nil {
+	avName, avMode, err := readAutoVacuumMode(ctx, conn)
+	if err != nil {
 		return nil, fmt.Errorf("read auto_vacuum mode: %w", err)
-	}
-	avName := "none"
-	switch avMode {
-	case 1:
-		avName = "full"
-	case 2:
-		avName = "incremental"
 	}
 	var freeBefore int64
 	_ = conn.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freeBefore)
@@ -1054,15 +1068,10 @@ func (s *Store) compactTranscriptSnippetsInternal(ctx context.Context, opts Comp
 	// Budget so an external BEGIN IMMEDIATE writer cannot stall for the store's default
 	// 10s busy_timeout. Rely on SQLite's busy_timeout (not a short per-tx context deadline)
 	// so SQLITE_BUSY returns cleanly without database/sql discarding the connection.
-	var origBusyMs int
-	var hasOrigBusy bool
+	var busyGuard *busyTimeoutGuard
 	if !opts.DryRun && opts.Budget > 0 {
-		if bErr := conn.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&origBusyMs); bErr == nil {
-			hasOrigBusy = true
-			defer func() {
-				_, _ = conn.ExecContext(context.Background(), fmt.Sprintf(`PRAGMA busy_timeout=%d`, origBusyMs))
-			}()
-		}
+		busyGuard = newBusyTimeoutGuard(ctx, conn)
+		defer busyGuard.restore()
 	}
 	setRemainingBusyTimeout := func() bool {
 		if opts.Budget <= 0 {
@@ -1072,58 +1081,20 @@ func (s *Store) compactTranscriptSnippetsInternal(ctx context.Context, opts Comp
 		if rem <= 0 {
 			return false
 		}
-		remMs := int(rem.Milliseconds())
-		if remMs < 1 {
-			remMs = 1
-		}
-		if hasOrigBusy && origBusyMs > 0 && remMs > origBusyMs {
-			remMs = origBusyMs
-		}
-		_, _ = conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, remMs))
+		busyGuard.set(ctx, rem)
 		return true
 	}
 
-	// Determine the exclusive upper bound ID for cold rows.
-	// When HotWindowEvents < 0, all rows are eligible (hotCutoffID = MaxInt64).
-	// When HotWindowEvents > 0, query LIMIT 2 OFFSET (HotWindowEvents - 1):
-	//   - 0 or 1 rows returned means totalEvents <= HotWindowEvents (including exact 5,000),
-	//     so ZERO cold rows exist (hasColdRegion = false, hotCutoffID = 0).
-	//   - 2 rows returned means ids[0] is the oldest hot row (exclusive upper bound) and
-	//     ids[1] proves at least one cold row exists with id < ids[0].
 	var hotCutoffID int64
 	hasColdRegion := false
-	if opts.HotWindowEvents < 0 {
-		hotCutoffID = 1<<62 - 1
-		hasColdRegion = true
-	} else if hasPrecomputedCutoff {
+	if hasPrecomputedCutoff {
 		hotCutoffID = precomputedCutoff
 		hasColdRegion = true
 	} else {
-		cutRows, err := conn.QueryContext(
-			ctx,
-			`SELECT id FROM transcript_events ORDER BY id DESC LIMIT 2 OFFSET ?`,
-			opts.HotWindowEvents-1,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("compute hot window cutoff: %w", err)
-		}
-		var cutIDs []int64
-		for cutRows.Next() {
-			var cid int64
-			if scanErr := cutRows.Scan(&cid); scanErr != nil {
-				_ = cutRows.Close()
-				return nil, fmt.Errorf("scan hot window cutoff: %w", scanErr)
-			}
-			cutIDs = append(cutIDs, cid)
-		}
-		if rErr := cutRows.Err(); rErr != nil {
-			_ = cutRows.Close()
-			return nil, fmt.Errorf("iterate hot window cutoff: %w", rErr)
-		}
-		_ = cutRows.Close()
-		if len(cutIDs) >= 2 {
-			hotCutoffID = cutIDs[0]
-			hasColdRegion = true
+		var cutErr error
+		hotCutoffID, hasColdRegion, cutErr = probeHotWindowCutoff(ctx, conn, opts.HotWindowEvents)
+		if cutErr != nil {
+			return nil, fmt.Errorf("compute hot window cutoff: %w", cutErr)
 		}
 	}
 	rep.HotCutoffID = hotCutoffID
@@ -1380,14 +1351,7 @@ func (s *Store) compactTranscriptSnippetsInternal(ctx context.Context, opts Comp
 			if rem < 5*time.Millisecond {
 				rem = 5 * time.Millisecond
 			}
-			remMs := int(rem.Milliseconds())
-			if remMs < 1 {
-				remMs = 1
-			}
-			if hasOrigBusy && origBusyMs > 0 && remMs > origBusyMs {
-				remMs = origBusyMs
-			}
-			_, _ = conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, remMs))
+			busyGuard.set(ctx, rem)
 		}
 		if curErr := writeCompactCursor(ctx, conn, lastID); curErr != nil {
 			if opts.Budget > 0 && ctx.Err() == nil && isSQLiteBusyErr(curErr) {
@@ -1425,17 +1389,9 @@ func (s *Store) compactTranscriptSnippetsInternal(ctx context.Context, opts Comp
 			}
 			_, _ = conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 			rep.Vacuumed = true
-			var newMode int
-			if err := conn.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&newMode); err == nil {
+			if newName, newMode, mErr := readAutoVacuumMode(ctx, conn); mErr == nil {
 				avMode = newMode
-				switch newMode {
-				case 0:
-					rep.AutoVacuumMode = "none"
-				case 1:
-					rep.AutoVacuumMode = "full"
-				case 2:
-					rep.AutoVacuumMode = "incremental"
-				}
+				rep.AutoVacuumMode = newName
 			}
 		} else if opts.IncrementalVacuum && avMode == 2 {
 			// Under a finite Budget, NEVER run unbounded incremental_vacuum or a blocking
@@ -1491,6 +1447,122 @@ type FTSRebuildReport struct {
 	DurationMs  int64 `json:"durationMs"`
 }
 
+type sqlTxPreparer interface {
+	sqlExecQueryer
+	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
+}
+
+// populateTranscriptFTSTx streams every row of transcript_events in bounded pages
+// (cursorless first page so explicit id <= 0 rows are included) and inserts them into
+// transcript_fts. When normalized is true, compressed snippets are decoded in Go.
+func populateTranscriptFTSTx(ctx context.Context, tx sqlTxPreparer, normalized bool, pageSize int) (int64, error) {
+	if pageSize <= 0 {
+		pageSize = 1000
+	}
+	insStmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched)
+		VALUES (?, ?, ?, ?)
+	`)
+	if err != nil {
+		return 0, err
+	}
+	defer insStmt.Close()
+
+	type rowData struct {
+		id    int64
+		text  string
+		tool  string
+		files string
+	}
+	var lastID int64
+	hasLastID := false
+	indexed := int64(0)
+	for {
+		if err := ctx.Err(); err != nil {
+			return indexed, err
+		}
+		var (
+			rows *sql.Rows
+			qErr error
+		)
+		if normalized {
+			if !hasLastID {
+				rows, qErr = tx.QueryContext(ctx, `
+					SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob,
+					       COALESCE(tool_name, ''), COALESCE(files_touched, '')
+					FROM transcript_events ORDER BY id ASC LIMIT ?
+				`, pageSize)
+			} else {
+				rows, qErr = tx.QueryContext(ctx, `
+					SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob,
+					       COALESCE(tool_name, ''), COALESCE(files_touched, '')
+					FROM transcript_events WHERE id > ? ORDER BY id ASC LIMIT ?
+				`, lastID, pageSize)
+			}
+		} else {
+			if !hasLastID {
+				rows, qErr = tx.QueryContext(ctx, `
+					SELECT id, COALESCE(text_snippet, ''), COALESCE(tool_name, ''), COALESCE(files_touched, '')
+					FROM transcript_events ORDER BY id ASC LIMIT ?
+				`, pageSize)
+			} else {
+				rows, qErr = tx.QueryContext(ctx, `
+					SELECT id, COALESCE(text_snippet, ''), COALESCE(tool_name, ''), COALESCE(files_touched, '')
+					FROM transcript_events WHERE id > ? ORDER BY id ASC LIMIT ?
+				`, lastID, pageSize)
+			}
+		}
+		if qErr != nil {
+			return indexed, qErr
+		}
+		page := make([]rowData, 0, pageSize)
+		for rows.Next() {
+			var it rowData
+			if normalized {
+				var codec int
+				var plain string
+				var blob []byte
+				if scanErr := rows.Scan(&it.id, &codec, &plain, &blob, &it.tool, &it.files); scanErr != nil {
+					_ = rows.Close()
+					return indexed, scanErr
+				}
+				decoded, decErr := decodeSnippet(codec, plain, blob)
+				if decErr != nil {
+					_ = rows.Close()
+					return indexed, fmt.Errorf("decode event %d for FTS: %w", it.id, decErr)
+				}
+				it.text = decoded
+			} else {
+				if scanErr := rows.Scan(&it.id, &it.text, &it.tool, &it.files); scanErr != nil {
+					_ = rows.Close()
+					return indexed, scanErr
+				}
+			}
+			page = append(page, it)
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return indexed, rErr
+		}
+		_ = rows.Close()
+		if len(page) == 0 {
+			break
+		}
+		lastID = page[len(page)-1].id
+		hasLastID = true
+		for _, item := range page {
+			if _, err := insStmt.ExecContext(ctx, item.id, item.text, item.tool, item.files); err != nil {
+				return indexed, fmt.Errorf("insert fts rowid %d: %w", item.id, err)
+			}
+			indexed++
+		}
+		if len(page) < pageSize {
+			break
+		}
+	}
+	return indexed, nil
+}
+
 // RebuildTranscriptFTS atomically drops and recreates transcript_fts (contentless_delete=1)
 // by decoding every row in transcript_events in Go, then verifies FTS5 structural integrity.
 func (s *Store) RebuildTranscriptFTS(ctx context.Context) (*FTSRebuildReport, error) {
@@ -1498,7 +1570,7 @@ func (s *Store) RebuildTranscriptFTS(ctx context.Context) (*FTSRebuildReport, er
 		return nil, errors.New("Go-driven FTS rebuild requires schema v9+")
 	}
 	start := time.Now()
-	var count int
+	var count int64
 	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS transcript_fts`); err != nil {
 			return err
@@ -1511,92 +1583,11 @@ func (s *Store) RebuildTranscriptFTS(ctx context.Context) (*FTSRebuildReport, er
 		`); err != nil {
 			return err
 		}
-
-		// Stream all rows via a separate read cursor inside the same tx:
-		// because modernc.org/sqlite serializes on MaxOpenConns(1), batch-read IDs
-		// in bounded pages to avoid holding an open cursor across INSERTs.
-		const pageSize = 1000
-		var lastID int64
-		hasLastID := false
-		insStmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched)
-			VALUES (?, ?, ?, ?)
-		`)
-		if err != nil {
-			return err
+		var popErr error
+		count, popErr = populateTranscriptFTSTx(ctx, tx, true, 1000)
+		if popErr != nil {
+			return popErr
 		}
-		defer insStmt.Close()
-
-		type rowData struct {
-			id    int64
-			text  string
-			tool  string
-			files string
-		}
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			var rows *sql.Rows
-			if !hasLastID {
-				rows, err = tx.QueryContext(ctx, `
-					SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob,
-					       COALESCE(tool_name, ''), COALESCE(files_touched, '')
-					FROM transcript_events
-					ORDER BY id ASC
-					LIMIT ?
-				`, pageSize)
-			} else {
-				rows, err = tx.QueryContext(ctx, `
-					SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob,
-					       COALESCE(tool_name, ''), COALESCE(files_touched, '')
-					FROM transcript_events
-					WHERE id > ?
-					ORDER BY id ASC
-					LIMIT ?
-				`, lastID, pageSize)
-			}
-			if err != nil {
-				return err
-			}
-			page := make([]rowData, 0, pageSize)
-			for rows.Next() {
-				var id int64
-				var codec int
-				var plain, tool, files string
-				var blob []byte
-				if scanErr := rows.Scan(&id, &codec, &plain, &blob, &tool, &files); scanErr != nil {
-					_ = rows.Close()
-					return scanErr
-				}
-				decoded, decErr := decodeSnippet(codec, plain, blob)
-				if decErr != nil {
-					_ = rows.Close()
-					return fmt.Errorf("decode event %d during FTS rebuild: %w", id, decErr)
-				}
-				page = append(page, rowData{id: id, text: decoded, tool: tool, files: files})
-			}
-			if rErr := rows.Err(); rErr != nil {
-				_ = rows.Close()
-				return rErr
-			}
-			_ = rows.Close()
-			if len(page) == 0 {
-				break
-			}
-			lastID = page[len(page)-1].id
-			hasLastID = true
-			for _, item := range page {
-				if _, err := insStmt.ExecContext(ctx, item.id, item.text, item.tool, item.files); err != nil {
-					return err
-				}
-				count++
-			}
-			if len(page) < pageSize {
-				break
-			}
-		}
-
 		if _, err := tx.ExecContext(ctx, `INSERT INTO transcript_fts(transcript_fts) VALUES('integrity-check')`); err != nil {
 			return fmt.Errorf("post-rebuild FTS integrity-check: %w", err)
 		}
@@ -1606,7 +1597,7 @@ func (s *Store) RebuildTranscriptFTS(ctx context.Context) (*FTSRebuildReport, er
 		return nil, err
 	}
 	return &FTSRebuildReport{
-		RowsIndexed: count,
+		RowsIndexed: int(count),
 		DurationMs:  time.Since(start).Milliseconds(),
 	}, nil
 }

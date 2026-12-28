@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -12,6 +13,35 @@ import (
 )
 
 const defaultCLIVerifySample = 1000
+
+func printCompactReport(out io.Writer, rep *store.CompactReport, asJSON bool) error {
+	if asJSON {
+		return printJSONTo(out, rep)
+	}
+	verb := "Compressed"
+	if rep.DryRun {
+		verb = "Would compress"
+	}
+	fmt.Fprintf(out, "%s %d/%d cold rows (level=%s, skipped=%d, hasMore=%v, nextAfterId=%d, %d ms).\n",
+		verb, rep.RowsCompressed, rep.RowsScanned, rep.Level, rep.RowsSkipped, rep.HasMore, rep.NextAfterID, rep.DurationMs)
+	if rep.DryRun {
+		fmt.Fprintf(out, "snippets: %.2f MB -> %.2f MB | state.db: %.1f MB (auto_vacuum=%s)\n",
+			float64(rep.OriginalBytes)/(1024*1024),
+			float64(rep.CompressedBytes)/(1024*1024),
+			float64(rep.DBBytesBefore)/(1024*1024),
+			rep.AutoVacuumMode,
+		)
+		return nil
+	}
+	fmt.Fprintf(out, "snippets: %.2f MB -> %.2f MB | state.db: %.1f MB -> %.1f MB (auto_vacuum=%s, incVac=%v, vacuum=%v)\n",
+		float64(rep.OriginalBytes)/(1024*1024),
+		float64(rep.CompressedBytes)/(1024*1024),
+		float64(rep.DBBytesBefore)/(1024*1024),
+		float64(rep.DBBytesAfter)/(1024*1024),
+		rep.AutoVacuumMode, rep.IncrementalVacuumed, rep.Vacuumed,
+	)
+	return nil
+}
 
 func openStoreReadOnly(ctx context.Context) (*store.Store, error) {
 	dbPath, err := paths.StateDBPath()
@@ -157,6 +187,23 @@ func newCompactCmd() *cobra.Command {
 				return nil
 			}
 
+			buildCompactOpts := func(lvl store.CompressionLevel, isDryRun bool) store.CompactOpts {
+				return store.CompactOpts{
+					HotWindowEvents:         hotWindow,
+					Level:                   lvl,
+					BatchSize:               batchSize,
+					MaxRows:                 maxRows,
+					Budget:                  budget,
+					AfterID:                 afterID,
+					Resume:                  resume,
+					DryRun:                  isDryRun,
+					IncrementalVacuum:       incVacuum,
+					IncrementalVacuumPages:  incVacuumPages,
+					EnableIncrementalVacuum: enableIncrementalVacuum,
+					FullVacuum:              fullVacuum,
+				}
+			}
+
 			if dryRun {
 				lvl, err := store.ParseCompressionLevel(level)
 				if err != nil {
@@ -170,35 +217,11 @@ func newCompactCmd() *cobra.Command {
 				if !st.NormalizedTranscriptSchema() {
 					return fmt.Errorf("transcript compaction dry-run requires schema v9+ (database was opened read-only and left unmodified)")
 				}
-				rep, err := st.CompactTranscriptSnippets(cmd.Context(), store.CompactOpts{
-					HotWindowEvents:         hotWindow,
-					Level:                   lvl,
-					BatchSize:               batchSize,
-					MaxRows:                 maxRows,
-					Budget:                  budget,
-					AfterID:                 afterID,
-					Resume:                  resume,
-					DryRun:                  true,
-					IncrementalVacuum:       incVacuum,
-					IncrementalVacuumPages:  incVacuumPages,
-					EnableIncrementalVacuum: enableIncrementalVacuum,
-					FullVacuum:              fullVacuum,
-				})
+				rep, err := st.CompactTranscriptSnippets(cmd.Context(), buildCompactOpts(lvl, true))
 				if err != nil {
 					return err
 				}
-				if wantsJSON(cmd, jsonOut) {
-					return printJSONTo(cmd.OutOrStdout(), rep)
-				}
-				fmt.Fprintf(cmd.OutOrStdout(), "Would compress %d/%d cold rows (level=%s, skipped=%d, hasMore=%v, nextAfterId=%d, %d ms).\n",
-					rep.RowsCompressed, rep.RowsScanned, rep.Level, rep.RowsSkipped, rep.HasMore, rep.NextAfterID, rep.DurationMs)
-				fmt.Fprintf(cmd.OutOrStdout(), "snippets: %.2f MB -> %.2f MB | state.db: %.1f MB (auto_vacuum=%s)\n",
-					float64(rep.OriginalBytes)/(1024*1024),
-					float64(rep.CompressedBytes)/(1024*1024),
-					float64(rep.DBBytesBefore)/(1024*1024),
-					rep.AutoVacuumMode,
-				)
-				return nil
+				return printCompactReport(cmd.OutOrStdout(), rep, wantsJSON(cmd, jsonOut))
 			}
 
 			if decompressAll {
@@ -276,36 +299,11 @@ func newCompactCmd() *cobra.Command {
 				return nil
 			}
 
-			rep, err := st.CompactTranscriptSnippets(cmd.Context(), store.CompactOpts{
-				HotWindowEvents:         hotWindow,
-				Level:                   lvl,
-				BatchSize:               batchSize,
-				MaxRows:                 maxRows,
-				Budget:                  budget,
-				AfterID:                 afterID,
-				Resume:                  resume,
-				DryRun:                  false,
-				IncrementalVacuum:       incVacuum,
-				IncrementalVacuumPages:  incVacuumPages,
-				EnableIncrementalVacuum: enableIncrementalVacuum,
-				FullVacuum:              fullVacuum,
-			})
+			rep, err := st.CompactTranscriptSnippets(cmd.Context(), buildCompactOpts(lvl, false))
 			if err != nil {
 				return err
 			}
-			if wantsJSON(cmd, jsonOut) {
-				return printJSONTo(cmd.OutOrStdout(), rep)
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Compressed %d/%d cold rows (level=%s, skipped=%d, hasMore=%v, nextAfterId=%d, %d ms).\n",
-				rep.RowsCompressed, rep.RowsScanned, rep.Level, rep.RowsSkipped, rep.HasMore, rep.NextAfterID, rep.DurationMs)
-			fmt.Fprintf(cmd.OutOrStdout(), "snippets: %.2f MB -> %.2f MB | state.db: %.1f MB -> %.1f MB (auto_vacuum=%s, incVac=%v, vacuum=%v)\n",
-				float64(rep.OriginalBytes)/(1024*1024),
-				float64(rep.CompressedBytes)/(1024*1024),
-				float64(rep.DBBytesBefore)/(1024*1024),
-				float64(rep.DBBytesAfter)/(1024*1024),
-				rep.AutoVacuumMode, rep.IncrementalVacuumed, rep.Vacuumed,
-			)
-			return nil
+			return printCompactReport(cmd.OutOrStdout(), rep, wantsJSON(cmd, jsonOut))
 		},
 	}
 	cmd.Flags().StringVar(&level, "level", string(defaults.Level), "Zstd compression profile: fast | default")

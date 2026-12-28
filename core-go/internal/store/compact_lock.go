@@ -23,13 +23,7 @@ func getInProcessCompactSem(key string) chan struct{} {
 // migrate.lock, automatic compaction is best-effort and MUST never block interactive syncs
 // or queries.
 func tryAcquireCompactLock(dbPath string) (func(), bool) {
-	cleanKey := filepath.Clean(dbPath)
-	if !isInMemoryDBPath(dbPath) {
-		if abs, err := filepath.Abs(cleanKey); err == nil {
-			cleanKey = abs
-		}
-	}
-	sem := getInProcessCompactSem(cleanKey)
+	sem := getInProcessCompactSem(canonicalLockKey(dbPath))
 	select {
 	case <-sem:
 	default:
