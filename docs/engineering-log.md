@@ -2,6 +2,45 @@
 
 This log tracks Milestone delivery, real-workstation verification results, and concrete engineering lessons discovered while building LAP v0.1.
 
+## 2026-12-28 — Lossless Schema v9 Transcript Compression, Ref Dedup & Contentless FTS (`feat/storage-compression-a`)
+
+- **Schema v9 normalized storage & zero-FTS-write Zstd compaction (`0009_transcript_compression.sql`, `store/transcript_storage.go`, `cli/compact.go`)**:
+  - Deduplicated repeated `session_uri` and `raw_file` strings into `transcript_session_refs` and `transcript_path_refs` (preserving multi-path sessions), added row-level `snippet_codec` (`0=plain`, `1=zstd`) and `snippet_blob`, and kept `v4..v8` strictly read-only compatible (`ReaderDBModeROCompat`) in `OpenForReader`.
+  - New databases enable `PRAGMA auto_vacuum=INCREMENTAL` before table creation. Legacy databases upgraded via `store.Open` stay `auto_vacuum=none` until an explicit unbounded maintenance run (`agents compact --enable-incremental-vacuum` or `--full-vacuum`, both rejected when `--budget > 0`).
+  - Added resumable batched compaction (`CompactTranscriptSnippets` / `agents compact`) keeping the newest 5,000 events (`id DESC`) plaintext and compressing eligible cold rows (`>=200` chars, `>=512` bytes, `>32` bytes net savings) with pure-Go Zstd (`klauspost/compress/zstd`, `fast` or `default` profile) using CAS on `(snippet_codec=0, text_snippet)` so concurrent Codex upgrades are never overwritten. Persisted scan cursor (`transcript_storage_meta`) advances past skipped rows and resets to `0` on sweep completion.
+  - Added lazy summary decoding (`summary.go`): `InspectTranscriptWithOpts(View: "summary")` reads metadata columns without `snippet_blob` and decodes at most the first non-empty `user` row and last non-empty `assistant` row.
+  - Aligned v9 literal fallback (`searchTranscriptsLiteralFallback`) bit-for-bit with v8 SQLite ASCII `LOWER()` semantics and the pre-dedup `max(limit*4, 40)` cutoff across hot plaintext, mixed, cold compressed, and `ro_compat` databases.
+
+- **Operational safeguards & pitfalls learned**:
+  - **Decompress before rollback**: Migration `0009` `-- +goose Down` guards against data loss by aborting cleanly whenever any row has `snippet_codec != 0`, leaving v9 intact. To downgrade v9 -> v8, run `DecompressAllTranscriptSnippets` (`agents compact --decompress-all`) first; it uses old-blob CAS so concurrent updates are never clobbered.
+  - **Contentless FTS5 maintenance & verification**: `transcript_fts` uses `content='', contentless_delete=1` and is maintained explicitly by `Store` across inserts, CAS updates (`codex_transcript.go`), reattribution, and retention pruning (zero FTS writes during compaction; cold deletes require no decompression). Because SQLite's built-in `integrity-check` alone does not detect mismatched terms in a contentless table, `VerifyTranscriptFTSConsistency` runs structural integrity outside the read-only snapshot (skipped with `structuralChecked: false` on `query_only` handles so no write lock is held during streaming checks), checks missing/orphan rowids against `transcript_fts_docsize`, and streams exact per-column `docsize` + complete ordered token phrases. `agents compact --dry-run` and `--verify-fts` probe read-only first so pre-v9 DBs are never migrated, and `--verify-fts` exits non-zero in both text and JSON modes on mismatch.
+  - **Budgeted compaction & lock-wait cap**: Under a finite `--budget`, `CompactTranscriptSnippets` pins a single `*sql.Conn` and caps `PRAGMA busy_timeout` to the remaining budget (avoiding short per-tx context cancellation that causes `database/sql` to discard the connection and re-run DSN `journal_mode=WAL` under the default 10s `busy_timeout`), preserves the previous batch cursor on `SQLITE_BUSY`, skips redundant `0 -> 0` cursor writes on small/no-candidate databases, bounds `incremental_vacuum` page counts, and uses non-blocking `PRAGMA wal_checkpoint(PASSIVE)` instead of `TRUNCATE`.
+
+- **Real-workstation verification (macOS, isolated database copies; host stores untouched)**:
+  - **Disk footprint (distinguishing `incremental_vacuum` vs full `VACUUM`)**:
+    - *Sample 1 (fresh multi-provider sync, 67,812 events)*: `v8` VACUUM baseline **156.27 MiB** -> `v9` normalized plaintext **142.34 MiB** -> `zstd fast` in-place compaction (29,520 rows, 840 ms) + `incremental_vacuum` **118.69 MiB (−24.0%)** vs full `VACUUM` **97.76 MiB (−37.4%)** (`zstd default`: **117.61 MiB (−24.7%)** incremental vs **95.94 MiB (−38.6%)** full `VACUUM`).
+    - *Sample 2 (historical v4 database upgraded to v9, 172,514 events / 682 sessions)*: **363.87 MiB -> 212.71 MiB (−41.5%)** after migration (7.36 s) and `zstd fast` compaction + one-time `--enable-incremental-vacuum` full `VACUUM` (2.56 s, `auto_vacuum=incremental`).
+    - *CLI smoke on an isolated v8 copy (48,295 events, 109 MiB)*: `--dry-run` exited 1 without migrating v8; upgrade + compaction + `--enable-incremental-vacuum` reduced it to **65.6 MiB (−40%, 699 ms)**; `--verify-fts --json` exited 0 on healthy data, exited 1 with `mismatchedRows: 1` after single-row corruption, and returned to exit 0 after `--rebuild-fts` (2.03 s).
+  - **Restoration vs FTS verification scope**:
+    - *Row-by-row restoration*: verified **100% of all 172,514 events across 682 sessions** in Sample 2 against the original v4 `ro_compat` database with **0 diffs**, plus exact FTS, hot/cold literal, and lazy summary parity on both Sample 1 and Sample 2.
+    - *FTS consistency check*: on both large workstation samples, `VerifyTranscriptFTSConsistency` ran full structural + full missing/orphan rowid checks plus **sampled (`sample=1000`)** exact `(term, doc, col, offset)` and `docsize` content verification (~12–13.7 s); full un-sampled verification (`--verify-sample 0`) and injected fault cases (missing, orphan, tail-term swap, inverted phrase, frequency shift) are covered in `go test -race`.
+  - **Apples-to-apples read-only latency (Sample 1, 67,812 events; 20 runs `Store`, 10 runs `pkg/reader`, P50 / P95 ms)**:
+
+| Query Path | `v8` Plaintext (SQL) | `v9` Zstd `fast` | `v9` Zstd `default` |
+| --- | ---: | ---: | ---: |
+| FTS5 + 160-row hydration | 22.85 / 31.67 | 17.19 / 17.82 | 19.64 / 23.57 |
+| FTS5 + 480-row hydration | 28.20 / 37.92 | 23.11 / 23.81 | 26.27 / 28.81 |
+| Unfiltered hot-5k CJK literal | 20.91 / 25.06 | 20.03 / 20.44 | 22.93 / 29.09 |
+| Filtered cold-5k literal (driver) | 284.85 / 426.37 | 66.53 / 70.23 | 63.84 / 79.83 |
+| Filtered cold-5k literal (cwd) | 171.73 / 188.84 | 50.05 / 62.06 | 47.92 / 54.60 |
+| Cold session page (100 rows) | 0.17 / 0.20 | 0.35 / 0.40 | 0.35 / 0.42 |
+| Cold session `summary` (~10k events, lazy decode) | 11.65 / 12.38 | 10.87 / 12.16 | 9.24 / 10.02 |
+| `pkg/reader.Search` (end-to-end RO) | 57.56 / 60.50 | 47.16 / 60.55 | 54.82 / 59.74 |
+| `pkg/reader.Read` (end-to-end RO) | 6.88 / 7.19 | 5.02 / 7.44 | 5.61 / 8.28 |
+
+  - *Sample 2 (172,514 events, 15 runs, P50 / P95 ms)*: `fts480` 54.7/56.6 -> 46.3/47.6, cold `summary` (~9.7k events) 12.3/13.4 -> 9.6/10.0, driver-filtered cold literal 978.6/1149.7 -> 34.8/37.0.
+  - *Suite checks*: `go test -race -p 2 ./...`, `make conformance` (25/25), `python3 verification/telic/test_telic_verification.py` (6 tests, 1 skipped; `lap_followup_oracle.py` updated for v9 ref joins), and `git diff --check` all passed.
+
 ## 2026-12-25 — Codex Tool-Call Text, Oversized Compacted Records & In-Place Index Upgrade (v0.1.21)
 
 - **Codex custom tool calls and array outputs are searchable (#8)**: The parser reads `custom_tool_call.input` and array-shaped tool outputs (allowlisted text parts only). Rows from older versions are repaired in place per source, guarded by a compare-and-swap on the cursor, with no schema migration. Forked-subagent rollouts indexed under the parent session are moved to their own session.
