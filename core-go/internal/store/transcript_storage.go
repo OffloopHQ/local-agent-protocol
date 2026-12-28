@@ -817,16 +817,18 @@ func (s *Store) MaybeAutoCompactTranscripts(ctx context.Context, opts AutoCompac
 	}
 	var precomputedCutoff int64
 	hasPrecomputedCutoff := false
-	if cursor == 0 && opts.HotWindowEvents > 0 {
+	if opts.HotWindowEvents > 0 {
 		cutoff, hasCold, err := probeHotWindowCutoff(ctx, s.sqldb, opts.HotWindowEvents)
 		if err != nil {
 			return nil, false, fmt.Errorf("probe auto-compact hot window: %w", err)
 		}
-		if !hasCold {
+		if !hasCold && cursor == 0 {
 			return nil, false, nil
 		}
-		precomputedCutoff = cutoff
-		hasPrecomputedCutoff = true
+		if hasCold {
+			precomputedCutoff = cutoff
+			hasPrecomputedCutoff = true
+		}
 	}
 
 	releaseLock, acquired := tryAcquireCompactLock(s.dbPath)
