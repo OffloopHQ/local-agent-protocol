@@ -1164,7 +1164,7 @@ func TestReader_AutoCompactDecoupledFromSyncLockAndOnOffComparison(t *testing.T)
 	ctx := context.Background()
 	tmp, dbPath, codexHome, claudeHome, _ := isolateReaderEnv(t)
 
-	// 1. Seed a normalized DB with 1 real Codex session + 7,500 filler rows (~2,500 cold rows backlog).
+	// 1. Seed a normalized DB with 1 real Codex session + 5,320 filler rows (~321 cold rows backlog).
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 	codexDir := filepath.Join(codexHome, "sessions", "2026", "12", "28")
 	if err := os.MkdirAll(codexDir, 0o755); err != nil {
@@ -1187,8 +1187,8 @@ func TestReader_AutoCompactDecoupledFromSyncLockAndOnOffComparison(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	events := make([]*store.TranscriptEvent, 0, 7500)
-	for i := 1; i <= 7500; i++ {
+	events := make([]*store.TranscriptEvent, 0, 5320)
+	for i := 1; i <= 5320; i++ {
 		events = append(events, &store.TranscriptEvent{
 			SessionURI:  "lap://codex/decouple-filler",
 			Seq:         i,
@@ -1220,7 +1220,9 @@ func TestReader_AutoCompactDecoupledFromSyncLockAndOnOffComparison(t *testing.T)
 		t.Fatal(err)
 	}
 
-	// 2. Write a brand-new Claude session file while compaction runs concurrently on dbPath!
+	// 2. Write a brand-new Claude session file and use a real barrier inside CompactTranscriptSnippets
+	//    to prove Reader.Search(codex) is actively compacting while concurrent Reader.Search(claude)
+	//    acquires sync.lock, indexes the new Claude session, and returns zero sync_lock_busy/partial!
 	claudeProj := filepath.Join(claudeHome, "projects", "-tmp-decouple")
 	if err := os.MkdirAll(claudeProj, 0o755); err != nil {
 		t.Fatal(err)
@@ -1231,26 +1233,38 @@ func TestReader_AutoCompactDecoupledFromSyncLockAndOnOffComparison(t *testing.T)
 		t.Fatal(err)
 	}
 
-	// Start active compaction via a separate Store handle AND a concurrent Codex Reader.Search
-	// while a concurrent Claude Reader.Search discovers the brand-new Claude session.
-	compSt, err := store.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer compSt.Close()
+	inCompaction := make(chan struct{})
+	releaseCompaction := make(chan struct{})
+	var hookOnce sync.Once
+	restoreHook := store.SetCompactBatchTestHookForTesting(func() {
+		hookOnce.Do(func() {
+			close(inCompaction)
+			<-releaseCompaction
+		})
+	})
+	defer restoreHook()
 
+	var codexResp *reader.SearchResponse
+	var codexErr error
 	var wg sync.WaitGroup
-	compStarted := make(chan struct{})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		close(compStarted)
-		_, _, _ = compSt.MaybeAutoCompactTranscripts(ctx, store.AutoCompactOpts{
-			Budget:   200 * time.Millisecond,
-			Cooldown: 0,
+		codexResp, codexErr = rdr.Search(ctx, reader.SearchRequest{
+			V:         1,
+			Query:     "decouple_codex_tok",
+			Providers: []string{"codex"},
+			Limit:     5,
 		})
 	}()
-	<-compStarted
+
+	// Wait until Codex Reader.Search is provably paused INSIDE its post-query auto-compaction!
+	select {
+	case <-inCompaction:
+	case <-time.After(5 * time.Second):
+		close(releaseCompaction)
+		t.Fatal("timed out waiting for Codex Reader.Search to enter auto-compaction barrier")
+	}
 
 	claudeResp, claudeErr := rdr.Search(ctx, reader.SearchRequest{
 		V:         1,
@@ -1258,9 +1272,15 @@ func TestReader_AutoCompactDecoupledFromSyncLockAndOnOffComparison(t *testing.T)
 		Providers: []string{"claude"},
 		Limit:     5,
 	})
+	close(releaseCompaction)
 	wg.Wait()
+	restoreHook()
+
+	if codexErr != nil || codexResp.Partial || len(codexResp.Hits) != 1 {
+		t.Fatalf("Codex Search unexpected: resp=%+v err=%v", codexResp, codexErr)
+	}
 	if claudeErr != nil {
-		t.Fatalf("concurrent Claude Search during compaction failed: %v", claudeErr)
+		t.Fatalf("concurrent Claude Search during active Codex auto-compaction failed: %v", claudeErr)
 	}
 	if claudeResp.Partial || len(claudeResp.PartialReasons) != 0 {
 		t.Fatalf("concurrent Claude Search must NOT suffer sync_lock_busy/partial during compaction, got partial=%v reasons=%v",
@@ -1270,7 +1290,7 @@ func TestReader_AutoCompactDecoupledFromSyncLockAndOnOffComparison(t *testing.T)
 		t.Fatalf("expected brand-new Claude session hit during active compaction, got %+v", claudeResp.Hits)
 	}
 
-	// 3. Same-DB auto-compact OFF vs ON comparison across backlog searches.
+	// 3. Same-DB auto-compact OFF vs ON comparison across backlog drain and cooldown.
 	countCompressedAt := func(p string) int {
 		t.Helper()
 		db, err := sql.Open("sqlite", "file:"+store.EscapeSQLiteURIPath(p)+"?mode=ro")
@@ -1287,7 +1307,7 @@ func TestReader_AutoCompactDecoupledFromSyncLockAndOnOffComparison(t *testing.T)
 
 	t.Setenv("LAP_DISABLE_AUTO_COMPACT", "1")
 	rdrOff := reader.New(reader.Config{DBPath: dbOff})
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 6; i++ {
 		resp, err := rdrOff.Search(ctx, reader.SearchRequest{V: 1, Query: "decouple_codex_tok", Providers: []string{"codex"}, Limit: 5})
 		if err != nil || resp.Partial || len(resp.Hits) != 1 {
 			t.Fatalf("OFF search #%d unexpected: resp=%+v err=%v", i, resp, err)
@@ -1298,13 +1318,13 @@ func TestReader_AutoCompactDecoupledFromSyncLockAndOnOffComparison(t *testing.T)
 	}
 
 	t.Setenv("LAP_DISABLE_AUTO_COMPACT", "")
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 10; i++ {
 		resp, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "decouple_codex_tok", Providers: []string{"codex"}, Limit: 5})
 		if err != nil || resp.Partial || len(resp.Hits) != 1 {
 			t.Fatalf("ON search #%d unexpected: resp=%+v err=%v", i, resp, err)
 		}
 	}
-	if n := countCompressedAt(dbPath); n < 2500 {
-		t.Fatalf("expected ON searches to drain cold backlog (>=2500 compressed), got %d", n)
+	if n := countCompressedAt(dbPath); n < 321 {
+		t.Fatalf("expected ON searches to drain full cold backlog (>=321 compressed), got %d", n)
 	}
 }

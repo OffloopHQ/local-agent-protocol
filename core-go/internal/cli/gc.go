@@ -41,8 +41,10 @@ func newGCCmd() *cobra.Command {
 			var compactRep *store.CompactReport
 			if !dryRun && st.NormalizedTranscriptSchema() {
 				compactRep, _, _ = st.MaybeAutoCompactTranscripts(cmd.Context(), store.AutoCompactOpts{
-					Budget:   5 * time.Second,
-					Cooldown: 0,
+					Budget:                 5 * time.Second,
+					Cooldown:               0,
+					BatchSize:              500,
+					IncrementalVacuumPages: 2048,
 				})
 				if compactRep != nil && compactRep.DBBytesAfter > 0 {
 					rep.DBBytesAfter = compactRep.DBBytesAfter

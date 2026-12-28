@@ -2112,3 +2112,88 @@ func TestVerifyTranscriptFTSConsistency_UniformSamplingCoversHeadAndTail(t *test
 		t.Fatalf("expected uniform sampling(100) on 199 rows to catch tail row corruption, got %+v", tailRep)
 	}
 }
+
+func TestCompactTranscriptSnippets_SparseCandidatesAdvanceCursorAcrossEmptyPages(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "sparse-candidates.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 1,200 short (non-compressible) rows followed by 1 single compressible row at the very end.
+	events := make([]*TranscriptEvent, 0, 1201)
+	for i := 1; i <= 1200; i++ {
+		events = append(events, &TranscriptEvent{
+			SessionURI:  "lap://codex/sparse",
+			Seq:         i,
+			Role:        "user",
+			Kind:        "message",
+			TextSnippet: fmt.Sprintf("short row %d", i),
+			RawFile:     "/tmp/sparse.jsonl",
+			RawOffset:   int64(i * 32),
+			RawLen:      32,
+			CreatedAt:   int64(1000 + i),
+		})
+	}
+	events = append(events, &TranscriptEvent{
+		SessionURI:  "lap://codex/sparse",
+		Seq:         1201,
+		Role:        "tool",
+		Kind:        "tool_result",
+		TextSnippet: makeCompressibleSnippet("sparse_tail_needle", 18),
+		RawFile:     "/tmp/sparse.jsonl",
+		RawOffset:   50000,
+		RawLen:      900,
+		CreatedAt:   2500,
+	})
+	if err := st.InsertTranscriptEventsBatch(ctx, events); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bounded passes (MaxRows=300, BatchSize=100) MUST advance cursor across every empty page
+	// without rescanning from 0, and compress the lone tail candidate on pass 5!
+	var prevAfter int64
+	compressedTotal := 0
+	passes := 0
+	for {
+		passes++
+		if passes > 10 {
+			t.Fatalf("sparse compaction failed to converge within 10 passes (prevAfter=%d)", prevAfter)
+		}
+		rep, err := st.CompactTranscriptSnippets(ctx, CompactOpts{
+			HotWindowEvents:   -1,
+			Level:             CompressionLevelFast,
+			MaxRows:           300,
+			BatchSize:         100,
+			Budget:            200 * time.Millisecond,
+			Resume:            true,
+			IncrementalVacuum: false,
+		})
+		if err != nil {
+			t.Fatalf("pass %d failed: %v", passes, err)
+		}
+		if rep.RowsScanned > 300 {
+			t.Fatalf("pass %d exceeded MaxRows=300: scanned=%d", passes, rep.RowsScanned)
+		}
+		compressedTotal += rep.RowsCompressed
+		if !rep.HasMore {
+			if rep.NextAfterID != 0 {
+				t.Fatalf("expected cursor reset to 0 on completion, got %d", rep.NextAfterID)
+			}
+			break
+		}
+		if rep.NextAfterID <= prevAfter {
+			t.Fatalf("pass %d did not advance cursor monotonically: prev=%d next=%d", passes, prevAfter, rep.NextAfterID)
+		}
+		prevAfter = rep.NextAfterID
+	}
+	if passes != 5 || compressedTotal != 1 {
+		t.Fatalf("expected exact 5 bounded passes compressing 1 tail candidate, got passes=%d compressed=%d", passes, compressedTotal)
+	}
+	vRep, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{})
+	if err != nil || !vRep.OK {
+		t.Fatalf("FTS verify failed after sparse compaction: %+v err=%v", vRep, err)
+	}
+}

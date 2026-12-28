@@ -115,6 +115,10 @@ func (m *BackgroundSyncManager) TriggerOrJoin(ctx context.Context, st *store.Sto
 		ch = make(chan struct{})
 		m.doneCh = ch
 		dbPath := st.DBPath()
+		// Register maintenanceWg BEFORE launching runDetached so even grace=0 / early-return
+		// callers (e.g. cold-start short-lived MCP) properly wait on WaitForMaintenance until
+		// sync + post-sync compaction complete or the shutdown drain timeout expires.
+		m.maintenanceWg.Add(1)
 		go m.runDetached(dbPath, st, opts, ch)
 	}
 	m.mu.Unlock()
@@ -141,6 +145,13 @@ func (m *BackgroundSyncManager) TriggerOrJoin(ctx context.Context, st *store.Sto
 }
 
 func (m *BackgroundSyncManager) runDetached(dbPath string, fallbackStore *store.Store, opts SyncOptions, doneCh chan struct{}) {
+	handedOffToMaint := false
+	defer func() {
+		if !handedOffToMaint {
+			m.maintenanceWg.Done()
+		}
+	}()
+
 	doneClosed := false
 	finishSync := func() {
 		if doneClosed {
@@ -256,24 +267,24 @@ func (m *BackgroundSyncManager) runDetached(dbPath string, fallbackStore *store.
 	}
 	m.mu.Unlock()
 
-	// Register maintenanceWg BEFORE unblocking TriggerOrJoin waiters (finishSync) so a
-	// concurrent WaitForMaintenance() call has a strict happens-before edge and never races
-	// with maintenanceWg.Add(1) or returns before compaction starts.
+	// Transfer the already-registered maintenanceWg slot to the detached maintenance
+	// goroutine BEFORE unblocking TriggerOrJoin waiters (finishSync) so every exit path
+	// releases maintenanceWg exactly once and WaitForMaintenance never observes count=0 early.
 	var maintStore *store.Store
 	var maintOpts store.AutoCompactOpts
 	if err == nil && opened != nil && opened.NormalizedTranscriptSchema() {
 		maintOpts = store.AutoCompactOpts{
 			Budget:                 150 * time.Millisecond,
 			Cooldown:               15 * time.Minute,
-			BatchSize:              150,
+			BatchSize:              200,
 			IncrementalVacuumPages: 512,
 		}
 		if rep != nil && rep.EventsIndexed >= 200 {
 			maintOpts.Cooldown = 0
 		}
 		closeOpened = false
+		handedOffToMaint = true
 		maintStore = opened
-		m.maintenanceWg.Add(1)
 	}
 
 	// Unblock foreground TriggerOrJoin waiters BEFORE launching detached maintenance so

@@ -351,8 +351,10 @@ func ServeBroker(ctx context.Context, version string, opts BrokerOptions) error 
 					_, _ = st.PruneTranscriptRetention(pruneCtx, store.DefaultRetentionOpts())
 					if st.NormalizedTranscriptSchema() {
 						_, _, _ = st.MaybeAutoCompactTranscripts(pruneCtx, store.AutoCompactOpts{
-							Budget:   2 * time.Second,
-							Cooldown: 0,
+							Budget:                 2 * time.Second,
+							Cooldown:               0,
+							BatchSize:              200,
+							IncrementalVacuumPages: 1024,
 						})
 					}
 					cancel()

@@ -563,37 +563,70 @@ const (
 	autoCompactLastCompletedMetaKey = "auto_compact_last_completed_ms"
 	autoCompactDisableEnvKey        = "LAP_DISABLE_AUTO_COMPACT"
 
-	defaultAutoCompactBudget      = 60 * time.Millisecond
+	defaultAutoCompactBudget      = 25 * time.Millisecond
 	defaultAutoCompactCooldown    = 15 * time.Minute
-	defaultAutoCompactBatchSize   = 100
-	defaultAutoCompactVacuumPages = 512
+	defaultAutoCompactMaxRows     = 50
+	defaultAutoCompactBatchSize   = 50
+	defaultAutoCompactVacuumPages = 64
 	autoCompactFreelistKeepGoing  = 512
+	budgetedIncVacuumMinFreelist  = 256
 )
+
+var (
+	compactBatchHookMu   sync.RWMutex
+	compactBatchTestHook func()
+)
+
+// SetCompactBatchTestHookForTesting installs a thread-safe hook invoked when
+// CompactTranscriptSnippets enters a batch write, returning a restore function.
+func SetCompactBatchTestHookForTesting(fn func()) func() {
+	compactBatchHookMu.Lock()
+	prev := compactBatchTestHook
+	compactBatchTestHook = fn
+	compactBatchHookMu.Unlock()
+	return func() {
+		compactBatchHookMu.Lock()
+		compactBatchTestHook = prev
+		compactBatchHookMu.Unlock()
+	}
+}
+
+func runCompactBatchTestHook() {
+	compactBatchHookMu.RLock()
+	fn := compactBatchTestHook
+	compactBatchHookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
 
 // AutoCompactOpts controls automatic, time-bounded background cold-snippet compaction.
 type AutoCompactOpts struct {
-	// Budget caps wall-clock time per invocation (defaults to 150ms when <= 0).
+	// Budget caps wall-clock time per invocation (defaults to 5ms when <= 0).
 	Budget time.Duration
 	// Cooldown skips scanning for this duration after a full cold sweep completes
 	// (0 disables cooldown, e.g. for explicit maintenance passes).
 	Cooldown time.Duration
 	// HotWindowEvents keeps the latest N events uncompressed (0 defaults to 5000).
 	HotWindowEvents int
-	// BatchSize is the per-transaction candidate batch size (0 defaults to 200).
+	// MaxRows caps total primary-key rows examined per pass (0 = unlimited, bounded by Budget).
+	MaxRows int
+	// BatchSize is the per-transaction PK page size (0 defaults to 50).
 	BatchSize int
-	// IncrementalVacuumPages caps pages reclaimed per pass when auto_vacuum=INCREMENTAL (0 defaults to 1024).
+	// IncrementalVacuumPages caps pages reclaimed per pass when auto_vacuum=INCREMENTAL (0 defaults to 64).
 	IncrementalVacuumPages int
 	// Now overrides time.Now for deterministic tests.
 	Now func() time.Time
 }
 
-// DefaultAutoCompactOpts returns bounded, low-latency defaults for automatic cold compaction
-// on interactive search and sync paths.
+// DefaultAutoCompactOpts returns ultra-light foreground defaults for automatic cold compaction
+// on interactive search paths (at most 100 PK rows / 5ms budget / 64 vacuum pages per call).
 func DefaultAutoCompactOpts() AutoCompactOpts {
 	return AutoCompactOpts{
 		Budget:                 defaultAutoCompactBudget,
 		Cooldown:               defaultAutoCompactCooldown,
 		HotWindowEvents:        defaultCompactHotWindowEvents,
+		MaxRows:                defaultAutoCompactMaxRows,
 		BatchSize:              defaultAutoCompactBatchSize,
 		IncrementalVacuumPages: defaultAutoCompactVacuumPages,
 	}
@@ -716,6 +749,8 @@ func (s *Store) MaybeAutoCompactTranscripts(ctx context.Context, opts AutoCompac
 			return nil, false, nil
 		}
 	}
+	var precomputedCutoff int64
+	hasPrecomputedCutoff := false
 	if cursor == 0 && opts.HotWindowEvents > 0 {
 		cutRows, err := s.sqldb.QueryContext(
 			ctx,
@@ -725,18 +760,25 @@ func (s *Store) MaybeAutoCompactTranscripts(ctx context.Context, opts AutoCompac
 		if err != nil {
 			return nil, false, fmt.Errorf("probe auto-compact hot window: %w", err)
 		}
-		cutCount := 0
+		var cutIDs []int64
 		for cutRows.Next() {
-			cutCount++
+			var cid int64
+			if scanErr := cutRows.Scan(&cid); scanErr != nil {
+				_ = cutRows.Close()
+				return nil, false, fmt.Errorf("scan auto-compact hot window: %w", scanErr)
+			}
+			cutIDs = append(cutIDs, cid)
 		}
 		rErr := cutRows.Err()
 		_ = cutRows.Close()
 		if rErr != nil {
 			return nil, false, fmt.Errorf("iterate auto-compact hot window: %w", rErr)
 		}
-		if cutCount < 2 {
+		if len(cutIDs) < 2 {
 			return nil, false, nil
 		}
+		precomputedCutoff = cutIDs[0]
+		hasPrecomputedCutoff = true
 	}
 
 	releaseLock, acquired := tryAcquireCompactLock(s.dbPath)
@@ -746,15 +788,16 @@ func (s *Store) MaybeAutoCompactTranscripts(ctx context.Context, opts AutoCompac
 	defer releaseLock()
 
 	start := time.Now()
-	rep, err := s.CompactTranscriptSnippets(ctx, CompactOpts{
+	rep, err := s.compactTranscriptSnippetsInternal(ctx, CompactOpts{
 		HotWindowEvents:        opts.HotWindowEvents,
 		Level:                  CompressionLevelFast,
 		BatchSize:              opts.BatchSize,
+		MaxRows:                opts.MaxRows,
 		Budget:                 opts.Budget,
 		Resume:                 true,
 		IncrementalVacuum:      true,
 		IncrementalVacuumPages: opts.IncrementalVacuumPages,
-	})
+	}, precomputedCutoff, hasPrecomputedCutoff)
 	if err != nil {
 		return rep, true, err
 	}
@@ -935,6 +978,10 @@ func (s *Store) DecompressAllTranscriptSnippets(ctx context.Context, batchSize i
 // Each row update uses CAS on (snippet_codec=0, text_snippet) so concurrent logical
 // updates (e.g. Codex v2 in-place upgrades) are never overwritten.
 func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts) (*CompactReport, error) {
+	return s.compactTranscriptSnippetsInternal(ctx, opts, 0, false)
+}
+
+func (s *Store) compactTranscriptSnippetsInternal(ctx context.Context, opts CompactOpts, precomputedCutoff int64, hasPrecomputedCutoff bool) (*CompactReport, error) {
 	if !s.normalizedTranscripts {
 		return nil, errors.New("transcript compaction requires schema v9+")
 	}
@@ -961,6 +1008,13 @@ func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts)
 		opts.BatchSize = defaultCompactBatchSize
 	}
 
+	// Warm the process-wide Zstd encoder/decoder once before starting the budget clock
+	// so one-time codec allocation does not eat into a tight foreground compaction budget.
+	if !opts.DryRun {
+		if err := initZstdCodecs(); err != nil {
+			return nil, err
+		}
+	}
 	start := time.Now()
 	// Pin a single *sql.Conn for the entire compaction pass so PRAGMA busy_timeout
 	// changes stay scoped to this connection, never trigger connection churn / DSN
@@ -1039,6 +1093,9 @@ func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts)
 	hasColdRegion := false
 	if opts.HotWindowEvents < 0 {
 		hotCutoffID = 1<<62 - 1
+		hasColdRegion = true
+	} else if hasPrecomputedCutoff {
+		hotCutoffID = precomputedCutoff
 		hasColdRegion = true
 	} else {
 		cutRows, err := conn.QueryContext(
@@ -1136,31 +1193,32 @@ func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts)
 			}
 		}
 
+		// Strictly bounded primary-key slice (O(limit) B-tree seek/scan regardless of
+		// table size or candidate sparsity; never performs an unbounded filtered table scan).
 		prevLastID := lastID
 		rows, err := conn.QueryContext(ctx, `
-			SELECT id, COALESCE(text_snippet, '')
+			SELECT id, snippet_codec, COALESCE(text_snippet, '')
 			FROM transcript_events
 			WHERE id > ? AND id < ?
-			  AND snippet_codec = 0
-			  AND LENGTH(CAST(COALESCE(text_snippet, '') AS BLOB)) >= ?
 			ORDER BY id ASC
 			LIMIT ?
-		`, lastID, hotCutoffID, opts.MinBytes, limit)
+		`, lastID, hotCutoffID, limit)
 		if err != nil {
-			return rep, fmt.Errorf("select compact candidates: %w", err)
+			return rep, fmt.Errorf("select compact page: %w", err)
 		}
-		type cand struct {
-			id   int64
-			text string
+		type pageRow struct {
+			id    int64
+			codec int
+			text  string
 		}
-		batch := make([]cand, 0, limit)
+		batch := make([]pageRow, 0, limit)
 		for rows.Next() {
-			var c cand
-			if scanErr := rows.Scan(&c.id, &c.text); scanErr != nil {
+			var r pageRow
+			if scanErr := rows.Scan(&r.id, &r.codec, &r.text); scanErr != nil {
 				_ = rows.Close()
 				return rep, scanErr
 			}
-			batch = append(batch, c)
+			batch = append(batch, r)
 		}
 		if rErr := rows.Err(); rErr != nil {
 			_ = rows.Close()
@@ -1182,8 +1240,15 @@ func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts)
 		batchOrigBytes := int64(0)
 		batchCompBytes := int64(0)
 		batchSkipped := 0
-		for _, c := range batch {
-			codec, _, blob, encErr := encodeSnippetZstd(c.text, level, opts.MinChars, opts.MinBytes, opts.MinSavingsBytes)
+		for _, r := range batch {
+			if r.codec != SnippetCodecPlain {
+				continue
+			}
+			if len(r.text) < opts.MinBytes {
+				batchSkipped++
+				continue
+			}
+			codec, _, blob, encErr := encodeSnippetZstd(r.text, level, opts.MinChars, opts.MinBytes, opts.MinSavingsBytes)
 			if encErr != nil {
 				return rep, encErr
 			}
@@ -1191,9 +1256,9 @@ func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts)
 				batchSkipped++
 				continue
 			}
-			batchOrigBytes += int64(len(c.text))
+			batchOrigBytes += int64(len(r.text))
 			batchCompBytes += int64(len(blob))
-			toWrite = append(toWrite, encodedCand{id: c.id, oldText: c.text, blob: blob})
+			toWrite = append(toWrite, encodedCand{id: r.id, oldText: r.text, blob: blob})
 		}
 
 		if opts.DryRun {
@@ -1204,6 +1269,7 @@ func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts)
 			rep.OriginalBytes += batchOrigBytes
 			rep.CompressedBytes += batchCompBytes
 		} else if len(toWrite) > 0 {
+			runCompactBatchTestHook()
 			if !setRemainingBusyTimeout() {
 				lastID = prevLastID
 				stoppedByBudgetOrCap = true
@@ -1271,23 +1337,9 @@ func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts)
 			rep.CompressedBytes += batchCompBytes
 			rep.Batches++
 		} else {
-			if opts.Resume && batchEndID != persistedCursor {
-				if !setRemainingBusyTimeout() {
-					lastID = prevLastID
-					stoppedByBudgetOrCap = true
-					break
-				}
-				if curErr := writeCompactCursor(ctx, conn, batchEndID); curErr != nil {
-					if opts.Budget > 0 && ctx.Err() == nil && isSQLiteBusyErr(curErr) {
-						lastID = prevLastID
-						stoppedByBudgetOrCap = true
-						rep.LockBusyStopped = true
-						break
-					}
-					return rep, fmt.Errorf("advance compact cursor: %w", curErr)
-				}
-				persistedCursor = batchEndID
-			}
+			// Empty/already-compressed/skipped PK page: advance cursor in memory without
+			// paying a per-page SQLite commit; persisted once on early stop (budget/cap)
+			// or reset to 0 when the sweep reaches hotCutoffID.
 			lastID = batchEndID
 			rep.RowsScanned += len(batch)
 			rep.RowsSkipped += batchSkipped
@@ -1304,20 +1356,50 @@ func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts)
 			rep.HasMore = true
 			rep.NextAfterID = lastID
 		} else {
+			// O(log N) primary-key-only probe (no non-indexed column filters, never rescans).
 			var more int
 			err := conn.QueryRowContext(ctx, `
 				SELECT 1 FROM transcript_events
 				WHERE id > ? AND id < ?
-				  AND snippet_codec = 0
-				  AND LENGTH(CAST(COALESCE(text_snippet, '') AS BLOB)) >= ?
+				ORDER BY id ASC
 				LIMIT 1
-			`, lastID, hotCutoffID, opts.MinBytes).Scan(&more)
+			`, lastID, hotCutoffID).Scan(&more)
 			if err == nil && more == 1 {
 				rep.HasMore = true
 				rep.NextAfterID = lastID
 			}
 		}
 	}
+
+	// If we stopped early after advancing past one or more empty/skipped PK pages,
+	// persist the advanced cursor once so the next invocation never rescans them.
+	if rep.HasMore && !opts.DryRun && opts.Resume && lastID > persistedCursor {
+		if opts.Budget > 0 {
+			rem := opts.Budget - time.Since(start)
+			if rem < 5*time.Millisecond {
+				rem = 5 * time.Millisecond
+			}
+			remMs := int(rem.Milliseconds())
+			if remMs < 1 {
+				remMs = 1
+			}
+			if hasOrigBusy && origBusyMs > 0 && remMs > origBusyMs {
+				remMs = origBusyMs
+			}
+			_, _ = conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, remMs))
+		}
+		if curErr := writeCompactCursor(ctx, conn, lastID); curErr != nil {
+			if opts.Budget > 0 && ctx.Err() == nil && isSQLiteBusyErr(curErr) {
+				rep.LockBusyStopped = true
+				rep.NextAfterID = persistedCursor
+			} else {
+				return rep, fmt.Errorf("advance compact cursor: %w", curErr)
+			}
+		} else {
+			persistedCursor = lastID
+		}
+	}
+
 	if !rep.HasMore {
 		rep.NextAfterID = 0
 		if err := resetPersistedCursorIfNonZero(); err != nil {
@@ -1356,14 +1438,19 @@ func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts)
 			}
 		} else if opts.IncrementalVacuum && avMode == 2 {
 			// Under a finite Budget, NEVER run unbounded incremental_vacuum or a blocking
-			// TRUNCATE checkpoint, and skip vacuum on small databases (<= HotWindowEvents)
-			// so they perform strictly zero writes even if freelist pages exist.
+			// TRUNCATE checkpoint, skip vacuum on small databases (<= HotWindowEvents),
+			// and only trigger budgeted incremental_vacuum once >= 256 freelist pages (1 MiB)
+			// have accumulated so tiny foreground passes do not pay a checkpoint every call.
 			allowIncVac := hasColdRegion || opts.Budget <= 0
 			var freeNow int64
 			if allowIncVac {
 				_ = conn.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freeNow)
 			}
-			if allowIncVac && freeNow > 0 && !rep.LockBusyStopped && ctx.Err() == nil && setRemainingBusyTimeout() {
+			minFree := int64(1)
+			if opts.Budget > 0 {
+				minFree = budgetedIncVacuumMinFreelist
+			}
+			if allowIncVac && freeNow >= minFree && !rep.LockBusyStopped && ctx.Err() == nil && setRemainingBusyTimeout() {
 				pages := opts.IncrementalVacuumPages
 				if opts.Budget > 0 && pages <= 0 {
 					pages = 256

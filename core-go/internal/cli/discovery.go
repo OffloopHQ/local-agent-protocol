@@ -150,8 +150,12 @@ func newSyncCmd() *cobra.Command {
 				return err
 			}
 			if st.NormalizedTranscriptSchema() {
-				autoOpts := store.DefaultAutoCompactOpts()
-				autoOpts.Budget = 500 * time.Millisecond
+				autoOpts := store.AutoCompactOpts{
+					Budget:                 500 * time.Millisecond,
+					Cooldown:               15 * time.Minute,
+					BatchSize:              200,
+					IncrementalVacuumPages: 1024,
+				}
 				if fullScan {
 					autoOpts.Budget = 2 * time.Second
 				}
@@ -306,7 +310,13 @@ func newListCmd() *cobra.Command {
 				if noSync || coldFallback || syncErr != nil || !st.NormalizedTranscriptSchema() {
 					return
 				}
-				autoOpts := store.DefaultAutoCompactOpts()
+				autoOpts := store.AutoCompactOpts{
+					Budget:                 25 * time.Millisecond,
+					Cooldown:               15 * time.Minute,
+					MaxRows:                500,
+					BatchSize:              100,
+					IncrementalVacuumPages: 256,
+				}
 				if syncRep != nil && syncRep.EventsIndexed >= 200 {
 					autoOpts.Cooldown = 0
 				}
@@ -446,7 +456,13 @@ func newSearchCmd() *cobra.Command {
 				if noSync || coldSearch || syncErr != nil || !st.NormalizedTranscriptSchema() {
 					return
 				}
-				autoOpts := store.DefaultAutoCompactOpts()
+				autoOpts := store.AutoCompactOpts{
+					Budget:                 25 * time.Millisecond,
+					Cooldown:               15 * time.Minute,
+					MaxRows:                500,
+					BatchSize:              100,
+					IncrementalVacuumPages: 256,
+				}
 				if syncRep != nil && syncRep.EventsIndexed >= 200 {
 					autoOpts.Cooldown = 0
 				}

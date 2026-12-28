@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -107,4 +108,116 @@ func TestMCPShortLived_BackgroundSyncAutoCompactsColdRows(t *testing.T) {
 	if n := countCompressed(); n != 20 {
 		t.Fatalf("expected short-lived MCP background sync to auto-compact 20 cold rows, got %d", n)
 	}
+
+	// 3. Cold-start / grace=0 barrier test: even when TriggerOrJoin returns immediately while
+	//    SyncAll is still in flight, WaitForMaintenance MUST wait for sync + compaction to finish
+	//    (never exiting early with count=0), and MUST respect its bounded timeout when blocked!
+	if _, err := st.DecompressAllTranscriptSnippets(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	if n := countCompressed(); n != 0 {
+		t.Fatalf("expected 0 compressed rows after decompress, got %d", n)
+	}
+
+	t.Run("grace_zero_waits_for_sync_and_compaction", func(t *testing.T) {
+		syncInProgress := make(chan struct{})
+		releaseSync := make(chan struct{})
+		var once sync.Once
+
+		scBarrier := newSyncCoordinator()
+		inBG := scBarrier.bg.TriggerOrJoin(ctx, st, indexer.SyncOptions{
+			Drivers: []string{"codex"},
+			OnProgress: func(driver, message string, current, total int) {
+				once.Do(func() {
+					close(syncInProgress)
+					<-releaseSync
+				})
+			},
+		}, 0) // grace=0 returns immediately!
+		if !inBG {
+			close(releaseSync)
+			t.Fatalf("expected grace=0 with blocked SyncAll to return inBackground=true")
+		}
+		select {
+		case <-syncInProgress:
+		case <-time.After(3 * time.Second):
+			close(releaseSync)
+			t.Fatal("timed out waiting for SyncAll barrier")
+		}
+
+		// Start WaitForMaintenance while SyncAll is STILL blocked on the barrier.
+		drainDone := make(chan bool, 1)
+		go func() {
+			waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			drainDone <- scBarrier.bg.WaitForMaintenance(waitCtx)
+		}()
+
+		// Confirm WaitForMaintenance does NOT return prematurely while SyncAll is blocked!
+		select {
+		case early := <-drainDone:
+			close(releaseSync)
+			t.Fatalf("WaitForMaintenance returned prematurely (ok=%v) while SyncAll was blocked under grace=0", early)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		// Release SyncAll barrier -> sync finishes -> detached auto-compaction runs -> drain returns true!
+		close(releaseSync)
+		select {
+		case ok := <-drainDone:
+			if !ok {
+				t.Fatalf("expected WaitForMaintenance to return true after barrier release")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for WaitForMaintenance after barrier release")
+		}
+		if n := countCompressed(); n != 20 {
+			t.Fatalf("expected grace=0 drain to complete auto-compaction of 20 cold rows, got %d", n)
+		}
+	})
+
+	t.Run("grace_zero_bounded_timeout_exit", func(t *testing.T) {
+		syncInProgress := make(chan struct{})
+		releaseSync := make(chan struct{})
+		var once sync.Once
+
+		scTimeout := newSyncCoordinator()
+		_ = scTimeout.bg.TriggerOrJoin(ctx, st, indexer.SyncOptions{
+			Drivers: []string{"codex"},
+			OnProgress: func(driver, message string, current, total int) {
+				once.Do(func() {
+					close(syncInProgress)
+					<-releaseSync
+				})
+			},
+		}, 0)
+		select {
+		case <-syncInProgress:
+		case <-time.After(3 * time.Second):
+			close(releaseSync)
+			t.Fatal("timed out waiting for timeout-test SyncAll barrier")
+		}
+
+		t0 := time.Now()
+		waitCtx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
+		defer cancel()
+		ok := scTimeout.bg.WaitForMaintenance(waitCtx)
+		elapsed := time.Since(t0)
+		if ok {
+			close(releaseSync)
+			t.Fatalf("expected WaitForMaintenance to time out (ok=false) while SyncAll remained blocked")
+		}
+		if elapsed < 50*time.Millisecond || elapsed > 500*time.Millisecond {
+			close(releaseSync)
+			t.Fatalf("expected WaitForMaintenance timeout around 80ms, got %v", elapsed)
+		}
+
+		// Cleanly release and drain so background goroutine finishes before TempDir cleanup.
+		close(releaseSync)
+		cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cleanupCancel()
+		if !scTimeout.bg.WaitForMaintenance(cleanupCtx) {
+			t.Fatalf("cleanup WaitForMaintenance timed out after releasing barrier")
+		}
+	})
 }
