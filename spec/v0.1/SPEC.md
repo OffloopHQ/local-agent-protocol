@@ -17,7 +17,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 1. Reference implementations MUST support Tier 1 operation with zero mandatory global resident daemon.
 2. Persistent state MUST reside inside a single isolated namespace `~/.agents/lap/` (overridable via `LAP_HOME`).
 3. Implementations MUST lazily create files/subdirectories on demand; `agents init` MUST create only `state.db` initially inside `~/.agents/lap/`.
-4. `state.db` MUST use SQLite WAL mode with `busy_timeout >= 5000` and apply every migration under `spec/v0.1/migrations/` in numeric order.
+4. `state.db` MUST use SQLite WAL mode with `busy_timeout >= 5000` and apply all schema migrations in numeric order — combining SQL migrations under `spec/v0.1/migrations/` (`0001`–`0008`) with transactional Go migration `0009` (`core-go/internal/store/transcript_compression_migration.go`, single-transaction batched page reuse, direct cold Zstd compression, FTS rebuild, and preflight free-space check). Goose commits each migration version atomically: a preflight disk-space rejection leaves the prior version untouched, whereas an interruption inside `0009` during a multi-step upgrade (e.g. `v4 -> v9`) rolls back cleanly to `v8`.
 5. Peer liveness MUST be verified lazily by checking `(pid, proc_start_ms)` and attempting a non-blocking Unix socket connect when `socket_path` is present. A connect that only times out while the PID is alive MUST NOT count as death (a loaded host may miss the probe budget); a refused or missing socket does. Dead peers MUST be marked `crashed`, their stale socket unlinked, and their claimed incomplete tasks released back to `pending`.
 6. Durable watch subscriptions MUST operate without a global resident daemon: subscriptions and emitted lifecycle events MUST be persisted in `watch_subscriptions` and `lifecycle_events` in `state.db`, coordinated via time-bounded watcher leases (`watcher_pid`, `lease_until_ms`, `expires_at_ms`) with opportunistic lease takeover / crash recovery whenever any client queries, waits, or reconciles subscriptions.
 
@@ -65,6 +65,33 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 2. `transcript_sources` MUST support opaque `cursor_token` values across `jsonl`, `sqlite`, `api`, `dom`, `watermark`, and `sqlite_sig` sources.
 3. Drivers reading external harness SQLite databases (such as `~/.codex/state_*.sqlite`) MUST open them strictly read-only (`mode=ro`).
 4. Drivers MUST NOT read private credential key files (such as `~/.claude/daemon/*.key` or `~/.claude/sessions/*.key`); active session discovery MUST use official CLI/RPC/Hook/MCP interfaces.
+
+### 5.1 Normalized Transcript Storage, Compression & Rollback (Schema v9)
+
+To support portable, language-neutral implementations alongside Go migration `0009`, schema v9 defines the following physical storage contract:
+
+1. **Lookup & metadata tables**:
+   - `transcript_session_refs(id INTEGER PRIMARY KEY AUTOINCREMENT, session_uri TEXT NOT NULL UNIQUE)`
+   - `transcript_path_refs(id INTEGER PRIMARY KEY AUTOINCREMENT, raw_file TEXT NOT NULL UNIQUE)`
+   - `transcript_storage_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)` — stores resumable compaction cursor (`compact_after_id`) and automatic compaction cooldown timestamp (`auto_compact_last_completed_ms`).
+2. **Normalized `transcript_events` columns**:
+   - Replaces inline `session_uri` and `raw_file` with integer foreign-key references `session_ref_id` and `raw_file_ref_id` plus `INDEX idx_transcript_events_session(session_ref_id, seq)`.
+   - Adds `snippet_codec INTEGER NOT NULL DEFAULT 0` and `snippet_blob BLOB`:
+     - `snippet_codec = 0`: uncompressed UTF-8 text stored in `text_snippet` (`snippet_blob IS NULL`).
+     - `snippet_codec = 1`: single standard Zstandard frame (RFC 8878) stored in `snippet_blob` with `text_snippet = ''`. Decoders MUST reject empty blobs, invalid Zstd frames, and decoded payloads exceeding the 1 MiB safety cap (`1048576` bytes).
+   - Unknown `snippet_codec` values MUST fail explicitly rather than silently returning empty text.
+3. **Contentless FTS5 contract**:
+   - `transcript_fts` uses `fts5(text_snippet, tool_name, files_touched, content='', contentless_delete=1)` with no SQLite triggers.
+   - Application writes MUST insert, delete, and update `transcript_fts` synchronously in the same SQLite transaction as `transcript_events`.
+   - Physical compaction (`snippet_codec` `0 <-> 1` with identical decoded text) MUST NOT modify `transcript_fts` and MUST use compare-and-swap guards so concurrent logical updates are never overwritten.
+4. **Automatic bounded compaction**:
+   - New databases SHOULD set `PRAGMA auto_vacuum = INCREMENTAL` before table creation.
+   - Implementations MAY run time-bounded, resumable cold-snippet compaction (keeping the newest 5,000 events plaintext) on sync, search, listing, and maintenance paths using an independent non-blocking compaction lock (never holding `sync.lock`), honoring `LAP_DISABLE_AUTO_COMPACT=1` to disable automatic runs.
+5. **Shared-database upgrade, active broker probe, disabling compression & legacy binary rollback**:
+   - Schema v9 removes the inline `session_uri` column from `transcript_events`; older LAP binaries (`<= v0.1.21`) MUST NOT write to a v9 database.
+   - Before upgrading an existing pre-compression database (`v1..v8`), `store.Open` probes `dbPath`-scoped UDS MCP broker sockets and non-blocking startup locks (`<sockPath>.lock`, covering the startup window between `store.Open` and `net.Listen`, while allowing a new `ServeBroker` to identify its own socket without deadlocking), and requires an exclusive cross-process legacy lease (`<dbPath>-legacy-lease.lock`). If an active or starting legacy MCP broker (`v0.1.19–v0.1.21`, not advertising schema v9) or an open deferred v8 Store lease is detected, `store.Open` defers migration `0009`, holds a shared legacy lease until `Close()`, and continues operating in legacy v8 writable compatibility mode so neither running legacy brokers nor already-open v8 connections fail with `no such column: session_uri`; once all legacy brokers and open v8 handles close, subsequent opens upgrade automatically. Note: idle legacy direct-stdio (`<= v0.1.18`), `LAP_MCP_DIRECT=1`, and HTTP MCP processes without a broker socket cannot be detected via SQLite alone, so operators SHOULD still stop legacy MCP processes, take a backup snapshot, upgrade, and restart MCP.
+   - **Disabling compression (staying on v9)**: set `LAP_DISABLE_AUTO_COMPACT=1` to stop automatic compaction without downgrading schema; v9 readers continue decoding any already-compressed rows transparently. An interrupted `0009` upgrade transaction rolls back automatically to v8 via SQLite without manual downgrade.
+   - **Rolling back to legacy `<= v0.1.21` binaries while preserving post-upgrade data**: stop any running upgraded (`v9`) LAP/MCP processes sharing that `state.db` (otherwise they will re-migrate to v9 on open; `--downgrade-legacy-schema` also probes active broker sockets and refuses to run while a live broker is detected), take a backup, and run `agents compact --downgrade-legacy-schema`. Downgrade executes inside a single atomic Goose `0009` Down transaction under `migrate.lock` (after an expanded-footprint disk-space preflight covering plaintext expansion, repeated session/path strings, FTS/index, and WAL): it validates zero dangling references, decodes compressed Zstd snippets in 2,000-row batches while recycling freed pages into `transcript_events_legacy_tmp`, verifies exact row counts before dropping normalized tables, restores `sqlite_sequence`, and rebuilds + `rank=1` integrity-checks legacy FTS5. Any decode failure, dangling reference, or crash rolls back atomically, leaving the original v9 schema, compressed rows, and compaction cursor untouched. `--decompress-all` remains an independent maintenance tool and is not required before `--downgrade-legacy-schema`.
 
 ## 6. OSC 7501 Program Status Integration
 

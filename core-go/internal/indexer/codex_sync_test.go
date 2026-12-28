@@ -297,16 +297,36 @@ func TestCodexInPlaceUpgradeCASLifecycleAndFairScheduling(t *testing.T) {
 		t.Fatalf("sql.Open rawDB: %v", err)
 	}
 	defer rawDB.Close()
+	if _, err := rawDB.ExecContext(ctx, `INSERT OR IGNORE INTO transcript_session_refs (session_uri) VALUES (?)`, sessionURI); err != nil {
+		t.Fatalf("seed session_ref: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT OR IGNORE INTO transcript_path_refs (raw_file) VALUES (?)`, rolloutPath); err != nil {
+		t.Fatalf("seed path_ref: %v", err)
+	}
 	for idx, r := range seeded {
 		var snip any = r.oldTxt
 		if r.nullTxt {
 			snip = nil
 		}
-		if _, err := rawDB.ExecContext(ctx, `
-			INSERT INTO transcript_events (session_uri, turn_id, seq, role, kind, tool_name, files_touched, text_snippet, raw_file, raw_offset, raw_len, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
-		`, sessionURI, r.turnID, idx+1, r.role, r.kind, r.tool, snip, rolloutPath, r.offset, r.rawLen, r.ts); err != nil {
+		res, err := rawDB.ExecContext(ctx, `
+			INSERT INTO transcript_events (session_ref_id, turn_id, seq, role, kind, tool_name, files_touched, snippet_codec, text_snippet, snippet_blob, raw_file_ref_id, raw_offset, raw_len, created_at)
+			VALUES (
+				(SELECT id FROM transcript_session_refs WHERE session_uri = ?),
+				?, ?, ?, ?, ?, '', 0, ?, NULL,
+				(SELECT id FROM transcript_path_refs WHERE raw_file = ?),
+				?, ?, ?
+			)
+		`, sessionURI, r.turnID, idx+1, r.role, r.kind, r.tool, snip, rolloutPath, r.offset, r.rawLen, r.ts)
+		if err != nil {
 			t.Fatalf("seed event %d: %v", idx, err)
+		}
+		evID, _ := res.LastInsertId()
+		ftsSnip := r.oldTxt
+		if r.nullTxt {
+			ftsSnip = ""
+		}
+		if _, err := rawDB.ExecContext(ctx, `INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched) VALUES (?, ?, ?, '')`, evID, ftsSnip, r.tool); err != nil {
+			t.Fatalf("seed fts %d: %v", idx, err)
 		}
 	}
 	env.seedSource(st, sessionURI, rolloutPath, int64(rawBuf.Len()), 1000)

@@ -70,6 +70,12 @@ type Config struct {
 	MigrationLockTimeout time.Duration
 	// BusyTimeoutMs caps SQLite busy_timeout pragma (default 1500ms).
 	BusyTimeoutMs int
+	// AllowWritableLegacyTranscriptSchema opts in to keeping an existing pre-compression
+	// legacy transcript database (schema v8) writable in its native format during Search
+	// (default false). Intended strictly for dedicated Relay-private databases with an
+	// explicit non-empty DBPath; ignored when DBPath is omitted (ambient default store),
+	// during Read (read-only), and on v4..v7 databases.
+	AllowWritableLegacyTranscriptSchema bool
 }
 
 type SearchRequest struct {

@@ -6,28 +6,30 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
-	"github.com/pressly/goose/v3"
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/dialect/sqlitedialect"
 	_ "modernc.org/sqlite"
-
-	"github.com/OffloopHQ/local-agent-protocol/spec"
 )
 
 // Store wraps a Bun ORM DB backed by pure-Go SQLite (WAL + FTS5) and Goose v3 migrations.
 type Store struct {
-	dbPath string
-	sqldb  *sql.DB
-	db     *bun.DB
+	dbPath                     string
+	sqldb                      *sql.DB
+	db                         *bun.DB
+	normalizedTranscripts      bool
+	deferredCompressionUpgrade bool
+	deferredUpgradeReason      string
+	legacyLeaseMu              sync.Mutex
+	legacyLeaseRelease         func()
 }
 
 type Session struct {
@@ -117,7 +119,7 @@ func openSQLiteRW(dbPath string, busyMs int) (*sql.DB, error) {
 		uriPath = EscapeSQLiteURIPath(dbPath)
 	}
 	dsn := fmt.Sprintf(
-		"file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(1000)&_pragma=journal_size_limit(16777216)&_pragma=busy_timeout(%d)&_pragma=foreign_keys(ON)&_txlock=immediate",
+		"file:%s?_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(1000)&_pragma=journal_size_limit(16777216)&_pragma=busy_timeout(%d)&_pragma=foreign_keys(ON)&_txlock=immediate",
 		uriPath, busyMs,
 	)
 	sqldb, err := sql.Open("sqlite", dsn)
@@ -128,18 +130,32 @@ func openSQLiteRW(dbPath string, busyMs int) (*sql.DB, error) {
 	return sqldb, nil
 }
 
-func applyMigrationsNoLock(ctx context.Context, sqldb *sql.DB) error {
-	return applyMigrationsUpToNoLock(ctx, sqldb, 0)
+func applyMigrationsNoLock(ctx context.Context, sqldb *sql.DB, dbPath string) error {
+	return applyMigrationsUpToNoLock(ctx, sqldb, dbPath, 0)
 }
 
-func applyMigrationsUpToNoLock(ctx context.Context, sqldb *sql.DB, targetVersion int64) error {
-	migFS, err := fs.Sub(spec.MigrationsFS, "v0.1/migrations")
-	if err != nil {
-		return fmt.Errorf("load embedded migrations: %w", err)
+func readExistingGooseVersion(ctx context.Context, sqldb *sql.DB) (int64, error) {
+	var hasGoose int
+	if err := sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'goose_db_version'`).Scan(&hasGoose); err != nil {
+		return 0, err
 	}
-	provider, err := goose.NewProvider(goose.DialectSQLite3, sqldb, migFS)
+	if hasGoose == 0 {
+		return 0, nil
+	}
+	var curVer int64
+	if err := sqldb.QueryRowContext(ctx, `SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`).Scan(&curVer); err != nil {
+		return 0, err
+	}
+	return curVer, nil
+}
+
+func applyMigrationsUpToNoLock(ctx context.Context, sqldb *sql.DB, dbPath string, targetVersion int64) error {
+	if err := preflightTranscriptCompressionDiskSpace(ctx, sqldb, dbPath, targetVersion); err != nil {
+		return err
+	}
+	provider, err := newGooseProvider(sqldb)
 	if err != nil {
-		return fmt.Errorf("init goose provider: %w", err)
+		return err
 	}
 	if targetVersion > 0 {
 		if _, err := provider.UpTo(ctx, targetVersion); err != nil {
@@ -154,6 +170,10 @@ func applyMigrationsUpToNoLock(ctx context.Context, sqldb *sql.DB, targetVersion
 }
 
 // Open initializes state.db lazily (creating parent dir 0700), configures WAL mode, and runs Goose v3 migrations.
+// When opening an existing pre-compression database (schema v1..v8) while an active legacy MCP
+// broker is serving the same state.db, Open defers the breaking transcript compression migration
+// (capping at schema v8) so the running legacy broker is not broken; subsequent opens once the
+// legacy broker exits automatically complete the upgrade to schema v9.
 func Open(ctx context.Context, dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create lap home dir: %w", err)
@@ -163,16 +183,82 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, err
 	}
 
+	var deferredUpgrade bool
+	var deferredReason string
+	var sharedLeaseRelease func()
 	migErr := withMigrationLock(ctx, dbPath, func() error {
-		return applyMigrationsNoLock(ctx, sqldb)
+		if err := configureFreshAutoVacuum(ctx, sqldb); err != nil {
+			return err
+		}
+		curVer, verErr := readExistingGooseVersion(ctx, sqldb)
+		if verErr != nil {
+			return verErr
+		}
+		// If an existing pre-compression DB is actively served (or being started) by a legacy
+		// MCP broker, or another open Store holds a shared legacy v8 lease, defer schema v9
+		// and hold a shared legacy lease until Close() so no concurrent Open upgrades out from
+		// under this v8 connection.
+		if curVer > 0 && curVer < transcriptCompressionMigrationVersion {
+			if legacyBroker := probeActiveLegacyMCPBroker(ctx, dbPath); legacyBroker != nil {
+				deferredUpgrade = true
+				deferredReason = fmt.Sprintf("active legacy MCP broker detected (%s); deferred schema v9 upgrade to avoid disrupting running broker", legacyBroker.describe())
+			} else {
+				exclRelease, acquired := tryAcquireLegacyLeaseExclusive(dbPath)
+				if acquired {
+					defer exclRelease()
+					return applyMigrationsNoLock(ctx, sqldb, dbPath)
+				}
+				deferredUpgrade = true
+				deferredReason = fmt.Sprintf("active legacy v8 store connection holds shared lease on %s; deferred schema v9 upgrade until legacy connections close", dbPath)
+			}
+			if err := applyMigrationsUpToNoLock(ctx, sqldb, dbPath, LegacyWritableReaderSchemaVersion); err != nil {
+				return err
+			}
+			rel, ok := acquireLegacyLeaseShared(dbPath)
+			if !ok {
+				return fmt.Errorf("acquire shared legacy lease on %s", dbPath)
+			}
+			sharedLeaseRelease = rel
+			return nil
+		}
+		return applyMigrationsNoLock(ctx, sqldb, dbPath)
 	})
 	if migErr != nil {
+		if sharedLeaseRelease != nil {
+			sharedLeaseRelease()
+		}
 		_ = sqldb.Close()
 		return nil, migErr
 	}
 
+	norm, err := detectNormalizedTranscriptSchema(ctx, sqldb)
+	if err != nil {
+		if sharedLeaseRelease != nil {
+			sharedLeaseRelease()
+		}
+		_ = sqldb.Close()
+		return nil, fmt.Errorf("detect transcript schema: %w", err)
+	}
+
 	bunDB := bun.NewDB(sqldb, sqlitedialect.New())
-	return &Store{dbPath: dbPath, sqldb: sqldb, db: bunDB}, nil
+	return &Store{
+		dbPath:                     dbPath,
+		sqldb:                      sqldb,
+		db:                         bunDB,
+		normalizedTranscripts:      norm,
+		deferredCompressionUpgrade: deferredUpgrade,
+		deferredUpgradeReason:      deferredReason,
+		legacyLeaseRelease:         sharedLeaseRelease,
+	}, nil
+}
+
+// DeferredCompressionUpgrade reports whether Open deferred the schema v9 transcript
+// compression migration because an active legacy MCP broker was serving this database.
+func (s *Store) DeferredCompressionUpgrade() (bool, string) {
+	if s == nil {
+		return false, ""
+	}
+	return s.deferredCompressionUpgrade, s.deferredUpgradeReason
 }
 
 // DBPath returns the filesystem path of the SQLite state database.
@@ -243,11 +329,26 @@ func (s *Store) HasTranscriptEvents(ctx context.Context) bool {
 	return s.sqldb.QueryRowContext(ctx, "SELECT 1 FROM transcript_events LIMIT 1").Scan(&one) == nil
 }
 
-func (s *Store) Close() error {
-	if s.db != nil {
-		return s.db.Close()
+func (s *Store) releaseLegacyLease() {
+	if s == nil {
+		return
 	}
-	return nil
+	s.legacyLeaseMu.Lock()
+	rel := s.legacyLeaseRelease
+	s.legacyLeaseRelease = nil
+	s.legacyLeaseMu.Unlock()
+	if rel != nil {
+		rel()
+	}
+}
+
+func (s *Store) Close() error {
+	var err error
+	if s.db != nil {
+		err = s.db.Close()
+	}
+	s.releaseLegacyLease()
+	return err
 }
 
 func (s *Store) UpsertSession(ctx context.Context, sess *Session) error {
@@ -892,14 +993,17 @@ func (s *Store) ClaimTask(ctx context.Context, taskID, ownerURI string) (bool, e
 }
 
 func (s *Store) InsertTranscriptEvent(ctx context.Context, ev *TranscriptEvent) error {
-	if len(ev.TextSnippet) > 4096 {
-		ev.TextSnippet = ev.TextSnippet[:4096]
+	if !s.normalizedTranscripts {
+		if len(ev.TextSnippet) > 4096 {
+			ev.TextSnippet = ev.TextSnippet[:4096]
+		}
+		if ev.CreatedAt == 0 {
+			ev.CreatedAt = time.Now().UnixMilli()
+		}
+		_, err := s.db.NewInsert().Model(ev).Exec(ctx)
+		return err
 	}
-	if ev.CreatedAt == 0 {
-		ev.CreatedAt = time.Now().UnixMilli()
-	}
-	_, err := s.db.NewInsert().Model(ev).Exec(ctx)
-	return err
+	return s.InsertTranscriptEventsBatch(ctx, []*TranscriptEvent{ev})
 }
 
 // InsertTranscriptEventsBatch inserts multiple transcript events in a single SQLite transaction.
@@ -908,6 +1012,9 @@ func (s *Store) InsertTranscriptEventsBatch(ctx context.Context, events []*Trans
 		return nil
 	}
 	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if s.normalizedTranscripts {
+			return insertTranscriptEventsNormalized(ctx, tx, events)
+		}
 		return insertTranscriptEvents(ctx, tx, events)
 	})
 }
@@ -955,14 +1062,18 @@ func (s *Store) CommitTranscriptDelta(ctx context.Context, previous, next *Trans
 			}
 		}
 		if len(events) > 0 {
-			var seq int
-			if err := tx.NewRaw("SELECT COALESCE(MAX(seq), 0) FROM transcript_events WHERE session_uri = ?", next.SessionURI).Scan(ctx, &seq); err != nil {
+			seq, err := maxTranscriptSeqTx(ctx, s.normalizedTranscripts, tx, next.SessionURI)
+			if err != nil {
 				return err
 			}
 			for i, ev := range events {
 				ev.Seq = seq + i + 1
 			}
-			if err := insertTranscriptEvents(ctx, tx, events); err != nil {
+			if s.normalizedTranscripts {
+				if err := insertTranscriptEventsNormalized(ctx, tx, events); err != nil {
+					return err
+				}
+			} else if err := insertTranscriptEvents(ctx, tx, events); err != nil {
 				return err
 			}
 		}
@@ -1071,19 +1182,43 @@ func (s *Store) SearchTranscriptsRich(ctx context.Context, opts SearchOpts) ([]S
 				FROM transcript_fts fts
 				JOIN transcript_events te ON te.id = fts.rowid
 				WHERE transcript_fts MATCH ?`)
-		if u := strings.TrimSpace(opts.SessionURI); u != "" {
-			b.WriteString(` AND te.session_uri = ?`)
-			args = append(args, u)
-		}
-		// since refers to the session, including old events of a recently
-		// resumed session. Never infer an event timestamp or rowid cutoff.
-		appendSessionSearchFilters(&b, &args, opts)
-		b.WriteString(`
+		if s.normalizedTranscripts {
+			if u := strings.TrimSpace(opts.SessionURI); u != "" {
+				b.WriteString(` AND te.session_ref_id = (SELECT id FROM transcript_session_refs WHERE session_uri = ?)`)
+				args = append(args, u)
+			}
+			appendNormalizedSessionSearchFilters(&b, &args, opts)
+			b.WriteString(`
+				ORDER BY score, te.created_at DESC, fts.rowid LIMIT ?
+			)
+			SELECT
+				te.id, sr.session_uri, COALESCE(te.turn_id, ''), te.seq, te.role, te.kind,
+				COALESCE(te.tool_name, ''), COALESCE(te.files_touched, ''),
+				te.snippet_codec, COALESCE(te.text_snippet, ''), te.snippet_blob, pr.raw_file,
+				te.raw_offset, te.raw_len, te.created_at,
+				COALESCE(s.driver, '') AS s_driver,
+				COALESCE(s.cwd, '') AS s_cwd,
+				COALESCE(s.capabilities_json, '{}') AS s_caps
+			FROM best
+			JOIN transcript_events te ON te.id = best.id
+			JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
+			JOIN transcript_path_refs pr ON pr.id = te.raw_file_ref_id
+			LEFT JOIN sessions s ON s.session_uri = sr.session_uri
+			ORDER BY best.score, best.created_at DESC, best.id`)
+		} else {
+			if u := strings.TrimSpace(opts.SessionURI); u != "" {
+				b.WriteString(` AND te.session_uri = ?`)
+				args = append(args, u)
+			}
+			// since refers to the session, including old events of a recently
+			// resumed session. Never infer an event timestamp or rowid cutoff.
+			appendSessionSearchFilters(&b, &args, opts)
+			b.WriteString(`
 				ORDER BY score, te.created_at DESC, fts.rowid LIMIT ?
 			)
 			SELECT
 				te.id, te.session_uri, te.turn_id, te.seq, te.role, te.kind,
-				te.tool_name, te.files_touched, te.text_snippet, te.raw_file,
+				te.tool_name, te.files_touched, 0, COALESCE(te.text_snippet, ''), NULL, te.raw_file,
 				te.raw_offset, te.raw_len, te.created_at,
 				COALESCE(s.driver, '') AS s_driver,
 				COALESCE(s.cwd, '') AS s_cwd,
@@ -1092,6 +1227,7 @@ func (s *Store) SearchTranscriptsRich(ctx context.Context, opts SearchOpts) ([]S
 			JOIN transcript_events te ON te.id = best.id
 			LEFT JOIN sessions s ON s.session_uri = te.session_uri
 			ORDER BY best.score, best.created_at DESC, best.id`)
+		}
 		args = append(args, fetchLimit)
 
 		rows, err := s.sqldb.QueryContext(ctx, b.String(), args...)
@@ -1104,10 +1240,13 @@ func (s *Store) SearchTranscriptsRich(ctx context.Context, opts SearchOpts) ([]S
 		perSession := map[string]int{}
 		for rows.Next() {
 			var h SearchHit
+			var codec int
+			var plain string
+			var blob []byte
 			var capsJSON string
 			if err := rows.Scan(
 				&h.ID, &h.SessionURI, &h.TurnID, &h.Seq, &h.Role, &h.Kind,
-				&h.ToolName, &h.FilesTouched, &h.TextSnippet, &h.RawFile,
+				&h.ToolName, &h.FilesTouched, &codec, &plain, &blob, &h.RawFile,
 				&h.RawOffset, &h.RawLen, &h.CreatedAt,
 				&h.Driver, &h.Cwd, &capsJSON,
 			); err != nil {
@@ -1119,6 +1258,11 @@ func (s *Store) SearchTranscriptsRich(ctx context.Context, opts SearchOpts) ([]S
 				}
 				perSession[h.SessionURI]++
 			}
+			decoded, decErr := decodeSnippet(codec, plain, blob)
+			if decErr != nil {
+				return nil, fmt.Errorf("decode search hit %d: %w", h.ID, decErr)
+			}
+			h.TextSnippet = decoded
 			if capsJSON != "" && capsJSON != "{}" {
 				var caps map[string]any
 				if json.Unmarshal([]byte(capsJSON), &caps) == nil {
@@ -1162,8 +1306,9 @@ func (s *Store) SearchTranscriptsRich(ctx context.Context, opts SearchOpts) ([]S
 	return hits, nil
 }
 
-func appendSessionSearchFilters(b *strings.Builder, args *[]any, opts SearchOpts) {
+func buildSessionSearchFilterSQL(opts SearchOpts) ([]string, []any) {
 	var filters []string
+	var args []any
 	driverSet := make([]string, 0, len(opts.Drivers)+1)
 	seenDriver := make(map[string]struct{}, len(opts.Drivers)+1)
 	addDriver := func(raw string) {
@@ -1183,27 +1328,43 @@ func appendSessionSearchFilters(b *strings.Builder, args *[]any, opts SearchOpts
 	}
 	if len(driverSet) == 1 {
 		filters = append(filters, "driver = ?")
-		*args = append(*args, driverSet[0])
+		args = append(args, driverSet[0])
 	} else if len(driverSet) > 1 {
 		placeholders := make([]string, len(driverSet))
 		for i, d := range driverSet {
 			placeholders[i] = "?"
-			*args = append(*args, d)
+			args = append(args, d)
 		}
 		filters = append(filters, "driver IN ("+strings.Join(placeholders, ",")+")")
 	}
 	if c := strings.TrimSpace(opts.CwdSubstring); c != "" {
 		filters = append(filters, `cwd LIKE ? ESCAPE '\'`)
-		*args = append(*args, "%"+escapeSQLiteLike(c)+"%")
+		args = append(args, "%"+escapeSQLiteLike(c)+"%")
 	}
 	if opts.UpdatedAfterMs > 0 {
 		filters = append(filters, "updated_at >= ?")
-		*args = append(*args, opts.UpdatedAfterMs)
+		args = append(args, opts.UpdatedAfterMs)
 	}
+	return filters, args
+}
+
+func appendSessionSearchFilters(b *strings.Builder, args *[]any, opts SearchOpts) {
+	filters, fArgs := buildSessionSearchFilterSQL(opts)
 	if len(filters) > 0 {
 		b.WriteString(` AND te.session_uri IN (SELECT session_uri FROM sessions WHERE `)
 		b.WriteString(strings.Join(filters, " AND "))
 		b.WriteByte(')')
+		*args = append(*args, fArgs...)
+	}
+}
+
+func appendNormalizedSessionSearchFilters(b *strings.Builder, args *[]any, opts SearchOpts) {
+	filters, fArgs := buildSessionSearchFilterSQL(opts)
+	if len(filters) > 0 {
+		b.WriteString(` AND te.session_ref_id IN (SELECT sr.id FROM transcript_session_refs sr JOIN sessions s ON s.session_uri = sr.session_uri WHERE `)
+		b.WriteString(strings.Join(filters, " AND "))
+		b.WriteByte(')')
+		*args = append(*args, fArgs...)
 	}
 }
 
@@ -1240,6 +1401,20 @@ func asciiLower(s string) string {
 	return string(b)
 }
 
+// matchesSQLiteASCIILower mirrors SQLite's exact literal fallback predicate:
+// INSTR(LOWER(text), asciiNeedle) > 0 OR (asciiNeedle != needle AND INSTR(text, needle) > 0).
+// Using this helper for compressed cold rows guarantees identical match semantics across
+// hot plaintext rows, cold compressed rows, and legacy v4..v8 databases.
+func matchesSQLiteASCIILower(text, asciiNeedle, needle string) bool {
+	if strings.Contains(asciiLower(text), asciiNeedle) {
+		return true
+	}
+	if asciiNeedle != needle && strings.Contains(text, needle) {
+		return true
+	}
+	return false
+}
+
 // searchTranscriptsLiteralFallback supplements FTS5 unicode61 tokenization for continuous CJK
 // queries and zero-hit substring lookups (e.g. "Token" inside "refreshToken") with a bounded
 // recent-row INSTR scan, reusing the exact session filters of SearchOpts.
@@ -1260,48 +1435,96 @@ func (s *Store) searchTranscriptsLiteralFallback(ctx context.Context, opts Searc
 
 	var b strings.Builder
 	var args []any
-	b.WriteString(`
-		WITH recent AS (
+	if s.normalizedTranscripts {
+		// Filter candidate IDs first (using integer session_ref_id), evaluate plaintext
+		// rows directly inside SQLite via INSTR, and only stream compressed cold rows
+		// to Go for on-demand decompression with early exit once limit is reached.
+		b.WriteString(`
+			WITH recent_ids AS MATERIALIZED (
+				SELECT te.id
+				FROM transcript_events te
+				WHERE 1=1`)
+		if u := strings.TrimSpace(opts.SessionURI); u != "" {
+			b.WriteString(` AND te.session_ref_id = (SELECT id FROM transcript_session_refs WHERE session_uri = ?)`)
+			args = append(args, u)
+		}
+		appendNormalizedSessionSearchFilters(&b, &args, opts)
+		b.WriteString(`
+				ORDER BY te.id DESC
+				LIMIT 5000
+			)
 			SELECT
-				te.id, te.session_uri, te.turn_id, te.seq, te.role, te.kind,
-				te.tool_name, te.files_touched, te.text_snippet, te.raw_file,
+				te.id, sr.session_uri, COALESCE(te.turn_id, ''), te.seq, te.role, te.kind,
+				COALESCE(te.tool_name, ''), COALESCE(te.files_touched, ''),
+				te.snippet_codec, COALESCE(te.text_snippet, ''), te.snippet_blob, pr.raw_file,
 				te.raw_offset, te.raw_len, te.created_at,
 				COALESCE(s.driver, '') AS s_driver,
 				COALESCE(s.cwd, '') AS s_cwd,
 				COALESCE(s.capabilities_json, '{}') AS s_caps
-			FROM transcript_events te
-			LEFT JOIN sessions s ON s.session_uri = te.session_uri
-			WHERE 1=1`)
-	if u := strings.TrimSpace(opts.SessionURI); u != "" {
-		b.WriteString(` AND te.session_uri = ?`)
-		args = append(args, u)
-	}
-	appendSessionSearchFilters(&b, &args, opts)
-	b.WriteString(`
-			ORDER BY te.id DESC
-			LIMIT 5000
-		)
-		SELECT
-			id, session_uri, turn_id, seq, role, kind,
-			tool_name, files_touched, text_snippet, raw_file,
-			raw_offset, raw_len, created_at,
-			s_driver, s_cwd, s_caps
-		FROM recent
-		WHERE INSTR(LOWER(COALESCE(text_snippet, '')), ?) > 0
-		   OR INSTR(LOWER(COALESCE(files_touched, '')), ?) > 0`)
-	args = append(args, asciiNeedle, asciiNeedle)
-	if asciiNeedle != needle {
-		// SQLite LOWER() only folds ASCII A-Z; match Unicode-lowercased needle as well.
+			FROM recent_ids r
+			JOIN transcript_events te ON te.id = r.id
+			JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
+			JOIN transcript_path_refs pr ON pr.id = te.raw_file_ref_id
+			LEFT JOIN sessions s ON s.session_uri = sr.session_uri
+			WHERE (te.snippet_codec = 0 AND (
+				   INSTR(LOWER(COALESCE(te.text_snippet, '')), ?) > 0
+				OR INSTR(LOWER(COALESCE(te.files_touched, '')), ?) > 0`)
+		args = append(args, asciiNeedle, asciiNeedle)
+		if asciiNeedle != needle {
+			b.WriteString(`
+				OR INSTR(COALESCE(te.text_snippet, ''), ?) > 0
+				OR INSTR(COALESCE(te.files_touched, ''), ?) > 0`)
+			args = append(args, needle, needle)
+		}
+		b.WriteString(`))
+			   OR te.snippet_codec != 0
+			ORDER BY te.created_at DESC, te.id DESC`)
+	} else {
 		b.WriteString(`
-		   OR INSTR(COALESCE(text_snippet, ''), ?) > 0
-		   OR INSTR(COALESCE(files_touched, ''), ?) > 0`)
-		args = append(args, needle, needle)
+			WITH recent AS (
+				SELECT
+					te.id, te.session_uri, te.turn_id, te.seq, te.role, te.kind,
+					te.tool_name, te.files_touched, te.text_snippet, te.raw_file,
+					te.raw_offset, te.raw_len, te.created_at,
+					COALESCE(s.driver, '') AS s_driver,
+					COALESCE(s.cwd, '') AS s_cwd,
+					COALESCE(s.capabilities_json, '{}') AS s_caps
+				FROM transcript_events te
+				LEFT JOIN sessions s ON s.session_uri = te.session_uri
+				WHERE 1=1`)
+		if u := strings.TrimSpace(opts.SessionURI); u != "" {
+			b.WriteString(` AND te.session_uri = ?`)
+			args = append(args, u)
+		}
+		appendSessionSearchFilters(&b, &args, opts)
+		b.WriteString(`
+				ORDER BY te.id DESC
+				LIMIT 5000
+			)
+			SELECT
+				id, session_uri, turn_id, seq, role, kind,
+				tool_name, files_touched, 0, COALESCE(text_snippet, ''), NULL, raw_file,
+				raw_offset, raw_len, created_at,
+				s_driver, s_cwd, s_caps
+			FROM recent
+			WHERE INSTR(LOWER(COALESCE(text_snippet, '')), ?) > 0
+			   OR INSTR(LOWER(COALESCE(files_touched, '')), ?) > 0`)
+		args = append(args, asciiNeedle, asciiNeedle)
+		if asciiNeedle != needle {
+			// SQLite LOWER() only folds ASCII A-Z; match Unicode-lowercased needle as well.
+			b.WriteString(`
+			   OR INSTR(COALESCE(text_snippet, ''), ?) > 0
+			   OR INSTR(COALESCE(files_touched, ''), ?) > 0`)
+			args = append(args, needle, needle)
+		}
+		b.WriteString(`
+			ORDER BY created_at DESC, id DESC
+			LIMIT ?`)
 	}
-	b.WriteString(`
-		ORDER BY created_at DESC, id DESC
-		LIMIT ?`)
 	fetchLimit := max(limit*4, 40)
-	args = append(args, fetchLimit)
+	if !s.normalizedTranscripts {
+		args = append(args, fetchLimit)
+	}
 
 	rows, err := s.sqldb.QueryContext(ctx, b.String(), args...)
 	if err != nil {
@@ -1310,16 +1533,35 @@ func (s *Store) searchTranscriptsLiteralFallback(ctx context.Context, opts Searc
 	defer rows.Close()
 
 	var extra []SearchHit
+	literalMatched := 0
 	for rows.Next() {
 		var h SearchHit
+		var codec int
+		var plain string
+		var blob []byte
 		var capsJSON string
 		if err := rows.Scan(
 			&h.ID, &h.SessionURI, &h.TurnID, &h.Seq, &h.Role, &h.Kind,
-			&h.ToolName, &h.FilesTouched, &h.TextSnippet, &h.RawFile,
+			&h.ToolName, &h.FilesTouched, &codec, &plain, &blob, &h.RawFile,
 			&h.RawOffset, &h.RawLen, &h.CreatedAt,
 			&h.Driver, &h.Cwd, &capsJSON,
 		); err != nil {
 			return nil, err
+		}
+		decoded, decErr := decodeSnippet(codec, plain, blob)
+		if decErr != nil {
+			return nil, fmt.Errorf("decode literal fallback hit %d: %w", h.ID, decErr)
+		}
+		h.TextSnippet = decoded
+		inSnippet := matchesSQLiteASCIILower(h.TextSnippet, asciiNeedle, needle)
+		inFiles := matchesSQLiteASCIILower(h.FilesTouched, asciiNeedle, needle)
+		if codec != SnippetCodecPlain && !inSnippet && !inFiles {
+			continue
+		}
+		// Match v8's exact pre-dedup SQL LIMIT max(limit*4, 40) boundary.
+		literalMatched++
+		if literalMatched > fetchLimit {
+			break
 		}
 		if _, dup := seenID[h.ID]; dup {
 			continue
@@ -1335,8 +1577,6 @@ func (s *Store) searchTranscriptsLiteralFallback(ctx context.Context, opts Searc
 				h.Title = singleLineTruncate(capString(caps, "title"), 100)
 			}
 		}
-		inSnippet := strings.Contains(strings.ToLower(h.TextSnippet), needle)
-		inFiles := strings.Contains(strings.ToLower(h.FilesTouched), needle)
 		if inFiles && !inSnippet {
 			h.MatchedVia = "file_substr"
 		} else {
@@ -1372,7 +1612,7 @@ func isFTS5SyntaxError(err error) bool {
 	if strings.Contains(msg, "no such column") {
 		// Schema column errors (e.g. te.text_snippet / broken transcript_fts schema) are internal DB errors,
 		// not user FTS5 column-filter syntax mistakes.
-		for _, schemaCol := range []string{"te.", "fts.", "s.", "text_snippet", "tool_name", "files_touched", "session_uri"} {
+		for _, schemaCol := range []string{"te.", "fts.", "s.", "sr.", "pr.", "text_snippet", "snippet_codec", "snippet_blob", "tool_name", "files_touched", "session_uri", "session_ref_id", "raw_file_ref_id"} {
 			if strings.Contains(msg, schemaCol) {
 				return false
 			}
@@ -1742,28 +1982,54 @@ func upsertTranscriptSource(ctx context.Context, db bun.IDB, src *TranscriptSour
 }
 
 func (s *Store) ListTranscriptEvents(ctx context.Context, sessionURI string) ([]TranscriptEvent, error) {
-	var events []TranscriptEvent
-	err := s.db.NewSelect().
-		Model(&events).
-		Where("session_uri = ?", sessionURI).
-		Order("seq ASC", "id ASC").
-		Scan(ctx)
-	if events == nil {
-		events = []TranscriptEvent{}
+	if !s.normalizedTranscripts {
+		var events []TranscriptEvent
+		err := s.db.NewSelect().
+			Model(&events).
+			Where("session_uri = ?", sessionURI).
+			Order("seq ASC", "id ASC").
+			Scan(ctx)
+		if events == nil {
+			events = []TranscriptEvent{}
+		}
+		return events, err
 	}
-	return events, err
+	refID, ok, err := lookupSessionRefID(ctx, s.sqldb, sessionURI)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return []TranscriptEvent{}, nil
+	}
+	rows, err := s.sqldb.QueryContext(ctx, `
+		SELECT `+normalizedTranscriptEventSelectCols+`
+		FROM transcript_events te
+		JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
+		JOIN transcript_path_refs pr ON pr.id = te.raw_file_ref_id
+		WHERE te.session_ref_id = ?
+		ORDER BY te.seq ASC, te.id ASC
+	`, refID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := []TranscriptEvent{}
+	for rows.Next() {
+		ev, scanErr := scanNormalizedTranscriptEvent(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		events = append(events, ev)
+	}
+	return events, rows.Err()
 }
 
 func (s *Store) NextTranscriptSeq(ctx context.Context, sessionURI string) (int, error) {
-	var maxSeq sql.NullInt64
-	err := s.db.NewRaw("SELECT MAX(seq) FROM transcript_events WHERE session_uri = ?", sessionURI).Scan(ctx, &maxSeq)
+	seq, err := maxTranscriptSeqTx(ctx, s.normalizedTranscripts, s.sqldb, sessionURI)
 	if err != nil {
 		return 1, err
 	}
-	if !maxSeq.Valid {
-		return 1, nil
-	}
-	return int(maxSeq.Int64) + 1, nil
+	return seq + 1, nil
 }
 
 // InspectTranscript progressively discloses a session transcript at summary, outline, slice, files, or media granularity.
@@ -1867,14 +2133,27 @@ func (s *Store) PurgeSessionTranscriptEventsByRawSubstr(ctx context.Context, ses
 	pattern := "%" + escapeSQLiteLike(rawSubstr) + "%"
 	// DELETE takes a SQLite write lock even when nothing matches. Legacy
 	// repair runs on read paths, so leave a clean session read-only.
-	const events = `session_uri = ? AND COALESCE(raw_file, '') LIKE ? ESCAPE '\'`
 	const sources = `session_uri = ? AND COALESCE(locator, '') LIKE ? ESCAPE '\'`
 	var needed bool
-	if err := s.sqldb.QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM transcript_events WHERE `+events+`)
-		     OR EXISTS(SELECT 1 FROM transcript_sources WHERE `+sources+`)`,
-		sessionURI, pattern, sessionURI, pattern).Scan(&needed); err != nil || !needed {
-		return err
+	if !s.normalizedTranscripts {
+		const events = `session_uri = ? AND COALESCE(raw_file, '') LIKE ? ESCAPE '\'`
+		if err := s.sqldb.QueryRowContext(ctx,
+			`SELECT EXISTS(SELECT 1 FROM transcript_events WHERE `+events+`)
+			     OR EXISTS(SELECT 1 FROM transcript_sources WHERE `+sources+`)`,
+			sessionURI, pattern, sessionURI, pattern).Scan(&needed); err != nil || !needed {
+			return err
+		}
+	} else {
+		if err := s.sqldb.QueryRowContext(ctx,
+			`SELECT EXISTS(
+				SELECT 1 FROM transcript_events te
+				JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
+				JOIN transcript_path_refs pr ON pr.id = te.raw_file_ref_id
+				WHERE sr.session_uri = ? AND COALESCE(pr.raw_file, '') LIKE ? ESCAPE '\'
+			) OR EXISTS(SELECT 1 FROM transcript_sources WHERE `+sources+`)`,
+			sessionURI, pattern, sessionURI, pattern).Scan(&needed); err != nil || !needed {
+			return err
+		}
 	}
 	// Delete both sides of a stale cursor together. An interrupted cleanup
 	// must not leave a cursor pointing past events that were removed.
@@ -1883,7 +2162,7 @@ func (s *Store) PurgeSessionTranscriptEventsByRawSubstr(ctx context.Context, ses
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM transcript_events WHERE `+events, sessionURI, pattern); err != nil {
+	if err := deleteTranscriptEventsBySessionAndRawSubstrTx(ctx, s.normalizedTranscripts, tx, sessionURI, pattern); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM transcript_sources WHERE `+sources, sessionURI, pattern); err != nil {

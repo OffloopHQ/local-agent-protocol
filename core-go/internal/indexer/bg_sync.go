@@ -45,6 +45,26 @@ type BackgroundSyncManager struct {
 	driversPending  []string
 	lastWarnings    []string
 	lastSkippedLock bool
+	maintenanceWg   sync.WaitGroup
+}
+
+// WaitForMaintenance waits for any detached post-sync auto-compaction goroutines to finish
+// until ctx expires, returning true if all completed cleanly.
+func (m *BackgroundSyncManager) WaitForMaintenance(ctx context.Context) bool {
+	if m == nil {
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		m.maintenanceWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // NewBackgroundSyncManager constructs a manager with the given warm-sync TTL.
@@ -95,6 +115,10 @@ func (m *BackgroundSyncManager) TriggerOrJoin(ctx context.Context, st *store.Sto
 		ch = make(chan struct{})
 		m.doneCh = ch
 		dbPath := st.DBPath()
+		// Register maintenanceWg BEFORE launching runDetached so even grace=0 / early-return
+		// callers (e.g. cold-start short-lived MCP) properly wait on WaitForMaintenance until
+		// sync + post-sync compaction complete or the shutdown drain timeout expires.
+		m.maintenanceWg.Add(1)
 		go m.runDetached(dbPath, st, opts, ch)
 	}
 	m.mu.Unlock()
@@ -121,12 +145,25 @@ func (m *BackgroundSyncManager) TriggerOrJoin(ctx context.Context, st *store.Sto
 }
 
 func (m *BackgroundSyncManager) runDetached(dbPath string, fallbackStore *store.Store, opts SyncOptions, doneCh chan struct{}) {
+	handedOffToMaint := false
 	defer func() {
+		if !handedOffToMaint {
+			m.maintenanceWg.Done()
+		}
+	}()
+
+	doneClosed := false
+	finishSync := func() {
+		if doneClosed {
+			return
+		}
+		doneClosed = true
 		m.mu.Lock()
 		m.inFlight = false
 		close(doneCh)
 		m.mu.Unlock()
-	}()
+	}
+	defer finishSync()
 
 	m.mu.Lock()
 	m.driversSynced = nil
@@ -135,6 +172,14 @@ func (m *BackgroundSyncManager) runDetached(dbPath string, fallbackStore *store.
 	m.mu.Unlock()
 
 	var lock *syncFileLock
+	releaseSyncLock := func() {
+		if lock != nil {
+			lock.Release()
+			lock = nil
+		}
+	}
+	defer releaseSyncLock()
+
 	if dbPath != "" && dbPath != ":memory:" {
 		var acquired bool
 		lock, acquired = TryAcquireSyncLock(filepath.Dir(dbPath))
@@ -147,7 +192,6 @@ func (m *BackgroundSyncManager) runDetached(dbPath string, fallbackStore *store.
 			m.mu.Unlock()
 			return
 		}
-		defer lock.Release()
 	}
 
 	// Open a dedicated SQLite WAL connection so background writes never block
@@ -155,11 +199,16 @@ func (m *BackgroundSyncManager) runDetached(dbPath string, fallbackStore *store.
 	bgCtx := context.Background()
 	syncStore := fallbackStore
 	var opened *store.Store
+	closeOpened := true
 	if dbPath != "" && dbPath != ":memory:" {
 		if s, err := store.Open(bgCtx, dbPath); err == nil {
 			opened = s
 			syncStore = s
-			defer opened.Close()
+			defer func() {
+				if closeOpened && opened != nil {
+					_ = opened.Close()
+				}
+			}()
 		}
 	}
 
@@ -195,6 +244,10 @@ func (m *BackgroundSyncManager) runDetached(dbPath string, fallbackStore *store.
 	}
 
 	rep, err := SyncAll(bgCtx, syncStore, opts)
+	// Release sync.lock immediately after SyncAll completes so concurrent syncs are never
+	// delayed by post-sync maintenance.
+	releaseSyncLock()
+
 	m.mu.Lock()
 	m.lastErr = err
 	if err == nil {
@@ -213,6 +266,38 @@ func (m *BackgroundSyncManager) runDetached(dbPath string, fallbackStore *store.
 		}
 	}
 	m.mu.Unlock()
+
+	// Transfer the already-registered maintenanceWg slot to the detached maintenance
+	// goroutine BEFORE unblocking TriggerOrJoin waiters (finishSync) so every exit path
+	// releases maintenanceWg exactly once and WaitForMaintenance never observes count=0 early.
+	var maintStore *store.Store
+	var maintOpts store.AutoCompactOpts
+	if err == nil && opened != nil && opened.NormalizedTranscriptSchema() {
+		maintOpts = store.AutoCompactOpts{
+			Budget:                 150 * time.Millisecond,
+			Cooldown:               15 * time.Minute,
+			BatchSize:              200,
+			IncrementalVacuumPages: 512,
+		}
+		if rep != nil && rep.EventsIndexed >= 200 {
+			maintOpts.Cooldown = 0
+		}
+		closeOpened = false
+		handedOffToMaint = true
+		maintStore = opened
+	}
+
+	// Unblock foreground TriggerOrJoin waiters BEFORE launching detached maintenance so
+	// warm MCP tool calls incur zero foreground compaction latency.
+	finishSync()
+
+	if maintStore != nil {
+		go func() {
+			defer m.maintenanceWg.Done()
+			defer maintStore.Close()
+			_, _, _ = maintStore.MaybeAutoCompactTranscripts(context.Background(), maintOpts)
+		}()
+	}
 }
 
 // Snapshot returns a structured, brutally honest view of the index freshness,

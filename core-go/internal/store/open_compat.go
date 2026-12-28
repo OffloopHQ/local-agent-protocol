@@ -17,7 +17,11 @@ import (
 
 const (
 	// CurrentReaderSchemaVersion is the latest Goose migration version supported for read-write indexing.
-	CurrentReaderSchemaVersion int64 = 8
+	CurrentReaderSchemaVersion int64 = 9
+	// LegacyWritableReaderSchemaVersion is the immediate pre-compression schema version
+	// allowed for opt-in native-format read-write indexing when
+	// OpenForReaderOpts.AllowWritableLegacyTranscriptSchema is set.
+	LegacyWritableReaderSchemaVersion int64 = 8
 	// MinReadOnlyCompatSchemaVersion is the oldest Goose migration version allowed for read-only FTS queries
 	// without running migrations.
 	MinReadOnlyCompatSchemaVersion int64 = 4
@@ -48,6 +52,11 @@ type OpenForReaderOpts struct {
 	// ReadOnly opens an existing state.db strictly read-only without creating a new database,
 	// running migrations, or writing <dbPath>-migrate.lock. Returns os.ErrNotExist if absent.
 	ReadOnly bool
+	// AllowWritableLegacyTranscriptSchema opts in to opening an existing pre-compression
+	// legacy transcript database (schema v8) read-write in its native format without running
+	// migration. Default false; intended only for dedicated private databases (such as Relay's
+	// lap-state/state.db). Ignored when ReadOnly is true and never widens access for v4..v7.
+	AllowWritableLegacyTranscriptSchema bool
 }
 
 // EscapeSQLiteURIPath percent-encodes characters with special meaning in SQLite file: URIs
@@ -66,8 +75,10 @@ func EscapeSQLiteURIPath(p string) string {
 //   - If dbPath does not exist: creates parent dir (0700), atomically initializes up to CurrentReaderSchemaVersion,
 //     returns rw_indexed.
 //   - If dbPath exists at CurrentReaderSchemaVersion: opens read-write without running migrations, returns rw_indexed.
-//   - If dbPath exists at [MinReadOnlyCompatSchemaVersion..CurrentReaderSchemaVersion): opens strictly read-only
-//     (mode=ro + query_only=ON) without running migrations, returns ro_compat.
+//   - If dbPath exists at LegacyWritableReaderSchemaVersion (v8) and opts.AllowWritableLegacyTranscriptSchema is true
+//     (and opts.ReadOnly is false): opens read-write in native legacy format without migrating, returns rw_indexed.
+//   - If dbPath exists at [MinReadOnlyCompatSchemaVersion..CurrentReaderSchemaVersion) otherwise: opens strictly
+//     read-only (mode=ro + query_only=ON) without running migrations, returns ro_compat.
 //   - Otherwise (older/newer/corrupt): returns ErrDBIncompatible so callers can fall back to disk scan.
 func OpenForReader(ctx context.Context, dbPath string, opts OpenForReaderOpts) (*Store, ReaderDBMode, error) {
 	if err := ctx.Err(); err != nil {
@@ -127,6 +138,22 @@ func OpenForReader(ctx context.Context, dbPath string, opts OpenForReaderOpts) (
 			if err != nil {
 				return err
 			}
+			opened = rwStore
+			mode = ReaderDBModeRWIndexed
+			return nil
+
+		case version == LegacyWritableReaderSchemaVersion && opts.AllowWritableLegacyTranscriptSchema:
+			_ = roStore.Close()
+			rwStore, err := openExistingRWNoMigrate(ctx, dbPath, busyMs)
+			if err != nil {
+				return err
+			}
+			rel, ok := acquireLegacyLeaseSharedFn(dbPath)
+			if !ok {
+				_ = rwStore.Close()
+				return fmt.Errorf("%w: could not acquire shared legacy lease on %s", ErrDBLockTimeout, dbPath)
+			}
+			rwStore.legacyLeaseRelease = rel
 			opened = rwStore
 			mode = ReaderDBModeRWIndexed
 			return nil
@@ -212,7 +239,12 @@ func openFreshNoLock(ctx context.Context, dbPath string, busyMs int) (*Store, er
 		cleanupTmp()
 		return nil, err
 	}
-	if err := applyMigrationsUpToNoLock(ctx, tmpSQLDB, CurrentReaderSchemaVersion); err != nil {
+	if err := configureFreshAutoVacuum(ctx, tmpSQLDB); err != nil {
+		_ = tmpSQLDB.Close()
+		cleanupTmp()
+		return nil, err
+	}
+	if err := applyMigrationsUpToNoLock(ctx, tmpSQLDB, tmpPath, CurrentReaderSchemaVersion); err != nil {
 		_ = tmpSQLDB.Close()
 		cleanupTmp()
 		return nil, err
@@ -246,7 +278,12 @@ func openExistingRWNoMigrate(ctx context.Context, dbPath string, busyMs int) (*S
 		_ = sqldb.Close()
 		return nil, err
 	}
-	return &Store{dbPath: dbPath, sqldb: sqldb, db: bun.NewDB(sqldb, sqlitedialect.New())}, nil
+	norm, err := detectNormalizedTranscriptSchema(ctx, sqldb)
+	if err != nil {
+		_ = sqldb.Close()
+		return nil, err
+	}
+	return &Store{dbPath: dbPath, sqldb: sqldb, db: bun.NewDB(sqldb, sqlitedialect.New()), normalizedTranscripts: norm}, nil
 }
 
 func openReadOnlyAndInspect(ctx context.Context, dbPath string, busyMs int) (*Store, int64, error) {
@@ -295,13 +332,37 @@ func openReadOnlyAndInspect(ctx context.Context, dbPath string, busyMs int) (*St
 		return nil, 0, fmt.Errorf("%w: missing required transcript tables (%d/4)", ErrDBIncompatible, tableCount)
 	}
 
+	norm, err := detectNormalizedTranscriptSchema(ctx, sqldb)
+	if err != nil {
+		_ = sqldb.Close()
+		return nil, 0, classifyProbeErr("detect transcript schema", err)
+	}
+	if version >= 9 {
+		if !norm {
+			_ = sqldb.Close()
+			return nil, 0, fmt.Errorf("%w: schema v%d missing normalized transcript columns", ErrDBIncompatible, version)
+		}
+		var refTables int
+		if err := sqldb.QueryRowContext(
+			ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('transcript_session_refs', 'transcript_path_refs')`,
+		).Scan(&refTables); err != nil {
+			_ = sqldb.Close()
+			return nil, 0, classifyProbeErr("check transcript ref tables", err)
+		}
+		if refTables < 2 {
+			_ = sqldb.Close()
+			return nil, 0, fmt.Errorf("%w: missing required transcript ref tables (%d/2)", ErrDBIncompatible, refTables)
+		}
+	}
+
 	var probe int
 	if err := sqldb.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM transcript_events`).Scan(&probe); err != nil {
 		_ = sqldb.Close()
 		return nil, 0, classifyProbeErr("probe transcript_events", err)
 	}
 
-	return &Store{dbPath: dbPath, sqldb: sqldb, db: bun.NewDB(sqldb, sqlitedialect.New())}, version, nil
+	return &Store{dbPath: dbPath, sqldb: sqldb, db: bun.NewDB(sqldb, sqlitedialect.New()), normalizedTranscripts: norm}, version, nil
 }
 
 // IsSQLiteBusyError reports whether err indicates SQLite lock contention.

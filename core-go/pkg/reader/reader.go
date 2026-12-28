@@ -31,11 +31,13 @@ const (
 	minReadMaxChars     = 512
 	maxReadMaxChars     = 65_536
 
-	defaultTimeoutMs         = 8_000
-	minTimeoutMs             = 100
-	maxTimeoutMs             = 30_000
-	minSyncRemainingBudget   = 400 * time.Millisecond
-	minQueryReserveAfterSync = 300 * time.Millisecond
+	defaultTimeoutMs              = 8_000
+	minTimeoutMs                  = 100
+	maxTimeoutMs                  = 30_000
+	minSyncRemainingBudget        = 400 * time.Millisecond
+	minQueryReserveAfterSync      = 300 * time.Millisecond
+	minAutoCompactRemainingBudget = 1500 * time.Millisecond
+	readerAutoCompactBurstEvents  = 200
 
 	snippetTruncatedFloorBytes = 4092
 )
@@ -77,10 +79,12 @@ func (r *Reader) requestContext(ctx context.Context, deadlineMs int) (context.Co
 }
 
 func (r *Reader) openStore(ctx context.Context, dbPath string, readOnly bool, partialReasons *[]string) (*store.Store, store.ReaderDBMode, error) {
+	explicitDBPath := strings.TrimSpace(r.cfg.DBPath) != ""
 	st, dbMode, err := store.OpenForReader(ctx, dbPath, store.OpenForReaderOpts{
-		MigrationLockTimeout: r.cfg.MigrationLockTimeout,
-		BusyTimeoutMs:        r.cfg.BusyTimeoutMs,
-		ReadOnly:             readOnly,
+		MigrationLockTimeout:  r.cfg.MigrationLockTimeout,
+		BusyTimeoutMs:         r.cfg.BusyTimeoutMs,
+		ReadOnly:              readOnly,
+		AllowWritableLegacyTranscriptSchema: !readOnly && explicitDBPath && r.cfg.AllowWritableLegacyTranscriptSchema,
 	})
 	if err != nil {
 		if readOnly && os.IsNotExist(err) {
@@ -135,6 +139,7 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 	partialReasons := []string{}
 	codexInScope := len(providers) == 0 || containsStr(providers, "codex")
 	codexUpgradePending := false
+	syncEventsIndexed := 0
 	st, dbMode, openErr := r.openStore(reqCtx, dbPath, false, &partialReasons)
 	if openErr != nil {
 		return nil, openErr
@@ -145,6 +150,9 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 		if dbMode == store.ReaderDBModeRWIndexed {
 			if syncRep, ran := r.tryBoundedSync(reqCtx, st, dbPath, providers, &partialReasons); ran {
 				syncRan = true
+				if syncRep != nil {
+					syncEventsIndexed = syncRep.EventsIndexed
+				}
 				if codexInScope && syncRep != nil && syncRep.CodexUpgradePending {
 					codexUpgradePending = true
 				}
@@ -561,6 +569,24 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 			return nil, newError(ErrDBBusy, "state.db is busy and no readable native provider directories are available", true)
 		}
 		return nil, newError(ErrAllSourcesUnavailable, "neither state.db nor native provider directories are accessible", true)
+	}
+
+	// Run best-effort, bounded cold-snippet auto-compaction AFTER releasing sync.lock
+	// and completing query execution so interactive queries and concurrent cross-provider
+	// syncs always take priority. Uses an independent non-blocking compact.lock and
+	// ultra-light 50-row / 25ms foreground budget.
+	if st != nil && dbMode == store.ReaderDBModeRWIndexed && st.NormalizedTranscriptSchema() && len(partialReasons) == 0 && reqCtx.Err() == nil {
+		canAutoCompact := true
+		if dl, ok := reqCtx.Deadline(); ok && time.Until(dl) < minAutoCompactRemainingBudget {
+			canAutoCompact = false
+		}
+		if canAutoCompact {
+			autoOpts := store.DefaultAutoCompactOpts()
+			if syncEventsIndexed >= readerAutoCompactBurstEvents {
+				autoOpts.Cooldown = 0
+			}
+			_, _, _ = st.MaybeAutoCompactTranscripts(reqCtx, autoOpts)
+		}
 	}
 
 	return &SearchResponse{

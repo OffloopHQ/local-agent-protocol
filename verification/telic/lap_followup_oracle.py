@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import sqlite3
 import stat
@@ -33,11 +34,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-# Latest goose schema version shipped in spec/v0.1/migrations (NNNN_name.sql).
-LATEST_SCHEMA_VERSION = max(
-    int(p.name.split("_", 1)[0])
-    for p in (Path(__file__).resolve().parents[2] / "spec" / "v0.1" / "migrations").glob("[0-9]*_*.sql")
-)
+# Latest goose schema version across SQL migrations and Go migrations (CurrentReaderSchemaVersion).
+def _detect_latest_schema_version() -> int:
+    root = Path(__file__).resolve().parents[2]
+    versions = [
+        int(p.name.split("_", 1)[0])
+        for p in (root / "spec" / "v0.1" / "migrations").glob("[0-9]*_*.sql")
+    ]
+    open_compat = root / "core-go" / "internal" / "store" / "open_compat.go"
+    if open_compat.exists():
+        m = re.search(r"CurrentReaderSchemaVersion\s+int64\s*=\s*(\d+)", open_compat.read_text(encoding="utf-8"))
+        if m:
+            versions.append(int(m.group(1)))
+    return max(versions)
+
+
+LATEST_SCHEMA_VERSION = _detect_latest_schema_version()
 
 IMPLEMENTATION_ID = "telic.plugin.lap-followup-oracle"
 REVISION = "lap-followup-oracle-v1"
@@ -2260,12 +2272,30 @@ def _probe_indexing_correctness_and_perf_budget(
             {},
         )
 
+    def _session_transcript_seqs(conn: sqlite3.Connection, session_uri: str) -> list[int]:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(transcript_events)").fetchall()}
+        if "session_ref_id" in cols:
+            rows = conn.execute(
+                """
+                SELECT te.seq
+                FROM transcript_events te
+                JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
+                WHERE sr.session_uri = ?
+                ORDER BY te.seq ASC
+                """,
+                (session_uri,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT seq FROM transcript_events WHERE session_uri = ? ORDER BY seq ASC",
+                (session_uri,),
+            ).fetchall()
+        return [r[0] for r in rows]
+
     db_path = Path(perf_env["LAP_HOME"]) / "state.db"
     conn = sqlite3.connect(db_path)
     try:
-        before_count = conn.execute(
-            "SELECT COUNT(*) FROM transcript_events WHERE session_uri='lap://claude-code/ses_perf_000'"
-        ).fetchone()[0]
+        before_count = len(_session_transcript_seqs(conn, "lap://claude-code/ses_perf_000"))
     finally:
         conn.close()
     if before_count < 2:
@@ -2300,9 +2330,7 @@ def _probe_indexing_correctness_and_perf_budget(
     warm_indexed = int(warm_json.get("eventsIndexed", 0))
     conn = sqlite3.connect(db_path)
     try:
-        after_noop_count = conn.execute(
-            "SELECT COUNT(*) FROM transcript_events WHERE session_uri='lap://claude-code/ses_perf_000'"
-        ).fetchone()[0]
+        after_noop_count = len(_session_transcript_seqs(conn, "lap://claude-code/ses_perf_000"))
     finally:
         conn.close()
     if warm_indexed != 0 or after_noop_count != before_count:
@@ -2354,12 +2382,7 @@ def _probe_indexing_correctness_and_perf_budget(
         )
     conn = sqlite3.connect(db_path)
     try:
-        seqs = [
-            r[0]
-            for r in conn.execute(
-                "SELECT seq FROM transcript_events WHERE session_uri='lap://claude-code/ses_perf_000' ORDER BY seq ASC"
-            ).fetchall()
-        ]
+        seqs = _session_transcript_seqs(conn, "lap://claude-code/ses_perf_000")
     finally:
         conn.close()
     if len(seqs) != before_count + 1 or seqs != sorted(seqs) or len(set(seqs)) != len(seqs):

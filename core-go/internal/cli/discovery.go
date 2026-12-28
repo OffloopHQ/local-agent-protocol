@@ -115,6 +115,7 @@ func newSyncCmd() *cobra.Command {
 				return err
 			}
 			defer st.Close()
+			var syncLock interface{ Release() }
 			if dbPath := st.DBPath(); dbPath != "" && dbPath != ":memory:" {
 				lock, acquired := indexer.TryAcquireSyncLock(strings.TrimSuffix(dbPath, "/state.db"))
 				if !acquired {
@@ -123,7 +124,12 @@ func newSyncCmd() *cobra.Command {
 					}
 					return nil
 				}
-				defer lock.Release()
+				syncLock = lock
+				defer func() {
+					if syncLock != nil {
+						syncLock.Release()
+					}
+				}()
 			}
 			opts := indexer.SyncOptions{
 				IncludeCloud:      includeCloud,
@@ -136,8 +142,27 @@ func newSyncCmd() *cobra.Command {
 			} else {
 				rep, err = runSyncWithStderrProgress(cmd.Context(), st, opts)
 			}
+			if syncLock != nil {
+				syncLock.Release()
+				syncLock = nil
+			}
 			if err != nil {
 				return err
+			}
+			if st.NormalizedTranscriptSchema() {
+				autoOpts := store.AutoCompactOpts{
+					Budget:                 500 * time.Millisecond,
+					Cooldown:               15 * time.Minute,
+					BatchSize:              200,
+					IncrementalVacuumPages: 1024,
+				}
+				if fullScan {
+					autoOpts.Budget = 2 * time.Second
+				}
+				if rep != nil && rep.EventsIndexed >= 200 {
+					autoOpts.Cooldown = 0
+				}
+				_, _, _ = st.MaybeAutoCompactTranscripts(cmd.Context(), autoOpts)
 			}
 			if quiet {
 				return nil
@@ -281,17 +306,38 @@ func newListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			runPostSyncAutoCompact := func() {
+				if noSync || coldFallback || syncErr != nil || !st.NormalizedTranscriptSchema() {
+					return
+				}
+				autoOpts := store.AutoCompactOpts{
+					Budget:                 25 * time.Millisecond,
+					Cooldown:               15 * time.Minute,
+					MaxRows:                500,
+					BatchSize:              100,
+					IncrementalVacuumPages: 256,
+				}
+				if syncRep != nil && syncRep.EventsIndexed >= 200 {
+					autoOpts.Cooldown = 0
+				}
+				_, _, _ = st.MaybeAutoCompactTranscripts(cmd.Context(), autoOpts)
+			}
 			if jsonMode {
-				return printJSON(map[string]any{
+				if err := printJSON(map[string]any{
 					"sessions":       store.SummarizeSessions(sessions),
 					"totalMatched":   totalMatched,
 					"countsByDriver": byDriver,
 					"syncStatus":     syncStatus,
-				})
+				}); err != nil {
+					return err
+				}
+				runPostSyncAutoCompact()
+				return nil
 			}
 			ui := newTerminalUI(os.Stdout)
 			if len(sessions) == 0 {
 				ui.line(ui.style(ui.muted, "No sessions registered yet."))
+				runPostSyncAutoCompact()
 				return nil
 			}
 			rows := make([][]string, 0, len(sessions))
@@ -310,6 +356,7 @@ func newListCmd() *cobra.Command {
 					len(sessions), totalMatched,
 				)))
 			}
+			runPostSyncAutoCompact()
 			return nil
 		},
 	}
@@ -405,18 +452,40 @@ func newSearchCmd() *cobra.Command {
 					}
 				}
 			}
+			runPostSearchAutoCompact := func() {
+				if noSync || coldSearch || syncErr != nil || !st.NormalizedTranscriptSchema() {
+					return
+				}
+				autoOpts := store.AutoCompactOpts{
+					Budget:                 25 * time.Millisecond,
+					Cooldown:               15 * time.Minute,
+					MaxRows:                500,
+					BatchSize:              100,
+					IncrementalVacuumPages: 256,
+				}
+				if syncRep != nil && syncRep.EventsIndexed >= 200 {
+					autoOpts.Cooldown = 0
+				}
+				_, _, _ = st.MaybeAutoCompactTranscripts(cmd.Context(), autoOpts)
+			}
 			syncStatus := buildCLISyncSnapshot(noSync, usedFallback, syncLocked, syncRep, syncErr, syncedAt)
 			if wantsJSON(cmd, asJSON) {
-				return printJSON(map[string]any{"hits": hits, "syncStatus": syncStatus})
+				if err := printJSON(map[string]any{"hits": hits, "syncStatus": syncStatus}); err != nil {
+					return err
+				}
+				runPostSearchAutoCompact()
+				return nil
 			}
 			ui := newTerminalUI(os.Stdout)
 			if len(hits) == 0 {
 				ui.line(ui.style(ui.muted, "No matching transcript events."))
+				runPostSearchAutoCompact()
 				return nil
 			}
 			for _, h := range hits {
 				ui.linef("%s %s", ui.style(ui.section, fmt.Sprintf("[%s #%d]", h.SessionURI, h.Seq)), h.TextSnippet)
 			}
+			runPostSearchAutoCompact()
 			return nil
 		},
 	}

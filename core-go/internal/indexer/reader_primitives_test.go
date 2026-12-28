@@ -547,7 +547,7 @@ func TestOversizedLineConsistencyCodexWatermarkAndInFlightCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rawDB.Exec(`CREATE TRIGGER fail_codex_a BEFORE INSERT ON transcript_events WHEN NEW.session_uri = 'lap://codex/codex-fail-A' BEGIN SELECT RAISE(ABORT, 'injected fail A'); END;`); err != nil {
+	if _, err := rawDB.Exec(`CREATE TRIGGER fail_codex_a BEFORE INSERT ON transcript_events WHEN NEW.session_ref_id = (SELECT id FROM transcript_session_refs WHERE session_uri = 'lap://codex/codex-fail-A') BEGIN SELECT RAISE(ABORT, 'injected fail A'); END;`); err != nil {
 		rawDB.Close()
 		t.Fatal(err)
 	}

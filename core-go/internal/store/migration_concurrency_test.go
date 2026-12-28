@@ -178,13 +178,13 @@ func TestStoreOpen_ConcurrentGoroutinesColdStart(t *testing.T) {
 	for err := range errs {
 		t.Fatal(err)
 	}
-	assertSchemaVersionClean(t, dbPath, 8)
+	assertSchemaVersionClean(t, dbPath, CurrentReaderSchemaVersion)
 }
 
 func TestStoreOpen_MultiProcessColdStartSubprocesses(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "isolated-lap", "state.db")
 	runParallelMigrationSubprocesses(t, dbPath, 16)
-	assertSchemaVersionClean(t, dbPath, 8)
+	assertSchemaVersionClean(t, dbPath, CurrentReaderSchemaVersion)
 }
 
 func TestStoreOpen_MultiProcessUpgradeFromV1AndV2PreservesSubscriptionsAndAcks(t *testing.T) {
@@ -237,9 +237,9 @@ func TestStoreOpen_MultiProcessUpgradeFromV1AndV2PreservesSubscriptionsAndAcks(t
 			t.Fatal(err)
 		}
 
-		// Launch 16 parallel OS subprocesses upgrading v2 -> v4 simultaneously.
+		// Launch 16 parallel OS subprocesses upgrading v2 -> current simultaneously.
 		runParallelMigrationSubprocesses(t, dbPath, 16)
-		assertSchemaVersionClean(t, dbPath, 8)
+		assertSchemaVersionClean(t, dbPath, CurrentReaderSchemaVersion)
 
 		// Verify all 5 subscriptions, their ACK state, v3 defaults, and message acks are 100% preserved.
 		ctx := context.Background()
@@ -301,7 +301,7 @@ func TestStoreOpen_MultiProcessUpgradeFromV1AndV2PreservesSubscriptionsAndAcks(t
 		}
 
 		runParallelMigrationSubprocesses(t, dbPath, 12)
-		assertSchemaVersionClean(t, dbPath, 8)
+		assertSchemaVersionClean(t, dbPath, CurrentReaderSchemaVersion)
 
 		ctx := context.Background()
 		st, err := Open(ctx, dbPath)

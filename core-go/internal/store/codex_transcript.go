@@ -127,17 +127,20 @@ func newCodexUpgradeMarker(sessionURI, locator string, offset, mtimeMs int64) *T
 	}
 }
 
-func appendSessionEventsInTx(ctx context.Context, tx bun.Tx, sessionURI string, events []*TranscriptEvent) error {
+func appendSessionEventsInTx(ctx context.Context, normalized bool, tx bun.Tx, sessionURI string, events []*TranscriptEvent) error {
 	if len(events) == 0 {
 		return nil
 	}
-	var seq int
-	if err := tx.NewRaw("SELECT COALESCE(MAX(seq), 0) FROM transcript_events WHERE session_uri = ?", sessionURI).Scan(ctx, &seq); err != nil {
+	seq, err := maxTranscriptSeqTx(ctx, normalized, tx, sessionURI)
+	if err != nil {
 		return err
 	}
 	for i, ev := range events {
 		ev.SessionURI = sessionURI
 		ev.Seq = seq + i + 1
+	}
+	if normalized {
+		return insertTranscriptEventsNormalized(ctx, tx, events)
 	}
 	return insertTranscriptEvents(ctx, tx, events)
 }
@@ -316,30 +319,71 @@ func (s *Store) ListTranscriptEventsPageSnapshot(ctx context.Context, sessionURI
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rows, err := tx.QueryContext(ctx, `
-		SELECT `+transcriptEventSelectCols+`
-		FROM transcript_events
-		WHERE session_uri = ? AND seq >= ?
-		ORDER BY seq ASC, id ASC
-		LIMIT ?
-	`, sessionURI, fromSeq, limit+1)
-	if err != nil {
-		return nil, err
-	}
 	var events []TranscriptEvent
-	for rows.Next() {
-		ev, scanErr := scanTranscriptEvent(rows)
-		if scanErr != nil {
-			_ = rows.Close()
-			return nil, scanErr
+	var maxSeq sql.NullInt64
+	if !s.normalizedTranscripts {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT `+transcriptEventSelectCols+`
+			FROM transcript_events
+			WHERE session_uri = ? AND seq >= ?
+			ORDER BY seq ASC, id ASC
+			LIMIT ?
+		`, sessionURI, fromSeq, limit+1)
+		if err != nil {
+			return nil, err
 		}
-		events = append(events, ev)
-	}
-	if rowsErr := rows.Err(); rowsErr != nil {
+		for rows.Next() {
+			ev, scanErr := scanTranscriptEvent(rows)
+			if scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			events = append(events, ev)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			_ = rows.Close()
+			return nil, rowsErr
+		}
 		_ = rows.Close()
-		return nil, rowsErr
+		if err := tx.QueryRowContext(ctx, `SELECT MAX(seq) FROM transcript_events WHERE session_uri = ?`, sessionURI).Scan(&maxSeq); err != nil {
+			return nil, err
+		}
+	} else {
+		refID, ok, err := lookupSessionRefID(ctx, tx, sessionURI)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			rows, err := tx.QueryContext(ctx, `
+				SELECT `+normalizedTranscriptEventSelectCols+`
+				FROM transcript_events te
+				JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
+				JOIN transcript_path_refs pr ON pr.id = te.raw_file_ref_id
+				WHERE te.session_ref_id = ? AND te.seq >= ?
+				ORDER BY te.seq ASC, te.id ASC
+				LIMIT ?
+			`, refID, fromSeq, limit+1)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				ev, scanErr := scanNormalizedTranscriptEvent(rows)
+				if scanErr != nil {
+					_ = rows.Close()
+					return nil, scanErr
+				}
+				events = append(events, ev)
+			}
+			if rowsErr := rows.Err(); rowsErr != nil {
+				_ = rows.Close()
+				return nil, rowsErr
+			}
+			_ = rows.Close()
+			if err := tx.QueryRowContext(ctx, `SELECT MAX(seq) FROM transcript_events WHERE session_ref_id = ?`, refID).Scan(&maxSeq); err != nil {
+				return nil, err
+			}
+		}
 	}
-	_ = rows.Close()
 
 	hasMore := len(events) > limit
 	if hasMore {
@@ -349,18 +393,13 @@ func (s *Store) ListTranscriptEventsPageSnapshot(ctx context.Context, sessionURI
 		events = []TranscriptEvent{}
 	}
 
-	var maxSeq sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT MAX(seq) FROM transcript_events WHERE session_uri = ?`, sessionURI).Scan(&maxSeq); err != nil {
-		return nil, err
-	}
-
 	offsets := make([]int64, 0, len(events))
 	for _, ev := range events {
 		if strings.TrimSpace(ev.RawFile) != "" && ev.RawOffset >= 0 && ev.RawLen > 0 {
 			offsets = append(offsets, ev.RawOffset)
 		}
 	}
-	sibs, err := queryLineSiblingsOn(ctx, tx, sessionURI, offsets)
+	sibs, err := queryLineSiblingsOn(ctx, s.normalizedTranscripts, tx, sessionURI, offsets)
 	if err != nil {
 		return nil, err
 	}
@@ -408,11 +447,21 @@ func (s *Store) querySingleEventSnapshot(ctx context.Context, whereSQL string, a
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	ev, err := scanTranscriptEvent(tx.QueryRowContext(ctx, `SELECT `+transcriptEventSelectCols+` FROM transcript_events WHERE `+whereSQL, args...))
+	var ev TranscriptEvent
+	if !s.normalizedTranscripts {
+		ev, err = scanTranscriptEvent(tx.QueryRowContext(ctx, `SELECT `+transcriptEventSelectCols+` FROM transcript_events WHERE `+whereSQL, args...))
+	} else {
+		ev, err = scanNormalizedTranscriptEvent(tx.QueryRowContext(ctx, `
+			SELECT `+normalizedTranscriptEventSelectCols+`
+			FROM transcript_events te
+			JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
+			JOIN transcript_path_refs pr ON pr.id = te.raw_file_ref_id
+			WHERE `+whereSQL, args...))
+	}
 	if err != nil {
 		return nil, err
 	}
-	sibsMap, err := queryLineSiblingsOn(ctx, tx, ev.SessionURI, []int64{ev.RawOffset})
+	sibsMap, err := queryLineSiblingsOn(ctx, s.normalizedTranscripts, tx, ev.SessionURI, []int64{ev.RawOffset})
 	if err != nil {
 		return nil, err
 	}
@@ -434,12 +483,22 @@ func (s *Store) querySingleEventSnapshot(ctx context.Context, whereSQL string, a
 // GetTranscriptEventSnapshot re-reads one transcript event by ID together with its
 // line siblings and Codex upgrade watermark inside a single read-only snapshot.
 func (s *Store) GetTranscriptEventSnapshot(ctx context.Context, eventID int64) (*TranscriptEventSnapshot, error) {
+	if s.normalizedTranscripts {
+		return s.querySingleEventSnapshot(ctx, `te.id = ?`, eventID)
+	}
 	return s.querySingleEventSnapshot(ctx, `id = ?`, eventID)
 }
 
 // GetCodexEventByRawOffsetSnapshot looks up an indexed Codex event at (sessionURI, rawFile, rawOffset, seq)
 // together with its line siblings and Codex upgrade watermark inside one consistent snapshot.
 func (s *Store) GetCodexEventByRawOffsetSnapshot(ctx context.Context, sessionURI, rawFile string, rawOffset int64, seq int) (*TranscriptEventSnapshot, error) {
+	if s.normalizedTranscripts {
+		return s.querySingleEventSnapshot(
+			ctx,
+			`sr.session_uri = ? AND pr.raw_file = ? AND te.raw_offset = ? AND te.seq = ? ORDER BY te.id ASC LIMIT 1`,
+			strings.TrimSpace(sessionURI), strings.TrimSpace(rawFile), rawOffset, seq,
+		)
+	}
 	return s.querySingleEventSnapshot(
 		ctx,
 		`session_uri = ? AND raw_file = ? AND raw_offset = ? AND seq = ? ORDER BY id ASC LIMIT 1`,
@@ -447,15 +506,25 @@ func (s *Store) GetCodexEventByRawOffsetSnapshot(ctx context.Context, sessionURI
 	)
 }
 
-func queryLineSiblingsOn(ctx context.Context, q sqlRowQueryer, sessionURI string, offsets []int64) (map[RawLineSiblingKey][]TranscriptLineSibling, error) {
+func queryLineSiblingsOn(ctx context.Context, normalized bool, q sqlRowQueryer, sessionURI string, offsets []int64) (map[RawLineSiblingKey][]TranscriptLineSibling, error) {
 	out := make(map[RawLineSiblingKey][]TranscriptLineSibling)
 	if len(offsets) == 0 {
 		return out, nil
 	}
 	seen := make(map[int64]struct{}, len(offsets))
-	args := make([]any, 0, len(offsets)+1)
-	args = append(args, strings.TrimSpace(sessionURI))
+	var args []any
 	placeholders := make([]string, 0, len(offsets))
+	if !normalized {
+		args = make([]any, 0, len(offsets)+1)
+		args = append(args, strings.TrimSpace(sessionURI))
+	} else {
+		refID, ok, err := lookupSessionRefID(ctx, q, strings.TrimSpace(sessionURI))
+		if err != nil || !ok {
+			return out, err
+		}
+		args = make([]any, 0, len(offsets)+1)
+		args = append(args, refID)
+	}
 	for _, off := range offsets {
 		if off < 0 {
 			continue
@@ -470,10 +539,19 @@ func queryLineSiblingsOn(ctx context.Context, q sqlRowQueryer, sessionURI string
 	if len(placeholders) == 0 {
 		return out, nil
 	}
-	query := `SELECT id, seq, role, kind, COALESCE(tool_name, ''), raw_file, raw_offset, raw_len
-		FROM transcript_events
-		WHERE session_uri = ? AND raw_offset IN (` + strings.Join(placeholders, ",") + `)
-		ORDER BY seq ASC, id ASC`
+	var query string
+	if !normalized {
+		query = `SELECT id, seq, role, kind, COALESCE(tool_name, ''), raw_file, raw_offset, raw_len
+			FROM transcript_events
+			WHERE session_uri = ? AND raw_offset IN (` + strings.Join(placeholders, ",") + `)
+			ORDER BY seq ASC, id ASC`
+	} else {
+		query = `SELECT te.id, te.seq, te.role, te.kind, COALESCE(te.tool_name, ''), pr.raw_file, te.raw_offset, te.raw_len
+			FROM transcript_events te
+			JOIN transcript_path_refs pr ON pr.id = te.raw_file_ref_id
+			WHERE te.session_ref_id = ? AND te.raw_offset IN (` + strings.Join(placeholders, ",") + `)
+			ORDER BY te.seq ASC, te.id ASC`
+	}
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -674,17 +752,55 @@ func (s *Store) ListCodexUpgradeCandidateEvents(ctx context.Context, sessionURI,
 	if limit <= 0 {
 		limit = 200
 	}
+	if !s.normalizedTranscripts {
+		rows, err := s.sqldb.QueryContext(ctx, `
+			SELECT `+transcriptEventSelectCols+`
+			FROM transcript_events
+			WHERE session_uri = ?
+			  AND raw_file = ?
+			  AND raw_offset >= ?
+			  AND raw_offset < ?
+			  AND kind IN ('tool_call', 'tool_result')
+			ORDER BY raw_offset ASC, seq ASC, id ASC
+			LIMIT ?
+		`, sessionURI, rawFile, minOffset, maxOffset, limit)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+
+		var out []TranscriptEvent
+		for rows.Next() {
+			ev, scanErr := scanTranscriptEvent(rows)
+			if scanErr != nil {
+				return nil, scanErr
+			}
+			out = append(out, ev)
+		}
+		return out, rows.Err()
+	}
+
+	sid, ok, err := lookupSessionRefID(ctx, s.sqldb, sessionURI)
+	if err != nil || !ok {
+		return nil, err
+	}
+	pid, ok, err := lookupPathRefID(ctx, s.sqldb, rawFile)
+	if err != nil || !ok {
+		return nil, err
+	}
 	rows, err := s.sqldb.QueryContext(ctx, `
-		SELECT `+transcriptEventSelectCols+`
-		FROM transcript_events
-		WHERE session_uri = ?
-		  AND raw_file = ?
-		  AND raw_offset >= ?
-		  AND raw_offset < ?
-		  AND kind IN ('tool_call', 'tool_result')
-		ORDER BY raw_offset ASC, seq ASC, id ASC
+		SELECT `+normalizedTranscriptEventSelectCols+`
+		FROM transcript_events te
+		JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
+		JOIN transcript_path_refs pr ON pr.id = te.raw_file_ref_id
+		WHERE te.session_ref_id = ?
+		  AND te.raw_file_ref_id = ?
+		  AND te.raw_offset >= ?
+		  AND te.raw_offset < ?
+		  AND te.kind IN ('tool_call', 'tool_result')
+		ORDER BY te.raw_offset ASC, te.seq ASC, te.id ASC
 		LIMIT ?
-	`, sessionURI, rawFile, minOffset, maxOffset, limit)
+	`, sid, pid, minOffset, maxOffset, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -692,7 +808,7 @@ func (s *Store) ListCodexUpgradeCandidateEvents(ctx context.Context, sessionURI,
 
 	var out []TranscriptEvent
 	for rows.Next() {
-		ev, scanErr := scanTranscriptEvent(rows)
+		ev, scanErr := scanNormalizedTranscriptEvent(rows)
 		if scanErr != nil {
 			return nil, scanErr
 		}
@@ -745,30 +861,104 @@ func (s *Store) CommitCodexInPlaceUpgradeBatch(ctx context.Context, req CodexUpg
 			if len(newSnip) > 4096 {
 				newSnip = newSnip[:4096]
 			}
-			res, execErr := tx.ExecContext(ctx, `
-				UPDATE transcript_events
-				SET text_snippet = ?, files_touched = ?
-				WHERE id = ?
-				  AND session_uri = ?
-				  AND raw_file = ?
-				  AND raw_offset = ?
-				  AND raw_len = ?
-				  AND COALESCE(text_snippet, '') = ?
-				  AND COALESCE(files_touched, '') = ?
-			`,
-				newSnip, u.NewFilesTouched,
-				u.ID, u.SessionURI, u.RawFile, u.RawOffset, u.RawLen,
-				u.OldTextSnippet, u.OldFilesTouched,
+			if !s.normalizedTranscripts {
+				res, execErr := tx.ExecContext(ctx, `
+					UPDATE transcript_events
+					SET text_snippet = ?, files_touched = ?
+					WHERE id = ?
+					  AND session_uri = ?
+					  AND raw_file = ?
+					  AND raw_offset = ?
+					  AND raw_len = ?
+					  AND COALESCE(text_snippet, '') = ?
+					  AND COALESCE(files_touched, '') = ?
+				`,
+					newSnip, u.NewFilesTouched,
+					u.ID, u.SessionURI, u.RawFile, u.RawOffset, u.RawLen,
+					u.OldTextSnippet, u.OldFilesTouched,
+				)
+				if execErr != nil {
+					return execErr
+				}
+				affected, affErr := res.RowsAffected()
+				if affErr != nil {
+					return affErr
+				}
+				if affected != 1 {
+					return ErrCodexUpgradeConflict
+				}
+				updated++
+				continue
+			}
+
+			var (
+				curURI     string
+				curRawFile string
+				curOffset  int64
+				curLen     int64
+				curCodec   int
+				curPlain   string
+				curBlob    []byte
+				curTool    string
+				curFiles   string
 			)
-			if execErr != nil {
+			selErr := tx.QueryRowContext(ctx, `
+				SELECT sr.session_uri, pr.raw_file, te.raw_offset, te.raw_len,
+				       te.snippet_codec, COALESCE(te.text_snippet, ''), te.snippet_blob,
+				       COALESCE(te.tool_name, ''), COALESCE(te.files_touched, '')
+				FROM transcript_events te
+				JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
+				JOIN transcript_path_refs pr ON pr.id = te.raw_file_ref_id
+				WHERE te.id = ?
+			`, u.ID).Scan(&curURI, &curRawFile, &curOffset, &curLen, &curCodec, &curPlain, &curBlob, &curTool, &curFiles)
+			if errors.Is(selErr, sql.ErrNoRows) {
+				return ErrCodexUpgradeConflict
+			}
+			if selErr != nil {
+				return selErr
+			}
+			curDecoded, decErr := decodeSnippet(curCodec, curPlain, curBlob)
+			if decErr != nil {
+				return decErr
+			}
+			if curURI != u.SessionURI ||
+				curRawFile != u.RawFile ||
+				curOffset != u.RawOffset ||
+				curLen != u.RawLen ||
+				curDecoded != u.OldTextSnippet ||
+				curFiles != u.OldFilesTouched {
+				return ErrCodexUpgradeConflict
+			}
+
+			nextCodec := SnippetCodecPlain
+			nextPlain := newSnip
+			var nextBlob []byte
+			if curCodec == SnippetCodecZstd {
+				var encErr error
+				nextCodec, nextPlain, nextBlob, encErr = encodeSnippetZstd(
+					newSnip, CompressionLevelFast,
+					defaultCompactMinChars, defaultCompactMinBytes, defaultCompactMinSavingsBytes,
+				)
+				if encErr != nil {
+					return encErr
+				}
+			}
+
+			if _, execErr := tx.ExecContext(ctx, `
+				UPDATE transcript_events
+				SET snippet_codec = ?, text_snippet = ?, snippet_blob = ?, files_touched = ?
+				WHERE id = ?
+			`, nextCodec, nextPlain, nextBlob, u.NewFilesTouched, u.ID); execErr != nil {
 				return execErr
 			}
-			affected, affErr := res.RowsAffected()
-			if affErr != nil {
-				return affErr
+			if _, execErr := tx.ExecContext(ctx, `DELETE FROM transcript_fts WHERE rowid = ?`, u.ID); execErr != nil {
+				return execErr
 			}
-			if affected != 1 {
-				return ErrCodexUpgradeConflict
+			if _, execErr := tx.ExecContext(ctx, `
+				INSERT INTO transcript_fts(rowid, text_snippet, tool_name, files_touched)
+				VALUES (?, ?, ?, ?)
+			`, u.ID, newSnip, curTool, u.NewFilesTouched); execErr != nil {
+				return execErr
 			}
 			updated++
 		}
@@ -819,13 +1009,13 @@ func (s *Store) ReattributeCodexSourceAtomic(ctx context.Context, oldSessionURI,
 			return ErrCodexUpgradeConflict
 		}
 
-		if _, err := tx.ExecContext(ctx, `DELETE FROM transcript_events WHERE session_uri = ? AND raw_file = ?`, oldSessionURI, filePath); err != nil {
+		if err := deleteTranscriptEventsBySessionAndRawFileTx(ctx, s.normalizedTranscripts, tx, oldSessionURI, filePath); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM transcript_sources WHERE source_id IN (?, ?) AND session_uri = ?`, srcID, upID, oldSessionURI); err != nil {
 			return err
 		}
-		if err := appendSessionEventsInTx(ctx, tx, next.SessionURI, events); err != nil {
+		if err := appendSessionEventsInTx(ctx, s.normalizedTranscripts, tx, next.SessionURI, events); err != nil {
 			return err
 		}
 		if err := upsertTranscriptSource(ctx, tx, next); err != nil {
@@ -896,7 +1086,7 @@ func (s *Store) CommitCodexTranscriptDelta(ctx context.Context, previous, next *
 			}
 		}
 
-		if err := appendSessionEventsInTx(ctx, tx, next.SessionURI, events); err != nil {
+		if err := appendSessionEventsInTx(ctx, s.normalizedTranscripts, tx, next.SessionURI, events); err != nil {
 			return err
 		}
 		if err := upsertTranscriptSource(ctx, tx, next); err != nil {

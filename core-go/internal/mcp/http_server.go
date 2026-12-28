@@ -87,7 +87,8 @@ func ServeHTTPWithOptions(ctx context.Context, version string, opts HTTPOptions)
 	mgr := runtime.NewManager(st)
 	defer mgr.CloseAll(context.Background())
 
-	srv, hub := newServerWithHub(st, mgr, version, opts.IncludeAllTools)
+	srv, hub, sc := newServerWithHubAndSync(st, mgr, version, opts.IncludeAllTools)
+	defer sc.drainMaintenance(400 * time.Millisecond)
 	if err := hub.InitWatermarks(ctx, st); err != nil {
 		return err
 	}

@@ -116,15 +116,17 @@ type brokerHello struct {
 	V         int               `json:"v"`
 	Version   string            `json:"version,omitempty"`
 	AllTools  bool              `json:"allTools,omitempty"`
+	Probe     bool              `json:"probe,omitempty"`
 	PPID      int               `json:"ppid,omitempty"`
 	CallerEnv map[string]string `json:"callerEnv,omitempty"`
 }
 
 type brokerAck struct {
-	OK      bool   `json:"ok"`
-	Version string `json:"version,omitempty"`
-	PID     int    `json:"pid,omitempty"`
-	Error   string `json:"error,omitempty"`
+	OK            bool   `json:"ok"`
+	Version       string `json:"version,omitempty"`
+	PID           int    `json:"pid,omitempty"`
+	SchemaVersion int64  `json:"schemaVersion,omitempty"`
+	Error         string `json:"error,omitempty"`
 }
 
 func collectCallerEnv() map[string]string {
@@ -306,7 +308,7 @@ func ServeBroker(ctx context.Context, version string, opts BrokerOptions) error 
 	if err != nil {
 		return err
 	}
-	st, err := store.Open(ctx, dbPath)
+	st, err := store.Open(store.WithBrokerStartupSocket(ctx, sockPath), dbPath)
 	if err != nil {
 		return err
 	}
@@ -320,6 +322,7 @@ func ServeBroker(ctx context.Context, version string, opts BrokerOptions) error 
 
 	hub := newNotificationHub(st, version)
 	sc := newSyncCoordinator()
+	defer sc.drainMaintenance(400 * time.Millisecond)
 	srvCompact := newServerWithSharedHub(st, mgr, hub, sc, version, false)
 	srvAll := newServerWithSharedHub(st, mgr, hub, sc, version, true)
 
@@ -348,6 +351,14 @@ func ServeBroker(ctx context.Context, version string, opts BrokerOptions) error 
 				case <-ticker.C:
 					pruneCtx, cancel := context.WithTimeout(brokerCtx, 30*time.Second)
 					_, _ = st.PruneTranscriptRetention(pruneCtx, store.DefaultRetentionOpts())
+					if st.NormalizedTranscriptSchema() {
+						_, _, _ = st.MaybeAutoCompactTranscripts(pruneCtx, store.AutoCompactOpts{
+							Budget:                 2 * time.Second,
+							Cooldown:               0,
+							BatchSize:              200,
+							IncrementalVacuumPages: 1024,
+						})
+					}
 					cancel()
 				}
 			}
@@ -422,6 +433,11 @@ func ServeBroker(ctx context.Context, version string, opts BrokerOptions) error 
 		_ = ln.Close()
 	}()
 
+	brokerSchemaVersion := store.LegacyWritableReaderSchemaVersion
+	if st.NormalizedTranscriptSchema() {
+		brokerSchemaVersion = store.CurrentReaderSchemaVersion
+	}
+
 	var wg sync.WaitGroup
 	for {
 		conn, err := ln.Accept()
@@ -442,7 +458,7 @@ func ServeBroker(ctx context.Context, version string, opts BrokerOptions) error 
 					startIdleTimer()
 				}
 			}()
-			serveBrokerConn(brokerCtx, c, version, srvCompact, srvAll, hub)
+			serveBrokerConn(brokerCtx, c, version, brokerSchemaVersion, srvCompact, srvAll, hub)
 		}(conn)
 	}
 
@@ -467,7 +483,7 @@ func (b *bufferedConnReadWriteCloser) Read(p []byte) (int, error) {
 func (b *bufferedConnReadWriteCloser) Write(p []byte) (int, error) { return b.c.Write(p) }
 func (b *bufferedConnReadWriteCloser) Close() error                { return b.c.Close() }
 
-func serveBrokerConn(ctx context.Context, conn net.Conn, version string, srvCompact, srvAll *mcp.Server, hub *NotificationHub) {
+func serveBrokerConn(ctx context.Context, conn net.Conn, version string, schemaVersion int64, srvCompact, srvAll *mcp.Server, hub *NotificationHub) {
 	_ = conn.SetReadDeadline(time.Now().Add(brokerHandshakeTimeout))
 	br := bufio.NewReaderSize(conn, 64*1024)
 	line, err := br.ReadBytes('\n')
@@ -481,8 +497,16 @@ func serveBrokerConn(ctx context.Context, conn net.Conn, version string, srvComp
 		_, _ = conn.Write(append(ack, '\n'))
 		return
 	}
-	ack, _ := json.Marshal(brokerAck{OK: true, Version: version, PID: os.Getpid()})
+	ack, _ := json.Marshal(brokerAck{
+		OK:            true,
+		Version:       version,
+		PID:           os.Getpid(),
+		SchemaVersion: schemaVersion,
+	})
 	if _, err := conn.Write(append(ack, '\n')); err != nil {
+		return
+	}
+	if hello.Probe {
 		return
 	}
 

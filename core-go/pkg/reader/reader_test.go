@@ -871,3 +871,460 @@ func TestReader_PR6ReviewFixes_ColdReadTailContinuationBudgetErrorsValidationAnd
 		t.Fatalf("concurrent Search/Read error: %v", e)
 	}
 }
+
+func TestReader_AllowWritableLegacyTranscriptSchema_OptInBoundariesAndIncrementalSync(t *testing.T) {
+	ctx := context.Background()
+
+	buildLegacySchemaDB := func(t *testing.T, targetPath string, targetVer int64) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		rawDB, err := sql.Open("sqlite", targetPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rawDB.Close()
+		migFS, err := fs.Sub(spec.MigrationsFS, "v0.1/migrations")
+		if err != nil {
+			t.Fatal(err)
+		}
+		provider, err := goose.NewProvider(goose.DialectSQLite3, rawDB, migFS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := provider.UpTo(ctx, targetVer); err != nil {
+			t.Fatalf("UpTo(%d): %v", targetVer, err)
+		}
+	}
+
+	tmp, dbPath, codexHome, _, _ := isolateReaderEnv(t)
+	buildLegacySchemaDB(t, dbPath, 8)
+
+	// Seed v8 DB with an older historical session that fills limit=1 for "legacy_v8_limit_token".
+	oldID := "11111111-2222-3333-4444-555555555555"
+	oldURI := "lap://codex/" + oldID
+	oldDir := filepath.Join(codexHome, "sessions", "2026", "12", "20")
+	if err := os.MkdirAll(oldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldFile := filepath.Join(oldDir, "rollout-2026-12-20T10-00-00-"+oldID+".jsonl")
+	oldLine1 := `{"timestamp":"2026-12-20T10:00:00Z","type":"session_meta","payload":{"id":"` + oldID + `","cwd":"/tmp/old-repo"}}`
+	oldLine2 := `{"timestamp":"2026-12-20T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"historical mention of legacy_v8_limit_token once"}]}}`
+	oldBody := oldLine1 + "\n" + oldLine2 + "\n"
+	if err := os.WriteFile(oldFile, []byte(oldBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldInfo, err := os.Stat(oldFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nowMs := time.Now().UnixMilli()
+	rawV8, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawV8.Exec(`
+		INSERT INTO sessions (session_uri, driver, ownership, cwd, status, capabilities_json, updated_at)
+		VALUES (?, 'codex', 'observed', '/tmp/old-repo', 'stopped', '{}', ?)
+	`, oldURI, nowMs-60_000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawV8.Exec(`
+		INSERT INTO transcript_sources (source_id, driver, session_uri, source_kind, locator, cursor_token, mtime_ms)
+		VALUES (?, 'codex', ?, 'jsonl', ?, ?, ?),
+		       (?, 'codex', ?, 'codex_jsonl_upgrade_v1', ?, ?, ?)
+	`,
+		"codex:jsonl:"+oldFile, oldURI, oldFile, fmt.Sprintf("%d", oldInfo.Size()), oldInfo.ModTime().UnixMilli(),
+		"codex:jsonl_upgrade_v1:"+oldFile, oldURI, oldFile, fmt.Sprintf("%d", oldInfo.Size()), oldInfo.ModTime().UnixMilli(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawV8.Exec(`
+		INSERT INTO transcript_events (session_uri, turn_id, seq, role, kind, tool_name, files_touched, text_snippet, raw_file, raw_offset, raw_len, created_at)
+		VALUES (?, 't1', 1, 'user', 'message', '', '', 'historical mention of legacy_v8_limit_token once', ?, ?, ?, ?)
+	`, oldURI, oldFile, len(oldLine1)+1, len(oldLine2), nowMs-60_000); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawV8.Close()
+
+	// Append a brand-new, MORE relevant Codex session on disk (higher term frequency + newer).
+	newID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	newURI := "lap://codex/" + newID
+	newDir := filepath.Join(codexHome, "sessions", "2026", "12", "28")
+	if err := os.MkdirAll(newDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newFile := filepath.Join(newDir, "rollout-2026-12-28T16-00-00-"+newID+".jsonl")
+	newLines := strings.Join([]string{
+		`{"timestamp":"2026-12-28T16:00:00Z","type":"session_meta","payload":{"id":"` + newID + `","cwd":"/tmp/new-repo"}}`,
+		`{"timestamp":"2026-12-28T16:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"legacy_v8_limit_token legacy_v8_limit_token legacy_v8_limit_token brand new session"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(newFile, []byte(newLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default Reader (AllowWritableLegacyTranscriptSchema: false): MUST stay ro_compat and NOT write to v8 DB.
+	defRdr := reader.New(reader.Config{DBPath: dbPath})
+	defResp, err := defRdr.Search(ctx, reader.SearchRequest{V: 1, Query: "legacy_v8_limit_token", Providers: []string{"codex"}, Limit: 1})
+	if err != nil {
+		t.Fatalf("default v8 Search: %v", err)
+	}
+	if defResp.DBMode != string(store.ReaderDBModeROCompat) {
+		t.Fatalf("default v8 Search must stay ro_compat, got %q", defResp.DBMode)
+	}
+	if len(defResp.Hits) != 1 || defResp.Hits[0].SessionURI != oldURI {
+		t.Fatalf("default ro_compat limit=1 expected only legacy hit %s, got %+v", oldURI, defResp.Hits)
+	}
+
+	// 2. Explicit ReadOnly OpenForReader even with AllowWritableLegacyTranscriptSchema: true MUST stay ro_compat.
+	roSt, roMode, err := store.OpenForReader(ctx, dbPath, store.OpenForReaderOpts{ReadOnly: true, AllowWritableLegacyTranscriptSchema: true})
+	if err != nil || roMode != store.ReaderDBModeROCompat {
+		t.Fatalf("ReadOnly + AllowWritableLegacyTranscriptSchema must stay ro_compat, got mode=%s err=%v", roMode, err)
+	}
+	_ = roSt.Close()
+
+	// 2b. Omitted DBPath (ambient LAP_HOME default store) MUST ignore AllowWritableLegacyTranscriptSchema and stay ro_compat!
+	ambientRdr := reader.New(reader.Config{AllowWritableLegacyTranscriptSchema: true})
+	ambientResp, err := ambientRdr.Search(ctx, reader.SearchRequest{V: 1, Query: "legacy_v8_limit_token", Providers: []string{"codex"}, Limit: 1})
+	if err != nil {
+		t.Fatalf("ambient v8 Search: %v", err)
+	}
+	if ambientResp.DBMode != string(store.ReaderDBModeROCompat) {
+		t.Fatalf("omitted DBPath must ignore AllowWritableLegacyTranscriptSchema and stay ro_compat, got %q", ambientResp.DBMode)
+	}
+
+	// 3. Opt-in Relay Reader (AllowWritableLegacyTranscriptSchema: true + explicit DBPath): opens v8 writable in native v8 format,
+	//    indexes the new Codex session, surfaces it even under limit=1, keeps historical session searchable,
+	//    and leaves schema strictly at v8 (no migration!).
+	optRdr := reader.New(reader.Config{DBPath: dbPath, AllowWritableLegacyTranscriptSchema: true})
+	optResp, err := optRdr.Search(ctx, reader.SearchRequest{V: 1, Query: "legacy_v8_limit_token", Providers: []string{"codex"}, Limit: 1})
+	if err != nil {
+		t.Fatalf("opt-in v8 Search(limit=1): %v", err)
+	}
+	if optResp.DBMode != string(store.ReaderDBModeRWIndexed) {
+		t.Fatalf("opt-in v8 Search must open rw_indexed, got %q (partial=%v)", optResp.DBMode, optResp.PartialReasons)
+	}
+	if len(optResp.Hits) != 1 || optResp.Hits[0].SessionURI != newURI {
+		t.Fatalf("opt-in v8 Search(limit=1) expected newly indexed more-relevant session %s, got %+v", newURI, optResp.Hits)
+	}
+
+	// Verify BOTH new and historical sessions are in the v8 DB & readable, and schema stayed v8!
+	bothResp, err := optRdr.Search(ctx, reader.SearchRequest{V: 1, Query: "legacy_v8_limit_token", Providers: []string{"codex"}, Limit: 5})
+	if err != nil || len(bothResp.Hits) != 2 {
+		t.Fatalf("expected both new and historical hits in v8 DB, got %+v err=%v", bothResp, err)
+	}
+	// Read remains strictly read-only (ro_compat on v8) and returns exact events for both sessions.
+	for _, uri := range []string{oldURI, newURI} {
+		rResp, err := optRdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: uri, FromSeq: 1, Limit: 5})
+		if err != nil || !rResp.Ok || len(rResp.Events) == 0 {
+			t.Fatalf("Read(%s) on v8 failed: resp=%+v err=%v", uri, rResp, err)
+		}
+		if rResp.DBMode != string(store.ReaderDBModeROCompat) {
+			t.Fatalf("Read(%s) on v8 must stay ro_compat (read-only), got %q", uri, rResp.DBMode)
+		}
+	}
+
+	chkDB, err := sql.Open("sqlite", "file:"+store.EscapeSQLiteURIPath(dbPath)+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ver int64
+	if err := chkDB.QueryRow(`SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`).Scan(&ver); err != nil || ver != 8 {
+		_ = chkDB.Close()
+		t.Fatalf("expected DB schema strictly preserved at v8, got %d err=%v", ver, err)
+	}
+	_ = chkDB.Close()
+
+	// 4. v4..v7 DB MUST remain ro_compat even when AllowWritableLegacyTranscriptSchema is true!
+	v7Path := filepath.Join(tmp, "v7", "state.db")
+	buildLegacySchemaDB(t, v7Path, 7)
+	v7Rdr := reader.New(reader.Config{DBPath: v7Path, AllowWritableLegacyTranscriptSchema: true})
+	v7Resp, err := v7Rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "legacy_v8_limit_token", Providers: []string{"codex"}, Limit: 5})
+	if err != nil {
+		t.Fatalf("v7 Search: %v", err)
+	}
+	if v7Resp.DBMode != string(store.ReaderDBModeROCompat) {
+		t.Fatalf("v7 DB must remain ro_compat even with AllowWritableLegacyTranscriptSchema=true, got %q", v7Resp.DBMode)
+	}
+}
+
+func TestReader_AutoCompactsColdRowsAcrossSearches(t *testing.T) {
+	ctx := context.Background()
+	tmp, dbPath, codexHome, _, _ := isolateReaderEnv(t)
+
+	// Create a real Codex session file with a compressible message so Reader hydration passes end-to-end.
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	codexDir := filepath.Join(codexHome, "sessions", "2026", "12", "28")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := strings.Repeat("auto compact reader compressible transcript segment ", 18)
+	coldText := "cold_auto_compact_probe_token " + payload
+	codexFile := filepath.Join(codexDir, "rollout-2026-12-28T10-00-00-auto-compact-1.jsonl")
+	codexLines := strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":"auto-compact-1","cwd":%q}}`, nowISO, tmp),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`, nowISO, coldText),
+	}, "\n") + "\n"
+	if err := os.WriteFile(codexFile, []byte(codexLines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// First search syncs the real Codex session into a fresh normalized v9 DB (still within 5,000-row hot window).
+	rdr := reader.New(reader.Config{DBPath: dbPath})
+	resp1, err := rdr.Search(ctx, reader.SearchRequest{
+		V:         1,
+		Query:     "cold_auto_compact_probe_token",
+		Providers: []string{"codex"},
+		Limit:     5,
+	})
+	if err != nil {
+		t.Fatalf("initial Reader.Search failed: %v", err)
+	}
+	if len(resp1.Hits) != 1 || resp1.DBMode != string(store.ReaderDBModeRWIndexed) {
+		t.Fatalf("expected 1 hit in rw_indexed mode, got mode=%q hits=%+v", resp1.DBMode, resp1.Hits)
+	}
+
+	// Push the real session's event outside the 5,000-event hot window by inserting 5,020 newer events.
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make([]*store.TranscriptEvent, 0, 5020)
+	for i := 1; i <= 5020; i++ {
+		events = append(events, &store.TranscriptEvent{
+			SessionURI:  "lap://claude/auto-reader-filler",
+			Seq:         i,
+			Role:        "tool",
+			Kind:        "tool_result",
+			TextSnippet: payload,
+			RawFile:     filepath.Join(tmp, "filler.jsonl"),
+			RawOffset:   int64(i * 1024),
+			RawLen:      1024,
+			CreatedAt:   int64(10000 + i),
+		})
+	}
+	if err := st.InsertTranscriptEventsBatch(ctx, events); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	// With LAP_DISABLE_AUTO_COMPACT=1, Search must NOT compress any rows.
+	t.Setenv("LAP_DISABLE_AUTO_COMPACT", "1")
+	if _, err := rdr.Search(ctx, reader.SearchRequest{
+		V:         1,
+		Query:     "cold_auto_compact_probe_token",
+		Providers: []string{"codex"},
+		Limit:     5,
+	}); err != nil {
+		t.Fatalf("Reader.Search with auto-compact disabled failed: %v", err)
+	}
+	countCompressed := func() int {
+		t.Helper()
+		chkDB, err := sql.Open("sqlite", "file:"+store.EscapeSQLiteURIPath(dbPath)+"?mode=ro")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer chkDB.Close()
+		var n int
+		if err := chkDB.QueryRow(`SELECT COUNT(*) FROM transcript_events WHERE snippet_codec = 1`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := countCompressed(); n != 0 {
+		t.Fatalf("expected 0 compressed rows when LAP_DISABLE_AUTO_COMPACT=1, got %d", n)
+	}
+
+	// Re-enable auto-compact: Search automatically compresses all 21 cold rows and still returns the cold hit!
+	t.Setenv("LAP_DISABLE_AUTO_COMPACT", "")
+	resp2, err := rdr.Search(ctx, reader.SearchRequest{
+		V:         1,
+		Query:     "cold_auto_compact_probe_token",
+		Providers: []string{"codex"},
+		Limit:     5,
+	})
+	if err != nil {
+		t.Fatalf("Reader.Search with auto-compact enabled failed: %v", err)
+	}
+	if resp2.DBMode != string(store.ReaderDBModeRWIndexed) || len(resp2.PartialReasons) != 0 {
+		t.Fatalf("expected clean rw_indexed search, got mode=%q partial=%v", resp2.DBMode, resp2.PartialReasons)
+	}
+	if len(resp2.Hits) != 1 || !strings.Contains(resp2.Hits[0].Snippet, "cold_auto_compact_probe_token") {
+		t.Fatalf("expected cold hit with decoded snippet after auto-compact, got %+v", resp2.Hits)
+	}
+	if n := countCompressed(); n != 21 {
+		t.Fatalf("expected 21 cold rows auto-compressed by Reader.Search, got %d", n)
+	}
+}
+
+func TestReader_AutoCompactDecoupledFromSyncLockAndOnOffComparison(t *testing.T) {
+	ctx := context.Background()
+	tmp, dbPath, codexHome, claudeHome, _ := isolateReaderEnv(t)
+
+	// 1. Seed a normalized DB with 1 real Codex session + 5,320 filler rows (~321 cold rows backlog).
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	codexDir := filepath.Join(codexHome, "sessions", "2026", "12", "28")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := strings.Repeat("concurrent decouple reader compressible segment ", 18)
+	codexFile := filepath.Join(codexDir, "rollout-2026-12-28T11-00-00-decouple-codex-1.jsonl")
+	if err := os.WriteFile(codexFile, []byte(strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":"decouple-codex-1","cwd":%q}}`, nowISO, tmp),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`, nowISO, "decouple_codex_tok "+payload),
+	}, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rdr := reader.New(reader.Config{DBPath: dbPath})
+	if _, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "decouple_codex_tok", Providers: []string{"codex"}, Limit: 5}); err != nil {
+		t.Fatalf("seed search: %v", err)
+	}
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make([]*store.TranscriptEvent, 0, 5320)
+	for i := 1; i <= 5320; i++ {
+		events = append(events, &store.TranscriptEvent{
+			SessionURI:  "lap://codex/decouple-filler",
+			Seq:         i,
+			Role:        "tool",
+			Kind:        "tool_result",
+			TextSnippet: payload,
+			RawFile:     filepath.Join(tmp, "filler-decouple.jsonl"),
+			RawOffset:   int64(i * 1024),
+			RawLen:      1024,
+			CreatedAt:   int64(10000 + i),
+		})
+	}
+	if err := st.InsertTranscriptEventsBatch(ctx, events); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	// Clone identical backlog DB for auto-compact OFF vs ON apples-to-apples comparison.
+	dbOff := filepath.Join(tmp, "lap-off", "state.db")
+	if err := os.MkdirAll(filepath.Dir(dbOff), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rawBytes, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbOff, rawBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Write a brand-new Claude session file and use a real barrier inside CompactTranscriptSnippets
+	//    to prove Reader.Search(codex) is actively compacting while concurrent Reader.Search(claude)
+	//    acquires sync.lock, indexes the new Claude session, and returns zero sync_lock_busy/partial!
+	claudeProj := filepath.Join(claudeHome, "projects", "-tmp-decouple")
+	if err := os.MkdirAll(claudeProj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeFile := filepath.Join(claudeProj, "new-claude-live-1.jsonl")
+	claudeLine := fmt.Sprintf(`{"type":"user","sessionId":"new-claude-live-1","cwd":%q,"timestamp":%q,"message":{"role":"user","content":"brand_new_claude_concurrent_tok hello"}}`+"\n", tmp, nowISO)
+	if err := os.WriteFile(claudeFile, []byte(claudeLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	inCompaction := make(chan struct{})
+	releaseCompaction := make(chan struct{})
+	var hookOnce sync.Once
+	restoreHook := store.SetCompactBatchTestHookForTesting(func() {
+		hookOnce.Do(func() {
+			close(inCompaction)
+			<-releaseCompaction
+		})
+	})
+	defer restoreHook()
+
+	var codexResp *reader.SearchResponse
+	var codexErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		codexResp, codexErr = rdr.Search(ctx, reader.SearchRequest{
+			V:         1,
+			Query:     "decouple_codex_tok",
+			Providers: []string{"codex"},
+			Limit:     5,
+		})
+	}()
+
+	// Wait until Codex Reader.Search is provably paused INSIDE its post-query auto-compaction!
+	select {
+	case <-inCompaction:
+	case <-time.After(5 * time.Second):
+		close(releaseCompaction)
+		t.Fatal("timed out waiting for Codex Reader.Search to enter auto-compaction barrier")
+	}
+
+	claudeResp, claudeErr := rdr.Search(ctx, reader.SearchRequest{
+		V:         1,
+		Query:     "brand_new_claude_concurrent_tok",
+		Providers: []string{"claude"},
+		Limit:     5,
+	})
+	close(releaseCompaction)
+	wg.Wait()
+	restoreHook()
+
+	if codexErr != nil || codexResp.Partial || len(codexResp.Hits) != 1 {
+		t.Fatalf("Codex Search unexpected: resp=%+v err=%v", codexResp, codexErr)
+	}
+	if claudeErr != nil {
+		t.Fatalf("concurrent Claude Search during active Codex auto-compaction failed: %v", claudeErr)
+	}
+	if claudeResp.Partial || len(claudeResp.PartialReasons) != 0 {
+		t.Fatalf("concurrent Claude Search must NOT suffer sync_lock_busy/partial during compaction, got partial=%v reasons=%v",
+			claudeResp.Partial, claudeResp.PartialReasons)
+	}
+	if len(claudeResp.Hits) != 1 || !strings.Contains(claudeResp.Hits[0].Snippet, "brand_new_claude_concurrent_tok") {
+		t.Fatalf("expected brand-new Claude session hit during active compaction, got %+v", claudeResp.Hits)
+	}
+
+	// 3. Same-DB auto-compact OFF vs ON comparison across backlog drain and cooldown.
+	countCompressedAt := func(p string) int {
+		t.Helper()
+		db, err := sql.Open("sqlite", "file:"+store.EscapeSQLiteURIPath(p)+"?mode=ro")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM transcript_events WHERE snippet_codec = 1`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	t.Setenv("LAP_DISABLE_AUTO_COMPACT", "1")
+	rdrOff := reader.New(reader.Config{DBPath: dbOff})
+	for i := 0; i < 6; i++ {
+		resp, err := rdrOff.Search(ctx, reader.SearchRequest{V: 1, Query: "decouple_codex_tok", Providers: []string{"codex"}, Limit: 5})
+		if err != nil || resp.Partial || len(resp.Hits) != 1 {
+			t.Fatalf("OFF search #%d unexpected: resp=%+v err=%v", i, resp, err)
+		}
+	}
+	if n := countCompressedAt(dbOff); n != 0 {
+		t.Fatalf("expected 0 compressed rows with LAP_DISABLE_AUTO_COMPACT=1, got %d", n)
+	}
+
+	t.Setenv("LAP_DISABLE_AUTO_COMPACT", "")
+	for i := 0; i < 10; i++ {
+		resp, err := rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "decouple_codex_tok", Providers: []string{"codex"}, Limit: 5})
+		if err != nil || resp.Partial || len(resp.Hits) != 1 {
+			t.Fatalf("ON search #%d unexpected: resp=%+v err=%v", i, resp, err)
+		}
+	}
+	if n := countCompressedAt(dbPath); n < 321 {
+		t.Fatalf("expected ON searches to drain full cold backlog (>=321 compressed), got %d", n)
+	}
+}

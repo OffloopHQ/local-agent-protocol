@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -37,6 +38,19 @@ func newGCCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			var compactRep *store.CompactReport
+			if !dryRun && st.NormalizedTranscriptSchema() {
+				compactRep, _, _ = st.MaybeAutoCompactTranscripts(cmd.Context(), store.AutoCompactOpts{
+					Budget:                 5 * time.Second,
+					Cooldown:               0,
+					BatchSize:              500,
+					IncrementalVacuumPages: 2048,
+				})
+				if compactRep != nil && compactRep.DBBytesAfter > 0 {
+					rep.DBBytesAfter = compactRep.DBBytesAfter
+					rep.WALBytesAfter = compactRep.WALBytesAfter
+				}
+			}
 			if wantsJSON(cmd, jsonOut) {
 				return printJSON(rep)
 			}
@@ -46,6 +60,13 @@ func newGCCmd() *cobra.Command {
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "%s %d archived sessions (%d transcript events); %d events remaining.\n",
 				mode, rep.SessionsPruned, rep.EventsPruned, rep.EventsRemaining)
+			if compactRep != nil && compactRep.RowsCompressed > 0 {
+				fmt.Fprintf(cmd.OutOrStdout(), "Compacted %d cold transcript rows (%.2f MB -> %.2f MB).\n",
+					compactRep.RowsCompressed,
+					float64(compactRep.OriginalBytes)/(1024*1024),
+					float64(compactRep.CompressedBytes)/(1024*1024),
+				)
+			}
 			fmt.Fprintf(cmd.OutOrStdout(), "state.db: %.1f MB -> %.1f MB | state.db-wal: %.1f MB -> %.1f MB (vacuumed=%v)\n",
 				float64(rep.DBBytesBefore)/(1024*1024),
 				float64(rep.DBBytesAfter)/(1024*1024),
