@@ -82,7 +82,7 @@ func (r *Reader) openStore(ctx context.Context, dbPath string, readOnly bool, pa
 		MigrationLockTimeout:  r.cfg.MigrationLockTimeout,
 		BusyTimeoutMs:         r.cfg.BusyTimeoutMs,
 		ReadOnly:              readOnly,
-		AllowWritableLegacyV8: !readOnly && explicitDBPath && r.cfg.AllowWritableLegacyV8,
+		AllowWritableLegacyTranscriptSchema: !readOnly && explicitDBPath && r.cfg.AllowWritableLegacyTranscriptSchema,
 	})
 	if err != nil {
 		if readOnly && os.IsNotExist(err) {

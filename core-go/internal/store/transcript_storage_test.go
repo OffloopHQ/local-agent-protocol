@@ -28,7 +28,7 @@ func makeCompressibleSnippet(tag string, repeat int) string {
 	return b.String()
 }
 
-func TestFreshDB_AutoVacuumIncremental_AndUpgradedV8PreservesUntilEnabled(t *testing.T) {
+func TestFreshDB_AutoVacuumIncremental_AndUpgradedLegacyPreservesUntilEnabled(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Fresh DB via store.Open starts with auto_vacuum = INCREMENTAL (2).
@@ -95,7 +95,7 @@ func TestFreshDB_AutoVacuumIncremental_AndUpgradedV8PreservesUntilEnabled(t *tes
 	}
 }
 
-func TestMigration0009_UpgradeMultiPathAndGuardedDown(t *testing.T) {
+func TestTranscriptCompressionMigration_UpgradeMultiPathAndGuardedDown(t *testing.T) {
 	ctx := context.Background()
 	v8Dir := filepath.Join(t.TempDir(), "v8-to-v9")
 	if err := os.MkdirAll(v8Dir, 0o700); err != nil {
@@ -397,7 +397,7 @@ func TestCompactTranscriptSnippets_BudgetGuardAndTimeoutResume(t *testing.T) {
 	}
 }
 
-func TestLiteralFallback_ExactV8ParityAcrossPlainMixedColdAndROCompat(t *testing.T) {
+func TestLiteralFallback_ExactASCIILowerParityAcrossPlainMixedColdAndROCompat(t *testing.T) {
 	ctx := context.Background()
 
 	seedSession := func(t *testing.T, insertFn func(ev *TranscriptEvent)) {
@@ -1150,7 +1150,7 @@ func TestConcurrentStore_Compact_CodexUpgrade_Reattribute_And_Decompress(t *test
 	}
 }
 
-func TestMigration0009_MidMigrationFailureRollsBackCleanly(t *testing.T) {
+func TestTranscriptCompressionMigration_MidMigrationFailureRollsBackCleanly(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "mid-fail-v8.db")
 
@@ -1188,14 +1188,14 @@ func TestMigration0009_MidMigrationFailureRollsBackCleanly(t *testing.T) {
 
 	// Inject a hard error right after batch 1 (2,000 rows already deleted from legacy table and inserted into v9).
 	injectedErr := errors.New("injected mid-migration crash after batch 1")
-	origHook := migrateV9AfterBatchHook
-	migrateV9AfterBatchHook = func(movedRows int) error {
-		if movedRows >= migrationV9MoveBatchSize {
+	origHook := transcriptCompressionAfterBatchHook
+	transcriptCompressionAfterBatchHook = func(movedRows int) error {
+		if movedRows >= transcriptCompressionMoveBatchSize {
 			return injectedErr
 		}
 		return nil
 	}
-	defer func() { migrateV9AfterBatchHook = origHook }()
+	defer func() { transcriptCompressionAfterBatchHook = origHook }()
 
 	if st, err := Open(ctx, dbPath); err == nil {
 		_ = st.Close()
@@ -1221,7 +1221,7 @@ func TestMigration0009_MidMigrationFailureRollsBackCleanly(t *testing.T) {
 		t.Fatalf("expected all %d legacy rows intact after rollback, got %d err=%v", totalRows, cnt, err)
 	}
 	var leftover int
-	if err := checkDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name IN ('transcript_events_v9', 'transcript_session_refs')`).Scan(&leftover); err != nil || leftover != 0 {
+	if err := checkDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name IN ('transcript_events_normalized_tmp', 'transcript_session_refs')`).Scan(&leftover); err != nil || leftover != 0 {
 		_ = checkDB.Close()
 		t.Fatalf("expected no leftover v9 tables after rollback, got %d err=%v", leftover, err)
 	}
@@ -1242,7 +1242,7 @@ func TestMigration0009_MidMigrationFailureRollsBackCleanly(t *testing.T) {
 	_ = roSt.Close()
 
 	// Clear fault hook and retry Open -> upgrades cleanly to v9 with full FTS consistency!
-	migrateV9AfterBatchHook = nil
+	transcriptCompressionAfterBatchHook = nil
 	upgraded, err := Open(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("retry Open after rollback: %v", err)
@@ -1263,7 +1263,7 @@ func TestMigration0009_MidMigrationFailureRollsBackCleanly(t *testing.T) {
 	}
 }
 
-func TestMigration0009_LowDiskSpacePreflightProtectsV8(t *testing.T) {
+func TestTranscriptCompressionMigration_LowDiskSpacePreflightProtectsLegacy(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "low-disk-v8.db")
 
@@ -1317,7 +1317,7 @@ func TestMigration0009_LowDiskSpacePreflightProtectsV8(t *testing.T) {
 	}
 }
 
-func TestMigration0009_HighWaterSequence_EmptyDeletedTailNonPositiveIDsAndDirectCompress(t *testing.T) {
+func TestTranscriptCompressionMigration_HighWaterSequence_EmptyDeletedTailNonPositiveIDsAndDirectCompress(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("empty_table", func(t *testing.T) {

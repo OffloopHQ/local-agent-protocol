@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	migrationV9Version       int64 = 9
-	migrationV9MoveBatchSize       = 2000
-	migrationV9FTSBatchSize        = 2000
+	transcriptCompressionMigrationVersion int64 = 9
+	transcriptCompressionMoveBatchSize          = 2000
+	transcriptCompressionFTSBatchSize           = 2000
 )
 
 var (
@@ -27,8 +27,8 @@ var (
 	errDiskSpaceUnsupported = errors.New("disk space check unsupported on this platform")
 
 	// Test hooks (nil / default in production).
-	availableDiskBytesFn    = availableDiskBytes
-	migrateV9AfterBatchHook func(movedRows int) error
+	availableDiskBytesFn                = availableDiskBytes
+	transcriptCompressionAfterBatchHook func(movedRows int) error
 )
 
 // newGooseProvider constructs the canonical Goose v3 provider combining the
@@ -38,16 +38,16 @@ func newGooseProvider(sqldb *sql.DB) (*goose.Provider, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load embedded migrations: %w", err)
 	}
-	migV9 := goose.NewGoMigration(
-		migrationV9Version,
-		&goose.GoFunc{RunTx: migrateV9UpTx},
-		&goose.GoFunc{RunTx: migrateV9DownTx},
+	transcriptCompressionMig := goose.NewGoMigration(
+		transcriptCompressionMigrationVersion,
+		&goose.GoFunc{RunTx: migrateTranscriptCompressionUpTx},
+		&goose.GoFunc{RunTx: migrateTranscriptCompressionDownTx},
 	)
 	provider, err := goose.NewProvider(
 		goose.DialectSQLite3,
 		sqldb,
 		migFS,
-		goose.WithGoMigrations(migV9),
+		goose.WithGoMigrations(transcriptCompressionMig),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("init goose provider: %w", err)
@@ -55,10 +55,10 @@ func newGooseProvider(sqldb *sql.DB) (*goose.Provider, error) {
 	return provider, nil
 }
 
-// requiredV9MigrationFreeBytes estimates the minimum free filesystem bytes needed
-// before running the single-transaction batched v9 migration on an existing database.
-// Includes full WAL footprint plus a bounded safety margin (16 MiB..128 MiB).
-func requiredV9MigrationFreeBytes(dbBytes int64) int64 {
+// requiredTranscriptCompressionFreeBytes estimates the minimum free filesystem bytes needed
+// before running the single-transaction batched transcript compression migration on an
+// existing database. Includes full WAL footprint plus a bounded safety margin (16 MiB..128 MiB).
+func requiredTranscriptCompressionFreeBytes(dbBytes int64) int64 {
 	if dbBytes <= 0 {
 		return 0
 	}
@@ -72,15 +72,15 @@ func requiredV9MigrationFreeBytes(dbBytes int64) int64 {
 	return dbBytes + margin
 }
 
-func preflightV9DiskSpace(ctx context.Context, sqldb *sql.DB, dbPath string, targetVersion int64) error {
+func preflightTranscriptCompressionDiskSpace(ctx context.Context, sqldb *sql.DB, dbPath string, targetVersion int64) error {
 	if dbPath == "" || isInMemoryDBPath(dbPath) {
 		return nil
 	}
-	if targetVersion > 0 && targetVersion < migrationV9Version {
+	if targetVersion > 0 && targetVersion < transcriptCompressionMigrationVersion {
 		return nil
 	}
 
-	// Only enforce when upgrading an existing pre-v9 database that already has schema tables.
+	// Only enforce when upgrading an existing pre-compression database that already has schema tables.
 	var hasGoose int
 	if err := sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'goose_db_version'`).Scan(&hasGoose); err != nil {
 		return err
@@ -92,12 +92,12 @@ func preflightV9DiskSpace(ctx context.Context, sqldb *sql.DB, dbPath string, tar
 	if err := sqldb.QueryRowContext(ctx, `SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`).Scan(&curVer); err != nil {
 		return err
 	}
-	if curVer == 0 || curVer >= migrationV9Version {
+	if curVer == 0 || curVer >= transcriptCompressionMigrationVersion {
 		return nil
 	}
 
 	dbBytes := fileSizeOrZero(dbPath) + fileSizeOrZero(dbPath+"-wal")
-	required := requiredV9MigrationFreeBytes(dbBytes)
+	required := requiredTranscriptCompressionFreeBytes(dbBytes)
 	if required <= 0 {
 		return nil
 	}
@@ -157,18 +157,18 @@ func restoreTranscriptHighWaterTx(ctx context.Context, tx *sql.Tx, highWater int
 	return nil
 }
 
-// migrateV9UpTx upgrades transcript_events + transcript_fts in ONE atomic transaction:
+// migrateTranscriptCompressionUpTx upgrades transcript_events + transcript_fts in ONE atomic transaction:
 //  1. Record autoincrement high-water mark (preserving deleted-tail / empty-table seq).
 //  2. Create ref/meta tables and backfill distinct session URIs and raw paths.
 //  3. Compute the recent-5,000 plaintext hot-window cutoff.
 //  4. Drop legacy triggers, legacy FTS5, and legacy session index to free pages early.
 //  5. Move rows in 2,000-row batches: read batch -> close cursor -> delete batch from
 //     legacy table (returning pages to SQLite's in-tx freelist) -> Zstd-compress cold
-//     rows directly -> insert into transcript_events_v9 (reusing freed pages).
-//  6. Drop empty legacy table, rename v9 table, restore sqlite_sequence high-water mark,
+//     rows directly -> insert into transcript_events_normalized_tmp (reusing freed pages).
+//  6. Drop empty legacy table, rename staging table, restore sqlite_sequence high-water mark,
 //     and create the normalized (session_ref_id, seq) index.
 //  7. Build contentless_delete=1 FTS5 last by streaming and decoding rows, then verify.
-func migrateV9UpTx(ctx context.Context, tx *sql.Tx) error {
+func migrateTranscriptCompressionUpTx(ctx context.Context, tx *sql.Tx) error {
 	highWaterID, err := readTranscriptHighWaterTx(ctx, tx)
 	if err != nil {
 		return fmt.Errorf("v9 read high-water id: %w", err)
@@ -267,7 +267,7 @@ func migrateV9UpTx(ctx context.Context, tx *sql.Tx) error {
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		CREATE TABLE transcript_events_v9 (
+		CREATE TABLE transcript_events_normalized_tmp (
 			id              INTEGER PRIMARY KEY AUTOINCREMENT,
 			session_ref_id  INTEGER NOT NULL REFERENCES transcript_session_refs(id),
 			turn_id         TEXT,
@@ -285,11 +285,11 @@ func migrateV9UpTx(ctx context.Context, tx *sql.Tx) error {
 			created_at      INTEGER NOT NULL
 		);
 	`); err != nil {
-		return fmt.Errorf("v9 create transcript_events_v9: %w", err)
+		return fmt.Errorf("create transcript_events_normalized_tmp: %w", err)
 	}
 
 	insStmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO transcript_events_v9 (
+		INSERT INTO transcript_events_normalized_tmp (
 			id, session_ref_id, turn_id, seq, role, kind, tool_name, files_touched,
 			snippet_codec, text_snippet, snippet_blob,
 			raw_file_ref_id, raw_offset, raw_len, created_at
@@ -327,11 +327,11 @@ func migrateV9UpTx(ctx context.Context, tx *sql.Tx) error {
 			FROM transcript_events
 			ORDER BY id ASC
 			LIMIT ?
-		`, migrationV9MoveBatchSize)
+		`, transcriptCompressionMoveBatchSize)
 		if err != nil {
-			return fmt.Errorf("v9 read legacy batch: %w", err)
+			return fmt.Errorf("read legacy transcript batch: %w", err)
 		}
-		batch := make([]legacyRow, 0, migrationV9MoveBatchSize)
+		batch := make([]legacyRow, 0, transcriptCompressionMoveBatchSize)
 		for rows.Next() {
 			var r legacyRow
 			if scanErr := rows.Scan(
@@ -401,13 +401,13 @@ func migrateV9UpTx(ctx context.Context, tx *sql.Tx) error {
 			movedTotal++
 		}
 
-		if migrateV9AfterBatchHook != nil {
-			if err := migrateV9AfterBatchHook(movedTotal); err != nil {
+		if transcriptCompressionAfterBatchHook != nil {
+			if err := transcriptCompressionAfterBatchHook(movedTotal); err != nil {
 				return err
 			}
 		}
 
-		if len(batch) < migrationV9MoveBatchSize {
+		if len(batch) < transcriptCompressionMoveBatchSize {
 			break
 		}
 	}
@@ -415,11 +415,11 @@ func migrateV9UpTx(ctx context.Context, tx *sql.Tx) error {
 
 	if _, err := tx.ExecContext(ctx, `
 		DROP TABLE transcript_events;
-		ALTER TABLE transcript_events_v9 RENAME TO transcript_events;
+		ALTER TABLE transcript_events_normalized_tmp RENAME TO transcript_events;
 		CREATE INDEX IF NOT EXISTS idx_transcript_events_session
 			ON transcript_events(session_ref_id, seq);
 	`); err != nil {
-		return fmt.Errorf("v9 swap transcript_events table: %w", err)
+		return fmt.Errorf("swap normalized transcript_events table: %w", err)
 	}
 
 	if err := restoreTranscriptHighWaterTx(ctx, tx, highWaterID); err != nil {
@@ -469,7 +469,7 @@ func migrateV9UpTx(ctx context.Context, tx *sql.Tx) error {
 				FROM transcript_events
 				ORDER BY id ASC
 				LIMIT ?
-			`, migrationV9FTSBatchSize)
+			`, transcriptCompressionFTSBatchSize)
 		} else {
 			rows, err = tx.QueryContext(ctx, `
 				SELECT id, snippet_codec, COALESCE(text_snippet, ''), snippet_blob,
@@ -478,12 +478,12 @@ func migrateV9UpTx(ctx context.Context, tx *sql.Tx) error {
 				WHERE id > ?
 				ORDER BY id ASC
 				LIMIT ?
-			`, lastID, migrationV9FTSBatchSize)
+			`, lastID, transcriptCompressionFTSBatchSize)
 		}
 		if err != nil {
-			return fmt.Errorf("v9 read fts batch: %w", err)
+			return fmt.Errorf("read transcript fts batch: %w", err)
 		}
-		page := make([]ftsItem, 0, migrationV9FTSBatchSize)
+		page := make([]ftsItem, 0, transcriptCompressionFTSBatchSize)
 		for rows.Next() {
 			var id int64
 			var codec int
@@ -516,7 +516,7 @@ func migrateV9UpTx(ctx context.Context, tx *sql.Tx) error {
 			}
 			ftsIndexedCount++
 		}
-		if len(page) < migrationV9FTSBatchSize {
+		if len(page) < transcriptCompressionFTSBatchSize {
 			break
 		}
 	}
@@ -532,27 +532,28 @@ func migrateV9UpTx(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// migrateV9DownTx refuses downgrade while compressed rows exist so rollback never loses
-// text; once all rows are plaintext (via DecompressAllTranscriptSnippets), it restores
-// schema v8 including sqlite_sequence high-water mark, external-content FTS5, and triggers.
-func migrateV9DownTx(ctx context.Context, tx *sql.Tx) error {
+// migrateTranscriptCompressionDownTx refuses downgrade while compressed rows exist so
+// rollback never loses text; once all rows are plaintext (via DecompressAllTranscriptSnippets),
+// it restores the legacy denormalized schema including sqlite_sequence high-water mark,
+// external-content FTS5, and triggers.
+func migrateTranscriptCompressionDownTx(ctx context.Context, tx *sql.Tx) error {
 	var compressedCount int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events WHERE snippet_codec != 0`).Scan(&compressedCount); err != nil {
-		return fmt.Errorf("v9 down check compressed rows: %w", err)
+		return fmt.Errorf("down check compressed rows: %w", err)
 	}
 	if compressedCount > 0 {
-		return fmt.Errorf("cannot downgrade schema v9 -> v8 while %d compressed transcript rows exist; run DecompressAllTranscriptSnippets (--decompress-all) first", compressedCount)
+		return fmt.Errorf("cannot downgrade transcript compression schema while %d compressed transcript rows exist; run DecompressAllTranscriptSnippets (--decompress-all) first", compressedCount)
 	}
 
 	highWaterID, err := readTranscriptHighWaterTx(ctx, tx)
 	if err != nil {
-		return fmt.Errorf("v9 down read high-water id: %w", err)
+		return fmt.Errorf("down read high-water id: %w", err)
 	}
 
 	if _, err := tx.ExecContext(ctx, `
 		DROP TABLE IF EXISTS transcript_fts;
 		DROP INDEX IF EXISTS idx_transcript_events_session;
-		CREATE TABLE transcript_events_v8 (
+		CREATE TABLE transcript_events_legacy_tmp (
 			id            INTEGER PRIMARY KEY AUTOINCREMENT,
 			session_uri   TEXT NOT NULL,
 			turn_id       TEXT,
@@ -567,7 +568,7 @@ func migrateV9DownTx(ctx context.Context, tx *sql.Tx) error {
 			raw_len       INTEGER NOT NULL,
 			created_at    INTEGER NOT NULL
 		);
-		INSERT INTO transcript_events_v8 (
+		INSERT INTO transcript_events_legacy_tmp (
 			id, session_uri, turn_id, seq, role, kind, tool_name, files_touched,
 			text_snippet, raw_file, raw_offset, raw_len, created_at
 		)
@@ -584,7 +585,7 @@ func migrateV9DownTx(ctx context.Context, tx *sql.Tx) error {
 		DROP TABLE IF EXISTS transcript_path_refs;
 		DROP TABLE IF EXISTS transcript_session_refs;
 
-		ALTER TABLE transcript_events_v8 RENAME TO transcript_events;
+		ALTER TABLE transcript_events_legacy_tmp RENAME TO transcript_events;
 
 		CREATE INDEX IF NOT EXISTS idx_transcript_events_session
 			ON transcript_events(session_uri, seq);

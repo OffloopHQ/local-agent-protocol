@@ -130,7 +130,7 @@ func applyMigrationsNoLock(ctx context.Context, sqldb *sql.DB, dbPath string) er
 }
 
 func applyMigrationsUpToNoLock(ctx context.Context, sqldb *sql.DB, dbPath string, targetVersion int64) error {
-	if err := preflightV9DiskSpace(ctx, sqldb, dbPath, targetVersion); err != nil {
+	if err := preflightTranscriptCompressionDiskSpace(ctx, sqldb, dbPath, targetVersion); err != nil {
 		return err
 	}
 	provider, err := newGooseProvider(sqldb)
@@ -1305,11 +1305,11 @@ func asciiLower(s string) string {
 	return string(b)
 }
 
-// matchesLiteralV8 mirrors SQLite's exact literal fallback predicate:
+// matchesSQLiteASCIILower mirrors SQLite's exact literal fallback predicate:
 // INSTR(LOWER(text), asciiNeedle) > 0 OR (asciiNeedle != needle AND INSTR(text, needle) > 0).
 // Using this helper for compressed cold rows guarantees identical match semantics across
 // hot plaintext rows, cold compressed rows, and legacy v4..v8 databases.
-func matchesLiteralV8(text, asciiNeedle, needle string) bool {
+func matchesSQLiteASCIILower(text, asciiNeedle, needle string) bool {
 	if strings.Contains(asciiLower(text), asciiNeedle) {
 		return true
 	}
@@ -1457,8 +1457,8 @@ func (s *Store) searchTranscriptsLiteralFallback(ctx context.Context, opts Searc
 			return nil, fmt.Errorf("decode literal fallback hit %d: %w", h.ID, decErr)
 		}
 		h.TextSnippet = decoded
-		inSnippet := matchesLiteralV8(h.TextSnippet, asciiNeedle, needle)
-		inFiles := matchesLiteralV8(h.FilesTouched, asciiNeedle, needle)
+		inSnippet := matchesSQLiteASCIILower(h.TextSnippet, asciiNeedle, needle)
+		inFiles := matchesSQLiteASCIILower(h.FilesTouched, asciiNeedle, needle)
 		if codec != SnippetCodecPlain && !inSnippet && !inFiles {
 			continue
 		}

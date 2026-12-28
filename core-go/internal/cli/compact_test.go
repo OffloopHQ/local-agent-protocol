@@ -17,7 +17,7 @@ import (
 	"github.com/OffloopHQ/local-agent-protocol/spec"
 )
 
-func createV8TestDB(t *testing.T, lapHome string) string {
+func createLegacyTranscriptTestDB(t *testing.T, lapHome string) string {
 	t.Helper()
 	dbPath := filepath.Join(lapHome, "state.db")
 	rawDB, err := sql.Open("sqlite", dbPath)
@@ -59,9 +59,9 @@ func readSchemaVersion(t *testing.T, dbPath string) int64 {
 	return ver
 }
 
-func TestCompactCLI_DryRunAndVerifyDoNotMigrateV8AndRejectConflictingFlags(t *testing.T) {
+func TestCompactCLI_DryRunAndVerifyDoNotMigrateLegacyAndRejectConflictingFlags(t *testing.T) {
 	lapHome := t.TempDir()
-	dbPath := createV8TestDB(t, lapHome)
+	dbPath := createLegacyTranscriptTestDB(t, lapHome)
 	t.Setenv("LAP_HOME", lapHome)
 
 	beforeBytes, err := os.ReadFile(dbPath)

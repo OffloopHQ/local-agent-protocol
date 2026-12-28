@@ -872,7 +872,7 @@ func TestReader_PR6ReviewFixes_ColdReadTailContinuationBudgetErrorsValidationAnd
 	}
 }
 
-func TestReader_AllowWritableLegacyV8_OptInBoundariesAndIncrementalSync(t *testing.T) {
+func TestReader_AllowWritableLegacyTranscriptSchema_OptInBoundariesAndIncrementalSync(t *testing.T) {
 	ctx := context.Background()
 
 	buildLegacySchemaDB := func(t *testing.T, targetPath string, targetVer int64) {
@@ -965,7 +965,7 @@ func TestReader_AllowWritableLegacyV8_OptInBoundariesAndIncrementalSync(t *testi
 		t.Fatal(err)
 	}
 
-	// 1. Default Reader (AllowWritableLegacyV8: false): MUST stay ro_compat and NOT write to v8 DB.
+	// 1. Default Reader (AllowWritableLegacyTranscriptSchema: false): MUST stay ro_compat and NOT write to v8 DB.
 	defRdr := reader.New(reader.Config{DBPath: dbPath})
 	defResp, err := defRdr.Search(ctx, reader.SearchRequest{V: 1, Query: "legacy_v8_limit_token", Providers: []string{"codex"}, Limit: 1})
 	if err != nil {
@@ -978,27 +978,27 @@ func TestReader_AllowWritableLegacyV8_OptInBoundariesAndIncrementalSync(t *testi
 		t.Fatalf("default ro_compat limit=1 expected only legacy hit %s, got %+v", oldURI, defResp.Hits)
 	}
 
-	// 2. Explicit ReadOnly OpenForReader even with AllowWritableLegacyV8: true MUST stay ro_compat.
-	roSt, roMode, err := store.OpenForReader(ctx, dbPath, store.OpenForReaderOpts{ReadOnly: true, AllowWritableLegacyV8: true})
+	// 2. Explicit ReadOnly OpenForReader even with AllowWritableLegacyTranscriptSchema: true MUST stay ro_compat.
+	roSt, roMode, err := store.OpenForReader(ctx, dbPath, store.OpenForReaderOpts{ReadOnly: true, AllowWritableLegacyTranscriptSchema: true})
 	if err != nil || roMode != store.ReaderDBModeROCompat {
-		t.Fatalf("ReadOnly + AllowWritableLegacyV8 must stay ro_compat, got mode=%s err=%v", roMode, err)
+		t.Fatalf("ReadOnly + AllowWritableLegacyTranscriptSchema must stay ro_compat, got mode=%s err=%v", roMode, err)
 	}
 	_ = roSt.Close()
 
-	// 2b. Omitted DBPath (ambient LAP_HOME default store) MUST ignore AllowWritableLegacyV8 and stay ro_compat!
-	ambientRdr := reader.New(reader.Config{AllowWritableLegacyV8: true})
+	// 2b. Omitted DBPath (ambient LAP_HOME default store) MUST ignore AllowWritableLegacyTranscriptSchema and stay ro_compat!
+	ambientRdr := reader.New(reader.Config{AllowWritableLegacyTranscriptSchema: true})
 	ambientResp, err := ambientRdr.Search(ctx, reader.SearchRequest{V: 1, Query: "legacy_v8_limit_token", Providers: []string{"codex"}, Limit: 1})
 	if err != nil {
 		t.Fatalf("ambient v8 Search: %v", err)
 	}
 	if ambientResp.DBMode != string(store.ReaderDBModeROCompat) {
-		t.Fatalf("omitted DBPath must ignore AllowWritableLegacyV8 and stay ro_compat, got %q", ambientResp.DBMode)
+		t.Fatalf("omitted DBPath must ignore AllowWritableLegacyTranscriptSchema and stay ro_compat, got %q", ambientResp.DBMode)
 	}
 
-	// 3. Opt-in Relay Reader (AllowWritableLegacyV8: true + explicit DBPath): opens v8 writable in native v8 format,
+	// 3. Opt-in Relay Reader (AllowWritableLegacyTranscriptSchema: true + explicit DBPath): opens v8 writable in native v8 format,
 	//    indexes the new Codex session, surfaces it even under limit=1, keeps historical session searchable,
 	//    and leaves schema strictly at v8 (no migration!).
-	optRdr := reader.New(reader.Config{DBPath: dbPath, AllowWritableLegacyV8: true})
+	optRdr := reader.New(reader.Config{DBPath: dbPath, AllowWritableLegacyTranscriptSchema: true})
 	optResp, err := optRdr.Search(ctx, reader.SearchRequest{V: 1, Query: "legacy_v8_limit_token", Providers: []string{"codex"}, Limit: 1})
 	if err != nil {
 		t.Fatalf("opt-in v8 Search(limit=1): %v", err)
@@ -1037,15 +1037,15 @@ func TestReader_AllowWritableLegacyV8_OptInBoundariesAndIncrementalSync(t *testi
 	}
 	_ = chkDB.Close()
 
-	// 4. v4..v7 DB MUST remain ro_compat even when AllowWritableLegacyV8 is true!
+	// 4. v4..v7 DB MUST remain ro_compat even when AllowWritableLegacyTranscriptSchema is true!
 	v7Path := filepath.Join(tmp, "v7", "state.db")
 	buildLegacySchemaDB(t, v7Path, 7)
-	v7Rdr := reader.New(reader.Config{DBPath: v7Path, AllowWritableLegacyV8: true})
+	v7Rdr := reader.New(reader.Config{DBPath: v7Path, AllowWritableLegacyTranscriptSchema: true})
 	v7Resp, err := v7Rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "legacy_v8_limit_token", Providers: []string{"codex"}, Limit: 5})
 	if err != nil {
 		t.Fatalf("v7 Search: %v", err)
 	}
 	if v7Resp.DBMode != string(store.ReaderDBModeROCompat) {
-		t.Fatalf("v7 DB must remain ro_compat even with AllowWritableLegacyV8=true, got %q", v7Resp.DBMode)
+		t.Fatalf("v7 DB must remain ro_compat even with AllowWritableLegacyTranscriptSchema=true, got %q", v7Resp.DBMode)
 	}
 }
