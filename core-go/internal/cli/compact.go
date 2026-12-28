@@ -260,6 +260,10 @@ func newCompactCmd() *cobra.Command {
 			}
 			defer st.Close()
 
+			if deferred, reason := st.DeferredCompressionUpgrade(); deferred {
+				return fmt.Errorf("cannot run compact while schema v9 upgrade is deferred (%s); stop the legacy MCP broker and retry", reason)
+			}
+
 			if rebuildFTS {
 				rep, err := st.RebuildTranscriptFTS(cmd.Context())
 				if err != nil {

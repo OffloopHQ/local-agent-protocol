@@ -21,10 +21,12 @@ import (
 
 // Store wraps a Bun ORM DB backed by pure-Go SQLite (WAL + FTS5) and Goose v3 migrations.
 type Store struct {
-	dbPath                string
-	sqldb                 *sql.DB
-	db                    *bun.DB
-	normalizedTranscripts bool
+	dbPath                     string
+	sqldb                      *sql.DB
+	db                         *bun.DB
+	normalizedTranscripts      bool
+	deferredCompressionUpgrade bool
+	deferredUpgradeReason      string
 }
 
 type Session struct {
@@ -129,6 +131,21 @@ func applyMigrationsNoLock(ctx context.Context, sqldb *sql.DB, dbPath string) er
 	return applyMigrationsUpToNoLock(ctx, sqldb, dbPath, 0)
 }
 
+func readExistingGooseVersion(ctx context.Context, sqldb *sql.DB) (int64, error) {
+	var hasGoose int
+	if err := sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'goose_db_version'`).Scan(&hasGoose); err != nil {
+		return 0, err
+	}
+	if hasGoose == 0 {
+		return 0, nil
+	}
+	var curVer int64
+	if err := sqldb.QueryRowContext(ctx, `SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`).Scan(&curVer); err != nil {
+		return 0, err
+	}
+	return curVer, nil
+}
+
 func applyMigrationsUpToNoLock(ctx context.Context, sqldb *sql.DB, dbPath string, targetVersion int64) error {
 	if err := preflightTranscriptCompressionDiskSpace(ctx, sqldb, dbPath, targetVersion); err != nil {
 		return err
@@ -150,6 +167,10 @@ func applyMigrationsUpToNoLock(ctx context.Context, sqldb *sql.DB, dbPath string
 }
 
 // Open initializes state.db lazily (creating parent dir 0700), configures WAL mode, and runs Goose v3 migrations.
+// When opening an existing pre-compression database (schema v1..v8) while an active legacy MCP
+// broker is serving the same state.db, Open defers the breaking transcript compression migration
+// (capping at schema v8) so the running legacy broker is not broken; subsequent opens once the
+// legacy broker exits automatically complete the upgrade to schema v9.
 func Open(ctx context.Context, dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create lap home dir: %w", err)
@@ -159,9 +180,24 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, err
 	}
 
+	var deferredUpgrade bool
+	var deferredReason string
 	migErr := withMigrationLock(ctx, dbPath, func() error {
 		if err := configureFreshAutoVacuum(ctx, sqldb); err != nil {
 			return err
+		}
+		curVer, verErr := readExistingGooseVersion(ctx, sqldb)
+		if verErr != nil {
+			return verErr
+		}
+		// If an existing pre-compression DB is actively served by a legacy MCP broker,
+		// defer the breaking schema v9 upgrade and operate in legacy v8 compatibility mode.
+		if curVer > 0 && curVer < transcriptCompressionMigrationVersion {
+			if legacyBroker := probeActiveLegacyMCPBroker(ctx, dbPath); legacyBroker != nil {
+				deferredUpgrade = true
+				deferredReason = fmt.Sprintf("active legacy MCP broker detected (%s); deferred schema v9 upgrade to avoid disrupting running broker", legacyBroker.describe())
+				return applyMigrationsUpToNoLock(ctx, sqldb, dbPath, LegacyWritableReaderSchemaVersion)
+			}
 		}
 		return applyMigrationsNoLock(ctx, sqldb, dbPath)
 	})
@@ -177,7 +213,23 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	}
 
 	bunDB := bun.NewDB(sqldb, sqlitedialect.New())
-	return &Store{dbPath: dbPath, sqldb: sqldb, db: bunDB, normalizedTranscripts: norm}, nil
+	return &Store{
+		dbPath:                     dbPath,
+		sqldb:                      sqldb,
+		db:                         bunDB,
+		normalizedTranscripts:      norm,
+		deferredCompressionUpgrade: deferredUpgrade,
+		deferredUpgradeReason:      deferredReason,
+	}, nil
+}
+
+// DeferredCompressionUpgrade reports whether Open deferred the schema v9 transcript
+// compression migration because an active legacy MCP broker was serving this database.
+func (s *Store) DeferredCompressionUpgrade() (bool, string) {
+	if s == nil {
+		return false, ""
+	}
+	return s.deferredCompressionUpgrade, s.deferredUpgradeReason
 }
 
 // DBPath returns the filesystem path of the SQLite state database.

@@ -111,6 +111,47 @@ func MCPBrokerSocketPath() (string, error) {
 	return filepath.Join(RuntimeDir(), "mcp-broker.sock"), nil
 }
 
+// MCPBrokerSocketCandidatesForDB returns deduplicated Unix Domain Socket paths where an
+// MCP broker serving dbPath may be listening. Candidates are strictly scoped to dbPath's
+// directory so isolated or private databases never collide with the host's default broker.
+func MCPBrokerSocketCandidatesForDB(dbPath string) []string {
+	if strings.TrimSpace(dbPath) == "" || dbPath == ":memory:" {
+		return nil
+	}
+	dir := filepath.Clean(filepath.Dir(dbPath))
+	seen := make(map[string]struct{}, 3)
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		p = filepath.Clean(p)
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+
+	if envSock := strings.TrimSpace(os.Getenv("LAP_MCP_BROKER_SOCK")); envSock != "" {
+		if activeDB, err := StateDBPath(); err == nil && filepath.Clean(activeDB) == filepath.Clean(dbPath) {
+			add(envSock)
+		}
+	}
+
+	sum := sha1.Sum([]byte(dir))
+	add(filepath.Join(RuntimeDir(), "mcp-broker-"+hex.EncodeToString(sum[:4])+".sock"))
+
+	direct := filepath.Join(dir, "mcp.sock")
+	if len(direct) <= 96 {
+		add(direct)
+	} else if home, err := os.UserHomeDir(); err == nil && dir == filepath.Clean(filepath.Join(home, ".agents", "lap")) {
+		add(filepath.Join(RuntimeDir(), "mcp-broker.sock"))
+	}
+	return out
+}
+
 // IsSocketAlive reports whether a local Unix Domain Socket accepts connections within timeout.
 func IsSocketAlive(sockPath string, timeout time.Duration) bool {
 	if strings.TrimSpace(sockPath) == "" {

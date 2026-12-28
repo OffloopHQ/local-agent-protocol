@@ -901,7 +901,9 @@ func migrateTranscriptCompressionDownTx(ctx context.Context, tx *sql.Tx) error {
 	if ftsIndexedCount != movedTotal {
 		return fmt.Errorf("down legacy fts row count mismatch: indexed=%d moved=%d", ftsIndexedCount, movedTotal)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO transcript_fts(transcript_fts) VALUES('integrity-check')`); err != nil {
+	// Use rank=1 on the restored external-content v8 FTS5 table so SQLite validates both
+	// index structure and exact agreement with transcript_events external content.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO transcript_fts(transcript_fts, rank) VALUES('integrity-check', 1)`); err != nil {
 		return fmt.Errorf("down post-migration fts integrity-check: %w", err)
 	}
 
@@ -1014,6 +1016,9 @@ func (s *Store) DowngradeLegacyTranscriptSchema(ctx context.Context) (*LegacyDow
 		if !norm || curVer < transcriptCompressionMigrationVersion {
 			s.normalizedTranscripts = false
 			return errors.New("database is already on a pre-compression transcript schema")
+		}
+		if activeBroker := probeActiveMCPBroker(ctx, s.dbPath); activeBroker != nil {
+			return fmt.Errorf("cannot downgrade transcript schema while an MCP broker is active on %s (%s); stop it first so it does not race with or re-upgrade the database", s.dbPath, activeBroker.describe())
 		}
 
 		if err := preflightTranscriptDowngradeDiskSpace(ctx, s.sqldb, s.dbPath); err != nil {

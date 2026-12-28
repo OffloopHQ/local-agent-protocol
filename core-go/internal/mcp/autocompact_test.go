@@ -1,10 +1,14 @@
 package mcpserver
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
+	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -220,4 +224,71 @@ func TestMCPShortLived_BackgroundSyncAutoCompactsColdRows(t *testing.T) {
 			t.Fatalf("cleanup WaitForMaintenance timed out after releasing barrier")
 		}
 	})
+}
+
+func TestServeBroker_ProbeHandshakeReportsSchemaVersionAndExitsCleanly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("UDS broker is Unix-only")
+	}
+	lapHome, err := os.MkdirTemp("/tmp", "lap-bprobe-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(lapHome)
+	sockPath := filepath.Join(lapHome, "mcp.sock")
+	t.Setenv("LAP_HOME", lapHome)
+	t.Setenv("LAP_MCP_BROKER_SOCK", sockPath)
+
+	brokerCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan struct{})
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ServeBroker(brokerCtx, "0.1.22-test", BrokerOptions{
+			SocketPath:             sockPath,
+			IdleTimeout:            5 * time.Second,
+			DisableHotReload:       true,
+			DisableBackgroundPrune: true,
+			Ready:                  ready,
+		})
+	}()
+	select {
+	case <-ready:
+	case err := <-errCh:
+		t.Fatalf("ServeBroker exited before ready: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ServeBroker ready")
+	}
+
+	conn, err := net.DialTimeout("unix", sockPath, time.Second)
+	if err != nil {
+		t.Fatalf("dial broker: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	if _, err := conn.Write([]byte("{\"v\":1,\"version\":\"probe\",\"probe\":true}\n")); err != nil {
+		t.Fatalf("write probe hello: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	line, err := br.ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read probe ack: %v", err)
+	}
+	var ack brokerAck
+	if err := json.Unmarshal(line, &ack); err != nil {
+		t.Fatalf("unmarshal probe ack: %v (%q)", err, string(line))
+	}
+	if !ack.OK || ack.Version != "0.1.22-test" || ack.PID != os.Getpid() || ack.SchemaVersion != store.CurrentReaderSchemaVersion {
+		t.Fatalf("unexpected broker probe ack: %+v", ack)
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("ServeBroker shutdown error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ServeBroker shutdown")
+	}
 }
