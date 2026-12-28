@@ -11,6 +11,8 @@ import (
 	"github.com/OffloopHQ/local-agent-protocol/core-go/internal/store"
 )
 
+const defaultCLIVerifySample = 1000
+
 func openStoreReadOnly(ctx context.Context) (*store.Store, error) {
 	dbPath, err := paths.StateDBPath()
 	if err != nil {
@@ -21,6 +23,35 @@ func openStoreReadOnly(ctx context.Context) (*store.Store, error) {
 		return nil, err
 	}
 	return st, nil
+}
+
+func openNormalizedStoreNoMigrate(ctx context.Context, action string) (*store.Store, error) {
+	dbPath, err := paths.StateDBPath()
+	if err != nil {
+		return nil, err
+	}
+	stRO, _, err := store.OpenForReader(ctx, dbPath, store.OpenForReaderOpts{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	if !stRO.NormalizedTranscriptSchema() {
+		_ = stRO.Close()
+		return nil, fmt.Errorf("%s requires normalized compressed transcript schema (database is on a pre-compression schema and was left unmodified)", action)
+	}
+	_ = stRO.Close()
+
+	stRW, mode, err := store.OpenForReader(ctx, dbPath, store.OpenForReaderOpts{
+		ReadOnly:      false,
+		BusyTimeoutMs: 10000,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if mode != store.ReaderDBModeRWIndexed || !stRW.NormalizedTranscriptSchema() {
+		_ = stRW.Close()
+		return nil, fmt.Errorf("%s requires writable normalized transcript schema", action)
+	}
+	return stRW, nil
 }
 
 func newCompactCmd() *cobra.Command {
@@ -39,6 +70,7 @@ func newCompactCmd() *cobra.Command {
 		enableIncrementalVacuum bool
 		fullVacuum              bool
 		decompressAll           bool
+		downgradeLegacy         bool
 		verifyFTS               bool
 		verifySample            int
 		rebuildFTS              bool
@@ -47,12 +79,15 @@ func newCompactCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:          "compact",
 		Short:        "Losslessly compress cold transcript snippets (Zstd) and maintain FTS5",
-		Long:         "Performs resumable, zero-FTS-write Zstd compression on cold transcript_events outside the recent plaintext hot window, reclaims freed SQLite pages via incremental_vacuum/VACUUM, and supports Go-driven FTS5 consistency verification and rebuild.",
+		Long:         "Performs resumable, zero-FTS-write Zstd compression on cold transcript_events outside the recent plaintext hot window, reclaims freed SQLite pages via incremental_vacuum/VACUUM, and supports Go-driven FTS5 consistency verification, rebuild, and lossless legacy schema downgrade.",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// Validate mutually exclusive actions and flags BEFORE opening or migrating state.db.
 			modeCount := 0
 			if decompressAll {
+				modeCount++
+			}
+			if downgradeLegacy {
 				modeCount++
 			}
 			if rebuildFTS {
@@ -62,10 +97,16 @@ func newCompactCmd() *cobra.Command {
 				modeCount++
 			}
 			if modeCount > 1 {
-				return fmt.Errorf("--decompress-all, --rebuild-fts, and --verify-fts are mutually exclusive")
+				return fmt.Errorf("--decompress-all, --downgrade-legacy-schema, --rebuild-fts, and --verify-fts are mutually exclusive")
 			}
-			if dryRun && (decompressAll || rebuildFTS) {
-				return fmt.Errorf("--dry-run cannot be combined with --decompress-all or --rebuild-fts")
+			if dryRun && (decompressAll || downgradeLegacy || rebuildFTS) {
+				return fmt.Errorf("--dry-run cannot be combined with --decompress-all, --downgrade-legacy-schema, or --rebuild-fts")
+			}
+			if downgradeLegacy && (budget > 0 || fullVacuum || enableIncrementalVacuum) {
+				return fmt.Errorf("--downgrade-legacy-schema cannot be combined with --budget, --full-vacuum, or --enable-incremental-vacuum")
+			}
+			if verifySample < 0 {
+				return fmt.Errorf("--verify-sample must be >= 0")
 			}
 
 			// Read-only / non-migrating actions (--verify-fts and --dry-run) must never run Goose migrations.
@@ -102,8 +143,12 @@ func newCompactCmd() *cobra.Command {
 						return pErr
 					}
 				} else {
-					fmt.Fprintf(cmd.OutOrStdout(), "FTS consistency ok=%v (structuralChecked=%v, events=%d, ftsDocs=%d, checked=%d, missing=%d, orphan=%d, mismatched=%d, %d ms)\n",
-						rep.OK, rep.StructuralChecked, rep.TotalEvents, rep.TotalFTSDocs, rep.CheckedRows, rep.MissingRows, rep.OrphanRows, rep.MismatchedRows, rep.DurationMs)
+					verifyMode := "full"
+					if verifySample > 0 {
+						verifyMode = fmt.Sprintf("sampled(%d)", verifySample)
+					}
+					fmt.Fprintf(cmd.OutOrStdout(), "FTS consistency ok=%v (mode=%s, structuralChecked=%v, events=%d, ftsDocs=%d, checked=%d, missing=%d, orphan=%d, mismatched=%d, %d ms)\n",
+						rep.OK, verifyMode, rep.StructuralChecked, rep.TotalEvents, rep.TotalFTSDocs, rep.CheckedRows, rep.MissingRows, rep.OrphanRows, rep.MismatchedRows, rep.DurationMs)
 				}
 				if !rep.OK {
 					return fmt.Errorf("transcript_fts consistency check failed (missing=%d, orphan=%d, mismatched=%d)",
@@ -156,9 +201,49 @@ func newCompactCmd() *cobra.Command {
 				return nil
 			}
 
+			if decompressAll {
+				st, err := openNormalizedStoreNoMigrate(cmd.Context(), "--decompress-all")
+				if err != nil {
+					return err
+				}
+				defer st.Close()
+				n, err := st.DecompressAllTranscriptSnippets(cmd.Context(), batchSize)
+				if err != nil {
+					return err
+				}
+				if wantsJSON(cmd, jsonOut) {
+					return printJSONTo(cmd.OutOrStdout(), map[string]any{"decompressedRows": n})
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Decompressed %d transcript snippets to plaintext.\n", n)
+				return nil
+			}
+
+			if downgradeLegacy {
+				st, err := openNormalizedStoreNoMigrate(cmd.Context(), "--downgrade-legacy-schema")
+				if err != nil {
+					return err
+				}
+				defer st.Close()
+				rep, err := st.DowngradeLegacyTranscriptSchema(cmd.Context(), batchSize)
+				if err != nil {
+					return err
+				}
+				if wantsJSON(cmd, jsonOut) {
+					return printJSONTo(cmd.OutOrStdout(), rep)
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Downgraded transcript schema to v%d (decompressed=%d, state.db: %.1f MB -> %.1f MB, %d ms).\n",
+					rep.SchemaVersion,
+					rep.DecompressedRows,
+					float64(rep.DBBytesBefore)/(1024*1024),
+					float64(rep.DBBytesAfter)/(1024*1024),
+					rep.DurationMs,
+				)
+				return nil
+			}
+
 			// Validate compact options before opening/migrating when running default compact mode.
 			var lvl store.CompressionLevel
-			if !decompressAll && !rebuildFTS {
+			if !rebuildFTS {
 				var err error
 				lvl, err = store.ParseCompressionLevel(level)
 				if err != nil {
@@ -174,18 +259,6 @@ func newCompactCmd() *cobra.Command {
 				return err
 			}
 			defer st.Close()
-
-			if decompressAll {
-				n, err := st.DecompressAllTranscriptSnippets(cmd.Context(), batchSize)
-				if err != nil {
-					return err
-				}
-				if wantsJSON(cmd, jsonOut) {
-					return printJSONTo(cmd.OutOrStdout(), map[string]any{"decompressedRows": n})
-				}
-				fmt.Fprintf(cmd.OutOrStdout(), "Decompressed %d transcript snippets to plaintext.\n", n)
-				return nil
-			}
 
 			if rebuildFTS {
 				rep, err := st.RebuildTranscriptFTS(cmd.Context())
@@ -243,9 +316,10 @@ func newCompactCmd() *cobra.Command {
 	cmd.Flags().IntVar(&incVacuumPages, "incremental-vacuum-pages", 0, "Page cap for PRAGMA incremental_vacuum (0 = all when unbounded, 256 when budgeted)")
 	cmd.Flags().BoolVar(&enableIncrementalVacuum, "enable-incremental-vacuum", false, "Switch legacy upgraded DB to auto_vacuum=INCREMENTAL via one-time VACUUM (unbounded only)")
 	cmd.Flags().BoolVar(&fullVacuum, "full-vacuum", false, "Run full WAL checkpoint + VACUUM after compaction (unbounded only)")
-	cmd.Flags().BoolVar(&decompressAll, "decompress-all", false, "Decode all compressed snippets back to plaintext (required before v9->v8 downgrade)")
+	cmd.Flags().BoolVar(&decompressAll, "decompress-all", false, "Decode all compressed snippets back to plaintext (required before legacy schema downgrade)")
+	cmd.Flags().BoolVar(&downgradeLegacy, "downgrade-legacy-schema", false, "Decode all compressed snippets and downgrade transcript schema back to legacy v8 for older LAP binaries")
 	cmd.Flags().BoolVar(&verifyFTS, "verify-fts", false, "Verify contentless_delete FTS5 consistency against transcript_events (opens read-only)")
-	cmd.Flags().IntVar(&verifySample, "verify-sample", 0, "Maximum rows to content-verify (0 = full streaming verification)")
+	cmd.Flags().IntVar(&verifySample, "verify-sample", defaultCLIVerifySample, "Maximum rows to content-verify (default 1000; 0 = full streaming verification; structural and missing/orphan checks always cover all rows)")
 	cmd.Flags().BoolVar(&rebuildFTS, "rebuild-fts", false, "Rebuild transcript_fts from decoded transcript_events")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output JSON report")
 	return cmd

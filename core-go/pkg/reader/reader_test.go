@@ -1049,3 +1049,113 @@ func TestReader_AllowWritableLegacyTranscriptSchema_OptInBoundariesAndIncrementa
 		t.Fatalf("v7 DB must remain ro_compat even with AllowWritableLegacyTranscriptSchema=true, got %q", v7Resp.DBMode)
 	}
 }
+
+func TestReader_AutoCompactsColdRowsAcrossSearches(t *testing.T) {
+	ctx := context.Background()
+	tmp, dbPath, codexHome, _, _ := isolateReaderEnv(t)
+
+	// Create a real Codex session file with a compressible message so Reader hydration passes end-to-end.
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	codexDir := filepath.Join(codexHome, "sessions", "2026", "12", "28")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := strings.Repeat("auto compact reader compressible transcript segment ", 18)
+	coldText := "cold_auto_compact_probe_token " + payload
+	codexFile := filepath.Join(codexDir, "rollout-2026-12-28T10-00-00-auto-compact-1.jsonl")
+	codexLines := strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":"auto-compact-1","cwd":%q}}`, nowISO, tmp),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`, nowISO, coldText),
+	}, "\n") + "\n"
+	if err := os.WriteFile(codexFile, []byte(codexLines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// First search syncs the real Codex session into a fresh normalized v9 DB (still within 5,000-row hot window).
+	rdr := reader.New(reader.Config{DBPath: dbPath})
+	resp1, err := rdr.Search(ctx, reader.SearchRequest{
+		V:         1,
+		Query:     "cold_auto_compact_probe_token",
+		Providers: []string{"codex"},
+		Limit:     5,
+	})
+	if err != nil {
+		t.Fatalf("initial Reader.Search failed: %v", err)
+	}
+	if len(resp1.Hits) != 1 || resp1.DBMode != string(store.ReaderDBModeRWIndexed) {
+		t.Fatalf("expected 1 hit in rw_indexed mode, got mode=%q hits=%+v", resp1.DBMode, resp1.Hits)
+	}
+
+	// Push the real session's event outside the 5,000-event hot window by inserting 5,020 newer events.
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make([]*store.TranscriptEvent, 0, 5020)
+	for i := 1; i <= 5020; i++ {
+		events = append(events, &store.TranscriptEvent{
+			SessionURI:  "lap://claude/auto-reader-filler",
+			Seq:         i,
+			Role:        "tool",
+			Kind:        "tool_result",
+			TextSnippet: payload,
+			RawFile:     filepath.Join(tmp, "filler.jsonl"),
+			RawOffset:   int64(i * 1024),
+			RawLen:      1024,
+			CreatedAt:   int64(10000 + i),
+		})
+	}
+	if err := st.InsertTranscriptEventsBatch(ctx, events); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	// With LAP_DISABLE_AUTO_COMPACT=1, Search must NOT compress any rows.
+	t.Setenv("LAP_DISABLE_AUTO_COMPACT", "1")
+	if _, err := rdr.Search(ctx, reader.SearchRequest{
+		V:         1,
+		Query:     "cold_auto_compact_probe_token",
+		Providers: []string{"codex"},
+		Limit:     5,
+	}); err != nil {
+		t.Fatalf("Reader.Search with auto-compact disabled failed: %v", err)
+	}
+	countCompressed := func() int {
+		t.Helper()
+		chkDB, err := sql.Open("sqlite", "file:"+store.EscapeSQLiteURIPath(dbPath)+"?mode=ro")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer chkDB.Close()
+		var n int
+		if err := chkDB.QueryRow(`SELECT COUNT(*) FROM transcript_events WHERE snippet_codec = 1`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := countCompressed(); n != 0 {
+		t.Fatalf("expected 0 compressed rows when LAP_DISABLE_AUTO_COMPACT=1, got %d", n)
+	}
+
+	// Re-enable auto-compact: Search automatically compresses all 21 cold rows and still returns the cold hit!
+	t.Setenv("LAP_DISABLE_AUTO_COMPACT", "")
+	resp2, err := rdr.Search(ctx, reader.SearchRequest{
+		V:         1,
+		Query:     "cold_auto_compact_probe_token",
+		Providers: []string{"codex"},
+		Limit:     5,
+	})
+	if err != nil {
+		t.Fatalf("Reader.Search with auto-compact enabled failed: %v", err)
+	}
+	if resp2.DBMode != string(store.ReaderDBModeRWIndexed) || len(resp2.PartialReasons) != 0 {
+		t.Fatalf("expected clean rw_indexed search, got mode=%q partial=%v", resp2.DBMode, resp2.PartialReasons)
+	}
+	if len(resp2.Hits) != 1 || !strings.Contains(resp2.Hits[0].Snippet, "cold_auto_compact_probe_token") {
+		t.Fatalf("expected cold hit with decoded snippet after auto-compact, got %+v", resp2.Hits)
+	}
+	if n := countCompressed(); n != 21 {
+		t.Fatalf("expected 21 cold rows auto-compressed by Reader.Search, got %d", n)
+	}
+}

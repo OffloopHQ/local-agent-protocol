@@ -139,6 +139,14 @@ func newSyncCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if st.NormalizedTranscriptSchema() {
+				autoOpts := store.DefaultAutoCompactOpts()
+				autoOpts.Budget = 500 * time.Millisecond
+				if fullScan {
+					autoOpts.Budget = 2 * time.Second
+				}
+				_, _, _ = st.MaybeAutoCompactTranscripts(cmd.Context(), autoOpts)
+			}
 			if quiet {
 				return nil
 			}

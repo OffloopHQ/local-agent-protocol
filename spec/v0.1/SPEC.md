@@ -66,6 +66,32 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 3. Drivers reading external harness SQLite databases (such as `~/.codex/state_*.sqlite`) MUST open them strictly read-only (`mode=ro`).
 4. Drivers MUST NOT read private credential key files (such as `~/.claude/daemon/*.key` or `~/.claude/sessions/*.key`); active session discovery MUST use official CLI/RPC/Hook/MCP interfaces.
 
+### 5.1 Normalized Transcript Storage, Compression & Rollback (Schema v9)
+
+To support portable, language-neutral implementations alongside Go migration `0009`, schema v9 defines the following physical storage contract:
+
+1. **Lookup & metadata tables**:
+   - `transcript_session_refs(id INTEGER PRIMARY KEY AUTOINCREMENT, session_uri TEXT NOT NULL UNIQUE)`
+   - `transcript_path_refs(id INTEGER PRIMARY KEY AUTOINCREMENT, raw_file TEXT NOT NULL UNIQUE)`
+   - `transcript_storage_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)` — stores resumable compaction cursor (`compact_after_id`) and automatic compaction cooldown timestamp (`auto_compact_last_completed_ms`).
+2. **Normalized `transcript_events` columns**:
+   - Replaces inline `session_uri` and `raw_file` with integer foreign-key references `session_ref_id` and `raw_file_ref_id` plus `INDEX idx_transcript_events_session(session_ref_id, seq)`.
+   - Adds `snippet_codec INTEGER NOT NULL DEFAULT 0` and `snippet_blob BLOB`:
+     - `snippet_codec = 0`: uncompressed UTF-8 text stored in `text_snippet` (`snippet_blob IS NULL`).
+     - `snippet_codec = 1`: single standard Zstandard frame (RFC 8878) stored in `snippet_blob` with `text_snippet = ''`. Decoders MUST reject empty blobs, invalid Zstd frames, and decoded payloads exceeding the 1 MiB safety cap (`1048576` bytes).
+   - Unknown `snippet_codec` values MUST fail explicitly rather than silently returning empty text.
+3. **Contentless FTS5 contract**:
+   - `transcript_fts` uses `fts5(text_snippet, tool_name, files_touched, content='', contentless_delete=1)` with no SQLite triggers.
+   - Application writes MUST insert, delete, and update `transcript_fts` synchronously in the same SQLite transaction as `transcript_events`.
+   - Physical compaction (`snippet_codec` `0 <-> 1` with identical decoded text) MUST NOT modify `transcript_fts` and MUST use compare-and-swap guards so concurrent logical updates are never overwritten.
+4. **Automatic bounded compaction**:
+   - New databases SHOULD set `PRAGMA auto_vacuum = INCREMENTAL` before table creation.
+   - Implementations MAY run time-bounded, resumable cold-snippet compaction (keeping the newest 5,000 events plaintext) on sync/search/maintenance paths, honoring `LAP_DISABLE_AUTO_COMPACT=1` to disable automatic runs.
+5. **Shared-database upgrade & rollback**:
+   - Schema v9 removes the inline `session_uri` column from `transcript_events`; older LAP binaries (`<= v0.1.21`) MUST NOT write to a v9 database.
+   - Before upgrading a shared `~/.agents/lap/state.db`, operators SHOULD stop running legacy `agents mcp` processes connected to that database, take a consistent backup snapshot, run the upgraded CLI to complete migration, and then restart `agents mcp`.
+   - Lossless downgrade from v9 back to legacy schema v8 MUST decompress all rows (`snippet_codec = 0`) before running migration `0009` Down (`agents compact --downgrade-legacy-schema`), and migration `0009` Down MUST abort if any row still has `snippet_codec != 0`.
+
 ## 6. OSC 7501 Program Status Integration
 
 1. Implementations SHOULD parse OSC 7501 (`ESC ] 7501 ; ... ESC \`) and `OSC 133` prompt marks when observing terminal sessions.

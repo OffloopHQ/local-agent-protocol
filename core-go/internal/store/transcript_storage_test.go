@@ -1604,3 +1604,253 @@ func TestTranscriptCompressionMigration_HighWaterSequence_EmptyDeletedTailNonPos
 		}
 	})
 }
+
+func TestMaybeAutoCompactTranscripts_DrainCooldownDisableAndLockSafety(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "auto-compact.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 1. Small DB (<= HotWindowEvents): zero writes, must not stall even under external write lock.
+	for i := 1; i <= 10; i++ {
+		if err := st.InsertTranscriptEvent(ctx, &TranscriptEvent{
+			SessionURI:  "lap://codex/auto-small",
+			Seq:         i,
+			Role:        "tool",
+			Kind:        "tool_result",
+			TextSnippet: makeCompressibleSnippet(fmt.Sprintf("small_%02d", i), 14),
+			RawFile:     "/tmp/auto-small.jsonl",
+			RawOffset:   int64(i * 700),
+			RawLen:      700,
+			CreatedAt:   int64(1000 + i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writerDB, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writerDB.Close()
+	wTx, err := writerDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wTx.ExecContext(ctx, `INSERT OR IGNORE INTO transcript_storage_meta(key, value) VALUES ('lock_probe_small', '1')`); err != nil {
+		_ = wTx.Rollback()
+		t.Fatal(err)
+	}
+	t0 := time.Now()
+	repSmall, ranSmall, err := st.MaybeAutoCompactTranscripts(ctx, AutoCompactOpts{
+		Budget:          150 * time.Millisecond,
+		Cooldown:        15 * time.Minute,
+		HotWindowEvents: 5000,
+	})
+	if err != nil {
+		_ = wTx.Rollback()
+		t.Fatalf("small DB auto-compact under lock failed: %v", err)
+	}
+	if !ranSmall || repSmall == nil || repSmall.RowsCompressed != 0 || repSmall.LockBusyStopped || time.Since(t0) > 500*time.Millisecond {
+		_ = wTx.Rollback()
+		t.Fatalf("expected fast zero-write pass on small DB, got ran=%v rep=%+v elapsed=%v", ranSmall, repSmall, time.Since(t0))
+	}
+	if err := wTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Add cold rows beyond HotWindowEvents=5, verify multi-pass drain ignores cooldown while cursor > 0,
+	//    then enters O(1) zero-write cooldown once complete, and re-runs once cooldown expires.
+	for i := 11; i <= 35; i++ {
+		if err := st.InsertTranscriptEvent(ctx, &TranscriptEvent{
+			SessionURI:  "lap://codex/auto-drain",
+			Seq:         i,
+			Role:        "tool",
+			Kind:        "tool_result",
+			TextSnippet: makeCompressibleSnippet(fmt.Sprintf("auto_row_%03d", i), 16),
+			RawFile:     "/tmp/auto-drain.jsonl",
+			RawOffset:   int64(i * 800),
+			RawLen:      800,
+			CreatedAt:   int64(2000 + i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Kill switch must skip without touching rows.
+	t.Setenv(autoCompactDisableEnvKey, "1")
+	if repOff, ranOff, err := st.MaybeAutoCompactTranscripts(ctx, AutoCompactOpts{
+		Budget:          2 * time.Second,
+		Cooldown:        15 * time.Minute,
+		HotWindowEvents: 5,
+	}); err != nil || ranOff || repOff != nil {
+		t.Fatalf("expected kill switch to skip auto-compact, got ran=%v rep=%+v err=%v", ranOff, repOff, err)
+	}
+	t.Setenv(autoCompactDisableEnvKey, "")
+
+	fakeNow := time.Unix(1_700_000_000, 0)
+	nowFn := func() time.Time { return fakeNow }
+
+	// Seed a non-zero cursor and recent last-completed timestamp to verify mid-drain ignores cooldown!
+	if err := writeCompactCursor(ctx, st.sqldb, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAutoCompactLastCompletedMsBounded(ctx, st.sqldb, fakeNow.UnixMilli(), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	repMid, ranMid, err := st.MaybeAutoCompactTranscripts(ctx, AutoCompactOpts{
+		Budget:          2 * time.Second,
+		Cooldown:        15 * time.Minute,
+		HotWindowEvents: 5,
+		BatchSize:       10,
+		Now:             nowFn,
+	})
+	if err != nil || !ranMid || repMid == nil || repMid.RowsCompressed == 0 {
+		t.Fatalf("expected non-zero cursor to bypass cooldown and compress cold rows, got ran=%v rep=%+v err=%v", ranMid, repMid, err)
+	}
+
+	// Complete any remaining cold rows (rows 1..5 were before seeded cursor).
+	fakeNow = fakeNow.Add(20 * time.Minute)
+	repFull, ranFull, err := st.MaybeAutoCompactTranscripts(ctx, AutoCompactOpts{
+		Budget:          2 * time.Second,
+		Cooldown:        15 * time.Minute,
+		HotWindowEvents: 5,
+		BatchSize:       10,
+		Now:             nowFn,
+	})
+	if err != nil || !ranFull || repFull == nil || repFull.HasMore {
+		t.Fatalf("expected full sweep after cooldown expiry, got ran=%v rep=%+v err=%v", ranFull, repFull, err)
+	}
+
+	// Verify 30 cold rows compressed, 5 newest hot rows remain plaintext.
+	var compCount, plainCount int
+	if err := st.sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events WHERE snippet_codec = 1`).Scan(&compCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_events WHERE snippet_codec = 0`).Scan(&plainCount); err != nil {
+		t.Fatal(err)
+	}
+	if compCount != 30 || plainCount != 5 {
+		t.Fatalf("expected 30 compressed + 5 hot plaintext rows, got compressed=%d plain=%d", compCount, plainCount)
+	}
+
+	// Inside cooldown: must return (nil, false, nil) immediately with ZERO writes even under external write lock!
+	fakeNow = fakeNow.Add(5 * time.Minute)
+	wTx2, err := writerDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wTx2.ExecContext(ctx, `INSERT OR IGNORE INTO transcript_storage_meta(key, value) VALUES ('lock_probe_cool', '1')`); err != nil {
+		_ = wTx2.Rollback()
+		t.Fatal(err)
+	}
+	repCool, ranCool, err := st.MaybeAutoCompactTranscripts(ctx, AutoCompactOpts{
+		Budget:          150 * time.Millisecond,
+		Cooldown:        15 * time.Minute,
+		HotWindowEvents: 5,
+		Now:             nowFn,
+	})
+	_ = wTx2.Rollback()
+	if err != nil || ranCool || repCool != nil {
+		t.Fatalf("expected O(1) skip during cooldown, got ran=%v rep=%+v err=%v", ranCool, repCool, err)
+	}
+
+	// Cooldown=0 bypasses cooldown (used by explicit maintenance passes like `agents gc` / MCP broker).
+	repMaint, ranMaint, err := st.MaybeAutoCompactTranscripts(ctx, AutoCompactOpts{
+		Budget:          time.Second,
+		Cooldown:        0,
+		HotWindowEvents: 5,
+		Now:             nowFn,
+	})
+	if err != nil || !ranMaint || repMaint == nil {
+		t.Fatalf("expected Cooldown=0 to run immediately, got ran=%v rep=%+v err=%v", ranMaint, repMaint, err)
+	}
+
+	// FTS must stay 100% consistent after auto-compaction.
+	vRep, err := st.VerifyTranscriptFTSConsistency(ctx, FTSVerifyOpts{})
+	if err != nil || !vRep.OK {
+		t.Fatalf("FTS verify failed after auto-compact: %+v err=%v", vRep, err)
+	}
+}
+
+func TestDowngradeLegacyTranscriptSchema_RoundtripAndPreflight(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "downgrade-roundtrip.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	wantSnippets := make(map[int]string)
+	for i := 1; i <= 15; i++ {
+		txt := makeCompressibleSnippet(fmt.Sprintf("downgrade_tok_%02d", i), 16)
+		wantSnippets[i] = txt
+		if err := st.InsertTranscriptEvent(ctx, &TranscriptEvent{
+			SessionURI:  "lap://codex/downgrade-s1",
+			Seq:         i,
+			Role:        "tool",
+			Kind:        "tool_result",
+			TextSnippet: txt,
+			RawFile:     "/tmp/downgrade.jsonl",
+			RawOffset:   int64(i * 800),
+			RawLen:      800,
+			CreatedAt:   int64(3000 + i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cRep, err := st.CompactTranscriptSnippets(ctx, CompactOpts{HotWindowEvents: 5, Level: CompressionLevelFast})
+	if err != nil || cRep.RowsCompressed != 10 {
+		t.Fatalf("expected 10 compressed rows before downgrade, got %+v err=%v", cRep, err)
+	}
+
+	// Disk space preflight rejection must leave v9 schema and compressed rows untouched.
+	origAvail := availableDiskBytesFn
+	availableDiskBytesFn = func(string) (uint64, error) { return 1024, nil }
+	_, lowErr := st.DowngradeLegacyTranscriptSchema(ctx, 5)
+	availableDiskBytesFn = origAvail
+	if !errors.Is(lowErr, ErrInsufficientDiskSpace) {
+		t.Fatalf("expected ErrInsufficientDiskSpace on downgrade preflight, got %v", lowErr)
+	}
+	if !st.NormalizedTranscriptSchema() {
+		t.Fatalf("expected schema to remain normalized after disk-space preflight rejection")
+	}
+
+	// Real downgrade: decompresses all 10 rows and downgrades to v8 with full text & FTS intact.
+	dRep, err := st.DowngradeLegacyTranscriptSchema(ctx, 5)
+	if err != nil {
+		t.Fatalf("DowngradeLegacyTranscriptSchema failed: %v", err)
+	}
+	if dRep.DecompressedRows != 10 || dRep.SchemaVersion != LegacyWritableReaderSchemaVersion {
+		t.Fatalf("unexpected downgrade report: %+v", dRep)
+	}
+	if st.NormalizedTranscriptSchema() {
+		t.Fatalf("expected store.NormalizedTranscriptSchema() == false after downgrade")
+	}
+	// Repeating downgrade on legacy schema must fail cleanly.
+	if _, err := st.DowngradeLegacyTranscriptSchema(ctx, 5); err == nil {
+		t.Fatalf("expected second downgrade on legacy schema to return error")
+	}
+
+	// Verify schema version == 8 and legacy FTS + all 15 rows are intact!
+	var ver int64
+	if err := st.sqldb.QueryRowContext(ctx, `SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`).Scan(&ver); err != nil || ver != LegacyWritableReaderSchemaVersion {
+		t.Fatalf("expected goose version %d, got %d err=%v", LegacyWritableReaderSchemaVersion, ver, err)
+	}
+	for seq, want := range wantSnippets {
+		var got string
+		if err := st.sqldb.QueryRowContext(ctx, `SELECT text_snippet FROM transcript_events WHERE session_uri = 'lap://codex/downgrade-s1' AND seq = ?`, seq).Scan(&got); err != nil {
+			t.Fatalf("read legacy row seq=%d: %v", seq, err)
+		}
+		if got != want {
+			t.Fatalf("row seq=%d snippet mismatch after downgrade", seq)
+		}
+	}
+	hits, err := st.SearchTranscripts(ctx, "downgrade_tok_01", 5)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("expected legacy FTS search to find downgrade_tok_01, got %+v err=%v", hits, err)
+	}
+}

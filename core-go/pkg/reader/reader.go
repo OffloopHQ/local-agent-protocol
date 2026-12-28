@@ -31,11 +31,12 @@ const (
 	minReadMaxChars     = 512
 	maxReadMaxChars     = 65_536
 
-	defaultTimeoutMs         = 8_000
-	minTimeoutMs             = 100
-	maxTimeoutMs             = 30_000
-	minSyncRemainingBudget   = 400 * time.Millisecond
-	minQueryReserveAfterSync = 300 * time.Millisecond
+	defaultTimeoutMs              = 8_000
+	minTimeoutMs                  = 100
+	maxTimeoutMs                  = 30_000
+	minSyncRemainingBudget        = 400 * time.Millisecond
+	minQueryReserveAfterSync      = 300 * time.Millisecond
+	minAutoCompactRemainingBudget = 1500 * time.Millisecond
 
 	snippetTruncatedFloorBytes = 4092
 )
@@ -982,6 +983,14 @@ func (r *Reader) tryBoundedSync(ctx context.Context, st *store.Store, dbPath str
 	}
 	if syncRep != nil && syncRep.OversizedDrainPaused > 0 {
 		pushUnique(partialReasons, "sync_budget_exceeded")
+	} else if syncErr == nil && st.NormalizedTranscriptSchema() && ctx.Err() == nil {
+		canAutoCompact := true
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < minAutoCompactRemainingBudget {
+			canAutoCompact = false
+		}
+		if canAutoCompact {
+			_, _, _ = st.MaybeAutoCompactTranscripts(ctx, store.DefaultAutoCompactOpts())
+		}
 	}
 	return syncRep, true
 }

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -557,7 +558,183 @@ type CompactReport struct {
 	DurationMs          int64            `json:"durationMs"`
 }
 
-const compactCursorMetaKey = "compact_after_id"
+const (
+	compactCursorMetaKey            = "compact_after_id"
+	autoCompactLastCompletedMetaKey = "auto_compact_last_completed_ms"
+	autoCompactDisableEnvKey        = "LAP_DISABLE_AUTO_COMPACT"
+
+	defaultAutoCompactBudget      = 150 * time.Millisecond
+	defaultAutoCompactCooldown    = 15 * time.Minute
+	defaultAutoCompactBatchSize   = 200
+	defaultAutoCompactVacuumPages = 1024
+	autoCompactFreelistKeepGoing  = 512
+)
+
+// AutoCompactOpts controls automatic, time-bounded background cold-snippet compaction.
+type AutoCompactOpts struct {
+	// Budget caps wall-clock time per invocation (defaults to 150ms when <= 0).
+	Budget time.Duration
+	// Cooldown skips scanning for this duration after a full cold sweep completes
+	// (0 disables cooldown, e.g. for explicit maintenance passes).
+	Cooldown time.Duration
+	// HotWindowEvents keeps the latest N events uncompressed (0 defaults to 5000).
+	HotWindowEvents int
+	// BatchSize is the per-transaction candidate batch size (0 defaults to 200).
+	BatchSize int
+	// IncrementalVacuumPages caps pages reclaimed per pass when auto_vacuum=INCREMENTAL (0 defaults to 1024).
+	IncrementalVacuumPages int
+	// Now overrides time.Now for deterministic tests.
+	Now func() time.Time
+}
+
+// DefaultAutoCompactOpts returns bounded, low-latency defaults for automatic cold compaction
+// on interactive search and sync paths.
+func DefaultAutoCompactOpts() AutoCompactOpts {
+	return AutoCompactOpts{
+		Budget:                 defaultAutoCompactBudget,
+		Cooldown:               defaultAutoCompactCooldown,
+		HotWindowEvents:        defaultCompactHotWindowEvents,
+		BatchSize:              defaultAutoCompactBatchSize,
+		IncrementalVacuumPages: defaultAutoCompactVacuumPages,
+	}
+}
+
+func isAutoCompactDisabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(autoCompactDisableEnvKey))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func readAutoCompactLastCompletedMs(ctx context.Context, q sqlRowQueryer) (int64, error) {
+	var raw string
+	err := q.QueryRowContext(ctx, `SELECT value FROM transcript_storage_meta WHERE key = ?`, autoCompactLastCompletedMetaKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	v, parseErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if parseErr != nil || v < 0 {
+		return 0, nil
+	}
+	return v, nil
+}
+
+func writeAutoCompactLastCompletedMsBounded(ctx context.Context, sqldb *sql.DB, nowMs int64, busyBudget time.Duration) error {
+	conn, err := sqldb.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	var origBusyMs int
+	var hasOrigBusy bool
+	if bErr := conn.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&origBusyMs); bErr == nil {
+		hasOrigBusy = true
+		defer func() {
+			_, _ = conn.ExecContext(context.Background(), fmt.Sprintf(`PRAGMA busy_timeout=%d`, origBusyMs))
+		}()
+	}
+	remMs := int(busyBudget.Milliseconds())
+	if remMs < 1 {
+		remMs = 1
+	}
+	if hasOrigBusy && origBusyMs > 0 && remMs > origBusyMs {
+		remMs = origBusyMs
+	}
+	_, _ = conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, remMs))
+
+	_, err = conn.ExecContext(ctx, `
+		INSERT INTO transcript_storage_meta (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+	`, autoCompactLastCompletedMetaKey, strconv.FormatInt(nowMs, 10))
+	if err != nil && ctx.Err() == nil && isSQLiteBusyErr(err) {
+		return nil
+	}
+	return err
+}
+
+// MaybeAutoCompactTranscripts runs a single time-bounded, resumable cold-snippet compaction
+// pass when the database uses the normalized transcript schema and is not within its
+// post-sweep cooldown window.
+//
+// Invariants:
+//   - Returns (nil, false, nil) immediately when disabled via LAP_DISABLE_AUTO_COMPACT=1,
+//     when on a legacy pre-compression schema, or when caught up inside Cooldown (O(1) read, zero writes).
+//   - Never waits for Cooldown while a multi-pass drain (compact_after_id > 0) or incremental
+//     freelist reclamation backlog is still making progress.
+//   - Performs zero writes on small databases (<= HotWindowEvents) so external write locks never stall it.
+func (s *Store) MaybeAutoCompactTranscripts(ctx context.Context, opts AutoCompactOpts) (*CompactReport, bool, error) {
+	if !s.normalizedTranscripts || ctx.Err() != nil || isAutoCompactDisabled() {
+		return nil, false, nil
+	}
+	if opts.Budget <= 0 {
+		opts.Budget = defaultAutoCompactBudget
+	}
+	if opts.Cooldown < 0 {
+		opts.Cooldown = 0
+	}
+	if opts.HotWindowEvents == 0 {
+		opts.HotWindowEvents = defaultCompactHotWindowEvents
+	}
+	if opts.BatchSize <= 0 {
+		opts.BatchSize = defaultAutoCompactBatchSize
+	}
+	if opts.IncrementalVacuumPages <= 0 {
+		opts.IncrementalVacuumPages = defaultAutoCompactVacuumPages
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	cursor, err := readCompactCursor(ctx, s.sqldb)
+	if err != nil {
+		return nil, false, fmt.Errorf("read auto-compact cursor: %w", err)
+	}
+	if cursor == 0 && opts.Cooldown > 0 {
+		lastMs, err := readAutoCompactLastCompletedMs(ctx, s.sqldb)
+		if err != nil {
+			return nil, false, fmt.Errorf("read auto-compact cooldown: %w", err)
+		}
+		nowMs := nowFn().UnixMilli()
+		if lastMs > 0 && nowMs >= lastMs && nowMs-lastMs < opts.Cooldown.Milliseconds() {
+			return nil, false, nil
+		}
+	}
+
+	start := time.Now()
+	rep, err := s.CompactTranscriptSnippets(ctx, CompactOpts{
+		HotWindowEvents:        opts.HotWindowEvents,
+		Level:                  CompressionLevelFast,
+		BatchSize:              opts.BatchSize,
+		Budget:                 opts.Budget,
+		Resume:                 true,
+		IncrementalVacuum:      true,
+		IncrementalVacuumPages: opts.IncrementalVacuumPages,
+	})
+	if err != nil {
+		return rep, true, err
+	}
+
+	if rep.HotCutoffID > 0 && !rep.HasMore && !rep.LockBusyStopped {
+		moreVacuumNeeded := rep.AutoVacuumMode == "incremental" &&
+			rep.FreelistPagesAfter >= autoCompactFreelistKeepGoing &&
+			(!rep.IncrementalVacuumed || rep.FreelistPagesAfter < rep.FreelistPagesBefore)
+		if !moreVacuumNeeded {
+			rem := opts.Budget - time.Since(start)
+			if rem < 10*time.Millisecond {
+				rem = 10 * time.Millisecond
+			}
+			_ = writeAutoCompactLastCompletedMsBounded(ctx, s.sqldb, nowFn().UnixMilli(), rem)
+		}
+	}
+	return rep, true, nil
+}
 
 func readCompactCursor(ctx context.Context, q sqlRowQueryer) (int64, error) {
 	var raw string
@@ -711,6 +888,7 @@ func (s *Store) DecompressAllTranscriptSnippets(ctx context.Context, batchSize i
 	if err := writeCompactCursor(ctx, s.sqldb, 0); err != nil {
 		return total, err
 	}
+	_, _ = s.sqldb.ExecContext(ctx, `DELETE FROM transcript_storage_meta WHERE key = ?`, autoCompactLastCompletedMetaKey)
 	return total, nil
 }
 
@@ -1118,9 +1296,12 @@ func (s *Store) CompactTranscriptSnippets(ctx context.Context, opts CompactOpts)
 			}
 		} else if opts.IncrementalVacuum && avMode == 2 {
 			// Under a finite Budget, NEVER run unbounded incremental_vacuum or a blocking
-			// TRUNCATE checkpoint: skip vacuum once budget is exhausted or lock-busy stopped,
-			// otherwise bound busy_timeout & page count and use non-blocking PASSIVE checkpoint.
-			if !rep.LockBusyStopped && ctx.Err() == nil && setRemainingBusyTimeout() {
+			// TRUNCATE checkpoint: skip vacuum when there are no freelist pages to reclaim,
+			// or once budget is exhausted / lock-busy stopped; otherwise bound busy_timeout
+			// & page count and use non-blocking PASSIVE checkpoint.
+			var freeNow int64
+			_ = conn.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freeNow)
+			if freeNow > 0 && !rep.LockBusyStopped && ctx.Err() == nil && setRemainingBusyTimeout() {
 				pages := opts.IncrementalVacuumPages
 				if opts.Budget > 0 && pages <= 0 {
 					pages = 256

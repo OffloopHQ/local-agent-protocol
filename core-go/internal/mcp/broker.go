@@ -348,6 +348,12 @@ func ServeBroker(ctx context.Context, version string, opts BrokerOptions) error 
 				case <-ticker.C:
 					pruneCtx, cancel := context.WithTimeout(brokerCtx, 30*time.Second)
 					_, _ = st.PruneTranscriptRetention(pruneCtx, store.DefaultRetentionOpts())
+					if st.NormalizedTranscriptSchema() {
+						_, _, _ = st.MaybeAutoCompactTranscripts(pruneCtx, store.AutoCompactOpts{
+							Budget:   2 * time.Second,
+							Cooldown: 0,
+						})
+					}
 					cancel()
 				}
 			}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"time"
 
 	"github.com/pressly/goose/v3"
 
@@ -626,4 +627,74 @@ func migrateTranscriptCompressionDownTx(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("v9 down restore sqlite_sequence: %w", err)
 	}
 	return nil
+}
+
+// LegacyDowngradeReport summarizes a lossless rollback from normalized compressed
+// transcript storage back to the legacy denormalized transcript schema (v8).
+type LegacyDowngradeReport struct {
+	DecompressedRows int   `json:"decompressedRows"`
+	SchemaVersion    int64 `json:"schemaVersion"`
+	DBBytesBefore    int64 `json:"dbBytesBefore"`
+	DBBytesAfter     int64 `json:"dbBytesAfter"`
+	DurationMs       int64 `json:"durationMs"`
+}
+
+func preflightTranscriptDowngradeDiskSpace(dbPath string) error {
+	if dbPath == "" || isInMemoryDBPath(dbPath) {
+		return nil
+	}
+	dbBytes := fileSizeOrZero(dbPath) + fileSizeOrZero(dbPath+"-wal")
+	required := requiredTranscriptCompressionFreeBytes(dbBytes)
+	if required <= 0 {
+		return nil
+	}
+	avail, err := availableDiskBytesFn(filepath.Dir(dbPath))
+	if errors.Is(err, errDiskSpaceUnsupported) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check available disk space before legacy schema downgrade: %w", err)
+	}
+	if avail < uint64(required) {
+		return fmt.Errorf("%w: need at least %d bytes free to downgrade %s (db+wal=%d bytes), only %d bytes available",
+			ErrInsufficientDiskSpace, required, dbPath, dbBytes, avail)
+	}
+	return nil
+}
+
+// DowngradeLegacyTranscriptSchema decodes all compressed transcript snippets back to
+// plaintext (using old-blob CAS) and runs Goose DownTo(LegacyWritableReaderSchemaVersion)
+// so legacy LAP clients and MCP servers can open state.db again without data loss.
+func (s *Store) DowngradeLegacyTranscriptSchema(ctx context.Context, batchSize int) (*LegacyDowngradeReport, error) {
+	if !s.normalizedTranscripts {
+		return nil, errors.New("database is already on a pre-compression transcript schema")
+	}
+	if err := preflightTranscriptDowngradeDiskSpace(s.dbPath); err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	dbBefore := fileSizeOrZero(s.dbPath)
+
+	decompressed, err := s.DecompressAllTranscriptSnippets(ctx, batchSize)
+	if err != nil {
+		return nil, fmt.Errorf("decompress snippets before legacy downgrade: %w", err)
+	}
+
+	provider, err := newGooseProvider(s.sqldb)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := provider.DownTo(ctx, LegacyWritableReaderSchemaVersion); err != nil {
+		return nil, fmt.Errorf("downgrade transcript schema to v%d: %w", LegacyWritableReaderSchemaVersion, err)
+	}
+	s.normalizedTranscripts = false
+	_, _ = s.sqldb.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
+
+	return &LegacyDowngradeReport{
+		DecompressedRows: decompressed,
+		SchemaVersion:    LegacyWritableReaderSchemaVersion,
+		DBBytesBefore:    dbBefore,
+		DBBytesAfter:     fileSizeOrZero(s.dbPath),
+		DurationMs:       time.Since(start).Milliseconds(),
+	}, nil
 }

@@ -82,8 +82,12 @@ func TestCompactCLI_DryRunAndVerifyDoNotMigrateLegacyAndRejectConflictingFlags(t
 	// 1. Mutually exclusive / invalid flag combinations must fail BEFORE touching v8 DB.
 	for _, bad := range [][]string{
 		{"compact", "--dry-run", "--decompress-all"},
+		{"compact", "--dry-run", "--downgrade-legacy-schema"},
 		{"compact", "--dry-run", "--rebuild-fts"},
 		{"compact", "--verify-fts", "--rebuild-fts"},
+		{"compact", "--downgrade-legacy-schema", "--decompress-all"},
+		{"compact", "--downgrade-legacy-schema", "--budget", "100ms"},
+		{"compact", "--verify-fts", "--verify-sample", "-1"},
 		{"compact", "--budget", "100ms", "--full-vacuum"},
 		{"compact", "--budget", "100ms", "--enable-incremental-vacuum"},
 	} {
@@ -103,12 +107,18 @@ func TestCompactCLI_DryRunAndVerifyDoNotMigrateLegacyAndRejectConflictingFlags(t
 		t.Fatalf("--dry-run unexpectedly migrated v8 DB to v%d", ver)
 	}
 
-	// 3. --verify-fts on v8 DB opens read-only, errors cleanly, and leaves schema untouched.
-	if _, err := runCLI("compact", "--verify-fts", "--json"); err == nil {
-		t.Fatalf("expected --verify-fts on v8 DB to return error")
-	}
-	if ver := readSchemaVersion(t, dbPath); ver != 8 {
-		t.Fatalf("--verify-fts unexpectedly migrated v8 DB to v%d", ver)
+	// 3. --verify-fts, --decompress-all, and --downgrade-legacy-schema on v8 DB open read-only, error cleanly, and leave schema untouched.
+	for _, roCmd := range [][]string{
+		{"compact", "--verify-fts", "--json"},
+		{"compact", "--decompress-all"},
+		{"compact", "--downgrade-legacy-schema"},
+	} {
+		if _, err := runCLI(roCmd...); err == nil {
+			t.Fatalf("expected %v on v8 DB to return error", roCmd)
+		}
+		if ver := readSchemaVersion(t, dbPath); ver != 8 {
+			t.Fatalf("%v unexpectedly migrated v8 DB to v%d", roCmd, ver)
+		}
 	}
 	afterBytes, err := os.ReadFile(dbPath)
 	if err != nil {
@@ -199,5 +209,73 @@ func TestCompactCLI_VerifyFTSFailureReturnsNonZeroInBothTextAndJSON(t *testing.T
 	}
 	if parsed.OK || parsed.MismatchedRows != 1 {
 		t.Fatalf("expected ok=false mismatchedRows=1 in JSON report, got %+v", parsed)
+	}
+}
+
+func TestCompactCLI_VerifySampleDefaultAndDowngradeLegacySchemaRoundtrip(t *testing.T) {
+	lapHome := t.TempDir()
+	t.Setenv("LAP_HOME", lapHome)
+	dbPath := filepath.Join(lapHome, "state.db")
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Repeat("cli downgrade compressible payload segment ", 24)
+	for i := 1; i <= 12; i++ {
+		if err := st.InsertTranscriptEvent(ctx, &store.TranscriptEvent{
+			SessionURI:  "lap://codex/cli-down",
+			Seq:         i,
+			Role:        "tool",
+			Kind:        "tool_result",
+			TextSnippet: body + "unique_cli_down_tok",
+			RawFile:     "/tmp/cli-down.jsonl",
+			RawOffset:   int64(i * 1000),
+			RawLen:      1000,
+			CreatedAt:   int64(5000 + i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.CompactTranscriptSnippets(ctx, store.CompactOpts{HotWindowEvents: 4, Level: store.CompressionLevelFast}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	runCLI := func(args ...string) (string, error) {
+		root := NewRootCommand()
+		var out bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&out)
+		root.SetArgs(args)
+		err := root.Execute()
+		return out.String(), err
+	}
+
+	// Default --verify-fts uses sampled(1000); explicit --verify-sample 0 switches to full mode.
+	defOut, err := runCLI("compact", "--verify-fts")
+	if err != nil || !strings.Contains(defOut, "mode=sampled(1000)") {
+		t.Fatalf("expected default --verify-fts to report mode=sampled(1000), got out=%q err=%v", defOut, err)
+	}
+	fullOut, err := runCLI("compact", "--verify-fts", "--verify-sample", "0")
+	if err != nil || !strings.Contains(fullOut, "mode=full") {
+		t.Fatalf("expected --verify-sample 0 to report mode=full, got out=%q err=%v", fullOut, err)
+	}
+
+	// --downgrade-legacy-schema decompresses all 8 cold rows and downgrades state.db to schema v8!
+	downOut, err := runCLI("compact", "--downgrade-legacy-schema", "--json")
+	if err != nil {
+		t.Fatalf("expected --downgrade-legacy-schema to succeed, got out=%q err=%v", downOut, err)
+	}
+	var rep store.LegacyDowngradeReport
+	if err := json.Unmarshal([]byte(downOut), &rep); err != nil {
+		t.Fatalf("parse downgrade JSON: %v (%q)", err, downOut)
+	}
+	if rep.DecompressedRows != 8 || rep.SchemaVersion != store.LegacyWritableReaderSchemaVersion {
+		t.Fatalf("unexpected CLI downgrade report: %+v", rep)
+	}
+	if ver := readSchemaVersion(t, dbPath); ver != store.LegacyWritableReaderSchemaVersion {
+		t.Fatalf("expected schema v%d after CLI downgrade, got v%d", store.LegacyWritableReaderSchemaVersion, ver)
 	}
 }
