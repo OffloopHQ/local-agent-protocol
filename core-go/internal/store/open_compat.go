@@ -18,6 +18,9 @@ import (
 const (
 	// CurrentReaderSchemaVersion is the latest Goose migration version supported for read-write indexing.
 	CurrentReaderSchemaVersion int64 = 9
+	// LegacyWritableReaderSchemaVersion is the legacy schema version allowed for opt-in
+	// native-format read-write indexing when OpenForReaderOpts.AllowWritableLegacyV8 is set.
+	LegacyWritableReaderSchemaVersion int64 = 8
 	// MinReadOnlyCompatSchemaVersion is the oldest Goose migration version allowed for read-only FTS queries
 	// without running migrations.
 	MinReadOnlyCompatSchemaVersion int64 = 4
@@ -48,6 +51,11 @@ type OpenForReaderOpts struct {
 	// ReadOnly opens an existing state.db strictly read-only without creating a new database,
 	// running migrations, or writing <dbPath>-migrate.lock. Returns os.ErrNotExist if absent.
 	ReadOnly bool
+	// AllowWritableLegacyV8 opts in to opening an existing schema v8 database read-write
+	// in its native v8 format (without running schema v9 migration). Default false; intended
+	// only for dedicated private databases (such as Relay's lap-state/state.db). Ignored when
+	// ReadOnly is true and never widens access for v4..v7 databases.
+	AllowWritableLegacyV8 bool
 }
 
 // EscapeSQLiteURIPath percent-encodes characters with special meaning in SQLite file: URIs
@@ -122,6 +130,16 @@ func OpenForReader(ctx context.Context, dbPath string, opts OpenForReaderOpts) (
 
 		switch {
 		case version == CurrentReaderSchemaVersion:
+			_ = roStore.Close()
+			rwStore, err := openExistingRWNoMigrate(ctx, dbPath, busyMs)
+			if err != nil {
+				return err
+			}
+			opened = rwStore
+			mode = ReaderDBModeRWIndexed
+			return nil
+
+		case version == LegacyWritableReaderSchemaVersion && opts.AllowWritableLegacyV8:
 			_ = roStore.Close()
 			rwStore, err := openExistingRWNoMigrate(ctx, dbPath, busyMs)
 			if err != nil {

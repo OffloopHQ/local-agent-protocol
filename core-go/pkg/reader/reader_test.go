@@ -871,3 +871,171 @@ func TestReader_PR6ReviewFixes_ColdReadTailContinuationBudgetErrorsValidationAnd
 		t.Fatalf("concurrent Search/Read error: %v", e)
 	}
 }
+
+func TestReader_AllowWritableLegacyV8_OptInBoundariesAndIncrementalSync(t *testing.T) {
+	ctx := context.Background()
+
+	buildLegacySchemaDB := func(t *testing.T, targetPath string, targetVer int64) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		rawDB, err := sql.Open("sqlite", targetPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rawDB.Close()
+		migFS, err := fs.Sub(spec.MigrationsFS, "v0.1/migrations")
+		if err != nil {
+			t.Fatal(err)
+		}
+		provider, err := goose.NewProvider(goose.DialectSQLite3, rawDB, migFS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := provider.UpTo(ctx, targetVer); err != nil {
+			t.Fatalf("UpTo(%d): %v", targetVer, err)
+		}
+	}
+
+	tmp, dbPath, codexHome, _, _ := isolateReaderEnv(t)
+	buildLegacySchemaDB(t, dbPath, 8)
+
+	// Seed v8 DB with an older historical session that fills limit=1 for "legacy_v8_limit_token".
+	oldID := "11111111-2222-3333-4444-555555555555"
+	oldURI := "lap://codex/" + oldID
+	oldDir := filepath.Join(codexHome, "sessions", "2026", "12", "20")
+	if err := os.MkdirAll(oldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldFile := filepath.Join(oldDir, "rollout-2026-12-20T10-00-00-"+oldID+".jsonl")
+	oldLine1 := `{"timestamp":"2026-12-20T10:00:00Z","type":"session_meta","payload":{"id":"` + oldID + `","cwd":"/tmp/old-repo"}}`
+	oldLine2 := `{"timestamp":"2026-12-20T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"historical mention of legacy_v8_limit_token once"}]}}`
+	oldBody := oldLine1 + "\n" + oldLine2 + "\n"
+	if err := os.WriteFile(oldFile, []byte(oldBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldInfo, err := os.Stat(oldFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nowMs := time.Now().UnixMilli()
+	rawV8, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawV8.Exec(`
+		INSERT INTO sessions (session_uri, driver, ownership, cwd, status, capabilities_json, updated_at)
+		VALUES (?, 'codex', 'observed', '/tmp/old-repo', 'stopped', '{}', ?)
+	`, oldURI, nowMs-60_000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawV8.Exec(`
+		INSERT INTO transcript_sources (source_id, driver, session_uri, source_kind, locator, cursor_token, mtime_ms)
+		VALUES (?, 'codex', ?, 'jsonl', ?, ?, ?),
+		       (?, 'codex', ?, 'codex_jsonl_upgrade_v1', ?, ?, ?)
+	`,
+		"codex:jsonl:"+oldFile, oldURI, oldFile, fmt.Sprintf("%d", oldInfo.Size()), oldInfo.ModTime().UnixMilli(),
+		"codex:jsonl_upgrade_v1:"+oldFile, oldURI, oldFile, fmt.Sprintf("%d", oldInfo.Size()), oldInfo.ModTime().UnixMilli(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawV8.Exec(`
+		INSERT INTO transcript_events (session_uri, turn_id, seq, role, kind, tool_name, files_touched, text_snippet, raw_file, raw_offset, raw_len, created_at)
+		VALUES (?, 't1', 1, 'user', 'message', '', '', 'historical mention of legacy_v8_limit_token once', ?, ?, ?, ?)
+	`, oldURI, oldFile, len(oldLine1)+1, len(oldLine2), nowMs-60_000); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawV8.Close()
+
+	// Append a brand-new, MORE relevant Codex session on disk (higher term frequency + newer).
+	newID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	newURI := "lap://codex/" + newID
+	newDir := filepath.Join(codexHome, "sessions", "2026", "12", "28")
+	if err := os.MkdirAll(newDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newFile := filepath.Join(newDir, "rollout-2026-12-28T16-00-00-"+newID+".jsonl")
+	newLines := strings.Join([]string{
+		`{"timestamp":"2026-12-28T16:00:00Z","type":"session_meta","payload":{"id":"` + newID + `","cwd":"/tmp/new-repo"}}`,
+		`{"timestamp":"2026-12-28T16:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"legacy_v8_limit_token legacy_v8_limit_token legacy_v8_limit_token brand new session"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(newFile, []byte(newLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default Reader (AllowWritableLegacyV8: false): MUST stay ro_compat and NOT write to v8 DB.
+	defRdr := reader.New(reader.Config{DBPath: dbPath})
+	defResp, err := defRdr.Search(ctx, reader.SearchRequest{V: 1, Query: "legacy_v8_limit_token", Providers: []string{"codex"}, Limit: 1})
+	if err != nil {
+		t.Fatalf("default v8 Search: %v", err)
+	}
+	if defResp.DBMode != string(store.ReaderDBModeROCompat) {
+		t.Fatalf("default v8 Search must stay ro_compat, got %q", defResp.DBMode)
+	}
+	if len(defResp.Hits) != 1 || defResp.Hits[0].SessionURI != oldURI {
+		t.Fatalf("default ro_compat limit=1 expected only legacy hit %s, got %+v", oldURI, defResp.Hits)
+	}
+
+	// 2. Explicit ReadOnly OpenForReader even with AllowWritableLegacyV8: true MUST stay ro_compat.
+	roSt, roMode, err := store.OpenForReader(ctx, dbPath, store.OpenForReaderOpts{ReadOnly: true, AllowWritableLegacyV8: true})
+	if err != nil || roMode != store.ReaderDBModeROCompat {
+		t.Fatalf("ReadOnly + AllowWritableLegacyV8 must stay ro_compat, got mode=%s err=%v", roMode, err)
+	}
+	_ = roSt.Close()
+
+	// 3. Opt-in Relay Reader (AllowWritableLegacyV8: true): opens v8 writable in native v8 format,
+	//    indexes the new Codex session, surfaces it even under limit=1, keeps historical session searchable,
+	//    and leaves schema strictly at v8 (no migration!).
+	optRdr := reader.New(reader.Config{DBPath: dbPath, AllowWritableLegacyV8: true})
+	optResp, err := optRdr.Search(ctx, reader.SearchRequest{V: 1, Query: "legacy_v8_limit_token", Providers: []string{"codex"}, Limit: 1})
+	if err != nil {
+		t.Fatalf("opt-in v8 Search(limit=1): %v", err)
+	}
+	if optResp.DBMode != string(store.ReaderDBModeRWIndexed) {
+		t.Fatalf("opt-in v8 Search must open rw_indexed, got %q (partial=%v)", optResp.DBMode, optResp.PartialReasons)
+	}
+	if len(optResp.Hits) != 1 || optResp.Hits[0].SessionURI != newURI {
+		t.Fatalf("opt-in v8 Search(limit=1) expected newly indexed more-relevant session %s, got %+v", newURI, optResp.Hits)
+	}
+
+	// Verify BOTH new and historical sessions are in the v8 DB & readable, and schema stayed v8!
+	bothResp, err := optRdr.Search(ctx, reader.SearchRequest{V: 1, Query: "legacy_v8_limit_token", Providers: []string{"codex"}, Limit: 5})
+	if err != nil || len(bothResp.Hits) != 2 {
+		t.Fatalf("expected both new and historical hits in v8 DB, got %+v err=%v", bothResp, err)
+	}
+	// Read remains strictly read-only (ro_compat on v8) and returns exact events for both sessions.
+	for _, uri := range []string{oldURI, newURI} {
+		rResp, err := optRdr.Read(ctx, reader.ReadRequest{V: 1, SessionURI: uri, FromSeq: 1, Limit: 5})
+		if err != nil || !rResp.Ok || len(rResp.Events) == 0 {
+			t.Fatalf("Read(%s) on v8 failed: resp=%+v err=%v", uri, rResp, err)
+		}
+		if rResp.DBMode != string(store.ReaderDBModeROCompat) {
+			t.Fatalf("Read(%s) on v8 must stay ro_compat (read-only), got %q", uri, rResp.DBMode)
+		}
+	}
+
+	chkDB, err := sql.Open("sqlite", "file:"+store.EscapeSQLiteURIPath(dbPath)+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ver int64
+	if err := chkDB.QueryRow(`SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`).Scan(&ver); err != nil || ver != 8 {
+		_ = chkDB.Close()
+		t.Fatalf("expected DB schema strictly preserved at v8, got %d err=%v", ver, err)
+	}
+	_ = chkDB.Close()
+
+	// 4. v4..v7 DB MUST remain ro_compat even when AllowWritableLegacyV8 is true!
+	v7Path := filepath.Join(tmp, "v7", "state.db")
+	buildLegacySchemaDB(t, v7Path, 7)
+	v7Rdr := reader.New(reader.Config{DBPath: v7Path, AllowWritableLegacyV8: true})
+	v7Resp, err := v7Rdr.Search(ctx, reader.SearchRequest{V: 1, Query: "legacy_v8_limit_token", Providers: []string{"codex"}, Limit: 5})
+	if err != nil {
+		t.Fatalf("v7 Search: %v", err)
+	}
+	if v7Resp.DBMode != string(store.ReaderDBModeROCompat) {
+		t.Fatalf("v7 DB must remain ro_compat even with AllowWritableLegacyV8=true, got %q", v7Resp.DBMode)
+	}
+}

@@ -70,6 +70,10 @@ type Config struct {
 	MigrationLockTimeout time.Duration
 	// BusyTimeoutMs caps SQLite busy_timeout pragma (default 1500ms).
 	BusyTimeoutMs int
+	// AllowWritableLegacyV8 opts in to keeping an existing schema v8 database writable
+	// in native v8 format during Search (default false). Intended strictly for dedicated
+	// Relay-private databases; ignored for Read (read-only) and v4..v7 databases.
+	AllowWritableLegacyV8 bool
 }
 
 type SearchRequest struct {
