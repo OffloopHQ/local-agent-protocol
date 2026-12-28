@@ -148,9 +148,12 @@ func OpenForReader(ctx context.Context, dbPath string, opts OpenForReaderOpts) (
 			if err != nil {
 				return err
 			}
-			if rel, ok := acquireLegacyLeaseShared(dbPath); ok {
-				rwStore.legacyLeaseRelease = rel
+			rel, ok := acquireLegacyLeaseSharedFn(dbPath)
+			if !ok {
+				_ = rwStore.Close()
+				return fmt.Errorf("%w: could not acquire shared legacy lease on %s", ErrDBLockTimeout, dbPath)
 			}
+			rwStore.legacyLeaseRelease = rel
 			opened = rwStore
 			mode = ReaderDBModeRWIndexed
 			return nil

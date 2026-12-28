@@ -61,7 +61,10 @@ func (b *activeMCPBrokerInfo) describe() string {
 	return fmt.Sprintf("version=%s, socket=%s", ver, b.SocketPath)
 }
 
-var probeActiveMCPBrokerFn = probeActiveMCPBrokerDefault
+var (
+	probeActiveMCPBrokerFn       = probeActiveMCPBrokerDefault
+	afterStartupLockCheckTestHook func(sockPath string)
+)
 
 // probeActiveMCPBroker checks whether another LAP MCP broker process is actively
 // serving (or starting to serve) dbPath by performing a short non-blocking UDS handshake
@@ -154,6 +157,23 @@ func probeSingleBrokerSocket(ctx context.Context, sockPath string, selfPID int, 
 		return nil
 	}
 	cleanSock := filepath.Clean(sockPath)
+
+	// CRITICAL ORDERING: check the parent shim's startup lock (<sockPath>.lock) BEFORE
+	// dialing sockPath. Because the spawning shim acquires <sockPath>.lock before launching
+	// the broker and only releases it AFTER net.Listen + dial succeed:
+	//   - If we check before release -> startup lock is observed held (detected).
+	//   - If we check after release  -> net.Listen already happened-before release, so the
+	//     subsequent Dial connects to the live broker (detected).
+	// Checking dial-first would allow a TOCTOU miss across the listen/unlock handoff.
+	if ownStartupSock == "" || cleanSock != ownStartupSock {
+		if isBrokerStartupLockHeld(cleanSock) {
+			return &activeMCPBrokerInfo{SocketPath: cleanSock, Version: "starting"}
+		}
+	}
+	if afterStartupLockCheckTestHook != nil {
+		afterStartupLockCheckTestHook(cleanSock)
+	}
+
 	dialer := &net.Dialer{Timeout: 120 * time.Millisecond}
 	dialCtx := ctx
 	if dialCtx == nil {
@@ -161,14 +181,6 @@ func probeSingleBrokerSocket(ctx context.Context, sockPath string, selfPID int, 
 	}
 	conn, err := dialer.DialContext(dialCtx, "unix", cleanSock)
 	if err != nil {
-		// Dial failed: check whether a parent shim holds <sockPath>.lock while a broker is
-		// in the startup window between store.Open and net.Listen (skipping our own socket
-		// when this process IS the starting ServeBroker).
-		if ownStartupSock == "" || cleanSock != ownStartupSock {
-			if isBrokerStartupLockHeld(cleanSock) {
-				return &activeMCPBrokerInfo{SocketPath: cleanSock, Version: "starting"}
-			}
-		}
 		if isAmbiguousDialError(cleanSock, err) {
 			return &activeMCPBrokerInfo{SocketPath: cleanSock, Version: "busy"}
 		}

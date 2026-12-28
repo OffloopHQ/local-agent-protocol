@@ -12,7 +12,10 @@ type inProcessLegacyLeaseState struct {
 	exclusive   bool
 }
 
-var inProcessLegacyLeases sync.Map // map[string]*inProcessLegacyLeaseState
+var (
+	inProcessLegacyLeases       sync.Map // map[string]*inProcessLegacyLeaseState
+	acquireLegacyLeaseSharedFn = acquireLegacyLeaseShared
+)
 
 func getInProcessLegacyLeaseState(key string) *inProcessLegacyLeaseState {
 	if existing, ok := inProcessLegacyLeases.Load(key); ok {
