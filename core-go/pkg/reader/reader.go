@@ -80,11 +80,18 @@ func (r *Reader) requestContext(ctx context.Context, deadlineMs int) (context.Co
 
 func (r *Reader) openStore(ctx context.Context, dbPath string, readOnly bool, partialReasons *[]string) (*store.Store, store.ReaderDBMode, error) {
 	explicitDBPath := strings.TrimSpace(r.cfg.DBPath) != ""
+	allowPrivateLegacy := false
+	if explicitDBPath && r.cfg.AllowWritableLegacyTranscriptSchema {
+		if scopeErr := validatePrivateStoreScope(dbPath); scopeErr != nil {
+			return nil, store.ReaderDBModeDiskFallback, scopeErr
+		}
+		allowPrivateLegacy = true
+	}
 	st, dbMode, err := store.OpenForReader(ctx, dbPath, store.OpenForReaderOpts{
-		MigrationLockTimeout:  r.cfg.MigrationLockTimeout,
-		BusyTimeoutMs:         r.cfg.BusyTimeoutMs,
-		ReadOnly:              readOnly,
-		AllowWritableLegacyTranscriptSchema: !readOnly && explicitDBPath && r.cfg.AllowWritableLegacyTranscriptSchema,
+		MigrationLockTimeout:                r.cfg.MigrationLockTimeout,
+		BusyTimeoutMs:                       r.cfg.BusyTimeoutMs,
+		ReadOnly:                            readOnly,
+		AllowWritableLegacyTranscriptSchema: allowPrivateLegacy,
 	})
 	if err != nil {
 		if readOnly && os.IsNotExist(err) {

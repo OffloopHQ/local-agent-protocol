@@ -157,9 +157,9 @@ func readAutoVacuumMode(ctx context.Context, q sqlRowQueryer) (string, int, erro
 	}
 }
 
-func detectNormalizedTranscriptSchema(ctx context.Context, sqldb *sql.DB) (bool, error) {
+func detectNormalizedTranscriptSchema(ctx context.Context, q sqlRowQueryer) (bool, error) {
 	var hasSessionRef int
-	if err := sqldb.QueryRowContext(
+	if err := q.QueryRowContext(
 		ctx,
 		`SELECT COUNT(*) FROM pragma_table_info('transcript_events') WHERE name = 'session_ref_id'`,
 	).Scan(&hasSessionRef); err != nil {
