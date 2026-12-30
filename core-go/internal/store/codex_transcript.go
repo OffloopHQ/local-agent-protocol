@@ -319,9 +319,17 @@ func (s *Store) ListTranscriptEventsPageSnapshot(ctx context.Context, sessionURI
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Re-detect the transcript schema inside this read snapshot so a read-only
+	// connection opened before a concurrent v8->v9 upgrade does not query removed
+	// legacy columns once v9 commits.
+	normalized, err := detectNormalizedTranscriptSchema(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+
 	var events []TranscriptEvent
 	var maxSeq sql.NullInt64
-	if !s.normalizedTranscripts {
+	if !normalized {
 		rows, err := tx.QueryContext(ctx, `
 			SELECT `+transcriptEventSelectCols+`
 			FROM transcript_events
@@ -399,7 +407,7 @@ func (s *Store) ListTranscriptEventsPageSnapshot(ctx context.Context, sessionURI
 			offsets = append(offsets, ev.RawOffset)
 		}
 	}
-	sibs, err := queryLineSiblingsOn(ctx, s.normalizedTranscripts, tx, sessionURI, offsets)
+	sibs, err := queryLineSiblingsOn(ctx, normalized, tx, sessionURI, offsets)
 	if err != nil {
 		return nil, err
 	}
@@ -440,28 +448,33 @@ type TranscriptEventSnapshot struct {
 	CodexUpgradeOffset *int64
 }
 
-func (s *Store) querySingleEventSnapshot(ctx context.Context, whereSQL string, args ...any) (*TranscriptEventSnapshot, error) {
+func (s *Store) querySingleEventSnapshot(ctx context.Context, legacyWhere, normWhere string, args ...any) (*TranscriptEventSnapshot, error) {
 	tx, err := s.sqldb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	normalized, err := detectNormalizedTranscriptSchema(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+
 	var ev TranscriptEvent
-	if !s.normalizedTranscripts {
-		ev, err = scanTranscriptEvent(tx.QueryRowContext(ctx, `SELECT `+transcriptEventSelectCols+` FROM transcript_events WHERE `+whereSQL, args...))
+	if !normalized {
+		ev, err = scanTranscriptEvent(tx.QueryRowContext(ctx, `SELECT `+transcriptEventSelectCols+` FROM transcript_events WHERE `+legacyWhere, args...))
 	} else {
 		ev, err = scanNormalizedTranscriptEvent(tx.QueryRowContext(ctx, `
 			SELECT `+normalizedTranscriptEventSelectCols+`
 			FROM transcript_events te
 			JOIN transcript_session_refs sr ON sr.id = te.session_ref_id
 			JOIN transcript_path_refs pr ON pr.id = te.raw_file_ref_id
-			WHERE `+whereSQL, args...))
+			WHERE `+normWhere, args...))
 	}
 	if err != nil {
 		return nil, err
 	}
-	sibsMap, err := queryLineSiblingsOn(ctx, s.normalizedTranscripts, tx, ev.SessionURI, []int64{ev.RawOffset})
+	sibsMap, err := queryLineSiblingsOn(ctx, normalized, tx, ev.SessionURI, []int64{ev.RawOffset})
 	if err != nil {
 		return nil, err
 	}
@@ -483,25 +496,16 @@ func (s *Store) querySingleEventSnapshot(ctx context.Context, whereSQL string, a
 // GetTranscriptEventSnapshot re-reads one transcript event by ID together with its
 // line siblings and Codex upgrade watermark inside a single read-only snapshot.
 func (s *Store) GetTranscriptEventSnapshot(ctx context.Context, eventID int64) (*TranscriptEventSnapshot, error) {
-	if s.normalizedTranscripts {
-		return s.querySingleEventSnapshot(ctx, `te.id = ?`, eventID)
-	}
-	return s.querySingleEventSnapshot(ctx, `id = ?`, eventID)
+	return s.querySingleEventSnapshot(ctx, `id = ?`, `te.id = ?`, eventID)
 }
 
 // GetCodexEventByRawOffsetSnapshot looks up an indexed Codex event at (sessionURI, rawFile, rawOffset, seq)
 // together with its line siblings and Codex upgrade watermark inside one consistent snapshot.
 func (s *Store) GetCodexEventByRawOffsetSnapshot(ctx context.Context, sessionURI, rawFile string, rawOffset int64, seq int) (*TranscriptEventSnapshot, error) {
-	if s.normalizedTranscripts {
-		return s.querySingleEventSnapshot(
-			ctx,
-			`sr.session_uri = ? AND pr.raw_file = ? AND te.raw_offset = ? AND te.seq = ? ORDER BY te.id ASC LIMIT 1`,
-			strings.TrimSpace(sessionURI), strings.TrimSpace(rawFile), rawOffset, seq,
-		)
-	}
 	return s.querySingleEventSnapshot(
 		ctx,
 		`session_uri = ? AND raw_file = ? AND raw_offset = ? AND seq = ? ORDER BY id ASC LIMIT 1`,
+		`sr.session_uri = ? AND pr.raw_file = ? AND te.raw_offset = ? AND te.seq = ? ORDER BY te.id ASC LIMIT 1`,
 		strings.TrimSpace(sessionURI), strings.TrimSpace(rawFile), rawOffset, seq,
 	)
 }

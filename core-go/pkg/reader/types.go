@@ -144,3 +144,27 @@ type ReadResponse struct {
 	Events         []ReadEvent `json:"events"`
 	NextSeq        *int        `json:"next_seq"`
 }
+
+// OptimizeRequest configures a single private-store optimization pass
+// (in-place upgrade if needed, cold-snippet compaction, and space reclamation).
+type OptimizeRequest struct {
+	V          int `json:"v"`
+	DeadlineMs int `json:"deadline_ms,omitempty"`
+}
+
+// OptimizeResponse reports the outcome and before/after disk usage of Reader.Optimize.
+type OptimizeResponse struct {
+	V                int    `json:"v"`
+	Ok               bool   `json:"ok"`
+	Backend          string `json:"backend"`
+	Action           string `json:"action"`
+	DeferredReason   string `json:"deferred_reason,omitempty"`
+	VacuumSkipped    string `json:"vacuum_skipped,omitempty"`
+	DBBytesBefore    int64  `json:"db_bytes_before"`
+	WALBytesBefore   int64  `json:"wal_bytes_before"`
+	TotalBytesBefore int64  `json:"total_bytes_before"`
+	DBBytesAfter     int64  `json:"db_bytes_after"`
+	WALBytesAfter    int64  `json:"wal_bytes_after"`
+	TotalBytesAfter  int64  `json:"total_bytes_after"`
+	DurationMs       int64  `json:"duration_ms"`
+}
